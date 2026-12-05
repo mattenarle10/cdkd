@@ -1,4 +1,11 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vite-plus/test';
+
+// go-to-k/cdkd#7025 step 6: this file's fake AWS keeps answering the drifted
+// read after an update, so the post-revert re-read is stubbed out here; it is
+// covered by `tests/unit/cli/drift-revert-verify-7025.test.ts`.
+vi.mock('../../../src/cli/commands/drift/revert-verify.js', () => ({
+  verifyRevertedStack: vi.fn(async () => ({ notApplied: 0, unverified: 0 })),
+}));
 import type { StackState, ResourceState } from '../../../src/types/state.js';
 
 /**
@@ -46,7 +53,7 @@ const phase = vi.hoisted(() => ({ locked: false }));
 const mockIamSend = vi.hoisted(() => vi.fn());
 const mockSecretsManagerSend = vi.hoisted(() => vi.fn());
 vi.mock('../../../src/utils/aws-clients.js', () => ({
-  AwsClients: vi.fn().mockImplementation(() => ({
+  AwsClients: vi.fn(() => ({
     get s3() {
       return {};
     },
@@ -67,7 +74,7 @@ const mockGetState = vi.hoisted(() => vi.fn());
 const mockListStacks = vi.hoisted(() => vi.fn());
 const mockSaveState = vi.hoisted(() => vi.fn());
 vi.mock('../../../src/state/s3-state-backend.js', () => ({
-  S3StateBackend: vi.fn().mockImplementation(() => ({
+  S3StateBackend: vi.fn(() => ({
     destroyClient: vi.fn(),
     getState: mockGetState,
     listStacks: mockListStacks,
@@ -78,7 +85,7 @@ vi.mock('../../../src/state/s3-state-backend.js', () => ({
 
 const mockReleaseLock = vi.hoisted(() => vi.fn());
 vi.mock('../../../src/state/lock-manager.js', () => ({
-  LockManager: vi.fn().mockImplementation(() => ({
+  LockManager: vi.fn(() => ({
     acquireLock: vi.fn(async () => {
       phase.locked = true;
       return true;
@@ -93,7 +100,7 @@ const mockUpdate = vi.hoisted(() => vi.fn());
 vi.mock('../../../src/provisioning/provider-registry.js', () => {
   const provider = { readCurrentState: mockReadCurrentState, update: mockUpdate };
   return {
-    ProviderRegistry: vi.fn().mockImplementation(() => ({
+    ProviderRegistry: vi.fn(() => ({
       getProvider: () => provider,
       getProviderFor: () => ({ provider, provisionedBy: 'sdk' }),
       shouldSkipResource: () => false,
@@ -108,7 +115,7 @@ vi.mock('../../../src/provisioning/register-providers.js', () => ({
 }));
 
 vi.mock('../../../src/provisioning/cloud-control-provider.js', () => ({
-  CloudControlProvider: vi.fn().mockImplementation(() => ({
+  CloudControlProvider: vi.fn(() => ({
     readCurrentState: vi.fn(async () => undefined),
   })),
 }));
@@ -448,8 +455,9 @@ describe('cdkd drift --revert (#3361)', () => {
 
   it('a state write rejecting with an unconvertible value after a landed revert warns, and the revert reaches its summary', async () => {
     drifted();
-    // A new identity, so the revert has something to record and saves state.
-    mockUpdate.mockResolvedValue({ physicalId: 'q-new', wasReplaced: true });
+    // New attributes in place, so the revert has something to record and
+    // saves state (a new physical id fails the revert since go-to-k/cdkd#6638).
+    mockUpdate.mockResolvedValue({ physicalId: 'q', wasReplaced: false, attributes: { Arn: 'a-new' } });
     mockSaveState.mockImplementation(() => Promise.reject(unconvertible()));
 
     const { error } = await revert();

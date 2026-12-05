@@ -6,7 +6,7 @@ vi.mock('@aws-sdk/client-cloudtrail', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@aws-sdk/client-cloudtrail')>();
   return {
     ...actual,
-    CloudTrailClient: vi.fn().mockImplementation(() => ({
+    CloudTrailClient: vi.fn(() => ({
       send: mockSend,
       config: { region: () => Promise.resolve('us-east-1') },
     })),
@@ -19,7 +19,7 @@ vi.mock('../../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -279,7 +279,12 @@ describe('CloudTrailProvider', () => {
 
       const result = await provider.import(makeInput({ knownPhysicalId: 'my-trail' }));
 
-      expect(result).toEqual({ physicalId: 'my-trail', attributes: {} });
+      // go-to-k/cdkd#6242: the ARN GetTrail answered is recorded (no topic,
+      // so no SnsTopicArn).
+      expect(result).toEqual({
+        physicalId: 'my-trail',
+        attributes: { Arn: 'arn:aws:cloudtrail:us-east-1:123456789012:trail/my-trail' },
+      });
       expect(mockSend).toHaveBeenCalledTimes(1);
       expect(mockSend.mock.calls[0][0]).toBeInstanceOf(GetTrailCommand);
       expect(mockSend.mock.calls[0][0].input).toEqual({ Name: 'my-trail' });

@@ -161,13 +161,22 @@
 #                      one resolved from the rotated value.
 #                      THE FIX (11f): flip the queue to FIFO (the rotated name
 #                      ends `.fifo`), a create-only change that REPLACES it while
-#                      the exported reference spelling stays the same, deploying
-#                      the producer alone; then the consumer alone. It is
-#                      promoted and sent (its `is sent` info line), and its live
-#                      value is the new queue's ARN. Before, it equalled its
-#                      record and kept the deleted queue's ARN. Its record then
-#                      holds the output's new versions, and one more consumer
-#                      deploy sends it nothing (steady state).
+#                      the exported reference spelling stays the same.
+#                      GUARD (11f-i, go-to-k/cdkd#6089): the producer deployed
+#                      alone is refused (exit 1, the consumer named as an
+#                      importer) and AWS is unchanged. INTERRUPTED (11f-ii): the
+#                      producer and the consumer in ONE run, with the reader
+#                      renamed (CSSI_PROMO_BLOCK=true), which cdkd refuses for a
+#                      stateful SSM parameter: the queue is replaced, the reader
+#                      is not written (#4852's interrupted-deploy shape), and the
+#                      replaced queue is kept for the consumer (#7012). Then
+#                      both again, unblocked (11f): the producer re-spells its
+#                      output, and the consumer, whose reference text now equals
+#                      its record, is promoted and sent (its `is sent` info line),
+#                      its live value the new queue's ARN. Before, it equalled
+#                      its record and kept the replaced queue's ARN. Its record
+#                      then holds the output's new versions, and one more
+#                      consumer deploy sends it nothing (steady state).
 #  11. TEARDOWN     — down the chain (each destroy is refused while the stack
 #                     below still names the export in its state.imports[]), 0
 #                     errors, state keys gone, both SSM parameters gone, and the
@@ -295,6 +304,16 @@ INDEX_KEY="cdkd/_index/${REGION}/exports.json"
 # cannot satisfy assertion 2 — it carries the old run id and fails.
 RUN_ID="${CDKD_INTEG_RUN_ID:-$(date -u +%Y%m%d%H%M%S)}"
 export CDKD_INTEG_RUN_ID="${RUN_ID}"
+# go-to-k/cdkd#7097's step: its own stacks, SecureStrings and temp state bucket.
+P7097="CdkdCrossStackSecret7097Producer"
+C7097="CdkdCrossStackSecret7097Consumer"
+# A 2-character secret of letters no hex id, version id or ETag spells in this
+# pair ("q" and "z" are not hex), so a scan for it is not fooled by an id.
+PIN_7097="qz"
+PIN_7097_PARAM="/cdkd-integ-7097/${RUN_ID:-pre}/pin"
+LONG_7097_PARAM="/cdkd-integ-7097/${RUN_ID:-pre}/long"
+READER_7097_PARAM="/cdkd-integ-7097/${RUN_ID:-pre}/reader"
+EXPORT_7097="cdkd-7097-piece-${RUN_ID:-pre}"
 EXPECTED_PLAINTEXT="integ-1934-${RUN_ID}"
 # The secret's `queue` value, which NAMES the producer's queue (go-to-k/cdkd#4819).
 QUEUE_NAME="integ-1934q-${RUN_ID}"
@@ -306,6 +325,7 @@ PROMO_QUEUE_NAME="integ-1934q-pr-${RUN_ID}"
 PROMO_QUEUE_NAME_2="integ-1934q-pr2-${RUN_ID}.fifo"
 # Mirrors `lib/shared.ts`.
 PROMO_PARAMETER_NAME="/cdkd-integ/cross-stack-secret-import/promo-import-reader"
+PROMO_BLOCKED_PARAMETER_NAME="${PROMO_PARAMETER_NAME}-blocked"
 PROMO_EXPORT_NAME="CdkdCrossStackPromoQueueArn"
 PROMO_OUTPUT="PromoQueueArnOutput"
 PROMO_TOKEN="{{resolve:secretsmanager:${SECRET_NAME}:SecretString:pqueue::}}"
@@ -388,6 +408,7 @@ sweep() {
     aws ssm delete-parameter --name "${PARAMETER_NAME}" --region "${REGION}" >/dev/null 2>&1
     aws ssm delete-parameter --name "${CHAIN_PARAMETER_NAME}" --region "${REGION}" >/dev/null 2>&1
     aws ssm delete-parameter --name "${PROMO_PARAMETER_NAME}" --region "${REGION}" >/dev/null 2>&1
+    aws ssm delete-parameter --name "${PROMO_BLOCKED_PARAMETER_NAME}" --region "${REGION}" >/dev/null 2>&1
     # By the fixture's own name PREFIX, not this run's name: a SIGKILLed
     # earlier run's queue carries another run id (go-to-k/cdkd#4819).
     for left_queue_url in $(aws sqs list-queues --queue-name-prefix integ-1934q- --region "${REGION}" \
@@ -400,6 +421,17 @@ sweep() {
     done
     aws secretsmanager delete-secret --secret-id "${SECRET_NAME}" \
       --force-delete-without-recovery --region "${REGION}" >/dev/null 2>&1
+    # go-to-k/cdkd#7097's step: its stacks, SecureStrings and temp state bucket.
+    if [ -n "${BUCKET_7097:-}" ]; then
+      CDKD_TEST_7097=1 node "${LOCAL_DIST}" state destroy "${C7097}" --state-bucket "${BUCKET_7097}" \
+        --region "${REGION}" --yes >/dev/null 2>&1
+      CDKD_TEST_7097=1 node "${LOCAL_DIST}" state destroy "${P7097}" --state-bucket "${BUCKET_7097}" \
+        --region "${REGION}" --yes >/dev/null 2>&1
+      delete_bucket_7097 "${BUCKET_7097}" >/dev/null 2>&1 || true
+    fi
+    aws ssm delete-parameter --name "${READER_7097_PARAM:-}" --region "${REGION}" >/dev/null 2>&1
+    aws ssm delete-parameter --name "${PIN_7097_PARAM:-}" --region "${REGION}" >/dev/null 2>&1
+    aws ssm delete-parameter --name "${LONG_7097_PARAM:-}" --region "${REGION}" >/dev/null 2>&1
     if [ -n "${STATE_BUCKET:-}" ]; then
       aws s3 rm "s3://${STATE_BUCKET}/cdkd/${CHAIN_CONSUMER}/${REGION}/lock.json" >/dev/null 2>&1
       aws s3 rm "s3://${STATE_BUCKET}/cdkd/${CONSUMER}/${REGION}/lock.json" >/dev/null 2>&1
@@ -2214,13 +2246,18 @@ cssi_put_secret() { # usage: cssi_put_secret <pqueue value>: a new secret versio
   fi
   rm -f "${secret_file}"
 }
-cssi_deploy() { # usage: cssi_deploy <stack> <which>: deploys the stack ALONE -> CSSI_OUT; fails on a non-zero exit
+cssi_run() { # usage: cssi_run <which> <stack...>: deploys exactly the named stacks in ONE run -> CSSI_OUT, CSSI_RC (any exit code)
+  local which="$1"
+  shift
   set +e
-  CSSI_OUT=$(env "${CSSI_ENV[@]}" node "${LOCAL_DIST}" deploy "$1" --exclusively \
+  CSSI_OUT=$(env "${CSSI_ENV[@]}" node "${LOCAL_DIST}" deploy "$@" --exclusively \
     --state-bucket "${STATE_BUCKET}" --region "${REGION}" --yes 2>&1)
   CSSI_RC=$?
   set -e
-  assert_no_plaintext "the $2 deploy's output" "${CSSI_OUT}"
+  assert_no_plaintext "the ${which} deploy's output" "${CSSI_OUT}"
+}
+cssi_deploy() { # usage: cssi_deploy <stack> <which>: deploys the stack ALONE -> CSSI_OUT; fails on a non-zero exit
+  cssi_run "$2" "$1"
   if [ "${CSSI_RC}" -ne 0 ]; then
     diag "${CSSI_OUT}"
     fail "the $2 deploy exited ${CSSI_RC} (expected 0)"
@@ -2396,37 +2433,128 @@ fi
 pass "11e-ii: the edited consumer was sent the producer's recorded queue's ARN and recorded that version"
 
 echo ""
-echo "==> Step 11f (go-to-k/cdkd#4852 THE FIX): the producer replaces its queue; the consumer, deployed alone, is sent the new one"
-# FIFO flip: a create-only change, so PromoQueue is REPLACED under the rotated
-# `.fifo` name, while its template and the exported reference spelling stay
-# the same. The producer is deployed ALONE.
+echo "==> Step 11f-i (go-to-k/cdkd#6089 GUARD): the producer replacing its queue, deployed alone, is refused while the consumer imports it"
+# FIFO flip: a create-only change, so PromoQueue would be REPLACED under the
+# rotated `.fifo` name, changing the exported ARN the consumer imports. The
+# export guard refuses that deploy at plan time, before anything is touched,
+# as CloudFormation refuses to update an export in use.
 CSSI_ENV+=(CSSI_PROMO_FIFO=true)
-cssi_deploy "${PRODUCER}" "step 11f producer"
-cssi_assert_none_sent "${PRODUCER}" "step 11f producer (after the pqueue rotation)"
+cssi_run "step 11f-i producer-only" "${PRODUCER}"
+if [ "${CSSI_RC}" -ne 1 ]; then
+  diag "${CSSI_OUT}"
+  fail "the step 11f-i producer-only deploy exited ${CSSI_RC}, not 1: the export guard (go-to-k/cdkd#6089) did not refuse a deploy replacing an export the consumer imports"
+fi
+if ! grep -qF -- "this deploy would change or remove exports that other stacks may still import via Fn::ImportValue" <<< "${CSSI_OUT}"; then
+  diag "${CSSI_OUT}"
+  fail "the step 11f-i producer-only deploy failed without the export guard's refusal (go-to-k/cdkd#6089), or its wording drifted"
+fi
+if ! awk -v a="${CONSUMER} (" -v b="imports export '${PROMO_EXPORT_NAME}', which this deploy would change" \
+  'index($0, a) && index($0, b) { found = 1 } END { exit !found }' <<< "${CSSI_OUT}"; then
+  diag "${CSSI_OUT}"
+  fail "the step 11f-i export-guard refusal does not name ${CONSUMER} as importing ${PROMO_EXPORT_NAME}, which this deploy would change"
+fi
+if ! grep -qF -- "Nothing was changed." <<< "${CSSI_OUT}"; then
+  diag "${CSSI_OUT}"
+  fail "the step 11f-i export-guard refusal does not say 'Nothing was changed.' (refused after provisioning started, or the wording drifted)"
+fi
+if cssi_out_has "PromoQueue" "(AWS::SQS::Queue)" "replaced"; then
+  diag "${CSSI_OUT}"
+  fail "the step 11f-i refused deploy still printed 'PromoQueue (AWS::SQS::Queue) replaced'"
+fi
+# Nothing on AWS or in the producer's record moved.
+cssi_capture PROMO_GOT "PromoQueue's live ARN after the refusal" cssi_queue_arn "${PROMO_QUEUE_NAME}"
+if [ "${PROMO_GOT}" != "${PROMO_ARN_1}" ]; then
+  fail "the step 11f-i refused deploy changed PromoQueue: its live ARN is not the one 11d recorded"
+fi
+if ! gone_probe aws sqs get-queue-url --queue-name "${PROMO_QUEUE_NAME_2}" --region "${REGION}"; then
+  fail "the step 11f-i refused deploy created the replacement PromoQueue (${PROMO_QUEUE_NAME_2})"
+fi
+cssi_capture PROMO_GOT "the producer's stored ${PROMO_OUTPUT} after the refusal" cssi_exported_value
+if [ "${PROMO_GOT}" != "${PROMO_EXPORTED}" ]; then
+  fail "the step 11f-i refused deploy changed the producer's stored ${PROMO_OUTPUT}"
+fi
+cssi_capture PROMO_GOT "${PROMO_OUTPUT}'s recorded versions after the refusal" cssi_output_versions
+if [ "${PROMO_GOT}" != "${PROMO_OUT_1}" ]; then
+  fail "the step 11f-i refused deploy moved ${PROMO_OUTPUT}'s recorded versions (${PROMO_GOT}, was ${PROMO_OUT_1})"
+fi
+cssi_capture PROMO_GOT "PromoImportReader's live SSM value after the refusal" cssi_reader_value
+if [ "${PROMO_GOT}" != "${PROMO_ARN_1}" ]; then
+  fail "PromoImportReader's SSM value moved across the step 11f-i refused producer deploy"
+fi
+pass "11f-i: the producer-only deploy was refused by the export guard and changed nothing"
+
+echo ""
+echo "==> Step 11f-ii (go-to-k/cdkd#4852 INTERRUPTED): one run replaces the producer's queue; the consumer stops before its reader is written"
+# The guard's remedy: deploy the consumer in the same run. Its reader is
+# renamed here (CSSI_PROMO_BLOCK=true), a create-only change cdkd refuses for a
+# stateful SSM parameter without --force-stateful-recreation, so the consumer
+# fails after the producer finished: the queue is replaced, the reader keeps the
+# old queue's ARN and the version it read. This is #4852's "deploy interrupted
+# between the replacement and the reader's update". The old queue survives this
+# run: a replaced resource is deleted only once every in-run consumer of its
+# stack deployed (go-to-k/cdkd#7012), so the next joint run deletes it.
+CSSI_ENV+=(CSSI_PROMO_BLOCK=true)
+cssi_run "step 11f-ii joint (consumer blocked)" "${PRODUCER}" "${CONSUMER}"
+cssi_assert_none_sent "${PRODUCER}" "step 11f-ii joint (after the pqueue rotation)"
+cssi_assert_none_sent "${CONSUMER}" "step 11f-ii joint (after the pqueue rotation)"
+if [ "${CSSI_RC}" -eq 0 ]; then
+  diag "${CSSI_OUT}"
+  fail "premise: the step 11f-ii joint deploy exited 0, so the consumer's blocking rename was not refused"
+fi
 if ! cssi_out_has "PromoQueue" "(AWS::SQS::Queue)" "replaced"; then
   diag "${CSSI_OUT}"
-  fail "premise: the step 11f producer deploy has no 'PromoQueue (AWS::SQS::Queue) replaced' line"
+  fail "premise: the step 11f-ii joint deploy has no 'PromoQueue (AWS::SQS::Queue) replaced' line (the producer did not run first, or the export guard refused with the consumer in the run)"
 fi
-# As in 11d: the replacing deploy stores the output as the new plain ARN, which
-# the consumer's ordinary diff would catch. A producer settle deploy stores it
-# back in the SAME {{resolve: spelling, now at the rotated version: the shape
-# only the read-provenance promotion sees.
-cssi_deploy "${PRODUCER}" "step 11f producer settle"
-cssi_assert_none_sent "${PRODUCER}" "step 11f producer settle"
-# SQS may answer for a deleted queue for up to 60 seconds.
-wait_gone 14 "premise: the replaced PromoQueue still exists 70s after the producer deploy" \
-  aws sqs get-queue-url --queue-name "${PROMO_QUEUE_NAME}" --region "${REGION}"
+if ! cssi_out_has "PromoImportReader (AWS::SSM::Parameter) requires replacement" "immutable property changed: Name" "stateful resource"; then
+  diag "${CSSI_OUT}"
+  fail "premise: the step 11f-ii joint deploy failed without the stateful refusal of PromoImportReader's rename (the consumer may have failed elsewhere, or the wording drifted)"
+fi
+CSSI_ENV=("${CSSI_ENV[@]/CSSI_PROMO_BLOCK=true/CSSI_PROMO_BLOCK=false}")
+assert_gone "premise: the refused rename created ${PROMO_BLOCKED_PARAMETER_NAME}" \
+  aws ssm get-parameter --name "${PROMO_BLOCKED_PARAMETER_NAME}" --region "${REGION}"
+if ! cssi_out_has "Keeping the replaced resources of stack ${PRODUCER}:" "${CONSUMER}" "did not deploy"; then
+  diag "${CSSI_OUT}"
+  fail "premise: the step 11f-ii joint deploy has no 'Keeping the replaced resources of stack ${PRODUCER}: ${CONSUMER} ... did not deploy' line (the producer did not finish before the consumer failed, or the wording drifted)"
+fi
+cssi_capture PROMO_GOT "the replaced PromoQueue's live ARN after the blocked joint deploy" cssi_queue_arn "${PROMO_QUEUE_NAME}"
+if [ "${PROMO_GOT}" != "${PROMO_ARN_1}" ]; then
+  fail "premise: the replaced PromoQueue was not kept for the consumer that did not deploy (go-to-k/cdkd#7012)"
+fi
 cssi_capture PROMO_ARN_2 "the replacement PromoQueue's live ARN" cssi_queue_arn "${PROMO_QUEUE_NAME_2}"
 if [ "${PROMO_ARN_2##*:}" != "${PROMO_QUEUE_NAME_2}" ]; then
   fail "premise: the replacement PromoQueue's live ARN does not end with the rotated pqueue value"
 fi
+cssi_capture PROMO_GOT "PromoImportReader's live SSM value" cssi_reader_value
+if [ "${PROMO_GOT}" != "${PROMO_ARN_1}" ]; then
+  fail "premise: PromoImportReader's SSM value is not the replaced queue's ARN after the blocked joint deploy (the reader was written)"
+fi
+cssi_capture PROMO_GOT "PromoImportReader's recorded readVersions" cssi_reader_read_versions
+if [ "${PROMO_GOT}" != "${PROMO_READ_1}" ]; then
+  fail "premise: PromoImportReader's recorded readVersions moved across the blocked joint deploy (read ${PROMO_GOT}, was ${PROMO_READ_1})"
+fi
+pass "11f-ii: the queue was replaced and the blocked consumer kept the replaced queue's ARN"
+
+echo ""
+echo "==> Step 11f (go-to-k/cdkd#4852 THE FIX): the next joint run re-spells the producer's output; the consumer is promoted and sent the new queue"
+# As in 11d: the replacing deploy stored the output as the new plain ARN. This
+# run's producer half stores it back in the SAME {{resolve: spelling, now at
+# the rotated version, and the consumer, unblocked and in the same run, reads
+# it: its reference text equals its record, the shape only the read-provenance
+# promotion sees. The producer's cleanup then deletes the replaced queue.
+cssi_run "step 11f joint" "${PRODUCER}" "${CONSUMER}"
+if [ "${CSSI_RC}" -ne 0 ]; then
+  diag "${CSSI_OUT}"
+  fail "the step 11f joint deploy exited ${CSSI_RC} (expected 0)"
+fi
+cssi_assert_none_sent "${PRODUCER}" "step 11f joint (after the pqueue rotation)" PromoImportReader
+cssi_assert_none_sent "${CONSUMER}" "step 11f joint (after the pqueue rotation)" PromoImportReader
 # PREMISES (vacuity), each one a reason the pre-fix diff calls the consumer
-# NO_CHANGE: the exported value is the SAME reference string as before; the
-# consumer's record still holds the version it read; the producer output's
-# record no longer holds it; and AWS still holds the deleted queue's ARN.
+# NO_CHANGE: the exported value is the SAME reference string as 11d's; the
+# producer output's record no longer holds the version the reader read (11f-ii
+# proved the reader's record still holds it).
 cssi_capture PROMO_GOT "the producer's stored ${PROMO_OUTPUT}" cssi_exported_value
 if [ "${PROMO_GOT}" != "${PROMO_EXPORTED}" ]; then
-  fail "premise: the producer's stored ${PROMO_OUTPUT} changed spelling across the replacement, so the consumer would be updated by a plain diff"
+  fail "premise: the producer's stored ${PROMO_OUTPUT} is not 11d's reference spelling after the step 11f joint deploy, so the consumer would be updated by a plain diff"
 fi
 cssi_capture PROMO_OUT_2 "${PROMO_OUTPUT}'s recorded versions" cssi_output_versions
 cssi_capture PROMO_VERDICT "the read-version-moved verdict" \
@@ -2434,26 +2562,20 @@ cssi_capture PROMO_VERDICT "the read-version-moved verdict" \
 if [ "${PROMO_VERDICT}" != "true" ]; then
   fail "premise: ${PROMO_OUTPUT}'s record still holds the version PromoImportReader read, or none (read ${PROMO_READ_1}, output ${PROMO_OUT_2}), so no promotion is expected"
 fi
-cssi_capture PROMO_GOT "PromoImportReader's live SSM value" cssi_reader_value
-if [ "${PROMO_GOT}" != "${PROMO_ARN_1}" ]; then
-  fail "premise: PromoImportReader's SSM value is not the deleted queue's ARN after the producer-only deploy"
-fi
-cssi_deploy "${CONSUMER}" "step 11f consumer"
-cssi_assert_none_sent "${CONSUMER}" "step 11f consumer (after the pqueue rotation)" PromoImportReader
 # LOAD-BEARING (the red line): the consumer holds the replacement's ARN.
 cssi_capture PROMO_LIVE "PromoImportReader's live SSM value" cssi_reader_value
 if [ "${PROMO_LIVE}" != "${PROMO_ARN_2}" ]; then
-  if [ "${PROMO_LIVE}" = "${PROMO_ARN_1}" ]; then PROMO_HELD="the deleted queue's ARN"; else PROMO_HELD="neither queue's ARN"; fi
+  if [ "${PROMO_LIVE}" = "${PROMO_ARN_1}" ]; then PROMO_HELD="the replaced queue's ARN"; else PROMO_HELD="neither queue's ARN"; fi
   diag "${CSSI_OUT}"
-  fail "consumer NO_CHANGE: PromoImportReader holds ${PROMO_HELD} after the consumer-only deploy, not the replacement PromoQueue's (go-to-k/cdkd#4852)"
+  fail "consumer NO_CHANGE: PromoImportReader holds ${PROMO_HELD} after the step 11f joint deploy, not the replacement PromoQueue's (go-to-k/cdkd#4852)"
 fi
 if ! cssi_out_has "PromoImportReader" "(AWS::SSM::Parameter)" "updated"; then
   diag "${CSSI_OUT}"
-  fail "the step 11f consumer deploy has no 'PromoImportReader (AWS::SSM::Parameter) updated' line"
+  fail "the step 11f joint deploy has no 'PromoImportReader (AWS::SSM::Parameter) updated' line"
 fi
 if ! grep -qF -- "PromoImportReader is sent: Value read a secret-derived value at a newer version than PromoImportReader was deployed with" <<< "${CSSI_OUT}"; then
   diag "${CSSI_OUT}"
-  fail "the step 11f consumer deploy has no 'PromoImportReader is sent: Value read a secret-derived value ...' info line (go-to-k/cdkd#4852 decision 5, or the wording drifted)"
+  fail "the step 11f joint deploy has no 'PromoImportReader is sent: Value read a secret-derived value ...' info line (go-to-k/cdkd#4852 decision 5, or the wording drifted)"
 fi
 # The sent reader records the version it was sent at: the producer output's
 # NEW versions, so the next deploy finds nothing moved.
@@ -2462,11 +2584,172 @@ if [ "${PROMO_READ_2}" != "${PROMO_OUT_2}" ]; then
   fail "PromoImportReader's recorded readVersions after it was sent (${PROMO_READ_2}) are not ${PROMO_OUTPUT}'s new versions (${PROMO_OUT_2}) (go-to-k/cdkd#4852)"
 fi
 pass "11f: the consumer was promoted and sent the replacement queue's ARN"
+# SQS may answer for a deleted queue for up to 60 seconds.
+wait_gone 14 "the replaced PromoQueue still exists 70s after the step 11f joint deploy, which deployed its consumer" \
+  aws sqs get-queue-url --queue-name "${PROMO_QUEUE_NAME}" --region "${REGION}"
 # Steady state: the same flags once more must not send it again.
 cssi_deploy "${CONSUMER}" "step 11f steady-state consumer"
 cssi_assert_not_sent "step 11f steady-state consumer" \
   "PromoImportReader was promoted again on the next deploy (go-to-k/cdkd#4852): nothing upstream moved since it was sent"
 pass "11f: the steady-state consumer deploy left PromoImportReader alone"
+
+# --- go-to-k/cdkd#7097: a legacy mixed-fed nested row persists no plaintext ---
+# The producer's nested row passes `X = <pin>/<long>`, a parameter mixing a
+# secret reference with other text; the child's `Piece` output IS the pin
+# (2 characters, under the value scan's floor) and the root re-exports it. A
+# deploy before cdkd masked such an output left the row record holding the
+# PIN in `Outputs.Piece`; this step seeds that record, then asserts that no
+# later deploy writes the pin to any state object version (producer,
+# consumer, the exports index) and that the consumer's plan and
+# `--require-approval` summary never print it. Its own state bucket, so the
+# version scan reads only this step's objects.
+echo ""
+echo "==> Step 11g (go-to-k/cdkd#7097): a legacy mixed-fed nested row's output persists no plaintext"
+ACCOUNT_7097=$(aws sts get-caller-identity --query Account --output text)
+# The step's own bucket, deleted WHOLE: every object version and delete
+# marker, then the bucket. `s3_purge_prefix_versions` refuses a bare `cdkd/`
+# prefix (it sweeps one stack and region at a time) and exits rather than
+# returning, so an `|| true` after it does not keep the teardown going.
+delete_bucket_7097() { # delete_bucket_7097 <bucket> -- nonzero when the bucket survives
+  local bucket="$1" key vid
+  [ -n "${bucket}" ] || return 0
+  while IFS=$'\t' read -r key vid; do
+    [ -n "${key}" ] && [ "${key}" != "None" ] && [ -n "${vid}" ] || continue
+    AWS_PAGER="" aws s3api delete-object --bucket "${bucket}" --key "${key}" --version-id "${vid}" \
+      --region "${REGION}" >/dev/null 2>&1 </dev/null || true
+  done < <(AWS_PAGER="" aws s3api list-object-versions --bucket "${bucket}" --region "${REGION}" \
+    --query '[Versions, DeleteMarkers][] | [].[Key, VersionId]' --output text 2>/dev/null </dev/null || true)
+  AWS_PAGER="" aws s3api delete-bucket --bucket "${bucket}" --region "${REGION}" </dev/null
+}
+BUCKET_7097="cdkd-integ-7097-${ACCOUNT_7097}-$(printf '%s' "${RUN_ID}" | tr -cd 'a-z0-9' | tail -c 20)"
+if [ "${REGION}" = "us-east-1" ]; then
+  aws s3api create-bucket --bucket "${BUCKET_7097}" --region "${REGION}" >/dev/null
+else
+  aws s3api create-bucket --bucket "${BUCKET_7097}" --region "${REGION}" \
+    --create-bucket-configuration "LocationConstraint=${REGION}" >/dev/null
+fi
+aws s3api put-bucket-versioning --bucket "${BUCKET_7097}" \
+  --versioning-configuration Status=Enabled --region "${REGION}"
+aws ssm put-parameter --name "${PIN_7097_PARAM}" --type SecureString --value "${PIN_7097}" \
+  --overwrite --region "${REGION}" >/dev/null
+aws ssm put-parameter --name "${LONG_7097_PARAM}" --type SecureString \
+  --value "l0ng-s3cret-7097-${RUN_ID}" --overwrite --region "${REGION}" >/dev/null
+export CDKD_7097_PIN_PARAM="${PIN_7097_PARAM}" CDKD_7097_LONG_PARAM="${LONG_7097_PARAM}" \
+  CDKD_7097_READER_PARAM="${READER_7097_PARAM}" CDKD_7097_EXPORT_NAME="${EXPORT_7097}"
+P7097_KEY="cdkd/${P7097}/${REGION}/state.json"
+C7097_PREFIX="cdkd/${C7097}/${REGION}/"
+# The pin, as a scan sees it, outside every `{{resolve:...}}` span: a JSON
+# string of it, or it beside the `/` of the mixed value.
+leaks_7097() { # leaks_7097 <text> -- 0 when the pin appears outside a span
+  sed -E 's/\{\{resolve:[^}]*\}\}//g' <<<"$1" \
+    | grep -qE "(^|[^A-Za-z0-9])${PIN_7097}([^A-Za-z0-9]|$)|pre-${PIN_7097}"
+}
+# Every version of every object under <prefix> newer than <after-epoch>, scanned.
+scan_versions_7097() { # scan_versions_7097 <label> <prefix> <after-epoch>
+  local label="$1" prefix="$2" after="$3" scanned=0 key vid modified body
+  while IFS=$'\t' read -r key vid modified; do
+    [ -n "${key}" ] || continue
+    local stamp="${modified%%.*}"
+    stamp="${stamp%%+*}"
+    stamp="${stamp%Z}"
+    [ "$(date -u -d "${stamp}" +%s 2>/dev/null || date -u -j -f '%Y-%m-%dT%H:%M:%S' "${stamp}" +%s)" -gt "${after}" ] || continue
+    local fetched
+    fetched=$(mktemp)
+    if ! aws s3api get-object --bucket "${BUCKET_7097}" --key "${key}" --version-id "${vid}" \
+      --region "${REGION}" "${fetched}" >/dev/null; then
+      rm -f "${fetched}"
+      fail "#7097: ${label}: could not read ${key} (version ${vid}), so the scan cannot vouch for it"
+    fi
+    body=$(head -c 2000000 "${fetched}")
+    rm -f "${fetched}"
+    scanned=$((scanned + 1))
+    if leaks_7097 "${body}"; then
+      fail "#7097: ${label}: state object ${key} (version ${vid}) holds the sub-floor pin outside a {{resolve:...}} span"
+    fi
+  done < <(aws s3api list-object-versions --bucket "${BUCKET_7097}" --prefix "${prefix}" --region "${REGION}" \
+    --query 'Versions[].[Key,VersionId,LastModified]' --output text 2>/dev/null | grep -v '^None$' || true)
+  if [ "${scanned}" -eq 0 ]; then
+    fail "#7097: ${label}: premise: no state object version under ${prefix} was written after the seed, so the scan read nothing"
+  fi
+  pass "#7097: ${label}: ${scanned} state object version(s) carry no plaintext pin"
+}
+
+CDKD_TEST_7097=1 node "${LOCAL_DIST}" deploy "${P7097}" --state-bucket "${BUCKET_7097}" \
+  --region "${REGION}" --yes
+# Seed the LEGACY record: the row's `Outputs.Piece` and the root output / its
+# export alias in plaintext, as a deploy before the masking left them.
+P7097_SEEDED="$(aws s3 cp "s3://${BUCKET_7097}/${P7097_KEY}" - --region "${REGION}" \
+  | jq --arg pin "${PIN_7097}" --arg exp "${EXPORT_7097}" \
+    '.resources.Row.attributes["Outputs.Piece"] = $pin | .outputs.Out = $pin | .outputs[$exp] = $pin')"
+if [ "$(jq -r '.resources.Row.attributes["Outputs.Piece"]' <<<"${P7097_SEEDED}")" != "${PIN_7097}" ]; then
+  fail "#7097: premise: the seeded producer record does not hold the pin in Row's Outputs.Piece"
+fi
+aws s3 cp - "s3://${BUCKET_7097}/${P7097_KEY}" --region "${REGION}" <<<"${P7097_SEEDED}" >/dev/null
+sleep 2
+SEED_EPOCH_7097=$(date -u +%s)
+sleep 2
+
+# The producer's unchanged redeploy: the outputs resolve from the legacy row.
+set +e
+P7097_OUT="$(CDKD_TEST_7097=1 node "${LOCAL_DIST}" deploy "${P7097}" --state-bucket "${BUCKET_7097}" \
+  --region "${REGION}" --yes --verbose 2>&1)"
+P7097_RC=$?
+set -e
+if [ "${P7097_RC}" -ne 0 ]; then
+  echo "${P7097_OUT}" | tail -40 >&2
+  fail "#7097: the producer's redeploy over the legacy row record exited ${P7097_RC}"
+fi
+if leaks_7097 "${P7097_OUT}"; then
+  fail "#7097: the producer's --verbose redeploy printed the sub-floor pin outside a {{resolve:...}} span"
+fi
+P7097_STATE="$(aws s3 cp "s3://${BUCKET_7097}/${P7097_KEY}" - --region "${REGION}")"
+if [ "$(jq -r --arg exp "${EXPORT_7097}" '.outputs[$exp]' <<<"${P7097_STATE}")" != "***" ]; then
+  fail "#7097: the producer persisted its export alias ${EXPORT_7097} as something other than *** (the legacy row's plaintext reached state)"
+fi
+if [ "$(jq -r '.outputs.Out' <<<"${P7097_STATE}")" != "***" ]; then
+  fail "#7097: the producer persisted Out as '$(jq -r '.outputs.Out' <<<"${P7097_STATE}" | sed "s/${PIN_7097}/<pin>/g")', not *** (the legacy row's plaintext reached state)"
+fi
+
+# The consumer: its `--require-approval` summary (printed, then refused: stdin
+# is no terminal), then the deploy itself.
+set +e
+C7097_APPROVAL="$(CDKD_TEST_7097=1 node "${LOCAL_DIST}" deploy "${C7097}" --state-bucket "${BUCKET_7097}" \
+  --region "${REGION}" --require-approval any-change </dev/null 2>&1)"
+set -e
+if ! grep -qF "${C7097}" <<<"${C7097_APPROVAL}"; then
+  echo "${C7097_APPROVAL}" | tail -20 >&2
+  fail "#7097: premise: the consumer's --require-approval run printed no summary naming ${C7097}"
+fi
+if leaks_7097 "${C7097_APPROVAL}"; then
+  fail "#7097: the consumer's --require-approval summary printed the sub-floor pin"
+fi
+set +e
+C7097_OUT="$(CDKD_TEST_7097=1 node "${LOCAL_DIST}" deploy "${C7097}" --state-bucket "${BUCKET_7097}" \
+  --region "${REGION}" --yes --verbose 2>&1)"
+C7097_RC=$?
+set -e
+if [ "${C7097_RC}" -ne 0 ]; then
+  echo "${C7097_OUT}" | tail -40 >&2
+  fail "#7097: the consumer's deploy exited ${C7097_RC}"
+fi
+if leaks_7097 "${C7097_OUT}"; then
+  fail "#7097: the consumer's deploy plan / --verbose output printed the sub-floor pin"
+fi
+scan_versions_7097 "producer state" "cdkd/${P7097}/" "${SEED_EPOCH_7097}"
+scan_versions_7097 "consumer state" "${C7097_PREFIX}" 0
+scan_versions_7097 "exports index" "cdkd/_index/" "${SEED_EPOCH_7097}"
+pass "#7097: the legacy row's pin reached no state version, plan or approval summary"
+
+CDKD_TEST_7097=1 node "${LOCAL_DIST}" destroy "${C7097}" --state-bucket "${BUCKET_7097}" \
+  --region "${REGION}" --force
+CDKD_TEST_7097=1 node "${LOCAL_DIST}" destroy "${P7097}" --state-bucket "${BUCKET_7097}" \
+  --region "${REGION}" --force
+delete_bucket_7097 "${BUCKET_7097}" \
+  || fail "#7097: teardown: the step's state bucket ${BUCKET_7097} could not be deleted"
+BUCKET_7097=""
+aws ssm delete-parameter --name "${PIN_7097_PARAM}" --region "${REGION}" >/dev/null 2>&1 || true
+aws ssm delete-parameter --name "${LONG_7097_PARAM}" --region "${REGION}" >/dev/null 2>&1 || true
+unset CDKD_7097_PIN_PARAM CDKD_7097_LONG_PARAM CDKD_7097_READER_PARAM CDKD_7097_EXPORT_NAME
 
 # --- Assertion 11: TEARDOWN ------------------------------------------------
 echo ""

@@ -32,6 +32,7 @@ import {
   lowerFirst,
   nestedKeyPathsForTarget,
   reachableSdkMemberNames,
+  rebaseRelativeImports,
   inputReachableInterfaces,
   resolveDefinitionInterface,
   wholeDeliveredPathsFor,
@@ -49,6 +50,7 @@ import {
   extractNestedPropertyPaths,
 } from '../../../scripts/refresh-cfn-schemas.mjs';
 import { CONTENDED_CASE_TIMEOUT_MS } from '../../contended-case-timeout.js';
+import { companionFiles } from '../../../scripts/provider-companion-files.js';
 
 // Vitest's 5s default does not fit this file. Many of its tests parse the WHOLE
 // real `src/provisioning/providers` tree through the TypeScript compiler API —
@@ -114,6 +116,14 @@ vi.setConfig({ testTimeout: CONTENDED_CASE_TIMEOUT_MS });
 
 const repoRoot = process.cwd();
 const PROVIDERS_DIR = resolve(repoRoot, 'src/provisioning/providers');
+/**
+ * A provider file's text followed by its companion files', each companion's
+ * relative imports rebased onto the providers directory (the generator reads it so).
+ */
+const providerWithCompanions = (file: string): string =>
+  [join(PROVIDERS_DIR, file), ...companionFiles(join(PROVIDERS_DIR, file))]
+    .map((path) => rebaseRelativeImports(readFileSync(path, 'utf8'), path, PROVIDERS_DIR))
+    .join('\n');
 
 const exactTarget: NestedKeyTarget = {
   resourceType: 'AWS::Fake::Thing',
@@ -1013,7 +1023,7 @@ describe('whole-blob hand-off walk (synthetic, issue #1445)', () => {
     // Pinning the bound rather than the behaviour we want: this converter drops
     // every key in `DROP` and still passes, because "names no member" is the
     // whole test. No such shape is a hand-off callee in the tree today, but
-    // `glue-provider.ts`'s `renameRecordKeys` is the same shape.
+    // `glue/crawler-targets.ts`'s `renameRecordKeys` is the same shape.
     // If a future change makes this expectation FAIL, that is an improvement —
     // update the module header's known bound (5) with the new measurement.
     const points = pointsOf(`
@@ -3319,9 +3329,129 @@ describe('real-repo audit (regression floors)', () => {
   });
 });
 
+describe('split provider text (companion files)', () => {
+  const converter = `export function pascalToCamelCaseKeys(v: unknown): unknown { return v; }`;
+  const resolveSibling = (specifier: string): string | undefined =>
+    specifier === './case.js' ? converter : undefined;
+  // The provider file and one companion, as the generator concatenates them.
+  const provider = (delegator: string): string => `
+export class FakeProvider {
+  async create(logicalId: string, resourceType: string, properties: Record<string, unknown>) {
+    await this.client.send(new CreateThingCommand({ outer: this.toOuter(properties['Outer']) }));
+  }
+  ${delegator}
+}
+`;
+  const companion = `import { pascalToCamelCaseKeys } from '../case.js';
+export function toOuter(this: FakeProvider, cfg: unknown): unknown {
+  return pascalToCamelCaseKeys(cfg);
+}
+`;
+  const source = (delegator: string): string =>
+    provider(delegator) +
+    '\n' +
+    rebaseRelativeImports(companion, join(PROVIDERS_DIR, 'fake/to-outer.ts'), PROVIDERS_DIR);
+  const handoffs = (text: string): string[] =>
+    [...collectWriteEvidence(text, 'fake-provider.ts', [], resolveSibling).handoffScopes].sort();
+
+  it('rebases a companion import onto the provider directory, and leaves the provider as is', () => {
+    expect(
+      rebaseRelativeImports(companion, join(PROVIDERS_DIR, 'fake/to-outer.ts'), PROVIDERS_DIR)
+    ).toContain("from './case.js'");
+    expect(
+      rebaseRelativeImports(
+        "import { a } from '../../../utils/a.js';\nexport { b } from './b.js';\n",
+        join(PROVIDERS_DIR, 'fake/deep/x.ts'),
+        PROVIDERS_DIR
+      )
+    ).toBe("import { a } from '../utils/a.js';\nexport { b } from './fake/deep/b.js';\n");
+    const own = "import { x } from '../tag-list.js';\n";
+    expect(rebaseRelativeImports(own, join(PROVIDERS_DIR, 'fake-provider.ts'), PROVIDERS_DIR)).toBe(
+      own
+    );
+  });
+
+  it('follows `this.x()` through a delegating method into the moved body', () => {
+    const delegating = `toOuter(cfg: unknown): unknown {
+    return toOuter.call(this, cfg);
+  }`;
+    // The write path, plus its CFn-spelled alias.
+    expect(handoffs(source(delegating))).toEqual(['Outer', 'outer']);
+    // Unrebased, the companion's `../case.js` resolves nowhere: no hand-off.
+    const unrebased = provider(delegating) + '\n' + companion;
+    expect(handoffs(unrebased)).toEqual([]);
+  });
+
+  it('does not treat a method that changes its arguments as a delegator', () => {
+    for (const notDelegating of [
+      // an argument the method did not receive
+      `toOuter(cfg: unknown): unknown {
+    return toOuter.call(this, {});
+  }`,
+      // more than the delegating return
+      `toOuter(cfg: unknown): unknown {
+    log(cfg);
+    return toOuter.call(this, cfg);
+  }`,
+      // an argument dropped
+      `toOuter(cfg: unknown, extra: unknown): unknown {
+    return toOuter.call(this, cfg);
+  }`,
+      // arguments reordered
+      `toOuter(cfg: unknown, extra: unknown): unknown {
+    return toOuter.call(this, extra, cfg);
+  }`,
+      // bound to something other than `this`
+      `toOuter(cfg: unknown): unknown {
+    return toOuter.call(other, cfg);
+  }`,
+      // a rest parameter passed on as one array, not spread
+      `toOuter(...cfg: unknown[]): unknown {
+    return toOuter.call(this, cfg);
+  }`,
+      // the delegating return first, then another statement
+      `toOuter(cfg: unknown): unknown {
+    return toOuter.call(this, cfg);
+    log(cfg);
+  }`,
+      // a default-valued parameter: its default, not the function's, fills an omitted argument
+      `toOuter(cfg: unknown = {}): unknown {
+    return toOuter.call(this, cfg);
+  }`,
+      // a generator: it returns an iterator, not the function's result
+      `*toOuter(cfg: unknown): unknown {
+    return toOuter.call(this, cfg);
+  }`,
+    ]) {
+      expect(handoffs(source(notDelegating)), notDelegating).toEqual([]);
+    }
+  });
+
+  it('keeps a delegator whose target the text does not declare indexed as itself', () => {
+    // `missing` is declared nowhere, so `toOuter` must stay a callable of its
+    // own. Dropped from the index, the method would leave only the imported
+    // generic `toOuter` under that name, and its `missing.call` would be
+    // credited as a whole-blob hand-off.
+    const text = `import { toOuter } from './outer.js';
+export class FakeProvider {
+  async create(logicalId: string, resourceType: string, properties: Record<string, unknown>) {
+    await this.client.send(new CreateThingCommand({ outer: this.toOuter(properties['Outer']) }));
+  }
+  toOuter(cfg: unknown): unknown {
+    return missing.call(this, cfg);
+  }
+}
+`;
+    const outer = `export function toOuter(v: unknown): unknown { return v; }`;
+    const evidence = collectWriteEvidence(text, 'fake-provider.ts', [], (specifier) =>
+      specifier === './outer.js' ? outer : undefined
+    );
+    expect([...evidence.handoffScopes]).toEqual([]);
+  });
+});
+
 describe('whole-blob hand-off walk (real repo, issue #1445)', () => {
-  const providerSource = (file: string): string =>
-    readFileSync(join(PROVIDERS_DIR, file), 'utf8');
+  const providerSource = (file: string): string => providerWithCompanions(file);
   const evidenceFor = (file: string): ProviderWriteEvidence =>
     collectWriteEvidence(providerSource(file), file, ['readCurrentState'], resolveCaseConvert);
   const ecsInterfaces = collectSdkInterfaces(
@@ -3477,10 +3607,7 @@ describe('whole-blob hand-off walk (real repo, issue #1445)', () => {
     // write of `SseKmsEncryptedObjects` stripped, a reverse read-back must not
     // stand in for it in the write index (whose scopes the hand-off mapping and
     // the `segmentRenames` staleness fence read).
-    const source = readFileSync(
-      join(PROVIDERS_DIR, 's3-bucket-provider.ts'),
-      'utf8'
-    );
+    const source = providerWithCompanions('s3-bucket-provider.ts');
     // Only the FORWARD write is stripped (single occurrence): the reverse
     // read-back in `readReplication` keeps its spelling, which is exactly
     // what used to falsely vouch under the prefix-only exclusion.
@@ -3517,7 +3644,7 @@ describe('whole-blob hand-off walk (real repo, issue #1445)', () => {
     // the `LifecycleConfiguration.Rules` scope, and the unregressed source must
     // carry it — the
     // credit comes from the real mutation write, not from anywhere looser.
-    const source = readFileSync(join(PROVIDERS_DIR, 's3-bucket-provider.ts'), 'utf8');
+    const source = providerWithCompanions('s3-bucket-provider.ts');
     const regressed = source.replace(
       /^\s*sdkRule\.AbortIncompleteMultipartUpload = \{\n[^}]*\};\n/m,
       ''
@@ -3580,10 +3707,7 @@ describe('real-code regression probes (per the repo checker rules)', () => {
   const cfSdkMembers = collectSdkMemberNames(
     resolve(repoRoot, 'node_modules/@aws-sdk/client-cloudfront/dist-types/models')
   );
-  const cfSource = readFileSync(
-    resolve(repoRoot, 'src/provisioning/providers/cloudfront-distribution-provider.ts'),
-    'utf8'
-  );
+  const cfSource = providerWithCompanions('cloudfront-distribution-provider.ts');
   it('SDK member parse floor holds (parser-regression fence)', () => {
     expect(cfSdkMembers.size).toBeGreaterThanOrEqual(50);
     expect(cfSdkMembers.has('ACMCertificateArn')).toBe(true);
@@ -3643,14 +3767,8 @@ describe('real-code regression probes (per the repo checker rules)', () => {
 
   // Real-code anchors for the write COLLECTOR — the scope index the hand-off
   // mapping and the `segmentRenames` staleness fence read.
-  const s3Source = readFileSync(
-    resolve(repoRoot, 'src/provisioning/providers/s3-bucket-provider.ts'),
-    'utf8'
-  );
-  const cbSource = readFileSync(
-    resolve(repoRoot, 'src/provisioning/providers/codebuild-provider.ts'),
-    'utf8'
-  );
+  const s3Source = providerWithCompanions('s3-bucket-provider.ts');
+  const cbSource = providerWithCompanions('codebuild-provider.ts');
   it('a purely NESTED write opens no root scope (#1464 — the #1448 bound, inverted)', () => {
     // The INVERSION of "scopes are keyed by NAME and unioned across write
     // sites". Two halves of that bound: (a) unrelated write SITES of one name
@@ -3744,7 +3862,8 @@ describe('real-code regression probes (per the repo checker rules)', () => {
     // object-literal property: `batchReportMode: cfnBuildBatchConfig['BatchReportMode']`
     expect(writtenNames(evidence).has('batchReportMode'), 'property assignment').toBe(true);
     // shorthand property: `buildBatchConfig,` in mapProperties\' return literal
-    expect(cbSource).toMatch(/^\s{6}buildBatchConfig,$/m);
+    // (a top-level function in `codebuild/map-properties.ts`, so one level shallower)
+    expect(cbSource).toMatch(/^\s{4}buildBatchConfig,$/m);
     expect(writtenNames(evidence).has('buildBatchConfig'), 'shorthand property').toBe(true);
     // element-access assignment with a literal key, on a genuine FORWARD path:
     // `CloudFrontDistributionProvider.completeRequiredUpdateFields` fills the
@@ -3777,10 +3896,7 @@ describe('real-code regression probes (per the repo checker rules)', () => {
     // `ecs-provider.ts` splits its reverse map into `readCurrentStateService` /
     // `readCurrentStateTaskDefinition`, which an EXACT-name match reached not
     // at all (it withdrew 0).
-    const ecsSource = readFileSync(
-      resolve(repoRoot, 'src/provisioning/providers/ecs-provider.ts'),
-      'utf8'
-    );
+    const ecsSource = providerWithCompanions('ecs-provider.ts');
     const ecsWithdrawn =
       writtenNames(collectWriteEvidence(ecsSource, 'ecs-provider.ts', [])).size -
       writtenNames(collectWriteEvidence(ecsSource)).size;
@@ -3833,7 +3949,7 @@ describe('real-code regression probes (per the repo checker rules)', () => {
     const scoped = collectStringLiterals(cbSource, 'codebuild-provider.ts');
     const unscoped = collectStringLiterals(cbSource, 'codebuild-provider.ts', []);
     const withdrawn = [...unscoped].filter((n) => !scoped.has(n));
-    // Measured on `codebuild-provider.ts`: these CFn spellings appear ONLY in
+    // Measured on `codebuild-provider.ts` and its companion files: these CFn spellings appear ONLY in
     // `readCurrentState`, so before the exclusion each was "provider names this
     // key" evidence produced entirely by the read path.
     // (`ResourceAccessRole` left the list once go-to-k/cdkd#2762 wired it.)
@@ -3950,7 +4066,7 @@ describe('target-table hygiene', { timeout: CONTENDED_CASE_TIMEOUT_MS }, () => {
     );
     expect(declared.length, 'no target declares a walk floor').toBeGreaterThan(0);
     for (const target of declared) {
-      const source = readFileSync(join(PROVIDERS_DIR, target.providerFile), 'utf8');
+      const source = providerWithCompanions(target.providerFile);
       const evidence = collectWriteEvidence(
         source,
         target.providerFile,

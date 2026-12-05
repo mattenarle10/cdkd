@@ -51,7 +51,7 @@ cdkd destroy MyStack
   in that window quits at once, as a second one does.
 - **A forced quit between two stacks.** When the signal arrives between two
   stacks, or before a stack's teardown started, cdkd cannot know which lock to
-  name. It prints `cdkd force-unlock <stack-name>` for you to fill in.
+  name. It prints `cdkd force-unlock '<stack-name>'` for you to fill in.
 - **A signal after the last stack was destroyed.** Nothing is left to re-run,
   so that run exits `0`.
 
@@ -208,6 +208,11 @@ depends on whether synthesis succeeded:
 
 When synthesis failed, the synthesis error prints as the `Caused by:` line of
 the refusal. The last row matches the AWS CDK CLI.
+
+Without a synthesized app, cdkd cannot read which stacks depend on the one you
+name, so it destroys only that stack and warns that a stack depending on it
+stays deployed. The order between named stacks then follows the order of the
+state listing. See [Stacks that depend on a selected stack](cli-destroy.md#stacks-that-depend-on-a-selected-stack).
 
 `--all` and wildcards never fall back to every stack in the state bucket,
 because the bucket can hold the stacks of every app that shares it.

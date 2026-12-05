@@ -62,7 +62,7 @@ vi.mock('p-limit', () => ({
 }));
 
 vi.mock('../../../src/deployment/intrinsic-function-resolver.js', () => ({
-  IntrinsicFunctionResolver: vi.fn().mockImplementation(() => ({
+  IntrinsicFunctionResolver: vi.fn(() => ({
     getPhysicalIdFallbackCount: vi.fn().mockReturnValue(0),
     resetPhysicalIdFallbackCount: vi.fn(),
     resolve: vi.fn().mockImplementation((value: unknown) => Promise.resolve(value)),
@@ -390,7 +390,8 @@ describe('DeployEngine — --replace wire-through', () => {
       expect.anything(),
       expect.anything(),
       expect.anything(),
-      expect.objectContaining({ forceDataDelete: true })
+      // go-to-k/cdkd#6770: the update fallback's delete-first strips holders.
+      expect.objectContaining({ forceDataDelete: true, stackHoldersStillAttached: true })
     );
   });
 

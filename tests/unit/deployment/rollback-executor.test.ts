@@ -36,6 +36,9 @@ vi.mock('../../../src/provisioning/final-snapshot.js', async (importOriginal) =>
   return {
     ...actual,
     createPreDeleteFinalSnapshot: vi.fn(async () => 'snap-1'),
+    // go-to-k/cdkd#6047: the live read-replica read, stubbed so no case
+    // reaches a real RDS client (it answers "not a replica": refuse as before).
+    ccRoutedInstanceTakesNoSnapshot: vi.fn(async () => false),
   };
 });
 
@@ -531,17 +534,19 @@ describe('replayRollback', () => {
     const { ctx } = makeCtx({ update });
     // The PREVIOUS record carries different attributes: the context must name
     // the record whose physicalId the call addresses (`current`).
-    const prev = res({ physicalId: 'phys-B', properties: { a: 1 }, attributes: { RepositoryId: 'prev-id' } });
+    const prev = res({ physicalId: 'phys-B', properties: { a: 1 }, attributes: { RepositoryId: 'prev-id' }, acceptedCreateOnlyDrops: ['PrevDrop'] });
     const ops: CompletedOperation[] = [
       { logicalId: 'B', changeType: 'UPDATE', resourceType: 'AWS::S3::Bucket', physicalId: 'phys-B', previousState: prev },
     ];
     const state: Record<string, ResourceState> = {
-      B: res({ physicalId: 'phys-B', properties: { a: 2 }, attributes: { RepositoryId: 'cur-id' } }),
+      B: res({ physicalId: 'phys-B', properties: { a: 2 }, attributes: { RepositoryId: 'cur-id' }, acceptedCreateOnlyDrops: ['CurDrop'] }),
     };
     await replayRollback(ops, state, 'S', ctx);
     expect((update.mock.calls[0]![5] as { recordedAttributes?: unknown }).recordedAttributes).toEqual({
       RepositoryId: 'cur-id',
     });
+    // go-to-k/cdkd#6104: and that record's accepted drops.
+    expect(update.mock.calls[0]![5]).toHaveProperty('recordedCreateOnlyDrops', ['CurDrop']);
   });
 
   // go-to-k/cdkd#4225 flipped this from go-to-k/cdkd#4156's "handed no
@@ -922,6 +927,7 @@ describe('replayRollback', () => {
     });
     expect(del).toHaveBeenCalledWith('B', 'phys-new', 'AWS::SQS::Queue', { a: 2 }, {
       expectedRegion: 'us-east-1',
+      stackHoldersStillAttached: true, // go-to-k/cdkd#6770: the run's own copy
       deletionPolicy: 'Delete',
       recordedAttributes: {},
       maskSecrets: expect.any(Function),
@@ -978,11 +984,39 @@ describe('replayRollback', () => {
     it('keeps a create-only key the SDK provider still drops', async () => {
       const record = await replayWith(
         'AWS::EC2::Subnet',
-        { VpcId: 'vpc-1', CidrBlock: '10.0.0.0/24', AvailabilityZoneId: 'use1-az1' },
-        ['AvailabilityZoneId'],
+        { VpcId: 'vpc-1', CidrBlock: '10.0.0.0/24', OutpostArn: 'arn:aws:outposts:us-east-1:123456789012:outpost/op-1' },
+        ['OutpostArn'],
         'sdk'
       );
-      expect(record.acceptedCreateOnlyDrops).toEqual(['AvailabilityZoneId']);
+      expect(record.acceptedCreateOnlyDrops).toEqual(['OutpostArn']);
+    });
+
+    it("drops the deleted copy's NoEcho value MACs: the re-create sent what the replay resolved (#6146)", async () => {
+      const create = vi.fn().mockResolvedValue({ physicalId: 'phys-old-2' });
+      const del = vi.fn().mockResolvedValue(undefined);
+      const { ctx } = makeCtx({ create, delete: del });
+      ctx.providerRegistry = {
+        getProviderFor: () => ({ provider: { create, delete: del }, provisionedBy: 'sdk' }),
+      } as unknown as RollbackExecutorContext['providerRegistry'];
+      const properties = { TableName: 't' };
+      const macs = { TableName: { P: 'kms-hmac-sha256:arn:aws:kms:us-east-1:123456789012:key/k:AAAA' } };
+      const prev = res({
+        resourceType: 'AWS::S3Tables::Table',
+        physicalId: 'phys-old',
+        properties,
+        provisionedBy: 'sdk',
+        noEchoValueMacs: macs,
+      });
+      const ops: CompletedOperation[] = [
+        { logicalId: 'B', changeType: 'UPDATE', resourceType: 'AWS::S3Tables::Table', physicalId: 'phys-new', previousState: prev },
+      ];
+      const state: Record<string, ResourceState> = {
+        B: res({ resourceType: 'AWS::S3Tables::Table', physicalId: 'phys-new', properties, noEchoValueMacs: macs }),
+      };
+      const result = await replayRollback(ops, state, 'S', ctx);
+      expect(result.failures).toBe(0);
+      expect(state.B!.physicalId).toBe('phys-old-2');
+      expect(state.B!.noEchoValueMacs).toBeUndefined();
     });
 
     it('GAINS it when the old record had none but the SDK re-create still drops a create-only key', async () => {
@@ -992,7 +1026,7 @@ describe('replayRollback', () => {
       ctx.providerRegistry = {
         getProviderFor: () => ({ provider: { create, delete: del }, provisionedBy: 'sdk' }),
       } as unknown as RollbackExecutorContext['providerRegistry'];
-      const properties = { VpcId: 'vpc-1', CidrBlock: '10.0.0.0/24', AvailabilityZoneId: 'use1-az1' };
+      const properties = { VpcId: 'vpc-1', CidrBlock: '10.0.0.0/24', OutpostArn: 'arn:aws:outposts:us-east-1:123456789012:outpost/op-1' };
       const prev = res({
         resourceType: 'AWS::EC2::Subnet',
         physicalId: 'phys-old',
@@ -1012,14 +1046,14 @@ describe('replayRollback', () => {
         B: res({ resourceType: 'AWS::EC2::Subnet', physicalId: 'phys-new', properties }),
       };
       expect((await replayRollback(ops, state, 'S', ctx)).failures).toBe(0);
-      expect(state.B!.acceptedCreateOnlyDrops).toEqual(['AvailabilityZoneId']);
+      expect(state.B!.acceptedCreateOnlyDrops).toEqual(['OutpostArn']);
     });
 
     it('clears it on a Cloud Control re-create, which sends the full bag', async () => {
       const record = await replayWith(
         'AWS::EC2::Subnet',
-        { VpcId: 'vpc-1', CidrBlock: '10.0.0.0/24', AvailabilityZoneId: 'use1-az1' },
-        ['AvailabilityZoneId'],
+        { VpcId: 'vpc-1', CidrBlock: '10.0.0.0/24', OutpostArn: 'arn:aws:outposts:us-east-1:123456789012:outpost/op-1' },
+        ['OutpostArn'],
         'cc-api'
       );
       expect(record.acceptedCreateOnlyDrops).toBeUndefined();
@@ -1231,8 +1265,10 @@ describe('replayRollback', () => {
     expect(result.failures).toBe(0);
     expect(update).toHaveBeenCalledWith('B', 'phys-B', 'T', { a: 1 }, { a: 2 }, { maskSecrets: expect.any(Function), expectedRegion: 'us-east-1', replayingState: true, recordedAttributes: {}, removedProperties: new Set() });
     // The update went THROUGH withRetry, not around it.
-    expect(vi.mocked(withRetry)).toHaveBeenCalledTimes(1);
-    expect(vi.mocked(withRetry).mock.calls[0]![1]).toBe('B');
+    // Two loops since go-to-k/cdkd#6843: the outer unsettled-revert wait and
+    // the inner default transient schedule, both labelled with the id.
+    expect(vi.mocked(withRetry)).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(withRetry).mock.calls.map((c) => c[1])).toEqual(['B', 'B']);
   });
 
   it("the 'revert' arm records the provider's effectiveProperties (issue #1644)", async () => {
@@ -1434,11 +1470,12 @@ describe('replayRollback', () => {
     // `withRetry` that passes neither a schedule nor an `isRetryable` — that is
     // exactly what re-arms the dense IAM-propagation path — so the literally
     // last call is the inner one and reading it would assert nothing.
-    const outerCalls = vi
-      .mocked(withRetry)
-      .mock.calls.filter(
-        (c) => (c[2] as { isRetryable?: unknown } | undefined)?.isRetryable !== undefined
-      );
+    // go-to-k/cdkd#7532: the delete of the new resource has its own classifier
+    // loop (the deploy delete's 5 s schedule), excluded here.
+    const outerCalls = vi.mocked(withRetry).mock.calls.filter((c) => {
+      const o = c[2] as { isRetryable?: unknown; initialDelayMs?: number } | undefined;
+      return o?.isRetryable !== undefined && o.initialDelayMs !== 5_000;
+    });
     expect(outerCalls).toHaveLength(2);
     const retryOpts = outerCalls.at(-1)?.[2] as
       | { maxRetries?: number; isRetryable?: (m: string) => boolean }
@@ -1620,10 +1657,9 @@ describe('replayRollback', () => {
     expect(state.B!.properties).toEqual({ QueueName: 'q', a: 1, fixed: true });
   });
 
-  it('reverse-replacement same-id ADOPT path records effectiveProperties too (issue #1682 x #1247)', async () => {
-    // The adopt warning says state records "the pre-replacement properties" —
-    // and it still does: a substitution repairs an unusable field of that same
-    // bag, it does not swap in the new generation's values.
+  it('reverse-replacement same-id ADOPT path keeps the live record, not the create\'s effectiveProperties (go-to-k/cdkd#6731)', async () => {
+    // The re-create returned the live new resource, so its effectiveProperties
+    // describe a create that applied nothing: state keeps what AWS holds.
     const create = vi
       .fn()
       .mockResolvedValue({ physicalId: 'phys-new', effectiveProperties: { a: 1, fixed: true } });
@@ -1639,7 +1675,7 @@ describe('replayRollback', () => {
     const result = await replayRollback(ops, state, 'S', ctx);
     expect(del).not.toHaveBeenCalled();
     expect(result.warnings).toBe(1);
-    expect(state.B).toMatchObject({ physicalId: 'phys-new', properties: { a: 1, fixed: true } });
+    expect(state.B).toMatchObject({ physicalId: 'phys-new', properties: { a: 2 } });
   });
 
   it('reverse-replacement same-id (issue #1247): name-idempotent create returns the LIVE new resource — no delete, warn-and-adopt', async () => {
@@ -1658,6 +1694,7 @@ describe('replayRollback', () => {
     const state: Record<string, ResourceState> = {
       B: res({ resourceType: 'AWS::Some::NamedType', physicalId: 'phys-new', properties: { a: 2 } }),
     };
+    const liveRecord = state.B;
     const result = await replayRollback(ops, state, 'S', ctx, { afterOp });
     // The delete-new step must NOT run — it would delete the live resource.
     expect(del).not.toHaveBeenCalled();
@@ -1668,13 +1705,50 @@ describe('replayRollback', () => {
     expect(result.warnings).toBe(1);
     expect(silentLogger.warn).toHaveBeenCalledWith(expect.stringContaining('name-idempotent'));
     expect(silentLogger.warn).toHaveBeenCalledWith(
-      expect.stringContaining('may NOT have been re-applied')
+      expect.stringContaining('were NOT re-applied')
     );
-    // State records the intended post-rollback record (prev properties) with
-    // the live physical id, so drift / the next deploy can reconcile.
-    expect(state.B).toMatchObject({ physicalId: 'phys-new', properties: { a: 1 } });
+    // go-to-k/cdkd#6731: state keeps the live resource's record (the failed
+    // deploy's properties, which AWS holds), so the next deploy diffs the
+    // template against them and re-applies it. The previous properties would
+    // have diffed as no change.
+    expect(state.B).toMatchObject({ ...liveRecord });
+    expect(state.B).toMatchObject({ physicalId: 'phys-new', properties: { a: 2 } });
     expect(afterOp).toHaveBeenCalledWith('B');
     expect(events.map((e) => e.eventType)).toContain('ROLLBACK_RESOURCE_SUCCEEDED');
+  });
+
+  it('reverse-replacement same-id ADOPT keeps the pre-deploy DeletionPolicy, metadata and dependencies (go-to-k/cdkd#6731)', async () => {
+    const create = vi.fn().mockResolvedValue({ physicalId: 'phys-new', attributes: {} });
+    const { ctx } = makeCtx({ create, delete: vi.fn() });
+    const prev = res({
+      resourceType: 'AWS::Some::NamedType',
+      physicalId: 'phys-old',
+      properties: { a: 1 },
+      deletionPolicy: 'Retain',
+      dependencies: ['Old'],
+      constructPath: 'S/B-old',
+    });
+    const ops: CompletedOperation[] = [
+      { logicalId: 'B', changeType: 'UPDATE', resourceType: 'AWS::Some::NamedType', physicalId: 'phys-new', previousState: prev },
+    ];
+    const state: Record<string, ResourceState> = {
+      B: res({
+        resourceType: 'AWS::Some::NamedType',
+        physicalId: 'phys-new',
+        properties: { a: 2 },
+        deletionPolicy: 'Delete',
+        dependencies: ['New'],
+        constructPath: 'S/B-new',
+      }),
+    };
+    await replayRollback(ops, state, 'S', ctx);
+    expect(state.B).toMatchObject({
+      physicalId: 'phys-new',
+      properties: { a: 2 },
+      deletionPolicy: 'Retain',
+      dependencies: ['Old'],
+      constructPath: 'S/B-old',
+    });
   });
 
   it('reverse-replacement same-id after delete-new-first is the EXPECTED outcome — no warning (issue #1247 exemption)', async () => {
@@ -1740,6 +1814,7 @@ describe('replayRollback', () => {
     expect(create).not.toHaveBeenCalled();
     expect(del).toHaveBeenCalledWith('B', 'phys-new', 'AWS::S3::Bucket', { a: 2 }, {
       expectedRegion: 'us-east-1',
+      stackHoldersStillAttached: true, // go-to-k/cdkd#6770: the run's own copy
       deletionPolicy: 'Delete',
       recordedAttributes: {},
       maskSecrets: expect.any(Function),
@@ -1790,7 +1865,7 @@ describe('replayFailedOperations (#1198)', () => {
   it("the 'revert-failed-update' arm hands the addressed record's attributes as recordedAttributes (issue #4051)", async () => {
     const update = vi.fn().mockResolvedValue({ physicalId: 'phys-B' });
     const { ctx } = makeCtx({ update });
-    const prev = res({ physicalId: 'phys-B', properties: { a: 1 }, attributes: { RepositoryId: 'prev-id' } });
+    const prev = res({ physicalId: 'phys-B', properties: { a: 1 }, attributes: { RepositoryId: 'prev-id' }, acceptedCreateOnlyDrops: ['PrevDrop'] });
     const failedOps: FailedOperation[] = [
       {
         logicalId: 'B',
@@ -1802,12 +1877,14 @@ describe('replayFailedOperations (#1198)', () => {
       },
     ];
     const state: Record<string, ResourceState> = {
-      B: res({ physicalId: 'phys-B', properties: { a: 1 }, attributes: { RepositoryId: 'cur-id' } }),
+      B: res({ physicalId: 'phys-B', properties: { a: 1 }, attributes: { RepositoryId: 'cur-id' }, acceptedCreateOnlyDrops: ['CurDrop'] }),
     };
     await replayFailedOperations(failedOps, state, 'S', ctx);
     expect((update.mock.calls[0]![5] as { recordedAttributes?: unknown }).recordedAttributes).toEqual({
       RepositoryId: 'cur-id',
     });
+    // go-to-k/cdkd#6104: and that record's accepted drops.
+    expect(update.mock.calls[0]![5]).toHaveProperty('recordedCreateOnlyDrops', ['CurDrop']);
   });
 
   it('force-reverts a failed UPDATE with previous-vs-attempted diff sides', async () => {
@@ -1865,8 +1942,10 @@ describe('replayFailedOperations (#1198)', () => {
 
     expect(result.failures).toBe(0);
     expect(update).toHaveBeenCalledWith('B', 'phys-B', 'T', { a: 1 }, { a: 2 }, { maskSecrets: expect.any(Function), expectedRegion: 'us-east-1', replayingState: true, recordedAttributes: {}, removedProperties: new Set() });
-    expect(vi.mocked(withRetry)).toHaveBeenCalledTimes(1);
-    expect(vi.mocked(withRetry).mock.calls[0]![1]).toBe('B');
+    // Two loops since go-to-k/cdkd#6843: the outer unsettled-revert wait and
+    // the inner default transient schedule, both labelled with the id.
+    expect(vi.mocked(withRetry)).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(withRetry).mock.calls.map((c) => c[1])).toEqual(['B', 'B']);
   });
 
   it("the 'revert-failed-update' arm records the provider's effectiveProperties (issue #1644)", async () => {
@@ -1977,6 +2056,7 @@ describe('replayFailedOperations (#1198)', () => {
     const result = await replayFailedOperations(failedOps, state, 'S', ctx);
     expect(del).toHaveBeenCalledWith('C', 'pC', 'T', undefined, {
       expectedRegion: 'us-east-1',
+      stackHoldersStillAttached: true, // go-to-k/cdkd#6770: the failed run made it
       deletionPolicy: 'Delete',
       recordedAttributes: {},
       maskSecrets: expect.any(Function),
@@ -2139,8 +2219,9 @@ describe('replayRollback — DeletionPolicy: Snapshot on a rolled-back CREATE (#
   } as unknown as NonNullable<RollbackExecutorContext['finalSnapshotClients']>;
 
   beforeEach(() => {
-    // mockReset (not mockClear): a `mockRejectedValueOnce` queued by a test
-    // that never consumed it would otherwise leak into the next one.
+    // Explicit reset, redundant with `mockReset: true` in vite.config.ts, which
+    // resets every mock before each test. The default answer below is re-set
+    // after it.
     vi.mocked(createPreDeleteFinalSnapshot).mockReset();
     vi.mocked(createPreDeleteFinalSnapshot).mockResolvedValue('snap-1');
   });
@@ -2266,6 +2347,7 @@ describe('replayRollback — DeletionPolicy: Snapshot on a rolled-back CREATE (#
   });
 
   it('pre-delete type: snapshots FIRST with the context clients, then plain-deletes', async () => {
+    const testStart = Date.now();
     const del = vi.fn().mockResolvedValue(undefined);
     const { ctx } = makeCtx({ delete: del });
     ctx.finalSnapshotClients = fakeClients;
@@ -2282,8 +2364,14 @@ describe('replayRollback — DeletionPolicy: Snapshot on a rolled-back CREATE (#
       'phys-res',
       'Res',
       fakeClients,
-      expect.anything()
+      expect.anything(),
+      { attemptStartedAt: expect.any(Number) }
     );
+    // go-to-k/cdkd#6473: the attempt start this delete began at.
+    const attempt = (vi.mocked(createPreDeleteFinalSnapshot).mock.calls[0]![5] as { attemptStartedAt: number })
+      .attemptStartedAt;
+    expect(attempt).toBeGreaterThanOrEqual(testStart);
+    expect(attempt).toBeLessThanOrEqual(Date.now());
     expect(del).toHaveBeenCalledOnce();
     // Pre-delete types have no atomic delete parameter.
     expect(
@@ -2646,6 +2734,7 @@ describe('replayFailedOperations — DeletionPolicy on a FAILED CREATE (#1362)',
   });
 
   it('Snapshot on a pre-delete type: snapshots FIRST with the context clients, then deletes', async () => {
+    const testStart = Date.now();
     const del = vi.fn().mockResolvedValue(undefined);
     const { ctx } = makeCtx({ delete: del });
     ctx.finalSnapshotClients = fakeClients;
@@ -2662,8 +2751,14 @@ describe('replayFailedOperations — DeletionPolicy on a FAILED CREATE (#1362)',
       'phys-res',
       'Res',
       fakeClients,
-      expect.anything()
+      expect.anything(),
+      { attemptStartedAt: expect.any(Number) }
     );
+    // go-to-k/cdkd#6473: the attempt start this delete began at.
+    const attempt = (vi.mocked(createPreDeleteFinalSnapshot).mock.calls[0]![5] as { attemptStartedAt: number })
+      .attemptStartedAt;
+    expect(attempt).toBeGreaterThanOrEqual(testStart);
+    expect(attempt).toBeLessThanOrEqual(Date.now());
     expect(
       vi.mocked(createPreDeleteFinalSnapshot).mock.invocationCallOrder[0]!
     ).toBeLessThan(del.mock.invocationCallOrder[0]!);
@@ -2809,6 +2904,7 @@ describe('replayFailedOperations — DeletionPolicy on a FAILED CREATE (#1362)',
     expect(result.failures).toBe(0);
     expect(del).toHaveBeenCalledWith('Res', 'phys-res', 'AWS::EC2::Volume', { Size: 1 }, {
       expectedRegion: 'us-east-1',
+      stackHoldersStillAttached: true, // go-to-k/cdkd#6770: the failed run made it
       deletionPolicy: 'Delete',
       recordedAttributes: {},
       maskSecrets: expect.any(Function),
@@ -3187,6 +3283,101 @@ describe('rollback of a Glue replacement that kept the id (issue #3892)', () => 
     expect(del.mock.calls[0]![1]).toBe(ID);
     expect(del.mock.calls[0]![3]).toEqual(NEW);
     expect(silentLogger.warn).not.toHaveBeenCalledWith(expect.stringContaining('name-idempotent'));
+    expect(state.B).toMatchObject({ physicalId: ID, properties: OLD });
+  });
+});
+
+// go-to-k/cdkd#7071: a standalone ingress rule's id holds no source, so a
+// source change keeps the id. Rolled back, the new rule must be revoked by its
+// own record (its sgr- id), never adopted as "the live new resource" — that
+// left it authorized and recorded nowhere. The CONTROL keeps the in-place revert.
+describe('rollback of a SecurityGroupIngress source change that kept the id (go-to-k/cdkd#7071)', () => {
+  const TYPE = 'AWS::EC2::SecurityGroupIngress';
+  const ID = 'sg-0dst|tcp|443|443';
+  const base = { GroupId: 'sg-0dst', IpProtocol: 'tcp', FromPort: 443, ToPort: 443 };
+  const OLD = { ...base, CidrIp: '198.51.100.0/24' };
+  const NEW = { ...base, CidrIp: '192.0.2.0/24' };
+
+  function op(oldProps: Record<string, unknown>, newProps: Record<string, unknown>): CompletedOperation {
+    return {
+      logicalId: 'B',
+      changeType: 'UPDATE',
+      resourceType: TYPE,
+      physicalId: ID,
+      properties: newProps,
+      previousState: res({
+        resourceType: TYPE,
+        physicalId: ID,
+        properties: oldProps,
+        attributes: { Id: 'sgr-0old' },
+      }),
+    };
+  }
+
+  it('classifies it as a replacement, not an in-place revert', () => {
+    const state = { B: res({ resourceType: TYPE, physicalId: ID, properties: NEW }) };
+    expect(classifyRollbackOp(op(OLD, NEW), state, new Set())).toBe('reverse-replacement');
+  });
+
+  it('CONTROL: a description-only change is still an in-place revert', () => {
+    const described = { ...OLD, Description: 'v2' };
+    const state = { B: res({ resourceType: TYPE, physicalId: ID, properties: described }) };
+    expect(classifyRollbackOp(op(OLD, described), state, new Set())).toBe('revert');
+  });
+
+  it('revokes the new rule by its own record after re-creating the old one', async () => {
+    const create = vi.fn().mockResolvedValue({ physicalId: ID, attributes: { Id: 'sgr-0again' } });
+    const del = vi.fn().mockResolvedValue(undefined);
+    const { ctx } = makeCtx({ create, delete: del });
+    const state: Record<string, ResourceState> = {
+      B: res({ resourceType: TYPE, physicalId: ID, properties: NEW, attributes: { Id: 'sgr-0new' } }),
+    };
+
+    const result = await replayRollback([op(OLD, NEW)], state, 'S', ctx);
+
+    expect(result.failures).toBe(0);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(del).toHaveBeenCalledTimes(1);
+    expect(del.mock.calls[0]![1]).toBe(ID);
+    expect(del.mock.calls[0]![3]).toEqual(NEW);
+    expect(del.mock.calls[0]![4]).toMatchObject({ recordedAttributes: { Id: 'sgr-0new' } });
+    expect(state.B).toMatchObject({ physicalId: ID, properties: OLD, attributes: { Id: 'sgr-0again' } });
+  });
+});
+
+// go-to-k/cdkd#7072: a stage's id is its bare name, so a stage moved to a
+// replaced API keeps the id. Rolled back, the new stage is deleted from the
+// NEW API and the old one re-created, never adopted as the live new stage.
+describe.each([
+  ['AWS::ApiGatewayV2::Stage', 'ApiId', '$default'],
+  ['AWS::ApiGateway::Stage', 'RestApiId', 'prod'],
+])('rollback of a %s moved to a replaced API (go-to-k/cdkd#7072)', (TYPE, KEY, ID) => {
+  const OLD = { StageName: ID, [KEY]: 'apiold0001' };
+  const NEW = { StageName: ID, [KEY]: 'apinew0002' };
+  const op: CompletedOperation = {
+    logicalId: 'B',
+    changeType: 'UPDATE',
+    resourceType: TYPE,
+    physicalId: ID,
+    properties: NEW,
+    previousState: res({ resourceType: TYPE, physicalId: ID, properties: OLD }),
+  };
+
+  it('classifies it as a replacement and deletes the new stage after re-creating the old one', async () => {
+    const state: Record<string, ResourceState> = {
+      B: res({ resourceType: TYPE, physicalId: ID, properties: NEW }),
+    };
+    expect(classifyRollbackOp(op, state, new Set())).toBe('reverse-replacement');
+    const create = vi.fn().mockResolvedValue({ physicalId: ID, attributes: {} });
+    const del = vi.fn().mockResolvedValue(undefined);
+    const { ctx } = makeCtx({ create, delete: del });
+
+    const result = await replayRollback([op], state, 'S', ctx);
+
+    expect(result.failures).toBe(0);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(del).toHaveBeenCalledTimes(1);
+    expect(del.mock.calls[0]![3]).toEqual(NEW);
     expect(state.B).toMatchObject({ physicalId: ID, properties: OLD });
   });
 });

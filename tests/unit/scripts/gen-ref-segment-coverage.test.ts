@@ -1,0 +1,313 @@
+import { describe, it, expect } from 'vite-plus/test';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import {
+  IDENTIFIERS_FILE,
+  MAPPING_TABLES,
+  MIN_REF_DIVERGENT_TYPES,
+  REF_IDENTIFIER_DISPOSITIONS,
+  REF_SEGMENT_DISPOSITIONS,
+  SDK_COMPOUND_ID_TYPES,
+  buildReport,
+  buildSnapshot,
+  findGaps,
+  loadRefDivergentTypes,
+  loadReport,
+  mergedDispositions,
+  orderedPrimaryIdentifier,
+  parseMappedTypes,
+  refDivergentTypesOf,
+  serializeSnapshot,
+  tableEntriesOf,
+  type IdentifierSnapshot,
+} from '../../../scripts/gen-ref-segment-coverage.ts';
+
+const ROOT = resolve(import.meta.dirname, '../../..');
+// The two files the generator reads, concatenated the way it reads them.
+const REF_VALUES =
+  readFileSync(resolve(ROOT, 'src/deployment/intrinsic-resolver/ref-values.ts'), 'utf8') +
+  '\n' +
+  readFileSync(resolve(ROOT, 'src/deployment/intrinsic-resolver/ref-values/type-refs.ts'), 'utf8');
+
+const snapshotOf = (ids: Record<string, string[]>, absent: string[] = []): IdentifierSnapshot => ({
+  source: 'test',
+  generatedAt: '2026-11-19',
+  primaryIdentifiers: ids,
+  absentFromBundle: absent,
+});
+
+describe('gen-ref-segment-coverage: classification (issue #6612)', () => {
+  const tiers = { tier1: ['AWS::A::Sdk'], tier2: ['AWS::A::Mapped', 'AWS::A::Doc', 'AWS::A::Gap', 'AWS::A::Single'] };
+  const snapshot = snapshotOf({
+    'AWS::A::Sdk': ['Id'],
+    'AWS::A::Mapped': ['P', 'C'],
+    'AWS::A::Doc': ['P', 'C'],
+    'AWS::A::Gap': ['P', 'C'],
+    'AWS::A::Single': ['Id'],
+  });
+
+  it('classifies mapped, recorded and unrecorded compound types, and skips single-field ones', () => {
+    const report = buildReport({
+      tiers,
+      snapshot,
+      mapped: new Map([['AWS::A::Mapped', 'REF_RETURNS_SEGMENT_AFTER_PIPE']]),
+      dispositions: new Map([['AWS::A::Doc', { kind: 'compound', source: 'docs' }]]),
+      sdkCompoundIdTypes: ['AWS::A::Sdk'],
+    });
+    const status = Object.fromEntries(report.types.map((r) => [r.resourceType, r.status]));
+    expect(status).toEqual({
+      'AWS::A::Doc': 'compound',
+      'AWS::A::Gap': 'gap',
+      'AWS::A::Mapped': 'mapped',
+      'AWS::A::Sdk': 'gap',
+    });
+    expect(findGaps(report)).toEqual(['AWS::A::Gap [P, C]', 'AWS::A::Sdk [Id]']);
+    expect(report.summary).toMatchObject({ types: 4, mapped: 1, compound: 1, gap: 2 });
+  });
+
+  it('reports a disposition for a mapped type, or one outside the universe, as stale', () => {
+    const report = buildReport({
+      tiers,
+      snapshot,
+      mapped: new Map([['AWS::A::Mapped', 'case']]),
+      dispositions: new Map([
+        ['AWS::A::Mapped', { kind: 'compound', source: 'x' }],
+        ['AWS::A::Single', { kind: 'no-ref', source: 'x' }],
+        ['AWS::A::Doc', { kind: 'unverified', source: 'x' }],
+      ]),
+      sdkCompoundIdTypes: [],
+    });
+    expect(report.staleDispositions).toEqual(['AWS::A::Mapped', 'AWS::A::Single']);
+  });
+
+  it('reports a tier type the snapshot does not cover, but not one recorded as absent from the bundle', () => {
+    const report = buildReport({
+      tiers: { tier1: [], tier2: ['AWS::A::New', 'AWS::A::Absent'] },
+      snapshot: snapshotOf({}, ['AWS::A::Absent']),
+      mapped: new Map(),
+      dispositions: new Map(),
+      sdkCompoundIdTypes: [],
+    });
+    expect(report.missingFromSnapshot).toEqual(['AWS::A::New']);
+  });
+});
+
+describe('gen-ref-segment-coverage: single-identifier types whose Ref differs (issue #7286)', () => {
+  const tiers = { tier1: [], tier2: ['AWS::B::Arn', 'AWS::B::Same', 'AWS::B::Gap', 'AWS::B::Plain', 'AWS::B::Pair'] };
+  const snapshot = snapshotOf({
+    'AWS::B::Arn': ['Name'],
+    'AWS::B::Same': ['Id'],
+    'AWS::B::Gap': ['Id'],
+    'AWS::B::Plain': ['Id'],
+    'AWS::B::Pair': ['P', 'C'],
+  });
+  const divergent = new Map<string, readonly string[]>([
+    ['AWS::B::Arn', ['Arn']],
+    ['AWS::B::Same', ['Name']],
+    ['AWS::B::Gap', ['Name']],
+    // A compound type keeps its #6612 row; the spec adds no second one.
+    ['AWS::B::Pair', ['C']],
+  ]);
+
+  it('brings a divergent single-identifier type in, and a plain one stays out', () => {
+    const report = buildReport({
+      tiers,
+      snapshot,
+      mapped: new Map([['AWS::B::Arn', 'REF_RETURNS_ARN_FROM_STATE']]),
+      dispositions: new Map([['AWS::B::Same', { kind: 'physical-id', source: 'measured' }]]),
+      sdkCompoundIdTypes: [],
+      refDivergentTypes: divergent,
+    });
+    const rows = Object.fromEntries(report.types.map((r) => [r.resourceType, r]));
+    expect(Object.keys(rows).sort()).toEqual(['AWS::B::Arn', 'AWS::B::Gap', 'AWS::B::Pair', 'AWS::B::Same']);
+    expect(rows['AWS::B::Arn']).toMatchObject({ status: 'mapped', specRefIdentifier: ['Arn'] });
+    expect(rows['AWS::B::Same']).toMatchObject({ status: 'physical-id', specRefIdentifier: ['Name'] });
+    expect(rows['AWS::B::Pair']!.specRefIdentifier).toBeUndefined();
+    expect(findGaps(report)).toEqual(['AWS::B::Gap [Id]', 'AWS::B::Pair [P, C]']);
+    expect(report.summary['physical-id']).toBe(1);
+  });
+
+  it('reads only a differing cfnRefIdentifier, and refuses a spec that yields too few', () => {
+    const entities = Array.from({ length: MIN_REF_DIVERGENT_TYPES }, (_, i) => ({
+      cloudFormationType: `AWS::C::T${i}`,
+      primaryIdentifier: ['Id'],
+      cfnRefIdentifier: ['Arn'],
+    }));
+    const equal = { cloudFormationType: 'AWS::C::Equal', primaryIdentifier: ['Id'], cfnRefIdentifier: ['Id'] };
+    const none = { cloudFormationType: 'AWS::C::None', primaryIdentifier: ['Id'] };
+    const read = refDivergentTypesOf([...entities, equal, none]);
+    // Every cfnRefIdentifier is read (buildReport compares it with the
+    // registry identifier); only the differing ones count toward the floor.
+    expect(read.size).toBe(MIN_REF_DIVERGENT_TYPES + 1);
+    expect(read.has('AWS::C::None')).toBe(false);
+    expect(() => refDivergentTypesOf([...entities.slice(1), equal])).toThrow(/fewer than/);
+  });
+
+  it('compares with the registry identifier, not the spec one', () => {
+    const report = buildReport({
+      tiers: { tier1: [], tier2: ['AWS::D::RegistryName', 'AWS::D::SameAsRegistry'] },
+      snapshot: snapshotOf({ 'AWS::D::RegistryName': ['Name'], 'AWS::D::SameAsRegistry': ['Id'] }),
+      mapped: new Map(),
+      dispositions: new Map(),
+      sdkCompoundIdTypes: [],
+      refDivergentTypes: new Map([
+        ['AWS::D::RegistryName', ['Id']],
+        ['AWS::D::SameAsRegistry', ['Id']],
+      ]),
+    });
+    expect(findGaps(report)).toEqual(['AWS::D::RegistryName [Name]']);
+  });
+
+  it('refuses a type in both disposition maps, and a physical-id disposition on a compound row', () => {
+    const disposition = { kind: 'physical-id' as const, source: 'x' };
+    expect(() =>
+      mergedDispositions(new Map([['AWS::E::T', disposition]]), new Map([['AWS::E::T', disposition]]))
+    ).toThrow(/both a segment and an identifier disposition: AWS::E::T/);
+    const report = buildReport({
+      tiers: { tier1: [], tier2: ['AWS::E::Pair'] },
+      snapshot: snapshotOf({ 'AWS::E::Pair': ['P', 'C'] }),
+      mapped: new Map(),
+      dispositions: new Map([['AWS::E::Pair', disposition]]),
+      sdkCompoundIdTypes: [],
+    });
+    expect(report.staleDispositions).toEqual(['AWS::E::Pair']);
+  });
+
+  it('on the real tree: the spec yields its population, and removing the job definition mapping is a gap', () => {
+    const divergentReal = loadRefDivergentTypes();
+    expect(divergentReal.size).toBeGreaterThanOrEqual(MIN_REF_DIVERGENT_TYPES);
+    expect(divergentReal.get('AWS::Batch::JobDefinition')).toEqual(['JobDefinitionArn']);
+    const coverage = JSON.parse(
+      readFileSync(resolve(ROOT, 'docs/_generated/provider-coverage.json'), 'utf8')
+    ) as { tier1: string[]; tier2: string[] };
+    const snapshot = JSON.parse(readFileSync(IDENTIFIERS_FILE, 'utf8')) as IdentifierSnapshot;
+    const removed = REF_VALUES.replace("  ['AWS::Batch::JobDefinition', ['JobDefinitionArn']],\n", '');
+    expect(removed).not.toBe(REF_VALUES);
+    const report = buildReport({
+      tiers: coverage,
+      snapshot,
+      mapped: parseMappedTypes(removed),
+      refDivergentTypes: divergentReal,
+    });
+    expect(findGaps(report)).toEqual(['AWS::Batch::JobDefinition [JobDefinitionName]']);
+  });
+});
+
+describe('gen-ref-segment-coverage: parsing ref-values.ts', () => {
+  it('finds every mapping table with entries (a reshape would yield an empty list)', () => {
+    for (const table of MAPPING_TABLES) {
+      expect(tableEntriesOf(REF_VALUES, table).length, table).toBeGreaterThan(0);
+    }
+    expect(tableEntriesOf(REF_VALUES, 'REF_RETURNS_SEGMENT_AFTER_PIPE').length).toBeGreaterThanOrEqual(25);
+    expect(tableEntriesOf(REF_VALUES, 'REF_RETURNS_SEGMENT_BEFORE_FIRST_PIPE').length).toBeGreaterThanOrEqual(7);
+  });
+
+  it("reads cfnRefValueFromPhysicalId's per-type arms", () => {
+    const mapped = parseMappedTypes(REF_VALUES);
+    for (const t of ['AWS::Logs::LogStream', 'AWS::Glue::Table', 'AWS::WAFv2::WebACL', 'AWS::S3Tables::Namespace']) {
+      expect(mapped.get(t), t).toBe('case');
+    }
+    expect(mapped.get('AWS::SSM::MaintenanceWindowTarget')).toBe('REF_RETURNS_SEGMENT_AFTER_PIPE');
+    expect(mapped.get('AWS::Route53::RecordSetGroup')).toBe('REF_RETURNS_SEGMENT_AT_INDEX');
+    expect(mapped.get('AWS::ApplicationAutoScaling::ScalingPolicy')).toBe('REF_FROM_PHYSICAL_ID_HELPERS');
+  });
+
+  it('counts an `if (resourceType === ...)` arm, never a comment mentioning one', () => {
+    const src = [
+      'export function cfnRefValueFromPhysicalId(resourceType: string) {',
+      "  // resourceType === 'AWS::A::Comment' is only mentioned here",
+      "  if (resourceType === 'AWS::A::Arm') {",
+      '    return 1;',
+      '  }',
+      '  if (',
+      "    resourceType === 'AWS::A::First' ||",
+      "    resourceType === 'AWS::A::Second'",
+      '  ) {',
+      '    return 2;',
+      '  }',
+      '}',
+      '',
+    ].join('\n');
+    expect([...parseMappedTypes(src).keys()].sort()).toEqual(['AWS::A::Arm', 'AWS::A::First', 'AWS::A::Second']);
+  });
+
+  it('a type removed from a table becomes a gap on the real tree', () => {
+    const removed = REF_VALUES.replace("  'AWS::SSM::MaintenanceWindowTask',\n", '');
+    expect(removed).not.toBe(REF_VALUES);
+    const real = loadReport();
+    const coverage = JSON.parse(
+      readFileSync(resolve(ROOT, 'docs/_generated/provider-coverage.json'), 'utf8')
+    ) as { tier1: string[]; tier2: string[] };
+    const snapshot = JSON.parse(readFileSync(IDENTIFIERS_FILE, 'utf8')) as IdentifierSnapshot;
+    const report = buildReport({ tiers: coverage, snapshot, mapped: parseMappedTypes(removed) });
+    expect(findGaps(report)).toEqual(['AWS::SSM::MaintenanceWindowTask [WindowId, WindowTaskId]']);
+    expect(findGaps(real)).toEqual([]);
+  });
+});
+
+describe('gen-ref-segment-coverage: the committed tree', () => {
+  const report = loadReport();
+
+  it('has no gap, no stale disposition and a snapshot covering every tier type', () => {
+    expect(findGaps(report)).toEqual([]);
+    expect(report.staleDispositions).toEqual([]);
+    expect(report.missingFromSnapshot).toEqual([]);
+  });
+
+  it('classifies a universe of the expected size (floors per bucket)', () => {
+    expect(report.summary.types).toBeGreaterThanOrEqual(300);
+    expect(report.summary.mapped).toBeGreaterThanOrEqual(50);
+    expect(report.summary.compound).toBeGreaterThanOrEqual(80);
+    expect(report.summary['no-ref']).toBeGreaterThanOrEqual(30);
+  });
+
+  it('brings the SDK compound-id types in although their schema identifier is one field', () => {
+    for (const t of SDK_COMPOUND_ID_TYPES) {
+      expect(report.types.some((r) => r.resourceType === t), t).toBe(true);
+    }
+  });
+
+  it('brings the single-identifier types the spec lists in (floor), each decided', () => {
+    const singles = report.types.filter((r) => r.specRefIdentifier !== undefined);
+    expect(singles.length).toBeGreaterThanOrEqual(9);
+    expect(singles.find((r) => r.resourceType === 'AWS::Batch::JobDefinition')?.status).toBe('mapped');
+    expect(report.summary['physical-id']).toBeGreaterThanOrEqual(6);
+  });
+
+  it('gives every disposition a source', () => {
+    for (const [t, disposition] of [...REF_SEGMENT_DISPOSITIONS, ...REF_IDENTIFIER_DISPOSITIONS]) {
+      expect(disposition.source.length, t).toBeGreaterThan(5);
+    }
+  });
+
+  it('matches the committed docs/_generated/ref-segment-coverage.json', () => {
+    const committed = JSON.parse(
+      readFileSync(resolve(ROOT, 'docs/_generated/ref-segment-coverage.json'), 'utf8')
+    );
+    expect(committed).toEqual(JSON.parse(JSON.stringify(report)));
+  });
+});
+
+describe('gen-ref-segment-coverage: snapshot capture', () => {
+  it('keeps the schema ORDER of the identifier (the committed fixtures sort it)', () => {
+    const schema = JSON.stringify({ primaryIdentifier: ['/properties/WindowId', '/properties/A'] });
+    expect(orderedPrimaryIdentifier(schema)).toEqual(['WindowId', 'A']);
+  });
+
+  it('records a type the bundle lacks as absent, never as an empty identifier', () => {
+    const snap = buildSnapshot(
+      { tier1: ['AWS::X::Y'], tier2: ['AWS::X::Z'] },
+      new Map([['aws-x-z.json', JSON.stringify({ primaryIdentifier: ['/properties/B', '/properties/A'] })]]),
+      (t) => t.toLowerCase().replace(/::/g, '-') + '.json',
+      '2026-11-19'
+    );
+    expect(snap.primaryIdentifiers).toEqual({ 'AWS::X::Z': ['B', 'A'] });
+    expect(snap.absentFromBundle).toEqual(['AWS::X::Y']);
+    expect(JSON.parse(serializeSnapshot(snap))).toEqual(snap);
+  });
+
+  it('the committed snapshot round-trips through the serializer byte for byte', () => {
+    const text = readFileSync(IDENTIFIERS_FILE, 'utf8');
+    expect(serializeSnapshot(JSON.parse(text) as IdentifierSnapshot)).toBe(text);
+  });
+});

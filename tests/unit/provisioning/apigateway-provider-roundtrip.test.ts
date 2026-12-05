@@ -23,7 +23,7 @@ vi.mock('@aws-sdk/client-api-gateway', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@aws-sdk/client-api-gateway')>();
   return {
     ...actual,
-    APIGatewayClient: vi.fn().mockImplementation(() => ({
+    APIGatewayClient: vi.fn(() => ({
       send: (command: unknown) => mockSend(command),
       config: { retryStrategy: () => Promise.resolve(undefined) },
     })),
@@ -37,7 +37,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -80,8 +80,8 @@ describe('ApiGatewayProvider read-update round-trip', () => {
     // the next drift would re-detect the same drift forever.
     //
     // After the fix: `cloudWatchRoleArn !== undefined` ships
-    // `replace /cloudwatchRoleArn ''` — the same patch shape
-    // deleteAccount uses, which AWS documents as "clear this field".
+    // `replace /cloudwatchRoleArn ''`, which AWS documents as "clear
+    // this field".
     mockSend.mockResolvedValueOnce({});
 
     await provider.update(
@@ -588,8 +588,8 @@ describe('ApiGatewayProvider read-update round-trip', () => {
       next: Record<string, unknown>,
       prev: Record<string, unknown>
     ): Promise<Array<{ op: string; path: string; value?: string }> | undefined> {
-      // No queued response: a once-value a no-op case never consumes would
-      // leak into the next test (`clearAllMocks` keeps it).
+      // No queued response: a no-op case would never consume a once-value,
+      // so priming one would describe a call the path does not make.
       await provider.update(
         'AuthLogical',
         'auth-1',
@@ -807,19 +807,30 @@ describe('ApiGatewayProvider read-update round-trip', () => {
     expect(patches).toContainEqual({ op: 'replace', path: '/authType', value: 'custom' });
   });
 
-  it('Authorizer update() AuthType removal (prev set, new absent) emits clear-patch via empty string', async () => {
-    // Existing primitiveFields loop: `newVal !== undefined ? stringifyValue(newVal) : ''`,
-    // so removal hits the empty-string branch — locking that load-bearing
-    // clear-patch semantic (drift --revert needs to push an empty string
-    // back to AWS to actually clear a console-side change).
-    mockSend.mockResolvedValueOnce({});
-
+  it('Authorizer update() AuthType removal from a template sends nothing (CloudFormation keeps it, #7538)', async () => {
     await provider.update(
       'AuthLogical',
       'auth-1',
       'AWS::ApiGateway::Authorizer',
       { RestApiId: 'api-1', Name: 'Auth', Type: 'REQUEST' /* AuthType removed */ },
       { RestApiId: 'api-1', Name: 'Auth', Type: 'REQUEST', AuthType: 'custom' }
+    );
+
+    expect(mockSend).not.toHaveBeenCalled();
+  });
+
+  it('Authorizer update() drift --revert of an absent AuthType still clears it via empty string', async () => {
+    // The readback bag's absent key is AWS holding none: `drift --revert`
+    // must push the empty string back to clear a console-side change.
+    mockSend.mockResolvedValueOnce({});
+
+    await provider.update(
+      'AuthLogical',
+      'auth-1',
+      'AWS::ApiGateway::Authorizer',
+      { RestApiId: 'api-1', Name: 'Auth', Type: 'REQUEST' },
+      { RestApiId: 'api-1', Name: 'Auth', Type: 'REQUEST', AuthType: 'custom' },
+      { desiredFromAwsReadback: true }
     );
 
     const call = mockSend.mock.calls[0]?.[0] as UpdateAuthorizerCommand;

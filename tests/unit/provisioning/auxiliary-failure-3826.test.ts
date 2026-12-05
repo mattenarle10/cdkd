@@ -23,9 +23,8 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn(),
+    child: vi.fn((): unknown => logger),
   };
-  logger.child.mockReturnValue(logger);
   return { getLogger: () => logger };
 });
 
@@ -81,6 +80,11 @@ import { ECRProvider } from '../../../src/provisioning/providers/ecr-provider.js
 import { EFSProvider } from '../../../src/provisioning/providers/efs-provider.js';
 import { NeptuneProvider } from '../../../src/provisioning/providers/neptune-provider.js';
 import { ELBv2Provider } from '../../../src/provisioning/providers/elbv2-provider.js';
+import {
+  destroyStackRecordsView,
+  withStackRecords,
+} from '../../../src/deployment/stack-records-scope.js';
+import type { ResourceState } from '../../../src/types/state.js';
 import { EventBridgeBusProvider } from '../../../src/provisioning/providers/eventbridge-bus-provider.js';
 import { EventBridgeRuleProvider } from '../../../src/provisioning/providers/eventbridge-rule-provider.js';
 import { IAMAccessKeyProvider } from '../../../src/provisioning/providers/iam-access-key-provider.js';
@@ -92,7 +96,9 @@ import { KinesisStreamProvider } from '../../../src/provisioning/providers/kines
 import { KMSProvider } from '../../../src/provisioning/providers/kms-provider.js';
 import { LambdaFunctionProvider } from '../../../src/provisioning/providers/lambda-function-provider.js';
 import { LogsLogGroupProvider } from '../../../src/provisioning/providers/logs-loggroup-provider.js';
+import { LogsDeliveryDestinationProvider } from '../../../src/provisioning/providers/logs-delivery-destination-provider.js';
 import { RDSDBProxyTargetGroupProvider } from '../../../src/provisioning/providers/rds-dbproxy-targetgroup-provider.js';
+import { RDSProvider } from '../../../src/provisioning/providers/rds-provider.js';
 import { Route53Provider } from '../../../src/provisioning/providers/route53-provider.js';
 import { S3BucketProvider } from '../../../src/provisioning/providers/s3-bucket-provider.js';
 import { ServiceDiscoveryProvider } from '../../../src/provisioning/providers/servicediscovery-provider.js';
@@ -101,6 +107,7 @@ import { ProvisioningError } from '../../../src/utils/error-handler.js';
 import type { ResourceProvider } from '../../../src/types/resource.js';
 import { awsSdkError } from '../_aws-sdk-error.js';
 import { codeLines } from '../_code-lines.js';
+import { companionFiles } from '../../../scripts/provider-companion-files.ts';
 import { CONTENDED_CASE_TIMEOUT_MS } from '../../contended-case-timeout.js';
 import { allowUnscopedCreateTokensForTests } from '../../../src/provisioning/providers/idempotency-token.js';
 
@@ -163,6 +170,8 @@ interface Case {
   responses?: Record<string, unknown>;
   /** Commands that answer a not-found error (`name`, `message`) instead of a response. */
   notFound?: Record<string, { name: string; message: string }>;
+  /** The stack's other records, bound around the create (`withStackRecords`). */
+  stackRecords?: Record<string, ResourceState>;
   /** The AWS error the AUXILIARY command raises, when a real spelling is known. */
   auxAwsError?: { name: string; message: string };
   /**
@@ -208,6 +217,8 @@ const CASES: Case[] = [
       },
       // The new runtime holds none of the tags it was sent.
       ListTagsForResourceCommand: { tags: {} },
+      // The READY wait before the tag check (go-to-k/cdkd#6490).
+      GetAgentRuntimeCommand: { status: 'READY' },
     },
   },
   {
@@ -467,6 +478,51 @@ const CASES: Case[] = [
     },
   },
   {
+    // go-to-k/cdkd#5639: a role is attached after CreateDBCluster returned.
+    name: 'rds AWS::RDS::DBCluster',
+    provider: () => new RDSProvider(),
+    resourceType: 'AWS::RDS::DBCluster',
+    properties: {
+      DBClusterIdentifier: 'cluster',
+      Engine: 'aurora-postgresql',
+      AssociatedRoles: [{ RoleArn: 'arn:aws:iam::123456789012:role/r', FeatureName: 's3Import' }],
+    },
+    clients: [RDSClient],
+    main: 'CreateDBClusterCommand',
+    mainAwsError: {
+      name: 'DBClusterAlreadyExistsFault',
+      message: 'DB Cluster already exists',
+    },
+    aux: 'AddRoleToDBClusterCommand',
+    responses: {
+      CreateDBClusterCommand: { DBCluster: { DBClusterIdentifier: 'cluster' } },
+      DescribeDBClustersCommand: { DBClusters: [{ Status: 'available' }] },
+    },
+  },
+  {
+    // go-to-k/cdkd#5640: a role is attached after CreateDBInstance returned.
+    name: 'rds AWS::RDS::DBInstance',
+    provider: () => new RDSProvider(),
+    resourceType: 'AWS::RDS::DBInstance',
+    properties: {
+      DBInstanceIdentifier: 'instance',
+      DBInstanceClass: 'db.t4g.micro',
+      Engine: 'postgres',
+      AssociatedRoles: [{ RoleArn: 'arn:aws:iam::123456789012:role/r', FeatureName: 's3Import' }],
+    },
+    clients: [RDSClient],
+    main: 'CreateDBInstanceCommand',
+    mainAwsError: {
+      name: 'DBInstanceAlreadyExistsFault',
+      message: 'DB instance already exists',
+    },
+    aux: 'AddRoleToDBInstanceCommand',
+    responses: {
+      CreateDBInstanceCommand: { DBInstance: { DBInstanceIdentifier: 'instance' } },
+      DescribeDBInstancesCommand: { DBInstances: [{ DBInstanceStatus: 'available' }] },
+    },
+  },
+  {
     name: 'efs AWS::EFS::FileSystem',
     provider: () => new EFSProvider(),
     resourceType: 'AWS::EFS::FileSystem',
@@ -535,6 +591,8 @@ const CASES: Case[] = [
     main: 'CreateListenerCommand',
     aux: 'ModifyListenerAttributesCommand',
     responses: {
+      // go-to-k/cdkd#7433: the port is free before the create.
+      DescribeListenersCommand: { Listeners: [] },
       CreateListenerCommand: {
         Listeners: [{ ListenerArn: 'arn:aws:elasticloadbalancing:us-east-1:123456789012:listener/app/lb/1/2' }],
       },
@@ -543,7 +601,16 @@ const CASES: Case[] = [
   {
     // go-to-k/cdkd#4583: the port already had a listener before the create
     // (CreateListener is idempotent), so the wiring failure skips the cleanup
-    // and throws through its own mark site.
+    // and throws through its own mark site. It is another record of this
+    // stack's (a construct moved), which go-to-k/cdkd#7433 lets the create
+    // land on.
+    stackRecords: {
+      Moved: {
+        physicalId: 'arn:aws:elasticloadbalancing:us-east-1:123456789012:listener/app/lb/1/2',
+        resourceType: 'AWS::ElasticLoadBalancingV2::Listener',
+        properties: {},
+      },
+    },
     name: 'elbv2 AWS::ElasticLoadBalancingV2::Listener (port held before the create)',
     provider: () => new ELBv2Provider(),
     resourceType: 'AWS::ElasticLoadBalancingV2::Listener',
@@ -695,6 +762,28 @@ const CASES: Case[] = [
     },
   },
   {
+    // The destination policy is put after the destination exists.
+    name: 'logs-delivery-destination AWS::Logs::DeliveryDestination',
+    provider: () => new LogsDeliveryDestinationProvider(),
+    resourceType: 'AWS::Logs::DeliveryDestination',
+    properties: {
+      Name: 'dst',
+      DestinationResourceArn: 'arn:aws:logs:us-east-1:123456789012:log-group:lg',
+      DeliveryDestinationPolicy: { DeliveryDestinationPolicy: { Version: '2012-10-17', Statement: [] } },
+    },
+    clients: [CloudWatchLogsClient],
+    main: 'PutDeliveryDestinationCommand',
+    aux: 'PutDeliveryDestinationPolicyCommand',
+    responses: {
+      PutDeliveryDestinationCommand: {
+        deliveryDestination: { name: 'dst', arn: 'arn:aws:logs:us-east-1:123456789012:delivery-destination:dst' },
+      },
+    },
+    notFound: {
+      GetDeliveryDestinationCommand: { name: 'ResourceNotFoundException', message: 'not found' },
+    },
+  },
+  {
     name: 'logs-loggroup AWS::Logs::LogGroup',
     provider: () => new LogsLogGroupProvider(),
     resourceType: 'AWS::Logs::LogGroup',
@@ -703,8 +792,11 @@ const CASES: Case[] = [
     main: 'CreateLogGroupCommand',
     aux: 'PutRetentionPolicyCommand',
     responses: { GetCallerIdentityCommand: { Account: '123456789012' } },
-    mainCollisionNotRaised:
-      'CreateLogGroup ResourceAlreadyExistsException is ADOPTED, never thrown',
+    // go-to-k/cdkd#6655: refused (no longer adopted), so the main half runs.
+    mainAwsError: {
+      name: 'ResourceAlreadyExistsException',
+      message: 'The specified log group already exists',
+    },
   },
   {
     // The target group is the proxy's own; this resource's create is the
@@ -897,8 +989,9 @@ const CASES: Case[] = [
       },
     ],
     responses: {
-      DescribeStreamCommand: {
-        StreamDescription: {
+      // The ACTIVE wait polls DescribeStreamSummary (go-to-k/cdkd#6242).
+      DescribeStreamSummaryCommand: {
+        StreamDescriptionSummary: {
           StreamStatus: 'ACTIVE',
           StreamARN: 'arn:aws:kinesis:us-east-1:123456789012:stream/stream',
         },
@@ -978,6 +1071,17 @@ const CASES: Case[] = [
             'arn:aws:dynamodb:us-east-1:123456789012:table/table/stream/2026-01-01T00:00:00.000',
         },
       },
+      // The waits after the Kinesis enable and the Contributor Insights enable
+      // read the settled state (#7132).
+      DescribeKinesisStreamingDestinationCommand: {
+        KinesisDataStreamDestinations: [
+          {
+            StreamArn: 'arn:aws:kinesis:us-east-1:123456789012:stream/s',
+            DestinationStatus: 'ACTIVE',
+          },
+        ],
+      },
+      DescribeContributorInsightsCommand: { ContributorInsightsStatus: 'ENABLED' },
     },
   },
   {
@@ -1082,10 +1186,13 @@ function stubClients(
 async function createError(c: Case, patch?: Record<string, unknown>): Promise<unknown> {
   const properties = { ...c.properties, ...patch };
   for (const [k, v] of Object.entries(properties)) if (v === undefined) delete properties[k];
-  return c
-    .provider()
-    .create(LOGICAL_ID, c.resourceType, structuredClone(properties))
-    .then(
+  const create = (): Promise<unknown> =>
+    c.provider().create(LOGICAL_ID, c.resourceType, structuredClone(properties));
+  return (
+    c.stackRecords === undefined
+      ? create()
+      : withStackRecords(destroyStackRecordsView(c.stackRecords), create)
+  ).then(
       () => undefined,
       (e: unknown) => e
     );
@@ -1243,9 +1350,11 @@ const markSitesByFile: ReadonlyMap<string, number> = new Map(
     .filter((f) => f.endsWith('.ts'))
     .map((f) => {
       // Comments are BLANKED by a real parser, not dropped by line: a call
-      // after a closed block comment on the same line is still a site.
-      const code = codeLines(readFileSync(join(PROVIDERS_DIR, f), 'utf8'), f)
-        .map((l) => l.text)
+      // after a closed block comment on the same line is still a site. A
+      // provider's companion files (scripts/provider-companion-files.ts) hold
+      // code split out of it, so their sites are the provider's sites.
+      const code = [join(PROVIDERS_DIR, f), ...companionFiles(join(PROVIDERS_DIR, f))]
+        .flatMap((path) => codeLines(readFileSync(path, 'utf8'), path).map((l) => l.text))
         .join('\n');
       return [f, code.match(MARK_CALL)?.length ?? 0] as const;
     })

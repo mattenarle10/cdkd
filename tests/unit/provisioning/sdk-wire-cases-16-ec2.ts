@@ -6,6 +6,7 @@ import {
   setOutputOverrides,
   TAG_THROWS,
   wire,
+  wrapClientModule,
   type Bag,
   type BagCase,
   type Throw,
@@ -15,6 +16,26 @@ import { describe, expect, it } from 'vite-plus/test';
 import type { ResourceProvider } from '../../../src/types/resource.js';
 import { ResourceUpdateNotSupportedError } from '../../../src/utils/error-handler.js';
 import { EC2Provider } from '../../../src/provisioning/providers/ec2-provider.js';
+import * as ssmModule from '@aws-sdk/client-ssm';
+
+/** go-to-k/cdkd#5630: an SSM client whose requests the harness captures. */
+const { SSMClient: WireSSMClient } = wrapClientModule(
+  ssmModule as unknown as Record<string, unknown>,
+  'SSMClient'
+) as unknown as typeof ssmModule;
+/**
+ * A captured SSM client. A runner that already `vi.mock`s the package with
+ * `wrapClientModule` (`sdk-wire-coverage.test.ts`) hands out a captured class,
+ * which a second wrap would capture twice (a duplicate middleware): use it
+ * as is there.
+ */
+const capturedSsmClient = (): InstanceType<typeof ssmModule.SSMClient> => {
+  const plain = new ssmModule.SSMClient({});
+  const captured = plain.middlewareStack
+    .identify()
+    .some((entry) => entry.startsWith('wireCapture'));
+  return captured ? plain : new WireSSMClient({});
+};
 
 /**
  * The sixteenth batch's EC2 wire cases (#3723): every type `EC2Provider`
@@ -39,8 +60,15 @@ const ALL = ['create', 'update-add', 'update-remove'];
  * reads answer the settled state on the first poll, so a delay only slows the
  * run. Nothing it sends changes.
  */
-const ec2 = (): ResourceProvider =>
-  Object.assign(new EC2Provider(), { sleep: () => new Promise<void>((resolve) => setImmediate(resolve)) }) as ResourceProvider;
+const ec2 = (): ResourceProvider => {
+  const provider = new EC2Provider();
+  return Object.assign(provider, {
+    sleep: () => new Promise<void>((resolve) => setImmediate(resolve)),
+    // go-to-k/cdkd#5630: the Instance SsmAssociations calls' client, captured
+    // like the EC2 one (the test's `getAwsClients()` answers no SSM client).
+    awsClients: { ...provider.awsClients, ssm: capturedSsmClient() },
+  }) as ResourceProvider;
+};
 
 /**
  * A provider whose `update()` is answered in place. The two association types'
@@ -55,6 +83,12 @@ const refusingUpdate = (): ResourceProvider => {
   return Object.assign(Object.create(real) as ResourceProvider, {
     update: async (_logicalId: string, physicalId: string) => ({ physicalId, wasReplaced: false }),
   });
+};
+
+/** go-to-k/cdkd#5632: EC2 cannot move an IPv6-native subnet's block in place. */
+const nativeBlockRefusal: Throw = {
+  why: 'update() refuses an Ipv6Native subnet Ipv6CidrBlock change before any call (go-to-k/cdkd#5632)',
+  says: /An IPv6-only \(Ipv6Native\) subnet cannot change its Ipv6CidrBlock in place/,
 };
 
 const required = (top: string, says: RegExp, line: string): Throw => ({
@@ -73,7 +107,7 @@ const VPC_CIDR_SOURCE_REQUIRED = (top: string): Throw => ({
 
 /**
  * Declaring a non-default `InstanceTenancy` on a VPC that lacks it is a
- * replacement (`vpcInstanceTenancyChangeReplaces`, replacement-rules.ts:53,
+ * replacement (`vpcInstanceTenancyChangeReplaces`, replacement-rules/predicates.ts:13,
  * CloudFormation measured, go-to-k/cdkd#5449); only `drift --revert` reaches
  * `update()` with it, which refuses before any call.
  */
@@ -109,6 +143,11 @@ const ROUTE_REQUIRED: Throw = {
 
 const INGRESS_GROUP_REQUIRED = {
   'create:GroupId': required('GroupId', /GroupId is required for SecurityGroupIngress/, '6381-6387'),
+  // go-to-k/cdkd#7580: never the all-traffic `-1` default.
+  'create:IpProtocol': {
+    why: `create() refuses a missing IpProtocol before any call, rather than send -1 (all traffic) (ec2/sg-support.ts, refuseIngressWithoutProtocol)`,
+    says: /declares no IpProtocol/,
+  },
 };
 
 const ACL_ENTRY_REQUIRED: Record<string, Throw> = {
@@ -158,13 +197,90 @@ const INSTANCE_THROWS: Record<string, Throw> = {
   },
 };
 
+/**
+ * go-to-k/cdkd#5630: beside a LaunchTemplate the image may come from the
+ * template, so a launch without ImageId goes out; a LaunchTemplate naming
+ * neither an id nor a name is refused before RunInstances (EC2 refuses it).
+ */
+const { 'create:ImageId': _imageIdRequired, ...INSTANCE_THROWS_WITH_LT } = INSTANCE_THROWS;
+const LT_UNNAMED = (member: string): Record<string, Throw> => ({
+  [`create:LaunchTemplate.${member}`]: {
+    why: 'a LaunchTemplate naming neither LaunchTemplateId nor LaunchTemplateName is refused by EC2, so the launch refuses it before RunInstances (go-to-k/cdkd#5630)',
+    says: /LaunchTemplate must name a LaunchTemplateId or a LaunchTemplateName/,
+  },
+});
+
+/**
+ * go-to-k/cdkd#5630: the schema requires Device and VolumeId in each Volumes
+ * entry; a list missing one is refused before any call (on an update too: read
+ * as empty it would detach every volume the record lists).
+ */
+const VOLUMES_MEMBER_REQUIRED: Record<string, Throw> = Object.fromEntries(
+  ['create', 'update-add', 'update-remove'].flatMap((d) =>
+    [0, 1].flatMap((i) =>
+      ['Device', 'VolumeId'].map((m) => [
+        `${d}:Volumes.${i}.${m}`,
+        {
+          why: 'the schema requires Device and VolumeId in each Volumes entry; a list missing one is refused before any call (instanceVolumesRefusal, go-to-k/cdkd#5630)',
+          says: new RegExp(`Volumes\\[${i}\\]\\.${m} is required`),
+        },
+      ])
+    )
+  )
+);
+
+/**
+ * go-to-k/cdkd#5630: an SsmAssociations entry needs a DocumentName and each
+ * parameter a Key and a Value list (schema), refused before any call on every
+ * path (read as empty, the update would delete the association); and an
+ * association on an instance with no IamInstanceProfile is refused by AWS
+ * every time (CloudFormation fails it before RunInstances, measured), so it
+ * is refused before any call too.
+ */
+const SSM_MEMBER_REQUIRED = (member: string, says: RegExp): Record<string, Throw> =>
+  Object.fromEntries(
+    ALL.map((d) => [
+      `${d}:SsmAssociations.0.${member}`,
+      {
+        why: 'the schema requires DocumentName in each SsmAssociations entry and Key / Value in each parameter; an entry missing one is refused before any call (instanceSsmAssociationsRefusal, go-to-k/cdkd#5630)',
+        says,
+      },
+    ])
+  );
+const SSM_THROWS: Record<string, Throw> = {
+  ...SSM_MEMBER_REQUIRED('DocumentName', /SsmAssociations\[0\]\.DocumentName is required/),
+  ...[0, 1].reduce<Record<string, Throw>>(
+    (acc, i) => ({
+      ...acc,
+      ...SSM_MEMBER_REQUIRED(
+        `AssociationParameters.${i}.Key`,
+        new RegExp(`AssociationParameters\\[${i}\\]\\.Key is required`)
+      ),
+      ...SSM_MEMBER_REQUIRED(
+        `AssociationParameters.${i}.Value`,
+        new RegExp(`AssociationParameters\\[${i}\\]\\.Value must be a list of strings`)
+      ),
+    }),
+    {}
+  ),
+  ...Object.fromEntries(
+    ALL.map((d) => [
+      `${d}:IamInstanceProfile`,
+      {
+        why: 'Systems Manager refuses an association on an instance with no IAM role, and CloudFormation fails it before RunInstances (measured, go-to-k/cdkd#5630), so a bag declaring SsmAssociations without an IamInstanceProfile is refused before any call',
+        says: /SsmAssociations needs an IamInstanceProfile/,
+      },
+    ])
+  ),
+};
+
 const INSTANCE_KEPT = (member: string): string =>
   `kept on removal: CloudFormation leaves a removed ${member} as it is (real CloudFormation A/B, #1160), so a removed one sends nothing (${SRC}:8110-8115)`;
 
 /**
  * A BlockDeviceMappings change other than a DeleteOnTermination-only one is a
  * replacement (`instanceBlockDeviceMappingsChangeReplaces`,
- * replacement-rules.ts:96, 1098; CloudFormation measured, go-to-k/cdkd#5446),
+ * replacement-rules/predicates.ts:102, rules.ts:667; CloudFormation measured, go-to-k/cdkd#5446),
  * so `update()` never applies it (${SRC}:8371-8381). The DeleteOnTermination
  * flips themselves reach the wire (ModifyInstanceAttribute), which the
  * update-add / update-remove probes of `Ebs.DeleteOnTermination` observe; its
@@ -180,6 +296,7 @@ const BDM_PATHS = [
   '.0.Ebs.Iops',
   '.0.Ebs.KmsKeyId',
   '.0.Ebs.SnapshotId',
+  '.0.Ebs.Throughput',
   '.0.Ebs.VolumeSize',
   '.0.Ebs.VolumeType',
   '.1',
@@ -196,6 +313,7 @@ const BDM_VARIED = [
   '.0.Ebs.Iops',
   '.0.Ebs.KmsKeyId',
   '.0.Ebs.SnapshotId',
+  '.0.Ebs.Throughput',
   '.0.Ebs.VolumeSize',
   '.0.Ebs.VolumeType',
   '.1.DeviceName',
@@ -208,6 +326,136 @@ const BDM_REPLACES: Record<string, string> = Object.fromEntries([
   ),
   ...BDM_VARIED.map((p) => [`update-vary:BlockDeviceMappings${p}`, BDM_REASON]),
 ]);
+
+/**
+ * go-to-k/cdkd#5630: CloudFormation applies PropagateTagsToVolumeOnCreation at
+ * launch only (measured us-east-1, 2026-11-04: a Tags change and the flag's
+ * removal both left the volume tags as they were), so update() sends nothing
+ * for it.
+ */
+const PROPAGATE_REASON =
+  'PropagateTagsToVolumeOnCreation acts at launch only (CloudFormation measured, go-to-k/cdkd#5630), so an update sends nothing for it';
+const PROPAGATE_SILENT: Record<string, string> = Object.fromEntries(
+  ['update-add', 'update-remove', 'update-vary'].map((d) => [
+    `${d}:PropagateTagsToVolumeOnCreation`,
+    PROPAGATE_REASON,
+  ])
+);
+
+/**
+ * go-to-k/cdkd#5630: adding AdditionalInfo to a running instance, or removing
+ * it, completes with no change in CloudFormation (measured us-east-1,
+ * 2026-11-04; EC2 refuses it at launch), so update() sends nothing for it.
+ */
+const ADDITIONAL_INFO_REASON =
+  'AdditionalInfo is a launch-only input; CloudFormation changes nothing for it on an update (measured, go-to-k/cdkd#5630), so update() sends nothing';
+const ADDITIONAL_INFO_SILENT: Record<string, string> = Object.fromEntries(
+  ['update-add', 'update-remove', 'update-vary'].map((d) => [
+    `${d}:AdditionalInfo`,
+    ADDITIONAL_INFO_REASON,
+  ])
+);
+
+/**
+ * go-to-k/cdkd#5630, CloudFormation measured (us-east-1, 2026-11-04): removing
+ * the whole PrivateDnsNameOptions block creates a new instance (the engine's
+ * conditional replacement; `update()` refuses one that reaches it), and
+ * removing one member fails the update ("No valid attributes specified"), so
+ * `update()` refuses it before any call.
+ */
+const DNS_MEMBER_REMOVAL: Throw = {
+  why: 'CloudFormation fails an update that removes a PrivateDnsNameOptions member ("No valid attributes specified", measured, go-to-k/cdkd#5630), so update() refuses it before any call (planPrivateDnsNameOptions)',
+  says: /was removed from the template, and CloudFormation fails that update \("No valid attributes specified"\)/,
+};
+const DNS_THROWS: Record<string, Throw> = {
+  'update-remove:PrivateDnsNameOptions': {
+    why: 'removing the whole PrivateDnsNameOptions block creates a new instance in CloudFormation (measured, go-to-k/cdkd#5630; instancePrivateDnsNameOptionsChangeReplaces), so a removal reaching update() is refused',
+    says: /CloudFormation creates a new instance when PrivateDnsNameOptions is removed/,
+  },
+  'update-remove:PrivateDnsNameOptions.HostnameType': DNS_MEMBER_REMOVAL,
+  'update-remove:PrivateDnsNameOptions.EnableResourceNameDnsARecord': DNS_MEMBER_REMOVAL,
+  'update-remove:PrivateDnsNameOptions.EnableResourceNameDnsAAAARecord': DNS_MEMBER_REMOVAL,
+};
+
+/**
+ * go-to-k/cdkd#5630: EC2 has no call that clears an instance's Affinity,
+ * HostId, kernel or RAM disk, and CloudFormation does not document what a
+ * removal does, so update() refuses one before any call
+ * (planInstanceStoppedMembers).
+ */
+const STOPPED_MEMBER_REMOVALS: Record<string, Throw> = Object.fromEntries(
+  ['Affinity', 'HostId', 'KernelId', 'RamdiskId'].map((key) => [
+    `update-remove:${key}`,
+    {
+      why: `EC2 has no call that clears ${key} on an existing instance and CloudFormation does not document a removal, so update() refuses it before any call (planInstanceStoppedMembers, go-to-k/cdkd#5630)`,
+      says: new RegExp(`${key} was removed from the template\\. EC2 has no call that clears it`),
+    },
+  ])
+);
+
+/** The query parameters of the last request on the wire whose Action is in `actions`. */
+function lastWrite(actions: readonly string[]): URLSearchParams | undefined {
+  return wire
+    .map((line) => {
+      const [, , , , , body] = JSON.parse(line) as unknown[];
+      return new URLSearchParams(typeof body === 'string' ? body : '');
+    })
+    .filter((p) => actions.includes(p.get('Action') ?? ''))
+    .at(-1);
+}
+
+/**
+ * The ARN of the profile the last associate / replace on the wire named
+ * (go-to-k/cdkd#7132: the wait after it matches the association by it), else
+ * the bags' `profile`.
+ */
+function profileArn(): string {
+  const last = lastWrite([
+    'AssociateIamInstanceProfile',
+    'ReplaceIamInstanceProfileAssociation',
+  ]);
+  return (
+    last?.get('IamInstanceProfile.Arn') ??
+    `arn:aws:iam::${ACCOUNT}:instance-profile/${last?.get('IamInstanceProfile.Name') ?? 'profile'}`
+  );
+}
+
+/**
+ * go-to-k/cdkd#7132: what DescribeInstances reads once the instance's last
+ * MonitorInstances / UnmonitorInstances and ModifyInstanceMetadataOptions
+ * settled: the monitoring state that call asked for, and the metadata options
+ * it sent, `applied`. Nothing for a member no call on the wire wrote.
+ */
+function instanceSettledReads(): Record<string, unknown> {
+  const monitoring = lastWrite(['MonitorInstances', 'UnmonitorInstances']);
+  const metadata = lastWrite(['ModifyInstanceMetadataOptions']);
+  const sentMetadata = (keys: readonly string[]): Record<string, string> =>
+    Object.fromEntries(
+      keys.flatMap((k) => {
+        const v = metadata?.get(k);
+        return v === null || v === undefined ? [] : [[k, v]];
+      })
+    );
+  return {
+    ...(monitoring && {
+      Monitoring: {
+        State: monitoring.get('Action') === 'MonitorInstances' ? 'enabled' : 'disabled',
+      },
+    }),
+    ...(metadata && {
+      MetadataOptions: {
+        State: 'applied',
+        ...sentMetadata([
+          'HttpEndpoint',
+          'HttpProtocolIpv6',
+          'HttpPutResponseHopLimit',
+          'HttpTokens',
+          'InstanceMetadataTags',
+        ]),
+      },
+    }),
+  };
+}
 
 const INSTANCE_CASE: TypeCase = tc(
     'AWS::EC2::Instance',
@@ -232,6 +480,7 @@ const INSTANCE_CASE: TypeCase = tc(
                 Iops: 3000,
                 KmsKeyId: 'key-1',
                 SnapshotId: 'snap-1',
+                Throughput: 250,
                 VolumeSize: 20,
                 VolumeType: 'gp3',
               },
@@ -256,11 +505,44 @@ const INSTANCE_CASE: TypeCase = tc(
           CpuOptions: { CoreCount: 1, ThreadsPerCore: 1 },
           HibernationOptions: { Configured: true },
           InstanceInitiatedShutdownBehavior: 'terminate',
+          SourceDestCheck: false,
+          Tenancy: 'dedicated',
+          PlacementGroupName: 'pg-1',
+          PrivateIpAddress: '10.0.1.5',
+          PropagateTagsToVolumeOnCreation: true,
+          AdditionalInfo: 'reserved',
+          Ipv6AddressCount: 1,
+          PrivateDnsNameOptions: {
+            HostnameType: 'resource-name',
+            EnableResourceNameDnsARecord: true,
+            EnableResourceNameDnsAAAARecord: false,
+          },
+          // go-to-k/cdkd#5630.
+          LaunchTemplate: { LaunchTemplateId: 'lt-1', Version: '3' },
+          Volumes: [
+            { Device: '/dev/sdf', VolumeId: 'vol-1' },
+            { Device: '/dev/sdg', VolumeId: 'vol-2' },
+          ],
+          // go-to-k/cdkd#5630 (final slice).
+          Affinity: 'host',
+          HostId: 'h-1',
+          HostResourceGroupArn: 'arn:aws:resource-groups:us-east-1:123456789012:group/hosts',
+          KernelId: 'aki-1',
+          RamdiskId: 'ari-1',
+          EnclaveOptions: { Enabled: true },
         },
-        variants: { UserData: 'ZWNobyAy', InstanceInitiatedShutdownBehavior: 'stop' },
+        variants: {
+          UserData: 'ZWNobyAy',
+          InstanceInitiatedShutdownBehavior: 'stop',
+          SourceDestCheck: true,
+        },
         expectedRemovalThrows: {
           ...TAG_THROWS(ALL, 2),
-          ...INSTANCE_THROWS,
+          ...INSTANCE_THROWS_WITH_LT,
+          ...LT_UNNAMED('LaunchTemplateId'),
+          ...VOLUMES_MEMBER_REQUIRED,
+          ...DNS_THROWS,
+          ...STOPPED_MEMBER_REMOVALS,
           'update-remove:DisableApiTermination': {
             why: `CloudFormation fails an update that removes DisableApiTermination from an existing instance (measured, #1160), so update() refuses it before any call (guardTerminationProtectionRemoval, ${SRC}:8088-8093)`,
             says: /DisableApiTermination was removed from the template, and CloudFormation fails that update/,
@@ -269,18 +551,71 @@ const INSTANCE_CASE: TypeCase = tc(
             why: `CloudFormation fails an update that removes InstanceInitiatedShutdownBehavior ("No attributes specified", measured, go-to-k/cdkd#5630), so update() refuses it before any call (planInstanceMemberUpdates)`,
             says: /InstanceInitiatedShutdownBehavior was removed from the template, and CloudFormation fails that update/,
           },
+          'update-remove:EbsOptimized': {
+            why: 'CloudFormation fails an update that removes EbsOptimized ("No attributes specified", measured, go-to-k/cdkd#7023), so update() refuses it before any call (planInstanceEbsOptimized)',
+            says: /EbsOptimized was removed from the template, and CloudFormation fails that update/,
+          },
         },
         expectedSilent: {
           'update-remove:MetadataOptions': INSTANCE_KEPT('MetadataOptions'),
           'update-remove:CreditSpecification': INSTANCE_KEPT('CreditSpecification'),
           'update-remove:CreditSpecification.CPUCredits': INSTANCE_KEPT('CreditSpecification'),
+          ...PROPAGATE_SILENT,
+          ...ADDITIONAL_INFO_SILENT,
           ...BDM_REPLACES,
         },
       },
       {
         name: 'classic group names',
-        bag: { ImageId: 'ami-1', InstanceType: 't3.small', SecurityGroups: ['default', 'web'] },
-        expectedRemovalThrows: INSTANCE_THROWS,
+        bag: {
+          ImageId: 'ami-1',
+          InstanceType: 't3.small',
+          SecurityGroups: ['default', 'web'],
+          // go-to-k/cdkd#5630.
+          Ipv6Addresses: [{ Ipv6Address: '2001:db8::7' }],
+          LaunchTemplate: { LaunchTemplateName: 'lt-name', Version: '$Latest' },
+        },
+        expectedRemovalThrows: {
+          ...INSTANCE_THROWS_WITH_LT,
+          ...LT_UNNAMED('LaunchTemplateName'),
+          'create:Ipv6Addresses.0.Ipv6Address': {
+            why: 'the schema requires Ipv6Address in each Ipv6Addresses entry; a launch without it would drop an address the template declared, so it is refused before RunInstances (go-to-k/cdkd#5630)',
+            says: /Ipv6Addresses\[0\]\.Ipv6Address is required/,
+          },
+        },
+      },
+      {
+        // go-to-k/cdkd#5630: a bag of its own, so the association's need for
+        // an IamInstanceProfile leaves the first bag's profile probes alone.
+        name: 'license and SSM association',
+        bag: {
+          ImageId: 'ami-1',
+          InstanceType: 't3.small',
+          SubnetId: 'subnet-1',
+          IamInstanceProfile: 'profile',
+          LicenseSpecifications: [
+            {
+              LicenseConfigurationArn: `arn:aws:license-manager:us-east-1:${ACCOUNT}:license-configuration:lic-1`,
+            },
+          ],
+          SsmAssociations: [
+            {
+              DocumentName: 'AWS-RunShellScript',
+              AssociationParameters: [
+                { Key: 'commands', Value: ['echo one', 'echo two'] },
+                { Key: 'workingDirectory', Value: ['/tmp'] },
+              ],
+            },
+          ],
+        },
+        expectedRemovalThrows: {
+          ...INSTANCE_THROWS,
+          ...SSM_THROWS,
+          'create:LicenseSpecifications.0.LicenseConfigurationArn': {
+            why: 'the schema requires LicenseConfigurationArn in each LicenseSpecifications entry; a launch without it would drop a license configuration the template declared, so it is refused before RunInstances (go-to-k/cdkd#5630)',
+            says: /LicenseSpecifications\[0\]\.LicenseConfigurationArn is required/,
+          },
+        },
       },
       {
         name: 'network interfaces',
@@ -327,8 +662,60 @@ const INSTANCE_CASE: TypeCase = tc(
       arm: (_id, bag) =>
         setOutputOverrides({
           RunInstancesCommand: () => ({ Instances: [{ InstanceId: 'i-1' }] }),
+          // go-to-k/cdkd#5630: a volume reads attached at the device of its
+          // last AttachVolume, and unattached after a DetachVolume (or none).
+          DescribeVolumesCommand: (input) => {
+            const volumeId = (input['VolumeIds'] as string[] | undefined)?.[0];
+            const last = wire
+              .map((line) => {
+                const [, , , , , body] = JSON.parse(line) as unknown[];
+                return new URLSearchParams(typeof body === 'string' ? body : '');
+              })
+              .filter((p) => p.get('VolumeId') === volumeId)
+              .at(-1);
+            const attached = last?.get('Action') === 'AttachVolume';
+            return {
+              Volumes: [
+                {
+                  VolumeId: volumeId,
+                  Attachments: attached
+                    ? [{ InstanceId: 'i-1', Device: last?.get('Device'), State: 'attached' }]
+                    : [],
+                },
+              ],
+            };
+          },
+          // go-to-k/cdkd#5630: the instance's SSM association, listed until a
+          // DeleteAssociation is the last write.
+          CreateAssociationCommand: () => ({
+            AssociationDescription: { AssociationId: 'assoc-1' },
+          }),
+          ListAssociationsCommand: () => ({
+            Associations: wire.at(-1)?.includes('DeleteAssociation')
+              ? []
+              : [{ AssociationId: 'assoc-1', InstanceId: 'i-1', Name: 'AWS-RunShellScript' }],
+          }),
           // The VPC's default group, which a removed SecurityGroupIds puts in place.
           DescribeSecurityGroupsCommand: () => ({ SecurityGroups: [{ GroupId: 'sg-default' }] }),
+          // go-to-k/cdkd#7132: an associate / replace answers the association
+          // `associating` under the id the list reads, as EC2 does, so the
+          // wait after it finds it there.
+          AssociateIamInstanceProfileCommand: () => ({
+            IamInstanceProfileAssociation: {
+              AssociationId: 'iip-assoc-1',
+              InstanceId: 'i-1',
+              State: 'associating',
+              IamInstanceProfile: { Arn: profileArn() },
+            },
+          }),
+          ReplaceIamInstanceProfileAssociationCommand: () => ({
+            IamInstanceProfileAssociation: {
+              AssociationId: 'iip-assoc-1',
+              InstanceId: 'i-1',
+              State: 'associating',
+              IamInstanceProfile: { Arn: profileArn() },
+            },
+          }),
           // The profile association: present once the instance has a profile,
           // until a disassociate is the last write.
           DescribeIamInstanceProfileAssociationsCommand: () => ({
@@ -340,7 +727,7 @@ const INSTANCE_CASE: TypeCase = tc(
                       AssociationId: 'iip-assoc-1',
                       InstanceId: 'i-1',
                       State: 'associated',
-                      IamInstanceProfile: { Arn: `arn:aws:iam::${ACCOUNT}:instance-profile/profile` },
+                      IamInstanceProfile: { Arn: profileArn() },
                     },
                   ]
                 : [],
@@ -358,6 +745,10 @@ const INSTANCE_CASE: TypeCase = tc(
                       : { Name: 'running', Code: 16 },
                     InstanceType: bag['InstanceType'] ?? 't3.micro',
                     VpcId: 'vpc-1',
+                    // go-to-k/cdkd#7132: monitoring and the metadata options
+                    // read as their last write set them, as EC2 settles them,
+                    // so the waits after those writes end on their first poll.
+                    ...instanceSettledReads(),
                   },
                 ],
               },
@@ -366,10 +757,10 @@ const INSTANCE_CASE: TypeCase = tc(
         }),
     }
   );
-// An EbsOptimized change is a replacement (replacement-rules.ts:1062-1083: it
-// is accepted only on a STOPPED instance), so the update probes skip it, as
-// the engine's replacement would.
-INSTANCE_CASE.createOnly = new Set([...INSTANCE_CASE.createOnly, 'EbsOptimized']);
+// A Tenancy change is a replacement (replacement-rules.ts; CloudFormation
+// measured, go-to-k/cdkd#5630), so the update probes skip it, as the engine's
+// replacement would. EbsOptimized is updated in place (go-to-k/cdkd#7023).
+INSTANCE_CASE.createOnly = new Set([...INSTANCE_CASE.createOnly, 'Tenancy']);
 
 export const CASES_16_EC2: TypeCase[] = [
   tc(
@@ -459,7 +850,24 @@ export const CASES_16_EC2: TypeCase[] = [
           CidrBlock: '10.0.1.0/24',
           AvailabilityZone: 'us-east-1a',
           MapPublicIpOnLaunch: true,
+          EnableDns64: true,
+          Ipv6CidrBlock: '2001:db8:1::/64',
+          AssignIpv6AddressOnCreation: true,
+          PrivateDnsNameOptionsOnLaunch: {
+            HostnameType: 'resource-name',
+            EnableResourceNameDnsARecord: true,
+            EnableResourceNameDnsAAAARecord: true,
+          },
           Tags: TAGS,
+        },
+        expectedSilent: {
+          'update-remove:MapPublicIpOnLaunch': 'CloudFormation keeps the live value on property removal (measured A/B, go-to-k/cdkd#6342)',
+          'update-remove:EnableDns64': 'CloudFormation preserves the live DNS64 value on property removal (measured, go-to-k/cdkd#5632)',
+          'update-remove:AssignIpv6AddressOnCreation': 'a removal leaves the live value, as for EnableDns64 (go-to-k/cdkd#5632)',
+          'update-remove:PrivateDnsNameOptionsOnLaunch': 'a removal leaves the live value, as for EnableDns64 (go-to-k/cdkd#5632)',
+          'update-remove:PrivateDnsNameOptionsOnLaunch.HostnameType': 'a removed member leaves the live value (go-to-k/cdkd#5632)',
+          'update-remove:PrivateDnsNameOptionsOnLaunch.EnableResourceNameDnsARecord': 'a removed member leaves the live value (go-to-k/cdkd#5632)',
+          'update-remove:PrivateDnsNameOptionsOnLaunch.EnableResourceNameDnsAAAARecord': 'a removed member leaves the live value (go-to-k/cdkd#5632)',
         },
         expectedRemovalThrows: {
           ...TAG_THROWS(ALL, 2),
@@ -467,8 +875,85 @@ export const CASES_16_EC2: TypeCase[] = [
           'create:CidrBlock': required('CidrBlock', /VpcId and CidrBlock are required for Subnet/, '2724'),
         },
       },
+      {
+        // go-to-k/cdkd#5632: an IPv6-only subnet carries no IPv4 block.
+        name: 'ipv6-native',
+        bag: { VpcId: 'vpc-1', Ipv6Native: true, Ipv6CidrBlock: '2001:db8:2::/64' },
+        expectedSilent: {
+          'create-vary:Ipv6Native': 'false leaves the subnet with no CidrBlock, which create() refuses before any call',
+          'update-vary:Ipv6CidrBlock': 'an IPv6-native subnet cannot move its block in place, which update() refuses before any call (go-to-k/cdkd#5632)',
+        },
+        expectedRemovalThrows: {
+          'create:VpcId': required('VpcId', /VpcId and CidrBlock are required for Subnet/, '2724'),
+          'create:Ipv6Native': required(
+            'Ipv6Native',
+            /CidrBlock may be omitted only when Ipv6Native is true/,
+            '5632'
+          ),
+          'update-add:Ipv6CidrBlock': nativeBlockRefusal,
+          'update-remove:Ipv6CidrBlock': nativeBlockRefusal,
+        },
+      },
+      {
+        // go-to-k/cdkd#5632: the zone by id, and both blocks allocated from
+        // IPAM pools instead of declared.
+        name: 'ipam allocation',
+        bag: {
+          VpcId: 'vpc-1',
+          AvailabilityZoneId: 'use1-az1',
+          Ipv4IpamPoolId: 'ipam-pool-1',
+          Ipv4NetmaskLength: 28,
+          Ipv6IpamPoolId: 'ipam-pool-2',
+          Ipv6NetmaskLength: 64,
+        },
+        expectedRemovalThrows: {
+          'create:VpcId': required('VpcId', /VpcId and CidrBlock are required for Subnet/, '5632'),
+          'create:Ipv4IpamPoolId': required(
+            'Ipv4IpamPoolId',
+            /CidrBlock may be omitted only when Ipv6Native is true or Ipv4IpamPoolId is set/,
+            '5632'
+          ),
+        },
+      },
     ],
-    { targets: tagTargets() }
+    {
+      targets: tagTargets(),
+      arm: (_id, bag) => {
+        let ipv6 = bag['Ipv6CidrBlock'];
+        let dns64: unknown = bag['EnableDns64'] ?? false;
+        let mapPublicIp: unknown = bag['MapPublicIpOnLaunch'] ?? false;
+        const association = () => ({
+          AssociationId: 'subnet-cidr-assoc-1',
+          Ipv6CidrBlock: ipv6,
+          Ipv6CidrBlockState: { State: 'associated' },
+        });
+        setOutputOverrides({
+          CreateSubnetCommand: (input) => {
+            // go-to-k/cdkd#5632: a pool allocates the block the create names.
+            ipv6 =
+              input['Ipv6CidrBlock'] ??
+              (input['Ipv6IpamPoolId'] !== undefined ? '2001:db8:9::/64' : undefined);
+            return { Subnet: { SubnetId: 'subnet-1', AvailabilityZone: 'us-east-1a', Ipv6CidrBlockAssociationSet: ipv6 === undefined ? [] : [association()] } };
+          },
+          DescribeSubnetsCommand: () => ({ Subnets: [{
+            SubnetId: 'subnet-1', MapPublicIpOnLaunch: mapPublicIp, EnableDns64: dns64,
+            Ipv6CidrBlockAssociationSet: ipv6 === undefined ? [] : [association()],
+          }] }),
+          ModifySubnetAttributeCommand: (input) => {
+            const dns = input['EnableDns64'] as { Value?: boolean } | undefined;
+            const pub = input['MapPublicIpOnLaunch'] as { Value?: boolean } | undefined;
+            if (dns !== undefined) dns64 = dns.Value;
+            if (pub !== undefined) mapPublicIp = pub.Value;
+            return {};
+          },
+          DisassociateSubnetCidrBlockCommand: () => { ipv6 = undefined; return {}; },
+          AssociateSubnetCidrBlockCommand: (input) => {
+            ipv6 = input['Ipv6CidrBlock'];
+            return { Ipv6CidrBlockAssociation: association() };
+          },
+        });
+      },
+    }
   ),
   tc(
     'AWS::EC2::InternetGateway',
@@ -766,6 +1251,26 @@ export const CASES_16_EC2: TypeCase[] = [
         expectedRemovalThrows: {
           ...TAG_THROWS(ALL, 2),
           'create:GroupDescription': required('GroupDescription', /GroupDescription is required/, '5805-5811'),
+          // go-to-k/cdkd#7580: a rule with no IpProtocol is refused before any
+          // call rather than authorized as -1 (all traffic).
+          ...Object.fromEntries(
+            (
+              [
+                ['SecurityGroupIngress', 5],
+                ['SecurityGroupEgress', 4],
+              ] as const
+            ).flatMap(([list, count]) =>
+              Array.from({ length: count }, (_, i) =>
+                ['create', 'update-remove'].map((d) => [
+                  `${d}:${list}.${i}.IpProtocol`,
+                  {
+                    why: 'an inline rule with no IpProtocol is refused before any call (ec2/sg-support.ts, refuseInlineRulesWithoutProtocol)',
+                    says: /rule with no usable IpProtocol/,
+                  },
+                ])
+              ).flat()
+            )
+          ),
         },
       },
     ],
@@ -871,6 +1376,8 @@ export const CASES_16_EC2: TypeCase[] = [
             NetworkAcls: [
               {
                 NetworkAclId: 'acl-0',
+                // go-to-k/cdkd#7433: a non-default ACL is another owner's and refuses the create.
+                IsDefault: true,
                 Associations: [
                   {
                     SubnetId: (input['Filters'] as { Values: string[] }[] | undefined)?.[0]?.Values[0],

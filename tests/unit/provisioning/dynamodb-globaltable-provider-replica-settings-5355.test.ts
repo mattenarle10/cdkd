@@ -41,7 +41,7 @@ vi.mock('@aws-sdk/client-dynamodb', async () => {
     await vi.importActual<typeof import('@aws-sdk/client-dynamodb')>('@aws-sdk/client-dynamodb');
   return {
     ...actual,
-    DynamoDBClient: vi.fn().mockImplementation((cfg: { region?: string } | undefined) => ({
+    DynamoDBClient: vi.fn((cfg: { region?: string } | undefined) => ({
       send: cfg?.region === 'eu-west-1' ? regionalSend : mockSend,
       config: { region: () => Promise.resolve(cfg?.region ?? 'us-east-1') },
     })),
@@ -54,7 +54,7 @@ vi.mock('@aws-sdk/client-application-auto-scaling', async () => {
   >('@aws-sdk/client-application-auto-scaling');
   return {
     ...actual,
-    ApplicationAutoScalingClient: vi.fn().mockImplementation(() => ({
+    ApplicationAutoScalingClient: vi.fn(() => ({
       send: mockAutoScalingSend,
     })),
   };
@@ -66,7 +66,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: warnSpy,
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -1032,6 +1032,33 @@ describe('DynamoDB GlobalTable replica settings (go-to-k/cdkd#5355)', () => {
         expect(keysCall()).toBeUndefined();
       });
 
+      // Only the LOCAL key changes, so the throw-or-skip choice rests on
+      // `deferredSseFromTemplate` alone: step 3 holds the key back (the table
+      // has a cross-region replica) and the replica-diff phase receives the
+      // flag from the phase that set it.
+      const NEW_LOCAL_KEY = 'arn:aws:kms:us-east-1:123456789012:key/new-local';
+
+      it('fails the update when the keys cannot be read for a template-side LOCAL key change', async () => {
+        mockSend.mockImplementation(async () => liveBoth());
+        failKeyRead();
+        await expect(
+          update(
+            { ...base(remote(NEW_LOCAL_KEY), remote(REMOTE_KEY)), SSESpecification: sse },
+            { ...base(remote(LOCAL_KEY), remote(REMOTE_KEY)), SSESpecification: sse }
+          )
+        ).rejects.toThrow(/read denied/);
+        expect(flatUpdate()).toBeUndefined();
+      });
+
+      it('skips the pass, without failing, when the keys cannot be read for a LOCAL key AWS alone disagrees with', async () => {
+        mockSend.mockImplementation(async () => liveBoth());
+        failKeyRead();
+        const props = { ...base(remote(NEW_LOCAL_KEY), remote(REMOTE_KEY)), SSESpecification: sse };
+        await expect(update({ ...props, TableClass: undefined }, props)).resolves.toBeDefined();
+        expect(flatUpdate()).toBeUndefined();
+        expect(keysCall()).toBeUndefined();
+      });
+
       it('does not re-send the key of a replica the update adds', async () => {
         mockSend.mockImplementation(async () => liveBoth());
         await update(
@@ -1446,9 +1473,14 @@ describe('DynamoDB GlobalTable replica settings (go-to-k/cdkd#5355)', () => {
       sourceTable();
       regionalTable(true);
 
-      await provider.delete('T', TABLE, RESOURCE_TYPE);
+      // go-to-k/cdkd#6367: a protected replica now refuses the whole delete
+      // before any write, rather than failing its own drop mid-loop.
+      await expect(provider.delete('T', TABLE, RESOURCE_TYPE)).rejects.toThrow(
+        /deletion protection enabled in .*cdkd changed nothing/
+      );
 
       expect(sent(regionalSend, UpdateTableCommand)).toEqual([]);
+      expect(sent(mockSend, UpdateTableCommand)).toEqual([]);
     });
 
     it('stops before the drop, guard restored, when the flip never settles', async () => {

@@ -8,8 +8,7 @@ import { IAM_PROPAGATION_ERROR_MESSAGE_PATTERNS } from '../../../src/deployment/
 //
 // Kept in its own file for the same reason that one is: command-name dispatch
 // rather than ordered `*Once` queues, and the paths here span several
-// invocation attempts. No `*Once` primers are used anywhere in this file, so
-// nothing can leak into a later test.
+// invocation attempts. No `*Once` primers are used anywhere in this file.
 //
 // BOTH polarities are pinned per arm, deliberately: a test that only asserts
 // the retry cannot tell the fix from a blanket wrapper that reintroduces the
@@ -48,7 +47,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: (...args: unknown[]) => warnSpy(...args),
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -1069,6 +1068,13 @@ describe('the shared pattern list this classifier consumes (#3174 M5)', () => {
     const PINNED: readonly string[] = [
       "cannot be assumed",
       "Firehose is unable to assume role",
+      // Issue #6559 — see its EXAMINED_NON_FRONT_DOOR entry below.
+      "AWS IoT (iot.amazonaws.com) is unable to assume role",
+      // Issue #6573 — see its EXAMINED_NON_FRONT_DOOR entry below.
+      "DataSync service was unable to perform sts:AssumeRole",
+      "DataSync location access test failed",
+      // Issue #6845 — see its EXAMINED_NON_FRONT_DOOR entry below.
+      "Budgets permission required to assume [ExecutionRole",
       "is unable to assume provided role",
       "is unable to assume the role",
       "security token included in the request is invalid. (Service:",
@@ -1091,15 +1097,32 @@ describe('the shared pattern list this classifier consumes (#3174 M5)', () => {
       "The operator role is invalid or doesn't have sufficient permissions",
       "doesn't have permission to perform ec2:DescribeSecurityGroups",
       "One or more security group IDs are invalid",
+      "due to invalid ConnectorOperatorRole permissions",
       "permissions required to assume the role",
       "does not have a trust relationship allowing",
+      "does not have permission to publish with SNS",
       "authorized to assume the provided role",
       "not authorized to access the Log Destination",
+      // Issue #6081: Step Functions' CreateStateMachine refuses it at the API
+      // front door, before any state machine exists, so it is decided before
+      // an execution environment is engaged.
+      "is not authorized to create managed-rule",
+      // Issue #6989 -- see its EXAMINED_NON_FRONT_DOOR entry below.
+      "Could not execute the lambda function. Make sure you have given CloudWatch Logs permission",
       "Cannot access stream",
       "Please ensure the role can perform",
       "KMS key is invalid for CreateGrant",
       "Policy contains a statement with one or more invalid principals",
+      // Issue #7428: each is a policy-validation refusal of the write call
+      // itself, decided before any execution environment is engaged.
+      "This resource policy contains an unsupported principal",
+      "failed to satisfy constraint: 'Principal not found'",
+      "Provided principal is not valid",
+      "Policy contains invalid Principal block",
+      "Policy contains an invalid principal",
+      "Invalid principal in policy document",
       "Invalid IAM Instance Profile",
+      "Invalid IamInstanceProfile",
       "Invalid InstanceProfile",
       "Failed to authorize instance profile",
       "is not a valid role to allow SNS",
@@ -1175,12 +1198,47 @@ describe('the shared pattern list this classifier consumes (#3174 M5)', () => {
       // `(Service: Ecs,` trailer, which a Lambda `Invoke` or SNS `Publish`
       // rejection (cdkd's JS SDK, those services' own errors) cannot carry.
       'AWS was not able to validate the provided access credentials (Service: Ecs,',
+      // Issue #6559, argument (a) for both `Invoke` and `Publish`. The IoT
+      // topic rule handler rejecting a same-stack action role under Cloud
+      // Control, after its own request was accepted. Unreachable here: the
+      // whole substring opens with IoT's own service name and principal,
+      // which no CR `Invoke` or SNS `Publish` failure carries.
+      'AWS IoT (iot.amazonaws.com) is unable to assume role',
+      // Issue #6573, argument (a) for both `Invoke` and `Publish`. The DataSync
+      // S3 location handler rejecting a same-stack bucket access role under
+      // Cloud Control, after its own request was accepted. Unreachable here:
+      // the substring opens with DataSync's own service name, which no CR
+      // `Invoke` or SNS `Publish` failure carries.
+      'DataSync service was unable to perform sts:AssumeRole',
+      // Issue #6573, second wording, argument (a) for both `Invoke` and
+      // `Publish`: opens with DataSync's own sentence, which no CR `Invoke` or
+      // SNS `Publish` failure carries.
+      'DataSync location access test failed',
+      // Issue #6845, argument (a) for both `Invoke` and `Publish`. The Budgets
+      // action handler rejecting a same-stack execution role under Cloud
+      // Control, after its own request was accepted. Unreachable here: the
+      // substring opens with Budgets' own service name and `[ExecutionRole`
+      // bracket, which no CR `Invoke` or SNS `Publish` failure carries.
+      'Budgets permission required to assume [ExecutionRole',
+      // Issue #6775, argument (a) for both `Invoke` and `Publish`. The Lambda
+      // NetworkConnector's SDK create (`CreateNetworkConnector`) rejecting a
+      // seconds-old same-stack operator role. Unreachable here:
+      // the substring names `ConnectorOperatorRole`, the connector resource's
+      // own property, which no CR `Invoke` or SNS `Publish` failure carries.
+      'due to invalid ConnectorOperatorRole permissions',
+      // Issue #6989, argument (a) for both `Invoke` and `Publish`. CloudWatch
+      // Logs refusing `PutSubscriptionFilter` (under Cloud Control) because it
+      // cannot yet see the destination function's permission. Unreachable
+      // here: the substring names "CloudWatch Logs permission", Logs' own
+      // advice about its own principal, which no CR `Invoke` or SNS `Publish`
+      // failure carries.
+      'Could not execute the lambda function. Make sure you have given CloudWatch Logs permission',
     ];
     // Cardinality FIRST, and asserted rather than derived: an empty list
     // satisfies both the loop (which then runs no assertion at all) and a
     // `length <` comparison, so either alone lets this case pass while
     // asserting nothing. Raising the number is the deliberate act.
-    expect(EXAMINED_NON_FRONT_DOOR).toHaveLength(7);
+    expect(EXAMINED_NON_FRONT_DOOR).toHaveLength(13);
     // DISTINCT, or the length is satisfied by the same entry twice -- and the
     // name would then credit two examined members where there is one.
     expect(new Set(EXAMINED_NON_FRONT_DOOR).size).toBe(EXAMINED_NON_FRONT_DOOR.length);

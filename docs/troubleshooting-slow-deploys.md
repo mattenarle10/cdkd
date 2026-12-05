@@ -101,8 +101,9 @@ figure in one line:
 `Deploying 4 resource(s) (DAG: 3 levels, max parallel: 20)`.
 
 During a deploy each resource starts as soon as its own dependencies
-complete, so cdkd does not wait for a whole level to finish. A destroy
-deletes level by level, in reverse order.
+complete, so cdkd does not wait for a whole level to finish. A destroy works
+the same way in reverse: a resource is deleted as soon as every resource that
+depends on it is gone, so one slow delete does not hold back unrelated ones.
 
 ### Remove dependencies the template does not need
 
@@ -190,7 +191,7 @@ depends on the kind of error:
 | Kind of error | Examples | Retries | Total wait |
 | --- | --- | --- | --- |
 | Throttling and transient | Rate limits, a resource still leaving `Pending`, HTTP 500 / 502 / 503 / 504 | 8, backing off 1s to 8s | 47s |
-| IAM propagation | `cannot be assumed`, `not authorized to perform`, `Invalid IAM Instance Profile`, `not authorized to access the Log Destination` | 26, every 0.25s to 2s | 47.75s |
+| IAM propagation | `cannot be assumed`, `not authorized to perform`, `Invalid IAM Instance Profile`, `not authorized to access the Log Destination`, `is not authorized to create managed-rule` | 26, every 0.25s to 2s | 47.75s |
 | A name still held by a deleted resource | `QueueDeletedRecently`, Step Functions `StateMachineDeleting` | 8, backing off 2s to 10s | 64s |
 
 An access denial that says the call was refused `with an explicit deny` (by a
@@ -201,6 +202,15 @@ its message contains `not authorized to perform`: waiting does not lift a
 type. A few resources keep a small retry of their own outside these schedules,
 such as the `AWS::ApiGateway::Account` CloudWatch-role update and a custom resource's re-invoke
 described below.
+
+The reads behind cdkd's safety checks have a retry of their own: whether a
+generated name is already taken, whether an RDS restore source is the
+resource a replacement deletes first, who holds a resource a rollback
+re-adopts or deletes, whether a resource an earlier failed update left
+changing has settled, and which account a destroy of an account-pinned stack
+runs under. Such a read is retried only when it is throttled, up to
+four times, backing off 1s to 8s (15s in all). Any other failure decides the
+check at once.
 
 Two kinds of resource are outside this retry: custom resources (`Custom::*`
 and `AWS::CloudFormation::CustomResource`) and nested stacks

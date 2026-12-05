@@ -13,15 +13,14 @@ vi.mock('@aws-sdk/client-dynamodb', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@aws-sdk/client-dynamodb')>();
   return {
     ...actual,
-    DynamoDBClient: vi.fn().mockImplementation(() => ({
+    DynamoDBClient: vi.fn(() => ({
       send: mockSend,
       config: { region: () => Promise.resolve('us-east-1') },
     })),
   };
 });
 vi.mock('../../../../src/utils/logger.js', () => {
-  const child = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn(), child: vi.fn() };
-  child.child.mockReturnValue(child);
+  const child = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn(), child: vi.fn((): unknown => child) };
   return { getLogger: () => ({ ...child, child: () => child }) };
 });
 
@@ -52,8 +51,20 @@ interface Live {
 }
 
 function serve(live: Live): void {
-  mockSend.mockImplementation(async (cmd: { constructor: { name: string } }) => {
+  // What the writes left, which the waits after them read (#7132).
+  const insights = new Map<string, string>();
+  const kinesis: string[] = [];
+  mockSend.mockImplementation(async (cmd: { constructor: { name: string }; input?: Record<string, any> }) => {
     switch (cmd.constructor.name) {
+      case 'UpdateContributorInsightsCommand':
+        insights.set(
+          String(cmd.input?.IndexName ?? ''),
+          cmd.input?.ContributorInsightsAction === 'ENABLE' ? 'ENABLED' : 'DISABLED'
+        );
+        return {};
+      case 'EnableKinesisStreamingDestinationCommand':
+        kinesis.push(String(cmd.input?.StreamArn));
+        return {};
       case 'DescribeTableCommand':
         return {
           Table: {
@@ -93,9 +104,16 @@ function serve(live: Live): void {
       case 'ListTagsOfResourceCommand':
         return { Tags: live.tags ?? [] };
       case 'DescribeKinesisStreamingDestinationCommand':
-        return { KinesisDataStreamDestinations: [] };
+        return {
+          KinesisDataStreamDestinations: kinesis.map((StreamArn) => ({
+            StreamArn,
+            DestinationStatus: 'ACTIVE',
+          })),
+        };
       case 'DescribeContributorInsightsCommand':
-        return { ContributorInsightsStatus: 'DISABLED' };
+        return {
+          ContributorInsightsStatus: insights.get(String(cmd.input?.IndexName ?? '')) ?? 'DISABLED',
+        };
       case 'GetResourcePolicyCommand':
         if (live.noPolicy === true) {
           throw new PolicyNotFoundException({ message: 'no policy', $metadata: {} });
@@ -286,8 +304,10 @@ describe('DynamoDB table unsettled properties (go-to-k/cdkd#5487)', () => {
     await expect(
       provider.readUnsettled('t', 'T', TYPE, new Set(['PointInTimeRecoverySpecification']), KEYS)
     ).rejects.toThrow('throttled');
-    // Not unsettled: readCurrentState's tolerance stands.
-    await expect(provider.readUnsettled('t', 'T', TYPE, new Set(['BillingMode']), KEYS)).resolves.toBeDefined();
+    // go-to-k/cdkd#6759: not unsettled, readCurrentState throws on the failed read too.
+    await expect(
+      provider.readUnsettled('t', 'T', TYPE, new Set(['BillingMode']), KEYS)
+    ).rejects.toThrow('throttled');
   });
 
   it('unsettledInTransition: each moving part names its key, a settled table none, a failed read all', async () => {

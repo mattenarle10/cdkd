@@ -42,13 +42,16 @@ vi.mock('../../../src/utils/logger.js', () => ({
 // Mock EC2 DescribeAvailabilityZones response (default for backward compat
 // — tests that need a different response can call `mockEc2Send.mockImplementation(...)`
 // in their own setup).
-const mockEc2Send = vi.fn().mockResolvedValue({
+// Typed as a free-form `send` (what a bare `vi.fn()` was), so a test may prime
+// any EC2 command's answer and read any call's input.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+const mockEc2Send = vi.fn<(...args: any[]) => Promise<unknown>>(async () => ({
   AvailabilityZones: [
     { ZoneName: 'us-east-1a', State: 'available' },
     { ZoneName: 'us-east-1b', State: 'available' },
     { ZoneName: 'us-east-1c', State: 'available' },
   ],
-});
+}));
 
 // Mock CloudFront client (for the issue #3096 `DomainName` live re-read;
 // primed per test).
@@ -58,22 +61,23 @@ const mockCloudFrontSend = vi.fn();
 // Default: no exports, and DescribeStacks reports the stack as missing —
 // so pre-#1697 not-found tests keep their original outcome without any
 // real AWS call when the fallback path fires.
-const cfnMockSend = vi.hoisted(() => vi.fn());
+const cfnMockSend = vi.hoisted(() =>
+  vi.fn(async (cmd: { constructor: { name: string } }) => {
+    if (cmd.constructor.name === 'ListExportsCommand') return { Exports: [] };
+    if (cmd.constructor.name === 'DescribeStacksCommand') {
+      // The typed does-not-exist miss (name + message are both required by
+      // the resolver's classifier — issue #1697 review).
+      throw Object.assign(new Error('Stack does not exist'), { name: 'ValidationError' });
+    }
+    throw new Error(`unexpected CloudFormation command: ${cmd.constructor.name}`);
+  })
+);
 vi.mock('@aws-sdk/client-cloudformation', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@aws-sdk/client-cloudformation')>();
   return {
     ...actual,
-    CloudFormationClient: vi.fn().mockImplementation(() => ({ send: cfnMockSend })),
+    CloudFormationClient: vi.fn(() => ({ send: cfnMockSend })),
   };
-});
-cfnMockSend.mockImplementation(async (cmd: { constructor: { name: string } }) => {
-  if (cmd.constructor.name === 'ListExportsCommand') return { Exports: [] };
-  if (cmd.constructor.name === 'DescribeStacksCommand') {
-    // The typed does-not-exist miss (name + message are both required by
-    // the resolver's classifier — issue #1697 review).
-    throw Object.assign(new Error('Stack does not exist'), { name: 'ValidationError' });
-  }
-  throw new Error(`unexpected CloudFormation command: ${cmd.constructor.name}`);
 });
 
 // Mock ServiceDiscovery client (for the namespace HostedZoneId live fetch,
@@ -84,7 +88,7 @@ vi.mock('@aws-sdk/client-servicediscovery', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@aws-sdk/client-servicediscovery')>();
   return {
     ...actual,
-    ServiceDiscoveryClient: vi.fn().mockImplementation(() => ({ send: sdMockSend })),
+    ServiceDiscoveryClient: vi.fn(() => ({ send: sdMockSend })),
   };
 });
 
@@ -701,9 +705,10 @@ describe('IntrinsicFunctionResolver - Fn::GetAZs', () => {
     // Exactly ONE `*Once` primer, and the single EC2 call this case expects
     // consumes it. Priming the second call too would leave an unconsumed
     // primer in the queue precisely BECAUSE the cache hit means there is no
-    // second call, and it would then be consumed by an unrelated later test --
-    // the leak `vp run test:once-leak` exists to catch (issue #1618). Measured
-    // here: a two-primer version reddened `should return sorted AZ names`.
+    // second call: a primer describing a call the path never makes (issue
+    // #1618). Before `mockReset: true` that primer leaked into a later test;
+    // measured then, a two-primer version reddened `should return sorted AZ
+    // names`.
     mockEc2Send.mockResolvedValueOnce({
       AvailabilityZones: [{ ZoneName: 'zz-primed-1a', State: 'available' }],
     });
@@ -852,7 +857,7 @@ describe('IntrinsicFunctionResolver - Fn::GetStackOutput', () => {
     );
 
     expect(result).toBe('arn:aws:foo');
-    expect(stateBackend!.getState).toHaveBeenCalledWith('Producer', 'us-west-2');
+    expect(stateBackend!.getState).toHaveBeenCalledWith('Producer', 'us-west-2', { readOnly: true });
   });
 
   it('defaults Region to the consumer deploy region when omitted', async () => {
@@ -880,7 +885,7 @@ describe('IntrinsicFunctionResolver - Fn::GetStackOutput', () => {
     );
 
     expect(result).toBe(42);
-    expect(stateBackend!.getState).toHaveBeenCalledWith('Producer', 'us-east-1');
+    expect(stateBackend!.getState).toHaveBeenCalledWith('Producer', 'us-east-1', { readOnly: true });
   });
 
   it('resolves nested intrinsics in StackName / OutputName / Region', async () => {
@@ -1208,7 +1213,7 @@ describe('IntrinsicFunctionResolver - Fn::GetStackOutput', () => {
     );
 
     expect(result).toBe('from-producer');
-    expect(stateBackend!.getState).toHaveBeenCalledWith('Producer', 'US-EAST-1');
+    expect(stateBackend!.getState).toHaveBeenCalledWith('Producer', 'US-EAST-1', { readOnly: true });
   });
 
   it('allows same-stackName cross-region reference', async () => {
@@ -2140,7 +2145,7 @@ describe('IntrinsicFunctionResolver - nested attribute path fallback (Issue #381
     expect(addr).toBe('my-cluster.cluster-abc.us-east-1.rds.amazonaws.com');
   });
 
-  it('falls back to constructAttribute (physicalId default) when neither flat nor nested matches', async () => {
+  it('falls through to the physical-id fallback, which refuses a read-only attribute, when neither flat nor nested matches', async () => {
     const template: CloudFormationTemplate = {
       Resources: { Cluster: { Type: 'AWS::RDS::DBCluster', Properties: {} } },
     };
@@ -2158,10 +2163,19 @@ describe('IntrinsicFunctionResolver - nested attribute path fallback (Issue #381
     };
 
     // Endpoint not in attributes, RDS DBCluster constructAttribute falls
-    // through to physicalId for non-Arn attributes — this is the
-    // pre-#381 behavior preserved as last-resort fallback.
-    const port = await resolver.resolve({ 'Fn::GetAtt': ['Cluster', 'Endpoint.Port'] }, context);
-    expect(port).toBe('my-cluster');
+    // through to the physical-id fallback — which, go-to-k/cdkd#6242, now
+    // refuses a CFn read-only attribute (Endpoint) instead of serving the id.
+    const error = await resolver
+      .resolve({ 'Fn::GetAtt': ['Cluster', 'Endpoint.Port'] }, context)
+      .then(
+        (value: unknown) => ({ served: value }),
+        (e: unknown) => e
+      );
+    expect(error).toBeInstanceOf(IntrinsicResolutionRefusalError);
+    expect(isMarkedNonRetryable(error)).toBe(true);
+    expect((error as Error).message).toContain('Cannot resolve Fn::GetAtt [Cluster, Endpoint.Port]');
+    expect((error as Error).message).toContain('is not the value CloudFormation returns');
+    expect(resolver.getPhysicalIdFallbackCount()).toBe(0);
   });
 
   it('walks 3+ nested levels (defense-in-depth for deeper CFn shapes)', async () => {
@@ -4176,7 +4190,8 @@ describe('IntrinsicFunctionResolver - AWS::RDS::DBProxy / DBProxyEndpoint VpcId 
     resetAccountInfoCache();
   });
 
-  it('leaves every other DBProxy attribute on the generic fallback (Endpoint warns and answers the name)', async () => {
+  // go-to-k/cdkd#6242: a recordless Endpoint is refused by the read-only guard, not served as the name.
+  it('leaves every other DBProxy attribute to the generic fallback (Endpoint is refused there, not answered with the name)', async () => {
     const context: ResolverContext = {
       template: { Resources: { Proxy: { Type: 'AWS::RDS::DBProxy', Properties: {} } } },
       resources: {
@@ -4189,12 +4204,19 @@ describe('IntrinsicFunctionResolver - AWS::RDS::DBProxy / DBProxyEndpoint VpcId 
         },
       },
     };
-    // `Endpoint` carries no shape the fallback can refuse on, so it takes
-    // the warn-and-return arm — the VpcId refusal must not widen to it.
-    expect(await resolver.resolve({ 'Fn::GetAtt': ['Proxy', 'Endpoint'] }, context)).toBe(
-      'my-proxy'
+    // `Endpoint` reaches the generic fallback (the VpcId refusal must not
+    // widen to it), whose read-only-attribute guard refuses it.
+    const refusal = await resolver.resolve({ 'Fn::GetAtt': ['Proxy', 'Endpoint'] }, context).then(
+      (value: unknown) => ({ served: value }),
+      (e: unknown) => e
     );
-    expect(resolver.getPhysicalIdFallbackCount()).toBe(1);
+    expect(refusal).toBeInstanceOf(IntrinsicResolutionRefusalError);
+    expect(isMarkedNonRetryable(refusal)).toBe(true);
+    const message = (refusal as Error).message;
+    expect(message).toContain('Cannot resolve Fn::GetAtt [Proxy, Endpoint] for AWS::RDS::DBProxy');
+    expect(message).toContain('cdkd does not record it for this resource type');
+    expect(message).not.toContain('VpcId');
+    expect(resolver.getPhysicalIdFallbackCount()).toBe(0);
   });
 
   for (const [resourceType, physicalId] of [
@@ -4378,6 +4400,29 @@ describe('IntrinsicFunctionResolver - Ref to AWS::ApiGateway::Model', () => {
       expect(result).toBe(expected);
     }
   );
+
+  // Issue #6293: compound Cloud Control ids whose CFn `Ref` is one segment.
+  it.each([
+    ['AWS::Logs::LogStream', '/aws/lg/app|stream-1', 'stream-1'],
+    ['AWS::SSM::MaintenanceWindowTarget', 'mw-0123456789abcdef0|11111111-2222-3333-4444-555555555555', '11111111-2222-3333-4444-555555555555'],
+    ['AWS::SSM::MaintenanceWindowTask', 'mw-0123456789abcdef0|66666666-7777-8888-9999-000000000000', '66666666-7777-8888-9999-000000000000'],
+    ['AWS::CodeDeploy::DeploymentGroup', 'my-app|my-group', 'my-group'],
+    ['AWS::Logs::SubscriptionFilter', 'my-filter|/aws/lg/app', 'my-filter'],
+    // Names may contain `|`; the log group name may not.
+    ['AWS::Logs::LogStream', '/aws/lg/app|a|b', 'a|b'],
+    ['AWS::Logs::SubscriptionFilter', 'a|b|/aws/lg/app', 'a|b'],
+  ])('Ref to %s returns the CFn Ref segment, not the compound physical id (#6293)', async (resourceType, physicalId, expected) => {
+    const template: CloudFormationTemplate = {
+      Resources: { R: { Type: resourceType, Properties: {} } },
+    };
+    const context: ResolverContext = {
+      template,
+      resources: {
+        R: { physicalId, resourceType, properties: {}, attributes: {}, dependencies: [] },
+      },
+    };
+    expect(await resolver.resolve({ Ref: 'R' }, context)).toBe(expected);
+  });
 
   it('Ref to a UserPoolResourceServer inside an Fn::Join scope yields a bare <identifier>/<scope>', async () => {
     const template: CloudFormationTemplate = {
@@ -4750,6 +4795,72 @@ describe('IntrinsicFunctionResolver - Ref to AWS::ApiGateway::Model', () => {
       context
     );
     expect(result).toBe('https://www.example.com.');
+  });
+
+  // go-to-k/cdkd#6530: a RecordSetGroup's id is `<hostedZoneId>|<logicalId>`;
+  // `Ref` returns the group-name segment, never the zone id.
+  it('Ref to AWS::Route53::RecordSetGroup returns the group segment, not the zone id', async () => {
+    const template: CloudFormationTemplate = {
+      Resources: { MyGroup: { Type: 'AWS::Route53::RecordSetGroup', Properties: {} } },
+    };
+    const context: ResolverContext = {
+      template,
+      resources: {
+        MyGroup: {
+          physicalId: 'Z1D633PJN98FT9|MyGroup',
+          resourceType: 'AWS::Route53::RecordSetGroup',
+          properties: {},
+          attributes: {},
+          dependencies: [],
+        },
+      },
+    };
+
+    const result = await resolver.resolve({ Ref: 'MyGroup' }, context);
+    expect(result).toBe('MyGroup');
+  });
+
+  // go-to-k/cdkd#6540: the group name is a generated `<Stack>-<LogicalId>-<suffix>`.
+  it('Ref to AWS::Route53::RecordSetGroup returns the generated name segment', async () => {
+    const template: CloudFormationTemplate = {
+      Resources: { RecordGroup: { Type: 'AWS::Route53::RecordSetGroup', Properties: {} } },
+    };
+    const context: ResolverContext = {
+      template,
+      resources: {
+        RecordGroup: {
+          physicalId: 'Z1|Route53Stack-RecordGroup-abcdef012345',
+          resourceType: 'AWS::Route53::RecordSetGroup',
+          properties: {},
+          attributes: {},
+          dependencies: [],
+        },
+      },
+    };
+
+    const result = await resolver.resolve({ Ref: 'RecordGroup' }, context);
+    expect(result).toBe('Route53Stack-RecordGroup-abcdef012345');
+  });
+
+  it('Ref to AWS::Route53::RecordSetGroup with a non-composite id resolves it raw', async () => {
+    const template: CloudFormationTemplate = {
+      Resources: { MyGroup: { Type: 'AWS::Route53::RecordSetGroup', Properties: {} } },
+    };
+    const context: ResolverContext = {
+      template,
+      resources: {
+        MyGroup: {
+          physicalId: 'MyStack-MyGroup-ABC123',
+          resourceType: 'AWS::Route53::RecordSetGroup',
+          properties: {},
+          attributes: {},
+          dependencies: [],
+        },
+      },
+    };
+
+    const result = await resolver.resolve({ Ref: 'MyGroup' }, context);
+    expect(result).toBe('MyStack-MyGroup-ABC123');
   });
 
   // Negative polarity for the interior-segment entry: the extraction is
@@ -5369,9 +5480,10 @@ describe('IntrinsicFunctionResolver - Ref to AWS::ApiGateway::Model', () => {
   //  - ECS::Service `[ServiceArn, Cluster]`: Ref is the service ARN (FIRST
   //    segment). The SDK provider stores the bare ARN (pass-through); only a
   //    #614-routed instance stores the compound.
-  //  - S3Tables Namespace: its SDK provider ITSELF stores the compound, so
-  //    the trailing-segment extraction is load-bearing (Ref = namespace name).
-  //    Its sibling Table's Ref is the TableARN (issue #5316), pinned below.
+  //  - S3Tables Namespace: its SDK provider ITSELF stores the compound, and
+  //    CFn's Ref is that whole compound (measured, issue #6243 — not the
+  //    namespace name the docs state). Its sibling Table's Ref is the TableARN
+  //    (issue #5316), pinned below.
   it.each([
     [
       'AWS::ECS::Service',
@@ -5387,7 +5499,7 @@ describe('IntrinsicFunctionResolver - Ref to AWS::ApiGateway::Model', () => {
     [
       'AWS::S3Tables::Namespace',
       'arn:aws:s3tables:us-east-1:123456789012:bucket/my-tb|analytics',
-      'analytics',
+      'arn:aws:s3tables:us-east-1:123456789012:bucket/my-tb|analytics',
     ],
   ])(
     'Ref to %s returns the CFn Ref component of the compound physical id',
@@ -5486,15 +5598,15 @@ describe('IntrinsicFunctionResolver - Ref to AWS::ApiGateway::Model', () => {
       [
         'no TableARN and a heal that finds nothing',
         {},
-        { attributeHealer: vi.fn().mockResolvedValue({ kind: 'not-found' } as const) },
+        { attributeHealer: vi.fn(async () => ({ kind: 'not-found' } as const)) },
       ],
       [
         'no TableARN and a heal reading a non-ARN',
         {},
         {
-          attributeHealer: vi
-            .fn()
-            .mockResolvedValue({ kind: 'read', attributes: { TableARN: 'events' } } as const),
+          attributeHealer: vi.fn(
+            async () => ({ kind: 'read', attributes: { TableARN: 'events' } }) as const
+          ),
         },
       ],
       ['an empty recorded TableARN', { TableARN: '' }, {}],

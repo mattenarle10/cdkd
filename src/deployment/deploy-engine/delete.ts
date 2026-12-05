@@ -1,5 +1,6 @@
+import { displayPhysicalId } from '../../provisioning/secret-physical-id.js';
 import { createUnionSecretMasker } from '../secret-redaction.js';
-import { secretNameBagFor } from './masking.js';
+import { secretNameBagFor, stackSecretNameMasker } from './masking.js';
 import { prepareFinalSnapshotForDelete, type ReplacementDeps } from './replacement.js';
 import type { DeployEngine } from '../deploy-engine.js';
 import type { ProvisionCounts, ResourceOutcomeSignal } from '../deploy-engine.js';
@@ -21,7 +22,7 @@ import {
 import { describeAwsFailure } from '../../utils/aws-failure-text.js';
 import { asIsMessage, displaySafe, safeMsg } from '../../utils/display-safe.js';
 import { getLiveRenderer } from '../../utils/live-renderer.js';
-import { pasteableCommand } from '../../utils/pasteable-command.js';
+import { cdkdRemedy, pasteableCommand, proseQuoted } from '../../utils/pasteable-command.js';
 import { formatResourceLine } from '../../utils/resource-line.js';
 import { deleteSkipReason, deleteSkippedMessage } from '../delete-outcome.js';
 import { reportDeleteGuards } from '../delete-guard-scope.js';
@@ -235,12 +236,18 @@ Drop the record with: ${dropCommand}`
             ...(deps.options.skipFinalSnapshot === true && { skipFinalSnapshot: true }),
             // Issue #4157: the identity evidence of the record deleted.
             recordedAttributes: currentResource.attributes,
+            recordedCreateOnlyDrops: currentResource.acceptedCreateOnlyDrops,
             // go-to-k/cdkd#4043: where the record holds a NoEcho mask.
             recordedNoEchoLeaves: currentResource.noEchoLeaves,
+            // go-to-k/cdkd#6309: a custom resource's Delete payload types.
+            recordedTypedPayloadLeaves: currentResource.typedPayloadLeaves,
+            recordedCustomResourceStackId: currentResource.customResourceStackId, // #7400
             // go-to-k/cdkd#2007: the record is the persisted, redacted one,
             // so this deploy resolved nothing for it; the masker is its
             // derived-name registry, the printing bag this delete runs under.
             maskSecrets: createUnionSecretMasker([secretNameBagFor(deps.secretsRun(), logicalId)]),
+            // go-to-k/cdkd#6772: a refusal naming a sibling the stack retained.
+            maskStackSecretNames: stackSecretNameMasker(deps.secretsRun()),
           }
         ),
       logicalId,
@@ -354,7 +361,7 @@ Drop the record with: ${dropCommand}`
     deps.logger.warn(
       safeMsg`${deleteSkippedMessage(
         logicalId,
-        currentResource.physicalId,
+        displayPhysicalId(currentResource.resourceType, currentResource.physicalId),
         deleteSkipped,
         'while removing it from the template'
       )}` +
@@ -364,7 +371,7 @@ Drop the record with: ${dropCommand}`
         `hand and drop the record.` +
         (interrupted
           ? ` The commands name the child stack record. Its destroy was interrupted: re-run ` +
-            `'cdkd deploy' to resume it, and drop the child record only if that cannot finish, ` +
+            safeMsg`${proseQuoted(cdkdRemedy('cdkd deploy'))} to resume it, and drop the child record only if that cannot finish, ` +
             `after deleting by hand what the child still holds (the inspect command with ` +
             `--show-nested lists every level; a child with nested stacks of its own has records ` +
             `under '<child>~<logicalId>' too, each needing the same drop).`

@@ -7,8 +7,9 @@ description: "Revert a stack to its pre-deploy state after a failed or interrupt
 
 `cdkd rollback [STACK]` puts a stack back the way it was before a deploy that
 failed and was not rolled back. That is a deploy that failed under
-`--no-rollback`, one you interrupted with {kbd:ctrl+c}, or one whose automatic
-rollback stopped partway. It is the cdkd equivalent of `cdk rollback` and
+`--no-rollback`, one you interrupted with {kbd:ctrl+c} (once, or twice to
+force-quit, as a cancelled CI job does), one whose terminal was closed, or one
+whose automatic rollback stopped partway. It is the cdkd equivalent of `cdk rollback` and
 CloudFormation's `RollbackStack`.
 
 ```bash
@@ -58,7 +59,8 @@ back.
 
 ```text diagram=rollback-replay
 A deploy fails and is not rolled back
-  (--no-rollback, Ctrl-C, or an automatic rollback that died partway)
+  (--no-rollback, Ctrl-C, a force-quit or closed terminal,
+   or an automatic rollback that died partway)
         |
         v
 Rollback journal: every operation the deploy completed
@@ -76,8 +78,9 @@ cdkd rollback replays it, newest first
 | The failed deploy | The rollback |
 | --- | --- |
 | Created a resource | Deletes it |
-| Updated a resource | Restores its previous properties |
-| Replaced a resource | Re-creates the old one and deletes the new one |
+| Updated a resource | Restores its previous properties, `DeletionPolicy` and `UpdateReplacePolicy` |
+| Changed only a resource's `DeletionPolicy` / `UpdateReplacePolicy` | Restores the previous policies in state, with no AWS call |
+| Replaced a resource | Adopts the old one again, or re-creates it if it was deleted, then deletes the new one |
 | Deleted a resource | Does nothing |
 | Failed on a resource | Leaves that resource as it is |
 
@@ -86,8 +89,10 @@ Four of these rows have more to them:
 - **Created.** The delete follows the resource's `DeletionPolicy`, so a
   `Retain` resource stays in AWS. See
   [DeletionPolicy on a rolled-back CREATE](#deletionpolicy-on-a-rolled-back-create).
-- **Replaced.** The old resource comes back empty. Its data is not recovered.
-  See [Reversing a replacement](cli-rollback-limitations.md#reversing-a-replacement).
+- **Replaced.** The old resource is usually still in AWS, because its delete
+  waits for the deploy to succeed, so it comes back with its data. One deleted
+  right away, or deleted first, comes back empty. See
+  [Reversing a replacement](cli-rollback-limitations.md#reversing-a-replacement).
 - **Deleted.** A deleted resource cannot be restored, as under CloudFormation.
   A deploy runs its deletes after its creates and updates, so a typical
   mid-deploy failure has not deleted anything yet.
@@ -132,7 +137,12 @@ The journal is stored at
 
 - **The stack's first deploy.** If the oldest segment was the stack's first
   deploy and the state record is empty after the rollback, cdkd deletes
-  `state.json` too. `cdkd list` then no longer shows the stack.
+  `state.json` too. `cdkd list` then no longer shows the stack. A first deploy
+  stopped before it saved any state leaves a journal and no `state.json`; the
+  rollback then starts from an empty record. It refuses instead, leaving
+  everything as it is, while a create caught in flight has an unknown outcome:
+  run `cdkd deploy` again to finish the stack. A journal without `state.json`
+  that holds any later deploy is refused as corrupted.
 - **A record in the wrong region.** A state record whose own `region` field
   disagrees with the region of its S3 key is refused while it still lists
   resources. See [State Store](state-management.md).
@@ -224,7 +234,10 @@ path that deletes one.
 
 - **A resource cdkd cannot snapshot.** The plan labels it
   `cdkd cannot snapshot this resource; the rollback will REFUSE it`. The
-  rollback then fails that one operation and keeps the journal. See
+  rollback then fails that one operation and keeps the journal. For an RDS
+  instance managed through Cloud Control, the label adds `unless AWS reports
+  a read replica or cluster member`: the rollback asks AWS, and deletes either
+  without a snapshot, as CloudFormation does. See
   [When cdkd refuses to delete](cli-destroy-guards.md#when-cdkd-refuses-to-delete).
 
 ## The same stack name under another state prefix
@@ -249,10 +262,18 @@ A rollback cannot undo everything. The plan shows each of these before you
 confirm.
 
 - **A deleted resource** cannot be restored.
+- **A resource whose previous properties name a copy lost before the deploy**
+  (an earlier rollback could not re-create it) cannot be reverted: AWS refuses
+  that copy for good. The rollback tries, then leaves the resource as the deploy
+  made it, keeps any resource the deploy created that it uses, and warns with
+  `cdkd deploy` as the way to re-converge them. The plan does not show this one
+  before you confirm: it is known only from AWS's refusal.
 - **The resource whose operation failed** is left as it is unless you pass
   `--revert-failed`. See
   [failed operations](cli-rollback-failed-operations.md).
-- **A replaced resource** is re-created, and its data does not come back. See
+- **A replaced resource** is adopted again when its delete had not been sent;
+  one that was already deleted is re-created, and its data does not come back.
+  See
   [Reversing a replacement](cli-rollback-limitations.md#reversing-a-replacement).
 - **Old asset objects** must still exist. A revert that points at an old asset
   (a Lambda function's `Code.S3Key`) needs that object to still exist. The
@@ -261,6 +282,9 @@ confirm.
   [`NoEcho` values are not reverted](cli-rollback-limitations.md#noecho-values-are-not-reverted).
 - **A nested stack** is reverted through its own journal. See
   [Nested stacks](cli-rollback-limitations.md#nested-stacks).
+- **A deploy killed outright** (`kill -9`, an out-of-memory kill, a power
+  loss) leaves no journal. See
+  [A deploy that was killed](cli-rollback-limitations.md#a-deploy-that-was-killed).
 - **A second snapshot.** For Redshift and ElastiCache, running the rollback
   again after a snapshot succeeded and its delete failed takes a second
   snapshot, which AWS bills for. EBS volumes reuse the first one.
@@ -297,7 +321,11 @@ again helps:
 The third outcome is one of these: a new copy that
 `UpdateReplacePolicy: Retain` kept, a new copy whose delete failed, or a
 reversed replacement whose re-create returned the live new resource.
-`cdkd events` shows the events.
+`cdkd events` shows the events. In the last case the replacement is not
+reversed: state keeps the live resource's record, with the failed deploy's
+properties, so the next `cdkd deploy` applies the template's properties to it
+(an SNS subscription re-created to add a filter is one: SNS returns the live
+subscription to the rollback's `Subscribe`).
 
 ### Edge cases
 

@@ -87,17 +87,23 @@ const EXEMPT: { file: string; sites: number; reason: string }[] = [
   // `if (`-only version could not see. They are the repo's DOMINANT spelling —
   // a `private isNotFoundError() { return a || b }` helper — which is exactly
   // why the scan had to stop matching syntax and start parsing.
-  { file: 'provisioning/providers/appsync-provider.ts', sites: 1, reason: SDK_PROVIDER_REASON },
-  { file: 'provisioning/providers/asg-provider.ts', sites: 1, reason: SDK_PROVIDER_REASON },
+  { file: 'provisioning/providers/appsync/api-key.ts', sites: 1, reason: SDK_PROVIDER_REASON },
+  // `ASGProvider`'s `isNotFoundError`, moved to its companion file.
+  { file: 'provisioning/providers/asg/core.ts', sites: 1, reason: SDK_PROVIDER_REASON },
   // The helper both DocDB providers share (issue #3866 split the subnet group
   // out of docdb-provider.ts); it classifies only their own SDK rejections.
   { file: 'provisioning/providers/docdb-shared.ts', sites: 1, reason: SDK_PROVIDER_REASON },
-  { file: 'provisioning/providers/ec2-provider.ts', sites: 1, reason: SDK_PROVIDER_REASON },
-  { file: 'provisioning/providers/ecs-provider.ts', sites: 1, reason: SDK_PROVIDER_REASON },
-  { file: 'provisioning/providers/elasticache-provider.ts', sites: 1, reason: SDK_PROVIDER_REASON },
-  { file: 'provisioning/providers/elbv2-provider.ts', sites: 1, reason: SDK_PROVIDER_REASON },
-  { file: 'provisioning/providers/neptune-provider.ts', sites: 1, reason: SDK_PROVIDER_REASON },
-  { file: 'provisioning/providers/rds-provider.ts', sites: 1, reason: SDK_PROVIDER_REASON },
+  { file: 'provisioning/providers/ec2/tags-errors.ts', sites: 1, reason: SDK_PROVIDER_REASON },
+  // `ecs-provider.ts`'s `isNotFoundException`, moved to its companion file.
+  { file: 'provisioning/providers/ecs/convert-service.ts', sites: 1, reason: SDK_PROVIDER_REASON },
+  // `ElastiCacheProvider`'s `isNotFoundError`, moved to its companion file.
+  { file: 'provisioning/providers/elasticache/core.ts', sites: 1, reason: SDK_PROVIDER_REASON },
+  // `ELBv2Provider`'s `isNotFoundError`, moved to its companion file.
+  { file: 'provisioning/providers/elbv2/core.ts', sites: 1, reason: SDK_PROVIDER_REASON },
+  // `NeptuneProvider`'s `isNotFoundError`, moved to its companion file.
+  { file: 'provisioning/providers/neptune/core.ts', sites: 1, reason: SDK_PROVIDER_REASON },
+  // RDSProvider's `isNotFoundError`, in its companion directory (`rds/`).
+  { file: 'provisioning/providers/rds/calls.ts', sites: 1, reason: SDK_PROVIDER_REASON },
   { file: 'provisioning/providers/s3-vectors-provider.ts', sites: 1, reason: SDK_PROVIDER_REASON },
 ];
 
@@ -316,15 +322,18 @@ describe('every already-deleted classifier refuses an abandoned wait (#3236)', (
     // that would make this whole file green while guarding nothing.
     const byFile = [...new Set(governed.map((s) => s.file))].sort();
     expect(byFile).toEqual([
-      'cli/commands/destroy-runner.ts',
+      // The per-resource delete, split out of `destroy-runner.ts` (#5835).
+      'cli/commands/destroy-runner/delete-resource.ts',
       'deployment/deploy-engine/delete.ts',
-      'deployment/deploy-engine/update-in-place.ts',
+      'deployment/deploy-engine/update-in-place/replace-fallback.ts',
       'provisioning/cc-protection-properties.ts',
-      'provisioning/cloud-control-provider.ts',
+      'provisioning/cloud-control/poll-failure.ts',
     ]);
     // FIVE governed sites: the engine's DELETE and UPDATE arms (one each, in
-    // their #4200 split-out modules), plus one each in `destroy-runner.ts`,
-    // `cloud-control-provider.ts` and `cc-protection-properties.ts` (the
+    // their #4200 split-out modules), plus one each in `destroy-runner/delete-resource.ts`,
+    // `cloud-control/poll-failure.ts` (the CC provider's delete classifier,
+    // split out of `cloud-control-provider.ts` by #5835) and
+    // `cc-protection-properties.ts` (the
     // `--remove-protection` compensation's not-found arm, issue #2204, whose
     // input can be an abandoned re-enable wait). Another guard exists
     // — `cleanupFailedCreateRemnant`'s early return — and is deliberately NOT
@@ -341,8 +350,10 @@ describe('every already-deleted classifier refuses an abandoned wait (#3236)', (
         'population permanently.'
     ).toHaveLength(5);
     expect(governed.filter((s) => s.file === 'deployment/deploy-engine/delete.ts')).toHaveLength(1);
-    expect(governed.filter((s) => s.file === 'deployment/deploy-engine/update-in-place.ts')).toHaveLength(1);
-    expect(governed.filter((s) => s.file === 'cli/commands/destroy-runner.ts')).toHaveLength(1);
+    expect(governed.filter((s) => s.file === 'deployment/deploy-engine/update-in-place/replace-fallback.ts')).toHaveLength(1);
+    expect(
+      governed.filter((s) => s.file === 'cli/commands/destroy-runner/delete-resource.ts')
+    ).toHaveLength(1);
   });
 
   it.each(EXEMPT.map((e) => [e.file, e] as const))(
@@ -545,7 +556,7 @@ describe('every already-deleted classifier refuses an abandoned wait (#3236)', (
     // Round 8 measured this arm deletable-green: `createSourceFile` does not
     // throw, so an unparseable file yields ZERO candidate expressions, which is
     // byte-identical to a file with no classifier in it. Silently dropping the
-    // real `deploy-engine/update-in-place.ts` or `deploy-engine/delete.ts` that way
+    // real `deploy-engine/update-in-place/replace-fallback.ts` or `deploy-engine/delete.ts` that way
     // would take a governed site out of the population and leave every
     // assertion above passing.
     expect(() => candidateExpressions('const x = (;;', 'broken.ts')).toThrow(/scan REFUSED/);

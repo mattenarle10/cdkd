@@ -88,6 +88,7 @@ requirements.
 | `--platform <platform>` | `linux/arm64` | `linux/amd64` or `linux/arm64`. |
 | `--assume-role [arn]` | off | Run the agent under the runtime's execution role. |
 | `--no-assume-role` | — | Explicitly keep your own credentials. |
+| `--emulate-role-via <arn>` | — | Role to emulate the execution role through when its assume is refused. See [When the role does not trust you](local-emulation.md#when-the-role-does-not-trust-you). |
 | `--no-pull` | off | Skip `docker pull`. |
 | `--no-build` | off | Reuse the image built last time. |
 | `--ecr-role-arn <arn>` | — | Role to assume before pulling from ECR. |
@@ -236,7 +237,9 @@ hand, `--no-verify-auth` skips the verification with a warning. A
 
 A signature identifies the caller, so cdkd signs as you. It uses the first of
 these that is present: the `--assume-role` role, then `--profile`, then the
-credentials in your shell.
+credentials in your shell. Under [`--aws-emulator`](local-emulation.md#aws-emulator)
+it signs with the emulator's keys instead, the only credentials the container
+holds.
 
 The `--role-arn` role is never used to sign. That role is the identity for
 cdkd's own AWS calls, not yours. This matters in one case: you pass
@@ -277,14 +280,17 @@ The container receives the environment variables the runtime declares, such as
 resource needs a deployed stack to resolve it, which is what the state flags,
 `--from-state` and `--from-cfn-stack`, provide.
 [Local Execution](local-emulation.md) explains where values come from. The rules are the same ones
-[`cdkd local invoke`](local-invoke.md) applies to a Lambda function.
+[`cdkd local invoke`](local-invoke.md) applies to a Lambda function. Under
+either state flag, that includes keeping a secret another stack exports off
+the `docker run` command line.
 
 A state flag also resolves the image. When the runtime's `ContainerUri`
 refers to an ECR repository in the same stack, cdkd uses the deployed image
 URI.
 
 With finch on macOS or Windows, cdkd refuses an invoke whose environment holds
-a decrypted SecureString parameter, before the container starts.
+a decrypted SecureString parameter, or a value another stack exports that
+holds a secret or that cdkd could not check, before the container starts.
 [Local Execution](local-emulation.md) explains the refusal and the ways around
 it.
 
@@ -297,6 +303,12 @@ of source code. cdkd runs both.
 | --- | --- | --- |
 | Container image | `AgentRuntimeArtifact.fromAsset`, `fromEcrRepository`, `fromImageUri` | Built from the Docker asset, or pulled |
 | Source code | `AgentRuntimeArtifact.fromCodeAsset`, `fromS3` | Built from source for the declared runtime |
+
+A `fromS3` bucket name read from another stack's export is not printed when
+the export holds a secret of the producer stack or cdkd cannot check it. The
+bundle is still downloaded from that bucket. cdkd's line about the resolved
+bucket leaves the name out, and the download line and the errors the download
+throws show `<cross-stack value withheld>` in its place.
 
 ### `CodeConfiguration` builds
 
@@ -373,6 +385,7 @@ detail.
 | `0` | The agent answered and the response was printed. |
 | `1` | The agent answered with an error, or cdkd could not get an answer. |
 | `130` | {kbd:ctrl+c}. The container is removed first. |
+| `143` | Stopped by `SIGTERM`. The container is removed first. |
 
 An error answer from the agent is a non-zero exit here, which differs from
 [`cdkd local invoke`](local-invoke.md). These are the causes of exit `1`:

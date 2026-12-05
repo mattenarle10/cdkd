@@ -128,9 +128,43 @@ import { readFileSync, readdirSync, existsSync, statSync, writeFileSync } from '
 import { join, dirname, relative } from 'node:path';
 
 import { fileURLToPath } from 'node:url';
+// Dependency-free (node: built-ins only), so a static import keeps the
+// token-less backfill mode loadable without `vp install` (see loadEvidenceDeps).
+import { companionFiles } from './provider-companion-files.ts';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = join(__dirname, '..');
+
+/**
+ * A provider file plus its companion files (`scripts/provider-companion-files.ts`):
+ * a split provider's moved code, and any SDK client only that code imports,
+ * lives in `<stem>/`. Reading the provider file alone drops it silently
+ * (go-to-k/cdkd#5835).
+ *
+ * @param {string} abs
+ * @returns {string[]}
+ */
+function providerFamily(abs) {
+  return [abs, ...companionFiles(abs)];
+}
+
+/**
+ * Every `@aws-sdk/client-*` a provider family imports, in file order, deduplicated.
+ *
+ * @param {string} abs
+ * @returns {string[]}
+ */
+function importedSdkClients(abs) {
+  return [
+    ...new Set(
+      providerFamily(abs).flatMap((file) =>
+        [...readFileSync(file, 'utf8').matchAll(/from '(@aws-sdk\/client-[a-z0-9-]+)'/g)].map(
+          (m) => m[1]
+        )
+      )
+    ),
+  ];
+}
 
 /**
  * The two evidence helpers, loaded ON DEMAND rather than imported at the top.
@@ -349,7 +383,7 @@ export function comparePropertySets(committedJson, refreshedJson) {
  * the honest statement of that is a BOUND rather than a reassurance: an AWS
  * REORDER is UNOBSERVABLE here, not harmless. Order can matter downstream — on
  * the Cloud Control path the `|`-joined physical id follows the declared order,
- * which is why `childFirstInCompositeId` exists in `src/cli/commands/export.ts`
+ * which is why `childFirstInCompositeId` exists in `src/cli/commands/export/composite-id-shapes.ts`
  * for `AWS::ApiGateway::Deployment`'s `[DeploymentId, RestApiId]` against
  * siblings that put the parent first. 19 of the 134 fixtures are compound. A
  * reorder cannot reach this comparison at all, so nothing here reports it;
@@ -548,8 +582,26 @@ export function findDeclarationCandidates(
   if (!providerRelPath) return [];
   const abs = join(repoRoot, providerRelPath);
   if (!existsSync(abs)) return [];
-  const lines = readFileSync(abs, 'utf8').split('\n');
+  /** @type {string[]} */
+  const hits = [];
+  for (const file of providerFamily(abs)) {
+    const rel = file === abs ? providerRelPath : relative(repoRoot, file);
+    const lines = readFileSync(file, 'utf8').split('\n');
+    hits.push(...declarationCandidatesIn(lines, rel, property, resourceType));
+  }
+  return hits;
+}
 
+/**
+ * One file's `file:line` candidates, inside the type's block when one is found.
+ *
+ * @param {string[]} lines
+ * @param {string} rel
+ * @param {string} property
+ * @param {string | undefined} resourceType
+ * @returns {string[]}
+ */
+function declarationCandidatesIn(lines, rel, property, resourceType) {
   let from = 0;
   let to = lines.length;
   if (resourceType) {
@@ -567,7 +619,7 @@ export function findDeclarationCandidates(
   const hits = [];
   for (let i = from; i < to; i++) {
     if (lines[i].includes(`'${property}'`) || lines[i].includes(`"${property}"`)) {
-      hits.push(`${providerRelPath}:${i + 1}`);
+      hits.push(`${rel}:${i + 1}`);
     }
   }
   return hits;
@@ -615,13 +667,7 @@ export function sdkModelsMember(property, providerRelPath, repoRoot = REPO_ROOT)
   if (!/^[A-Za-z0-9]+$/.test(property)) return undefined;
   const abs = join(repoRoot, providerRelPath);
   if (!existsSync(abs)) return undefined;
-  const clients = [
-    ...new Set(
-      [...readFileSync(abs, 'utf8').matchAll(/from '(@aws-sdk\/client-[a-z0-9-]+)'/g)].map(
-        (m) => m[1]
-      )
-    ),
-  ];
+  const clients = importedSdkClients(abs);
   if (clients.length === 0) return undefined;
 
   const needle = new RegExp(`\\b${property}\\b`, 'i');
@@ -721,13 +767,7 @@ export function sdkClientVersions(providerRelPath, repoRoot = REPO_ROOT) {
   if (!existsSync(abs)) return [];
   /** @type {Array<{client: string, version: string}>} */
   const out = [];
-  const clients = [
-    ...new Set(
-      [...readFileSync(abs, 'utf8').matchAll(/from '(@aws-sdk\/client-[a-z0-9-]+)'/g)].map(
-        (m) => m[1]
-      )
-    ),
-  ];
+  const clients = importedSdkClients(abs);
   for (const client of clients) {
     if (!existsSync(join(repoRoot, 'node_modules', client, 'dist-types/models'))) continue;
     try {
@@ -937,7 +977,8 @@ export const CHECK_GUIDANCE = {
     '  appsync-graphqlapi-config-props \\',
     '  appsync-resolver-datasource-props \\',
     '  ecs-service-config-props \\',
-    '  docdb-provider-restore-5628',
+    '  docdb-provider-restore-5628 \\',
+    '  positional-list-classification',
     '```',
     '',
     'Read what it names and decide whether the rule or the assertion is what AWS',
@@ -955,7 +996,7 @@ export const CHECK_GUIDANCE = {
     '```',
     '',
     'Add the attribute to that type\'s `case` in',
-    '`src/provisioning/cloud-control-provider.ts`, or allow-list it with a',
+    '`src/provisioning/cloud-control/enrich.ts`, or allow-list it with a',
     'rationale if AWS does not return it.',
   ],
   'sdk-wire-coverage': [
@@ -976,7 +1017,10 @@ export const CHECK_GUIDANCE = {
     '',
     'For each new path, wire it in the provider and add it to a bag of that type\'s',
     'case (`tests/unit/provisioning/sdk-wire-cases*.ts`), or add a `nestedExempt`',
-    'entry there with the reason no bag can carry it.',
+    'entry there with the reason no bag can carry it. When the current AWS SDK',
+    'client does not model the member, declare the path in',
+    '`src/provisioning/sdk-unmodelled-nested-paths.ts` instead: a template carrying',
+    'it then routes through Cloud Control, which delivers it.',
   ],
 };
 
@@ -2979,7 +3023,7 @@ export const CHANGELOG_ENTRY_LIMIT = 2000;
 
 /**
  * The resource types `STICKY_CC_MIGRATION_EXEMPT` lets return to their SDK
- * provider, read out of `provider-registry.ts` as TEXT.
+ * provider, read out of `provider-registry/sticky-exempt.ts` as TEXT.
  *
  * Only the changelog fragment reads this, and only to decide whether to state
  * that the auto-route pins `provisionedBy: 'cc-api'` ONE-WAY. That sentence is
@@ -3003,7 +3047,7 @@ export function parseStickyCcMigrationExempt(registrySource) {
   );
   if (!table) {
     throw new Error(
-      'could not read STICKY_CC_MIGRATION_EXEMPT out of provider-registry.ts — refusing to render a ' +
+      'could not read STICKY_CC_MIGRATION_EXEMPT out of provider-registry/sticky-exempt.ts — refusing to render a ' +
         'changelog fragment, because an unread table reads as "no type is exempt" and that is the ' +
         'polarity that ships a FALSE one-way-pin claim.'
     );
@@ -3710,7 +3754,7 @@ export function renderSubIssueBody({ type, properties }) {
     '**Wiring alone only helps resources deployed AFTER it.** The cc-api route is',
     'recorded on the state record and is sticky, so an EXISTING resource stays on Cloud',
     'Control however complete its provider becomes. Returning those needs the type',
-    'admitted to `STICKY_CC_MIGRATION_EXEMPT` in `src/provisioning/provider-registry.ts`',
+    'admitted to `STICKY_CC_MIGRATION_EXEMPT` in `src/provisioning/provider-registry/sticky-exempt.ts`',
     'as `mode: "sdk-coverage"` — and that entry demands evidence, not assertion: a',
     '`physicalIdForm` measured to be the SAME under both layers (false in general, for',
     'composite ids and ARN-vs-name divergences) and an `integFixture` naming a real',
@@ -4369,7 +4413,7 @@ function main() {
       const fragment = renderChangelogFragment({
         writableAdded,
         exemptTypes: parseStickyCcMigrationExempt(
-          readFileSync(join(REPO_ROOT, 'src/provisioning/provider-registry.ts'), 'utf-8')
+          readFileSync(join(REPO_ROOT, 'src/provisioning/provider-registry/sticky-exempt.ts'), 'utf-8')
         ),
         // A type whose provider source could not be READ is treated as
         // unroutable: the routed sentence is the one that can be false in the

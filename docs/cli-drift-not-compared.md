@@ -37,14 +37,15 @@ entry has a `cause` field holding one of the names below.
 | [`unreadableMap`](#unreadablerecord-and-unreadablemap-damaged-state) | Nothing | Yes |
 | [`refused`](#refused-a-secret-reference-with-no-region) | Part | Yes |
 | [`uncertifiedBaseline`](#uncertifiedbaseline-a-masked-secret-position) | Part | Yes |
-| [`unresolvedToken`](#unresolvedtoken-and-noechoparameter-permanent-causes) | Part | No |
-| [`noEchoParameter`](#unresolvedtoken-and-noechoparameter-permanent-causes) | Part | No |
+| [`unresolvedToken`](#unresolvedtoken-noechoparameter-and-maskedecho-permanent-causes) | Part | No |
+| [`noEchoParameter`](#unresolvedtoken-noechoparameter-and-maskedecho-permanent-causes) | Part | No |
+| [`maskedEcho`](#unresolvedtoken-noechoparameter-and-maskedecho-permanent-causes) | Part | No |
 
 The last column applies to a run without `--accept` or `--revert`, and only
 when nothing drifted. A run that found drift exits `1` whatever else it
 found.
 
-The two causes marked "No" are permanent. Running drift again can never
+The causes marked "No" are permanent. Running drift again can never
 compare the value, so if they produced exit `2`, a CI job that checks drift
 would fail forever.
 
@@ -53,7 +54,8 @@ real. It is listed under both `drifted` and `notCompared` in `--json`, and its
 `drifted` entry carries `referencesUnresolved: true`.
 
 A resource type cdkd cannot read back at all is a different outcome, drift
-unknown, and is marked `?`. It is not a failed read.
+unknown, and is marked `?`. It is not a failed read, but it makes the
+comparison incomplete too, so a run with one and no drift exits `2`.
 
 ### `readFailed`: the read failed
 
@@ -65,6 +67,13 @@ failed. The usual cause is a missing IAM permission or a throttled request.
 ```
 
 Grant the missing permission, or run the command again if AWS was throttling.
+
+cdkd can also refuse a read itself. An `AWS::IAM::Policy` attached to several
+roles, users or groups holds one copy of its document per principal. When the
+copies differ and the recorded document holds a secret reference, cdkd cannot
+tell which copy was edited. It then lists the policy here and asks you to
+inspect each principal's copy by hand. Such a refusal does not count toward
+the five failures below.
 
 ### `readAborted`: cdkd stopped reading the stack
 
@@ -132,9 +141,9 @@ stored:
 cdkd state show MyStack --json
 ```
 
-### `unresolvedToken` and `noEchoParameter`: permanent causes
+### `unresolvedToken`, `noEchoParameter` and `maskedEcho`: permanent causes
 
-These two do not change the exit code, because nothing you run can clear
+These three do not change the exit code, because nothing you run can clear
 them.
 
 - **`unresolvedToken`**: state holds `{{resolve:...}}` text that cdkd does not
@@ -143,8 +152,14 @@ them.
 - **`noEchoParameter`**: state holds the value of a `NoEcho` template
   parameter only as `***`. See
   [Redacted (`NoEcho`) baselines](cli-drift-secrets.md#redacted-noecho-baselines).
+- **`maskedEcho`**: AWS returned a `NoEcho` value, or the plaintext of an
+  `ssm-secure` / `secretsmanager` reference, in a property the template does
+  not set, and state holds that copy only as `***`. This includes a property
+  the template REMOVED while it held a secret, whose value AWS keeps: it stays
+  `***` until the template sets the property again. CloudFormation does not
+  compare a property the template does not set either.
 
-In both cases every other property of the resource is compared.
+In every case every other property of the resource is compared.
 
 ### When a secret reference cannot be resolved
 
@@ -218,6 +233,7 @@ of the report.
 | A tag whose key starts with `aws:` | CDK and AWS add these. |
 | An ELBv2 attribute AWS stopped returning | AWS changes that set on its own. |
 | A name with the stack-name prefix | It is the same name. |
+| An IAM user's `PasswordResetRequired` cleared where the template sets `true` | IAM clears it when the user sets a new password at sign-in. The reverse is still drift. |
 
 ### Keys recorded empty
 
@@ -228,7 +244,24 @@ fills such keys in after the deploy. Examples are a cluster's
 separate resources.
 
 A key your template did not declare is still compared when cdkd recorded a
-real value for it, such as a default AWS applied.
+real value for it, such as a default AWS applied. An IAM role's, user's or
+group's `ManagedPolicyArns`, `Policies`, `PermissionsBoundary` and `Groups`
+are compared even when recorded empty, since AWS fills none of them on its
+own; [cdkd drift](cli-drift.md) describes how.
+
+Some keys are compared even when they were recorded empty, because no other
+resource and no AWS process fills them in. A value added to one of them
+outside cdkd is drift, and `cdkd drift --revert` clears it again:
+
+| Resource type | Keys compared even when recorded empty |
+| --- | --- |
+| `AWS::BedrockAgentCore::Runtime` | `FilesystemConfigurations`, `HooksConfiguration`, `RequestHeaderConfiguration`, `ResourceConfigurations` |
+
+A value added there is drift only when cdkd's recorded snapshot carries the
+key. A runtime last deployed by an older cdkd may not have `HooksConfiguration`
+or `ResourceConfigurations` in its snapshot; run
+[`cdkd state refresh-observed`](cli-state-writing.md#cdkd-state-refresh-observed)
+or redeploy to record them.
 
 ### Tags
 

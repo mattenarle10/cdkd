@@ -40,6 +40,12 @@ export interface TypeRenames {
 }
 
 export const MEMBER_RENAMES: Record<string, TypeRenames> = {
+  'AWS::ApiGateway::Authorizer': {
+    containers: {
+      // An update replaces the block whole, its SDK JSON the patch value (#6690).
+      JwtConfiguration: ['patchOperations.value'],
+    },
+  },
   'AWS::ApiGateway::Method': {
     members: {
       // A model map's media-type key is a JSON-pointer segment in the patch path.
@@ -70,6 +76,21 @@ export const MEMBER_RENAMES: Record<string, TypeRenames> = {
       'CanarySetting.StageVariableOverrides': ['patchOperations'],
       MethodSettings: ['patchOperations'],
       Variables: ['patchOperations'],
+    },
+  },
+  'AWS::ApiGateway::RestApi': {
+    members: {
+      ApiKeySourceType: ['apiKeySource'],
+      // A media type is a JSON-pointer segment of the patch path (`/binaryMediaTypes/image~1png`).
+      BinaryMediaTypes: ['path'],
+    },
+    containers: {
+      EndpointConfiguration: ['patchOperations'],
+      Policy: ['patchOperations'],
+    },
+    transformed: {
+      'EndpointConfiguration.Types':
+        'an endpoint-type change is one replace whose path names the CURRENT type and whose value is the new one',
     },
   },
   'AWS::ApiGatewayV2::Integration': {
@@ -181,6 +202,52 @@ export const MEMBER_RENAMES: Record<string, TypeRenames> = {
         'the S3 object is fetched and committed as file content',
     },
   },
+  // One UpdateInstanceAttribute call per Attributes member, rooted by its
+  // AttributeType (`sdk-wire-call-roots.ts`), carrying the boolean as `Value`;
+  // CreateInstance itself takes InboundCalls / OutboundCalls as `*Enabled`.
+  'AWS::Connect::Instance': {
+    members: {
+      'Attributes.InboundCalls': ['InboundCallsEnabled', 'Value'],
+      'Attributes.OutboundCalls': ['OutboundCallsEnabled', 'Value'],
+      ...Object.fromEntries(
+        [
+          'AutoMuteAgentOnHold',
+          'AutoResolveBestVoices',
+          'ContactLens',
+          'ContactflowLogs',
+          'EarlyMedia',
+          'EnhancedChatMonitoring',
+          'EnhancedContactMonitoring',
+          'HighVolumeOutBound',
+          'MessageStreaming',
+          'MultiPartyChatConference',
+          'MultiPartyConference',
+          'UseCustomTTSVoices',
+        ].map((key) => [`Attributes.${key}`, ['Value']])
+      ),
+    },
+    containers: {
+      Attributes: [
+        'CreateInstanceCommand',
+        ...[
+          'AUTO_MUTE_AGENT_ON_HOLD',
+          'AUTO_RESOLVE_BEST_VOICES',
+          'CONTACT_LENS',
+          'CONTACTFLOW_LOGS',
+          'EARLY_MEDIA',
+          'ENHANCED_CHAT_MONITORING',
+          'ENHANCED_CONTACT_MONITORING',
+          'HIGH_VOLUME_OUTBOUND',
+          'INBOUND_CALLS',
+          'MESSAGE_STREAMING',
+          'MULTI_PARTY_CHAT_CONFERENCE',
+          'MULTI_PARTY_CONFERENCE',
+          'OUTBOUND_CALLS',
+          'USE_CUSTOM_TTS_VOICES',
+        ].map((type) => `UpdateInstanceAttributeCommand:${type.toLowerCase().replaceAll('_', '-')}`),
+      ],
+    },
+  },
   'AWS::Cognito::UserPool': {
     members: {
       EmailAuthenticationMessage: ['Message'],
@@ -266,21 +333,53 @@ export const MEMBER_RENAMES: Record<string, TypeRenames> = {
   'AWS::EC2::Instance': {
     members: {
       IamInstanceProfile: ['Name'],
+      // go-to-k/cdkd#5630: ModifyInstanceAttribute's spellings on update.
+      KernelId: ['Kernel'],
+      RamdiskId: ['Ramdisk'],
       'NetworkInterfaces.GroupSet': ['Groups'],
+      // go-to-k/cdkd#5630: RunInstances' `Placement.GroupName`.
+      PlacementGroupName: ['GroupName'],
+      // go-to-k/cdkd#5630: ModifyPrivateDnsNameOptions' spelling.
+      'PrivateDnsNameOptions.HostnameType': ['PrivateDnsHostnameType'],
       SecurityGroupIds: ['Groups'],
+      // go-to-k/cdkd#5630: CreateAssociation's document member.
+      'SsmAssociations.DocumentName': ['Name'],
     },
     containers: {
       CreditSpecification: ['InstanceCreditSpecifications'],
       MetadataOptions: ['ModifyInstanceMetadataOptionsCommand'],
+      // go-to-k/cdkd#5630: the update's members sit at the command's top level.
+      PrivateDnsNameOptions: ['ModifyPrivateDnsNameOptionsCommand'],
+      // go-to-k/cdkd#5630: one AttachVolume per entry, its members at the top level.
+      Volumes: ['AttachVolumeCommand'],
+      // go-to-k/cdkd#5630: one CreateAssociation per entry, its members at the top level.
+      SsmAssociations: ['CreateAssociationCommand'],
     },
     transformed: {
       Monitoring:
         'MonitorInstances versus UnmonitorInstances: the value picks the command, which carries only `InstanceIds`',
+      // go-to-k/cdkd#5630.
+      PropagateTagsToVolumeOnCreation:
+        'the flag adds a `volume` copy of the instance TagSpecification to RunInstances; it carries the tags, not the value',
+      // go-to-k/cdkd#5630: CreateAssociation takes a `Parameters` map.
+      'SsmAssociations.AssociationParameters.Key':
+        'each parameter becomes one CreateAssociation `Parameters` map entry, keyed by its Key and valued by its Value list',
+      'SsmAssociations.AssociationParameters.Value':
+        'each parameter becomes one CreateAssociation `Parameters` map entry, keyed by its Key and valued by its Value list',
     },
   },
   'AWS::EC2::NatGateway': {
     containers: {
       AvailabilityZoneAddresses: ['AssociateNatGatewayAddressCommand'],
+    },
+  },
+  // go-to-k/cdkd#6939: an update diffs each id list into ModifyVpcEndpoint's
+  // Add* (and Remove*) members.
+  'AWS::EC2::VPCEndpoint': {
+    members: {
+      SubnetIds: ['AddSubnetIds'],
+      SecurityGroupIds: ['AddSecurityGroupIds'],
+      RouteTableIds: ['AddRouteTableIds'],
     },
   },
   'AWS::EC2::NetworkAclEntry': {
@@ -308,6 +407,22 @@ export const MEMBER_RENAMES: Record<string, TypeRenames> = {
       SourcePrefixListId: ['PrefixListId'],
       SourceSecurityGroupId: ['GroupId'],
       SourceSecurityGroupOwnerId: ['UserId'],
+    },
+  },
+  'AWS::EC2::Subnet': {
+    // go-to-k/cdkd#5632: ModifySubnetAttribute names each member with an
+    // `OnLaunch` suffix, at its top level.
+    members: {
+      'PrivateDnsNameOptionsOnLaunch.HostnameType': ['PrivateDnsHostnameTypeOnLaunch'],
+      'PrivateDnsNameOptionsOnLaunch.EnableResourceNameDnsARecord': [
+        'EnableResourceNameDnsARecordOnLaunch',
+      ],
+      'PrivateDnsNameOptionsOnLaunch.EnableResourceNameDnsAAAARecord': [
+        'EnableResourceNameDnsAAAARecordOnLaunch',
+      ],
+    },
+    containers: {
+      PrivateDnsNameOptionsOnLaunch: ['ModifySubnetAttributeCommand'],
     },
   },
   'AWS::EC2::SubnetNetworkAclAssociation': {
@@ -422,6 +537,11 @@ export const MEMBER_RENAMES: Record<string, TypeRenames> = {
       TargetGroupAttributes: ['Attributes'],
     },
   },
+  'AWS::Events::Archive': {
+    members: {
+      SourceArn: ['EventSourceArn'],
+    },
+  },
   'AWS::Events::Rule': {
     containers: {
       'Targets.EcsParameters.PlacementStrategies': ['PlacementStrategy'],
@@ -529,6 +649,12 @@ export const MEMBER_RENAMES: Record<string, TypeRenames> = {
       Policies: ['PutUserPolicyCommand'],
     },
   },
+  'AWS::EC2::VPNGatewayRoutePropagation': {
+    members: {
+      RouteTableIds: ['RouteTableId'],
+      VpnGatewayId: ['GatewayId'],
+    },
+  },
   'AWS::IAM::UserToGroupAddition': {
     members: {
       Users: ['UserName'],
@@ -587,6 +713,19 @@ export const MEMBER_RENAMES: Record<string, TypeRenames> = {
       TargetFunctionArn: ['FunctionName'],
     },
   },
+  'AWS::Logs::Delivery': {
+    members: {
+      // The two flat CFn members are the request's `s3DeliveryConfiguration` block.
+      S3SuffixPath: ['s3DeliveryConfiguration.suffixPath'],
+      S3EnableHiveCompatiblePath: ['s3DeliveryConfiguration.enableHiveCompatiblePath'],
+    },
+  },
+  'AWS::Logs::DeliveryDestination': {
+    transformed: {
+      'DeliveryDestinationPolicy.DeliveryDestinationPolicy.Version':
+        'the policy document is sent as its JSON text in deliveryDestinationPolicy',
+    },
+  },
   'AWS::Logs::LogGroup': {
     containers: {
       DataProtectionPolicy: ['policyDocument'],
@@ -620,6 +759,8 @@ export const MEMBER_RENAMES: Record<string, TypeRenames> = {
       PerformanceInsightsEnabled: ['EnablePerformanceInsights'],
     },
     containers: {
+      // go-to-k/cdkd#5639: one AddRoleToDBCluster call per entry.
+      AssociatedRoles: ['AddRoleToDBClusterCommand'],
       MasterUserSecret: ['CreateDBClusterCommand', 'ModifyDBClusterCommand'],
     },
     transformed: {
@@ -636,8 +777,18 @@ export const MEMBER_RENAMES: Record<string, TypeRenames> = {
       'MasterUserSecret.KmsKeyId': ['MasterUserSecretKmsKeyId'],
       Port: ['DBPortNumber'],
       VPCSecurityGroups: ['VpcSecurityGroupIds'],
+      // go-to-k/cdkd#5640: StartDBInstanceAutomatedBackupsReplication's members.
+      AutomaticBackupReplicationKmsKeyId: ['KmsKeyId'],
+      AutomaticBackupReplicationRetentionPeriod: ['BackupRetentionPeriod'],
+    },
+    transformed: {
+      // go-to-k/cdkd#5640: CloudFormation's handler builds its client there too.
+      AutomaticBackupReplicationRegion:
+        'the region the replication calls go to (the client of StartDBInstanceAutomatedBackupsReplication), never a request member',
     },
     containers: {
+      // go-to-k/cdkd#5640: one AddRoleToDBInstance call per entry.
+      AssociatedRoles: ['AddRoleToDBInstanceCommand'],
       MasterUserSecret: ['CreateDBInstanceCommand', 'ModifyDBInstanceCommand'],
     },
   },
@@ -664,6 +815,12 @@ export const MEMBER_RENAMES: Record<string, TypeRenames> = {
     members: {
       // The zone is looked up by name and addressed by id.
       HostedZoneName: ['HostedZoneId'],
+    },
+  },
+  'AWS::Route53::RecordSetGroup': {
+    containers: {
+      // Every record is one Change of the group's single batch.
+      RecordSets: ['ChangeBatch.Changes.ResourceRecordSet'],
     },
   },
   'AWS::S3::Bucket': {
@@ -800,6 +957,8 @@ export const MEMBER_RENAMES: Record<string, TypeRenames> = {
       TableBucketName: ['name'],
     },
     containers: {
+      // PutTableBucketLogging's status: the members sit under `loggingEnabled`.
+      LoggingConfiguration: ['tableBucketLoggingStatus.loggingEnabled'],
       ReplicationConfiguration: ['configuration'],
       UnreferencedFileRemoval: ['value', 'value.settings.icebergUnreferencedFileRemoval'],
     },

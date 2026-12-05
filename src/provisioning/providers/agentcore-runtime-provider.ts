@@ -26,7 +26,7 @@ import {
   UntagResourceCommand,
   ResourceNotFoundException,
 } from '@aws-sdk/client-bedrock-agentcore-control';
-import { getLogger } from '../../utils/logger.js';
+import { getLogger, type ConsoleLogger } from '../../utils/logger.js';
 import { describeAwsFailure } from '../../utils/aws-failure-text.js';
 import { maskerOrIdentity, type MaskerFn } from '../masked-retry-logger.js';
 import { markNotGone } from '../not-gone.js';
@@ -48,14 +48,9 @@ import {
   markAuxiliaryFailure,
   markCreatedBeforeFailure,
 } from '../auxiliary-failure.js';
-import { reportCreatedResource } from '../created-resource-sink.js';
-import {
-  planTagDiff,
-  refuseMalformedDesiredTags,
-  tagMapAsList,
-  tagPlanWarning,
-  type CfnTagEntry,
-} from '../tag-list.js';
+import { reportCreatedResource, retractCreatedResource } from '../created-resource-sink.js';
+import { isInterruptedWaitError } from '../interrupt-watch.js';
+import { planTagDiff, tagMapAsList, tagPlanWarning, type CfnTagEntry } from '../tag-list.js';
 import type {
   CreateContext,
   ResourceProvider,
@@ -66,68 +61,23 @@ import type {
   ResourceImportResult,
   ResourceNotFound,
 } from '../../types/resource.js';
-import { RESOURCE_NOT_FOUND } from '../../types/resource.js';
-
-/**
- * The members whose VALUE is a user-keyed string map, so the case flip must
- * stop at the member name: its keys are tag keys / scope names, not shape
- * fields (issue #5433 — a `ManagedVpcResource.Tags` key `Env` went out as
- * `env`). Listed by name rather than derived from the schema: the cdkd
- * schema digest does not tell a map apart from an unexpanded struct, and the
- * names below are maps wherever they occur in the Runtime shapes.
- * `Tags`: `AuthorizerConfiguration.CustomJWTAuthorizer.PrivateEndpoint` and
- * `.PrivateEndpointOverrides[].PrivateEndpoint` `ManagedVpcResource.Tags`.
- * `AdvertisedScopeMapping`: `CustomJWTAuthorizer` in the SDK shape (not yet
- * in the CFn schema, but `GetAgentRuntime` returns it). `EnvironmentVariables`
- * is a top-level map passed through verbatim, never converted.
- */
-const CFN_MAP_KEYS: ReadonlySet<string> = new Set(['Tags', 'AdvertisedScopeMapping']);
-const SDK_MAP_KEYS: ReadonlySet<string> = new Set(['tags', 'advertisedScopeMapping']);
-
-/** The accepted shape of the Runtime's top-level `Tags`, named by a refusal. */
-const RUNTIME_TAGS_WHAT =
-  'a map of tag keys to scalar values or a list of tags with a non-empty string Key and a scalar Value';
-
-/** `aws:`-prefixed keys are reserved: AWS refuses a user's attempt to set or remove them. */
-function isUserTagKey(key: string): boolean {
-  return !key.startsWith('aws:');
-}
-
-/**
- * Refuse a malformed desired top-level `Tags` before any call
- * (go-to-k/cdkd#3994). `AWS::BedrockAgentCore::Runtime.Tags` is a key -> value
- * MAP (what CDK synthesizes); a hand-written `{Key, Value}[]` list is read
- * too. A reserved `aws:` key is refused as well: AWS rejects setting one, so
- * dropping it would deploy a template CloudFormation refuses.
- */
-function desiredRuntimeTags(
-  raw: unknown,
-  resourceType: string,
-  logicalId: string,
-  physicalId?: string
-): CfnTagEntry[] {
-  const tags = refuseMalformedDesiredTags(
-    tagMapAsList(raw),
-    resourceType,
-    logicalId,
-    physicalId,
-    'Tags',
-    RUNTIME_TAGS_WHAT
-  );
-  if (!tags.every((t) => isUserTagKey(t.Key))) {
-    throw markNonRetryable(
-      new ProvisioningError(
-        `${physicalId !== undefined ? 'desired ' : ''}Tags of ${resourceType} ${logicalId} ` +
-          `holds a reserved aws: key, which AWS does not let a user set — the resource was not ` +
-          `${physicalId !== undefined ? 'updated' : 'created'}`,
-        resourceType,
-        logicalId,
-        physicalId
-      )
-    );
-  }
-  return tags;
-}
+import {
+  CFN_MAP_KEYS,
+  SDK_MAP_KEYS,
+  desiredRuntimeTags,
+  isUserTagKey,
+} from './agentcore-runtime/shared.js';
+import { createPreflight } from './agentcore-runtime/create-preflight.js';
+import { readCurrentState, importImpl } from './agentcore-runtime/read-state.js';
+import {
+  keptIdempotentRuntimeNote,
+  retireFailedRuntimeCreate,
+  waitForRuntimeReady,
+  waitForRuntimeGoneAfterDelete,
+  waitForRuntimeSettledBeforeDelete,
+  type RuntimeWaitDeps,
+} from './agentcore-runtime/wait.js';
+import { abortableSleep, deferReadiness } from '../deferred-readiness.js';
 
 /**
  * Backoff between attempts of a post-create tag call (go-to-k/cdkd#2762); its
@@ -163,8 +113,8 @@ function isNonEmptyObject(value: unknown): value is Record<string, unknown> {
 /**
  * Write the members `CreateAgentRuntime` and `UpdateAgentRuntime` take in the
  * same shape: `RequestHeaderConfiguration` (a union, `{}` names no member),
- * `FilesystemConfigurations`, `CapacityProviderConfiguration` and
- * `PlatformVersion`. An EMPTY value — the `{}` / `[]` / `''` placeholder
+ * `FilesystemConfigurations`, `CapacityProviderConfiguration`,
+ * `PlatformVersion`, `HooksConfiguration` and `ResourceConfigurations`. An EMPTY value — the `{}` / `[]` / `''` placeholder
  * `readCurrentState` emits for an unset field, which `drift --revert` hands
  * back — is left out, as an absent one is: `UpdateAgentRuntime` is a full
  * replace, so omitting a field is how it is cleared, and AWS refuses an empty
@@ -190,6 +140,22 @@ function writeSharedRuntimeMembers(
   if (platformVersion !== undefined && platformVersion !== null && platformVersion !== '') {
     input['platformVersion'] = platformVersion;
   }
+  // `HooksConfiguration` / `ResourceConfigurations` (PR #6630). MEASURED
+  // us-east-1 2026-11-20: an update omitting them clears both, and
+  // CloudFormation clears both when a template drops them, so omission is the
+  // removal here too; an empty `{}` / `[]` leaves both absent as well. AWS
+  // fills a warmup hook's `Port` (8080) on read, and refuses a create
+  // carrying `ResourceConfigurations` without `PlatformVersion: V2`
+  // ("resourceConfigurations can only be used when platformVersion is V2"),
+  // a refusal surfaced as AWS words it.
+  const hooks = properties['HooksConfiguration'];
+  if (isNonEmptyObject(hooks)) {
+    input['hooksConfiguration'] = pascalToCamelCaseKeys(hooks, CFN_MAP_KEYS);
+  }
+  const resources = properties['ResourceConfigurations'];
+  if (Array.isArray(resources) && resources.length > 0) {
+    input['resourceConfigurations'] = pascalToCamelCaseKeys(resources, CFN_MAP_KEYS);
+  }
 }
 
 /**
@@ -199,11 +165,68 @@ function writeSharedRuntimeMembers(
  * BedrockAgentCoreControl SDK.
  */
 export class AgentCoreRuntimeProvider implements ResourceProvider {
-  private client: BedrockAgentCoreControlClient;
-  private logger = getLogger().child('AgentCoreRuntimeProvider');
+  client: BedrockAgentCoreControlClient;
+  logger: ConsoleLogger = getLogger().child('AgentCoreRuntimeProvider');
   /** The wait between post-create tag attempts; replaced in unit tests. */
   protected sleep = (ms: number): Promise<void> =>
     new Promise((resolve) => setTimeout(resolve, ms));
+
+  /** What the status waits read through (go-to-k/cdkd#6490). */
+  private waitDeps(): RuntimeWaitDeps {
+    return {
+      client: this.client,
+      sleep: (ms) => this.sleep(ms),
+      debug: (message) => this.logger.debug(message),
+    };
+  }
+
+  /**
+   * The status and `lastUpdatedAt` a create or update records: the READY
+   * read's once the wait saw it. Under `--no-wait` (`CDKD_NO_WAIT=true`),
+   * which returns while the runtime is still CREATING / UPDATING
+   * (go-to-k/cdkd#6490), the call's own status and no `lastUpdatedAt`:
+   * that one moves again when the runtime settles, and `CreateAgentRuntime`
+   * answers none (measured, go-to-k/cdkd#7009). Cloud Control's handler
+   * waits for READY too.
+   */
+  private async settledStatus(
+    agentRuntimeId: string,
+    logicalId: string,
+    resourceType: string,
+    operation: 'create' | 'update',
+    response: { status?: string | undefined; lastUpdatedAt?: Date | undefined },
+    mask: MaskerFn
+  ): Promise<{ status?: string | undefined; lastUpdatedAt?: Date | undefined }> {
+    if (process.env['CDKD_NO_WAIT'] === 'true') {
+      this.logger.debug(
+        safeMsg`Skipping the READY wait for BedrockAgentCore Runtime ${logicalId} after ${operation} (CDKD_NO_WAIT=true)`
+      );
+      // go-to-k/cdkd#6940: the same wait, run later if the deploy needs it.
+      deferReadiness(logicalId, resourceType, agentRuntimeId, (signal) =>
+        waitForRuntimeReady(
+          // The deploy's abort stops the poll at its next sleep.
+          { ...this.waitDeps(), sleep: (ms) => abortableSleep((d) => this.sleep(d), ms, signal) },
+          agentRuntimeId,
+          logicalId,
+          resourceType,
+          operation,
+          mask
+        )
+      );
+      // No `lastUpdatedAt`: the call's answer moves again by READY, and the
+      // deferred wait's re-read fills a key the record lacks.
+      return { status: response.status, lastUpdatedAt: undefined };
+    }
+    const ready = await waitForRuntimeReady(
+      this.waitDeps(),
+      agentRuntimeId,
+      logicalId,
+      resourceType,
+      operation,
+      mask
+    );
+    return { status: ready.status, lastUpdatedAt: ready.lastUpdatedAt };
+  }
 
   /**
    * Send a post-create tag call, retrying only {@link isTransientTagFailure}
@@ -277,6 +300,8 @@ export class AgentCoreRuntimeProvider implements ResourceProvider {
         'FilesystemConfigurations',
         'CapacityProviderConfiguration',
         'PlatformVersion',
+        'HooksConfiguration',
+        'ResourceConfigurations',
         // Sent on create; diffed by TagResource / UntagResource on update,
         // removal included (`UpdateAgentRuntime` takes no tags).
         'Tags',
@@ -289,6 +314,16 @@ export class AgentCoreRuntimeProvider implements ResourceProvider {
     this.client = awsClients.bedrockAgentCoreControl;
   }
 
+  /** `create()`'s pre-flight, run before a destroy-then-create replacement's delete (go-to-k/cdkd#7627). */
+  refuseCreate(
+    logicalId: string,
+    resourceType: string,
+    properties: Record<string, unknown>,
+    context?: CreateContext
+  ): ReturnType<typeof createPreflight> {
+    return createPreflight.call(this, logicalId, resourceType, properties, context);
+  }
+
   /**
    * Create a BedrockAgentCore Runtime
    */
@@ -299,23 +334,13 @@ export class AgentCoreRuntimeProvider implements ResourceProvider {
     context?: CreateContext
   ): Promise<ResourceCreateResult> {
     this.logger.debug(`Creating BedrockAgentCore Runtime ${logicalId}`);
-
-    const agentRuntimeName = properties['AgentRuntimeName'] as string;
-    if (!agentRuntimeName) {
-      throw new ProvisioningError(
-        `AgentRuntimeName is required for ${logicalId}`,
-        resourceType,
-        logicalId
-      );
-    }
-
-    const roleArn = properties['RoleArn'] as string;
-    if (!roleArn) {
-      throw new ProvisioningError(`RoleArn is required for ${logicalId}`, resourceType, logicalId);
-    }
-
-    // go-to-k/cdkd#3994: a malformed Tags is refused before any call.
-    const desiredTags = desiredRuntimeTags(properties['Tags'], resourceType, logicalId);
+    const { agentRuntimeName, roleArn, desiredTags } = createPreflight.call(
+      this,
+      logicalId,
+      resourceType,
+      properties,
+      context
+    );
     // The runtime id once CreateAgentRuntime has RETURNED: from then on a
     // failure leaves a runtime no state record holds.
     let createdRuntimeId: string | undefined;
@@ -392,33 +417,88 @@ export class AgentCoreRuntimeProvider implements ResourceProvider {
 
       this.logger.debug(`Created BedrockAgentCore Runtime: ${agentRuntimeId} (${agentRuntimeArn})`);
 
+      // READY first (go-to-k/cdkd#6490): a tag check that fails then leaves a
+      // settled runtime, which the catch's retire can delete.
+      const settled = await this.settledStatus(
+        agentRuntimeId,
+        logicalId,
+        resourceType,
+        'create',
+        response,
+        maskerOrIdentity(context?.maskSecrets)
+      );
+
       if (desiredTags.length > 0) {
         await this.ensureCreateTags(agentRuntimeId, agentRuntimeArn, desiredTags);
       }
 
       return {
         physicalId: agentRuntimeId,
-        attributes: this.buildAttributes(response, agentRuntimeName),
+        attributes: this.buildAttributes({ ...response, ...settled }, agentRuntimeName),
       };
     } catch (error) {
       if (createdRuntimeId !== undefined) markAuxiliaryFailure(error, logicalId);
+      const mask = maskerOrIdentity(context?.maskSecrets);
+      // go-to-k/cdkd#2169: a runtime this call created is deleted again, as
+      // CloudFormation's CREATE_FAILED rollback does, so the next deploy's
+      // create does not meet it under the same name. Not on Ctrl-C: the
+      // interrupt stops cdkd starting new calls, and the journal mark below
+      // leaves the runtime to `cdkd rollback`. Not under a declared
+      // ClientToken: AWS's idempotency may have answered with an existing
+      // runtime another deploy's state holds, so it is reported, not deleted.
+      let survivor: string | undefined;
+      if (createdRuntimeId !== undefined && !isInterruptedWaitError(error)) {
+        const region = await this.client.config.region().catch(() => undefined);
+        survivor =
+          properties['ClientToken'] !== undefined
+            ? keptIdempotentRuntimeNote(createdRuntimeId, region, mask)
+            : await retireFailedRuntimeCreate(this.waitDeps(), createdRuntimeId, region, mask);
+      }
       const cause = error instanceof Error ? error : undefined;
-      const thrown = this.wrapCaughtError(
-        maskerOrIdentity(context?.maskSecrets),
-        error,
-        (text) =>
-          new ProvisioningError(
-            `Failed to create BedrockAgentCore Runtime ${logicalId}: ${text}`,
-            resourceType,
-            logicalId,
-            undefined,
-            cause
-          )
-      );
-      // The runtime exists with no state record: name it for the failed-CREATE
-      // journal (`cdkd rollback --revert-failed`).
+      // A cdkd-authored failure (the READY wait's, go-to-k/cdkd#6490) already
+      // names the runtime: it is kept as it is, as update() does, rather than
+      // wrapped into a doubled message. A survivor note is APPENDED to the
+      // original failure, never swapped in.
+      let thrown: Error;
+      if (error instanceof CdkdError) {
+        thrown = survivor
+          ? new ProvisioningError(
+              `${error.message}${survivor}`,
+              resourceType,
+              logicalId,
+              undefined,
+              error
+            )
+          : error;
+      } else {
+        thrown = this.wrapCaughtError(
+          mask,
+          error,
+          (text) =>
+            new ProvisioningError(
+              `Failed to create BedrockAgentCore Runtime ${logicalId}: ${text}${survivor ?? ''}`,
+              resourceType,
+              logicalId,
+              undefined,
+              cause
+            )
+        );
+      }
       if (createdRuntimeId !== undefined) {
-        markCreatedBeforeFailure(thrown, logicalId, resourceType, createdRuntimeId);
+        if (survivor === '') {
+          // Retired: nothing is left for the failed-CREATE journal to name.
+          // Still terminal: the delete returned while the runtime may be
+          // DELETING, and a replayed create under the same name would meet it.
+          retractCreatedResource(logicalId, resourceType, createdRuntimeId);
+          markNonRetryable(thrown);
+        } else {
+          // The runtime survives (the delete failed or was not attempted: a
+          // declared ClientToken, an interrupt) with no state record: name it for the failed-CREATE journal
+          // (`cdkd rollback --revert-failed`). A replayed create could only
+          // meet it, so a survivor the delete could not remove is terminal.
+          if (survivor !== undefined) markNonRetryable(thrown);
+          markCreatedBeforeFailure(thrown, logicalId, resourceType, createdRuntimeId);
+        }
       }
       throw thrown;
     }
@@ -474,7 +554,7 @@ export class AgentCoreRuntimeProvider implements ResourceProvider {
       // it omits them; so no `removalDefaults` apply. Never fill an absent
       // field from `previousProperties`. RequestHeaderConfiguration /
       // FilesystemConfigurations / CapacityProviderConfiguration /
-      // PlatformVersion ride the same call (`writeSharedRuntimeMembers`), so
+      // PlatformVersion / HooksConfiguration / ResourceConfigurations ride the same call (`writeSharedRuntimeMembers`), so
       // a removed one is cleared by its omission too. `Tags` is not an
       // `UpdateAgentRuntime` member: it is diffed below.
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -495,7 +575,12 @@ export class AgentCoreRuntimeProvider implements ResourceProvider {
           CFN_MAP_KEYS
         );
       }
-      if (properties['Description'] !== undefined) {
+      // `''` is the readback's placeholder for no description, which a drift
+      // revert sends back. AWS refuses it ("Member must have length greater
+      // than or equal to 1", measured us-east-1, go-to-k/cdkd#6651); leaving it
+      // out clears the description on this full replace, which is what `''`
+      // means.
+      if (properties['Description'] !== undefined && properties['Description'] !== '') {
         input['description'] = properties['Description'];
       }
       if (properties['AuthorizerConfiguration'] !== undefined) {
@@ -546,12 +631,24 @@ export class AgentCoreRuntimeProvider implements ResourceProvider {
         mask
       );
 
+      const settled = await this.settledStatus(
+        agentRuntimeId,
+        logicalId,
+        resourceType,
+        'update',
+        response,
+        mask
+      );
+
       this.logger.debug(`Successfully updated BedrockAgentCore Runtime ${logicalId}`);
 
       return {
         physicalId: agentRuntimeId,
         wasReplaced: false,
-        attributes: this.buildAttributes(response, properties['AgentRuntimeName'] as string),
+        attributes: this.buildAttributes(
+          { ...response, ...settled },
+          properties['AgentRuntimeName'] as string
+        ),
       };
     } catch (error) {
       // syncTags' own refusal (no runtime ARN) is cdkd's: pass it through.
@@ -674,14 +771,16 @@ export class AgentCoreRuntimeProvider implements ResourceProvider {
   ): Promise<void> {
     this.logger.debug(`Deleting BedrockAgentCore Runtime ${logicalId}: ${physicalId}`);
 
+    // go-to-k/cdkd#6490: a runtime still CREATING / UPDATING (a `--no-wait`
+    // or interrupted deploy) settles first. Best effort, in every mode.
+    await waitForRuntimeSettledBeforeDelete(this.waitDeps(), physicalId, logicalId);
+
     try {
       await this.client.send(
         new DeleteAgentRuntimeCommand({
           agentRuntimeId: physicalId,
         })
       );
-
-      this.logger.debug(`Successfully deleted BedrockAgentCore Runtime ${logicalId}`);
     } catch (error) {
       if (error instanceof ResourceNotFoundException) {
         const clientRegion = await this.client.config.region();
@@ -715,6 +814,15 @@ export class AgentCoreRuntimeProvider implements ResourceProvider {
         ? markNotGone(thrown)
         : thrown;
     }
+
+    // go-to-k/cdkd#7132: the runtime holds its name while DELETING (~3 min).
+    await waitForRuntimeGoneAfterDelete(
+      { ...this.waitDeps(), logger: this.logger },
+      physicalId,
+      logicalId,
+      resourceType
+    );
+    this.logger.debug(`Successfully deleted BedrockAgentCore Runtime ${logicalId}`);
   }
 
   /**
@@ -723,7 +831,7 @@ export class AgentCoreRuntimeProvider implements ResourceProvider {
    *
    * CloudFormation exposes `AWS::BedrockAgentCore::Runtime`'s read-only
    * attributes under the names `AgentRuntimeArn` / `AgentRuntimeId` /
-   * `AgentRuntimeVersion` / `Status` / `CreatedAt` /
+   * `AgentRuntimeVersion` / `Status` / `CreatedAt` / `LastUpdatedAt` /
    * `WorkloadIdentityDetails` (the type's registry-schema
    * `readOnlyProperties`). The stored `attributes` map is looked up BY CFn
    * attribute name during output / cross-resource `Fn::GetAtt` resolution
@@ -734,13 +842,14 @@ export class AgentCoreRuntimeProvider implements ResourceProvider {
    * -failed because the physical id (the runtime name) is not ARN-shaped
    * (issue #1179).
    */
-  private buildAttributes(
+  buildAttributes(
     response: {
       agentRuntimeArn?: string | undefined;
       agentRuntimeId?: string | undefined;
       agentRuntimeVersion?: string | undefined;
       status?: string | undefined;
       createdAt?: Date | undefined;
+      lastUpdatedAt?: Date | undefined;
       workloadIdentityDetails?: unknown;
     },
     agentRuntimeName: string | undefined
@@ -761,6 +870,11 @@ export class AgentCoreRuntimeProvider implements ResourceProvider {
     }
     if (response.createdAt !== undefined) {
       attributes['CreatedAt'] = response.createdAt.toISOString();
+    }
+    // go-to-k/cdkd#7009: moved by every in-place update; recorded from the
+    // READY read (create's own answer carries none).
+    if (response.lastUpdatedAt !== undefined) {
+      attributes['LastUpdatedAt'] = response.lastUpdatedAt.toISOString();
     }
     if (response.workloadIdentityDetails !== undefined) {
       attributes['WorkloadIdentityDetails'] = camelToPascalCaseKeys(
@@ -821,186 +935,15 @@ export class AgentCoreRuntimeProvider implements ResourceProvider {
     }
   }
 
-  /**
-   * Read the AWS-current BedrockAgentCore Runtime configuration in
-   * CFn-property shape.
-   *
-   * Issues `GetAgentRuntime` (the physical id is the runtime id) and
-   * surfaces the keys `create()` accepts. The SDK returns camelCase keys
-   * (`agentRuntimeName`, `roleArn`, `agentRuntimeArtifact`, etc.); we
-   * re-shape back to PascalCase via `camelToPascalCaseKeys` so the
-   * comparator matches cdkd state.
-   *
-   * `ProtocolConfiguration` parity: `create()` accepts a CFn-style string
-   * (`"HTTP"`) and converts it to `{serverProtocol: "HTTP"}` for the SDK.
-   * The SDK returns the object form. We surface the **string form** here
-   * (extract `serverProtocol` from the SDK object) since CFn's
-   * `AWS::BedrockAgentCore::Runtime.ProtocolConfiguration` is documented
-   * as a string and that's what cdkd state typically holds after CDK
-   * synth. If state happens to carry the object form (legacy / hand-
-   * authored), the comparator will report a one-time drift the user can
-   * resolve via `cdkd state refresh-observed`.
-   *
-   * `ClientToken` is omitted: AWS does not surface it back via
-   * `GetAgentRuntime` (it's an idempotency token only meaningful at create
-   * time). `Tags` is read by a second call, `ListTagsForResource` on the
-   * runtime ARN, and omitted when that read fails.
-   *
-   * Returns `RESOURCE_NOT_FOUND` when the runtime is gone
-   * (`ResourceNotFoundException`).
-   */
-  async readCurrentState(
+  readCurrentState(
     physicalId: string,
-    _logicalId: string,
-    _resourceType: string
+    logicalId: string,
+    resourceType: string
   ): Promise<Record<string, unknown> | ResourceNotFound | undefined> {
-    let resp;
-    try {
-      resp = await this.client.send(new GetAgentRuntimeCommand({ agentRuntimeId: physicalId }));
-    } catch (err) {
-      if (err instanceof ResourceNotFoundException) return RESOURCE_NOT_FOUND;
-      throw err;
-    }
-
-    const result: Record<string, unknown> = {};
-
-    if (resp.agentRuntimeName !== undefined) {
-      result['AgentRuntimeName'] = resp.agentRuntimeName;
-    }
-    if (resp.roleArn !== undefined) result['RoleArn'] = resp.roleArn;
-    if (resp.agentRuntimeArtifact !== undefined) {
-      result['AgentRuntimeArtifact'] = camelToPascalCaseKeys(
-        resp.agentRuntimeArtifact,
-        SDK_MAP_KEYS
-      );
-    }
-    if (resp.networkConfiguration !== undefined) {
-      result['NetworkConfiguration'] = camelToPascalCaseKeys(
-        resp.networkConfiguration,
-        SDK_MAP_KEYS
-      );
-    }
-    result['Description'] = resp.description ?? '';
-    if (resp.authorizerConfiguration !== undefined) {
-      result['AuthorizerConfiguration'] = camelToPascalCaseKeys(
-        resp.authorizerConfiguration,
-        SDK_MAP_KEYS
-      );
-    }
-    if (resp.protocolConfiguration !== undefined) {
-      // SDK returns `{serverProtocol: "HTTP"}` for the single-field case.
-      // Surface the string form to match CFn's documented shape and the
-      // typical post-CDK-synth state. Fall back to the camelToPascal
-      // object form for any unexpected shape (defensive).
-      const proto = resp.protocolConfiguration as unknown as Record<string, unknown>;
-      const keys = Object.keys(proto);
-      if (
-        keys.length === 1 &&
-        keys[0] === 'serverProtocol' &&
-        typeof proto['serverProtocol'] === 'string'
-      ) {
-        result['ProtocolConfiguration'] = proto['serverProtocol'];
-      } else {
-        result['ProtocolConfiguration'] = camelToPascalCaseKeys(
-          resp.protocolConfiguration,
-          SDK_MAP_KEYS
-        );
-      }
-    }
-    if (resp.lifecycleConfiguration !== undefined) {
-      result['LifecycleConfiguration'] = camelToPascalCaseKeys(
-        resp.lifecycleConfiguration,
-        SDK_MAP_KEYS
-      );
-    }
-    if (resp.environmentVariables !== undefined) {
-      result['EnvironmentVariables'] = resp.environmentVariables;
-    }
-    // Placeholders for an unset field, so a value added outside cdkd is seen
-    // by drift (docs/provider-rules.md#readcurrentstate-for-drift-detection);
-    // `writeSharedRuntimeMembers` leaves each placeholder off the wire.
-    result['RequestHeaderConfiguration'] =
-      resp.requestHeaderConfiguration !== undefined
-        ? camelToPascalCaseKeys(resp.requestHeaderConfiguration, SDK_MAP_KEYS)
-        : {};
-    result['FilesystemConfigurations'] =
-      resp.filesystemConfigurations !== undefined
-        ? camelToPascalCaseKeys(resp.filesystemConfigurations, SDK_MAP_KEYS)
-        : [];
-    result['CapacityProviderConfiguration'] =
-      resp.capacityProviderConfiguration !== undefined
-        ? camelToPascalCaseKeys(resp.capacityProviderConfiguration, SDK_MAP_KEYS)
-        : {};
-    result['PlatformVersion'] = resp.platformVersion ?? '';
-
-    // Tags: the template's key -> value MAP shape, so drift never compares a
-    // list against a map (issue #5390). Best-effort: a tagging read failure
-    // (e.g. a missing `ListTagsForResource` grant) omits the key.
-    if (resp.agentRuntimeArn) {
-      try {
-        const tagsResp = await this.client.send(
-          new ListTagsForResourceCommand({ resourceArn: resp.agentRuntimeArn })
-        );
-        result['Tags'] = Object.fromEntries(
-          Object.entries(tagsResp.tags ?? {}).filter(([k]) => isUserTagKey(k))
-        );
-      } catch (err) {
-        this.logger.debug(
-          safeMsg`Failed to read tags for runtime ${physicalId}: ${describeAwsFailure(err).detail}`
-        );
-      }
-    }
-
-    return result;
+    return readCurrentState.call(this, physicalId, logicalId, resourceType);
   }
 
-  /**
-   * Adopt an existing BedrockAgentCore Runtime into cdkd state.
-   *
-   * **Explicit override only (for now).** The BedrockAgentCore SDK does
-   * expose `ListTagsForResource`, so a future PR could add full tag-based
-   * auto-lookup. For this batch we keep it override-only to ship
-   * consistently with the other batch-5 attachment-style providers; users
-   * adopting an existing runtime should pass
-   * `--resource <logicalId>=<agentRuntimeId>` (e.g. `runtime-12345`,
-   * matching the physical id format returned by `create()`).
-   *
-   * The imported record's `attributes` are enriched to the same CFn read-only
-   * set `create()` / `update()` write (via {@link buildAttributes}) so an
-   * imported runtime resolves `Fn::GetAtt [Runtime, AgentRuntimeArn]` (and the
-   * other read-only attributes) from cached state, matching deploy-created
-   * runtimes (issue #1188). The enrichment is best-effort: a single
-   * `GetAgentRuntime` is issued, and any failure (throttle, transient error,
-   * a `--resource` id that does not resolve) falls back to the minimal
-   * `{ AgentRuntimeId }` record — the live `getAttribute()` path still resolves
-   * the ARN, so import never fails on the enrichment. `WorkloadIdentityDetails`
-   * is not populated here (`GetAgentRuntime` does not return it — it is a
-   * create/update-response field only).
-   */
-  async import(input: ResourceImportInput): Promise<ResourceImportResult | null> {
-    if (!input.knownPhysicalId) {
-      return null;
-    }
-
-    const physicalId = input.knownPhysicalId;
-    try {
-      const resp = await this.client.send(
-        new GetAgentRuntimeCommand({ agentRuntimeId: physicalId })
-      );
-      return {
-        physicalId,
-        attributes: this.buildAttributes(resp, resp.agentRuntimeName),
-      };
-    } catch (err) {
-      this.logger.debug(
-        `Could not enrich imported BedrockAgentCore Runtime ${physicalId} attributes ` +
-          `(${describeAwsFailure(err).detail}); ` +
-          `recording AgentRuntimeId only (Fn::GetAtt resolves live via getAttribute)`
-      );
-      return {
-        physicalId,
-        attributes: { AgentRuntimeId: physicalId },
-      };
-    }
+  import(input: ResourceImportInput): Promise<ResourceImportResult | null> {
+    return importImpl.call(this, input);
   }
 }

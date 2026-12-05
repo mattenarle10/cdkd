@@ -24,7 +24,7 @@ vi.mock('p-limit', () => ({
 }));
 
 vi.mock('../../../src/deployment/intrinsic-function-resolver.js', () => ({
-  IntrinsicFunctionResolver: vi.fn().mockImplementation(() => ({
+  IntrinsicFunctionResolver: vi.fn(() => ({
     getPhysicalIdFallbackCount: vi.fn().mockReturnValue(0),
     resetPhysicalIdFallbackCount: vi.fn(),
     resolve: vi.fn().mockImplementation((value: unknown) => Promise.resolve(value)),
@@ -199,7 +199,10 @@ describe('DeployEngine — custom-named replacement collision', () => {
     expect(err).not.toBeNull();
     expect(err!.cause?.message).toMatch(/custom-named resource requires replacing/);
     expect(err!.cause?.message).toMatch(/rename the resource/i);
-    expect(err!.cause?.message).toMatch(/cdkd deploy --replace/);
+    // The exact flags: a stateful pair here would be refused for this type (go-to-k/cdkd#6245).
+    expect(err!.cause?.message).toContain(
+      'or re-run with cdkd deploy --replace to delete the old resource FIRST'
+    );
     // The safe create-first order left the old resource alive.
     expect(callOrder).toEqual(['create']);
   });
@@ -246,8 +249,12 @@ describe('DeployEngine — custom-named replacement collision', () => {
         expectedRegion: 'us-east-1',
         forceDataDelete: false,
         deletionPolicy: 'Delete',
+        // go-to-k/cdkd#6770: a same-name delete-first strips the holders.
+        stackHoldersStillAttached: true,
         recordedAttributes: {},
         maskSecrets: expect.any(Function),
+        // go-to-k/cdkd#6772: a refusal naming a sibling the stack retained.
+        maskStackSecretNames: expect.any(Function),
       }
     );
   });

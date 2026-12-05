@@ -2,12 +2,14 @@ import type { DeployEngine } from '../deploy-engine.js';
 import type { CloudFormationTemplate } from '../../types/resource.js';
 import type { ResourceState } from '../../types/state.js';
 import {
+  carriesInheritedRedaction,
   hasMaskableValues,
   inheritNestedStackParameterAssociations,
   redactForState,
   type RecordedSecretValues,
 } from '../secret-redaction.js';
 import type { MaskedInputSources } from '../masked-property-fingerprints.js';
+import { passedSecretMacSources } from '../noecho-value-macs.js';
 import { noteSecretNamedRecord } from './masking.js';
 
 /**
@@ -29,9 +31,13 @@ export interface ResolverContextDeps {
   noEchoRun: () => DeployEngine['noEchoRun'];
   healBaseline: () => DeployEngine['healBaseline'];
   attributeHealer: () => DeployEngine['attributeHealer'];
+  /** go-to-k/cdkd#6940: the readiness waits this deploy's `--no-wait` operations skipped. */
+  deferredReadiness?: () => DeployEngine['deferredReadiness'];
   recordedImports: () => DeployEngine['recordedImports'];
   recordedOutputReads: () => DeployEngine['recordedOutputReads'];
   runProducerRegionEvidence: () => DeployEngine['runProducerRegionEvidence'];
+  runStackIdTail: () => DeployEngine['runStackIdTail'];
+  signalReceiverStackId: () => DeployEngine['signalReceiverStackId'];
 }
 
 /**
@@ -118,7 +124,8 @@ export function buildResolverContext(
   // THIS bag, i.e. only for a resource whose own resolution consumed the
   // parameter. They decide WHICH expression such a leaf takes, never WHETHER
   // a leaf is rewritten.
-  if (deps.options.inheritedSecrets && deps.options.inheritedSecrets.size > 0) {
+  // go-to-k/cdkd#7284: a bag holding only the marks beside it hands them on.
+  if (deps.options.inheritedSecrets && carriesInheritedRedaction(deps.options.inheritedSecrets)) {
     inheritNestedStackParameterAssociations(recordedSecretValues, deps.options.inheritedSecrets);
   }
   return {
@@ -130,6 +137,12 @@ export function buildResolverContext(
       Object.keys(base.conditions).length > 0 && { conditions: base.conditions }),
     stateBackend: deps.stateBackend,
     stackName,
+    // go-to-k/cdkd#6170: read at resolution time, so a context built before
+    // the first write marks the record (the diff pass) and one built after it
+    // (provisioning) each see the record as it is when they read it.
+    stackIdTail: () => deps.runStackIdTail()?.(),
+    // go-to-k/cdkd#6705: the signal receiver's real ARN, read live too.
+    stackIdOverride: () => deps.signalReceiverStackId(),
     ...(deps.exportIndexStore && { exportIndex: deps.exportIndexStore }),
     recordedImports: deps.recordedImports(),
     recordedOutputReads: deps.recordedOutputReads(),
@@ -138,6 +151,15 @@ export function buildResolverContext(
     // and the heal is memoized, so whichever asks first pays the one read.
     attributeHealer: (logicalId, resource) =>
       deps.attributeHealer().heal(logicalId, resource, stackName),
+    // go-to-k/cdkd#6940: read live, like the healer — rebuilt per deploy.
+    ...(deps.deferredReadiness && {
+      deferredReadiness: {
+        awaitReady: (logicalId: string, reason: string) =>
+          deps.deferredReadiness!().awaitReady(logicalId, reason),
+        readAfterReady: (logicalId: string, resource: ResourceState) =>
+          deps.attributeHealer().readAfterReadiness(logicalId, resource, stackName),
+      },
+    }),
     // The pairs the PARENT resolved for this stack, on a nested-stack child
     // engine only (issue #1903). NOT pre-loaded into the map below: the
     // resolver copies a pair across at the moment a resource's `{Ref: Param}`
@@ -171,10 +193,12 @@ export function buildResolverContext(
     // `hasMaskableValues`, not `size` (go-to-k/cdkd#1998): a parent bag
     // holding only LOG-ONLY needles (a `NoEcho` parameter's value) must still
     // reach the child's resolver, which masks with it and carries it into the
-    // bag of the child resource consuming the parameter. Every reader of
-    // this field that PERSISTS or positions still asks `size` itself.
+    // bag of the child resource consuming the parameter. A reader that
+    // PERSISTS or positions asks its own question: the copy above, and the
+    // recorder, take a bag holding only sub-floor marks too (#7284), and so
+    // does this field, whose `--verbose` lines read the marks.
     ...(deps.options.inheritedSecrets &&
-      hasMaskableValues(deps.options.inheritedSecrets) && {
+      carriesInheritedRedaction(deps.options.inheritedSecrets) && {
         inheritedSecrets: deps.options.inheritedSecrets,
       }),
     // go-to-k/cdkd#4819: the parent row's physical-id copies, ungated.
@@ -289,10 +313,20 @@ export function maskedInputSources(
 ): MaskedInputSources | undefined {
   const parameters = deps.secretsRun().fingerprintParameters;
   if (parameters === undefined) return undefined;
+  // go-to-k/cdkd#7050: the plan and every provisioning arm read the same
+  // passed-secret parameters and the same memoized run MACs.
+  const noEchoRun = deps.noEchoRun();
+  const passedSecret = noEchoRun.passedSecretParameters;
   return {
     template,
     parameterInput: parameters.parameterInput,
     conditions,
+    ...(passedSecret !== undefined &&
+      passedSecret.size > 0 && {
+        passedSecretMacs: passedSecretMacSources(passedSecret, conditions, async () =>
+          noEchoRun.noEchoMacs === undefined ? undefined : noEchoRun.noEchoMacs.macs()
+        ),
+      }),
     childTemplate: deps.secretsRun().fingerprintChildTemplates,
     resolve: async (node: unknown) => {
       // No healer, and the stale-attribute PROBE phase: an `Fn::GetAtt` the

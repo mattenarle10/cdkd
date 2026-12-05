@@ -96,16 +96,25 @@ vi.mock('../../../src/cli/upload-cfn-template.js', async () => {
   };
 });
 
-// The IAM::Policy pre-delete builds its OWN client.
+// The IAM::Policy pre-delete builds its OWN client. Its document reads
+// (go-to-k/cdkd#7435) go to `iamGet`, so `iamSend` sees the deletes and puts.
 const iamSend = vi.hoisted(() => vi.fn<(cmd: unknown) => Promise<unknown>>());
+const iamGet = vi.hoisted(() => vi.fn<(cmd: unknown) => Promise<unknown>>());
 vi.mock('@aws-sdk/client-iam', () => {
   class Cmd {
     constructor(public input: Record<string, unknown>) {}
   }
+  class GetCmd extends Cmd {}
   return {
     IAMClient: class {
-      send = iamSend;
+      send = (cmd: unknown) => (cmd instanceof GetCmd ? iamGet(cmd) : iamSend(cmd));
     },
+    GetRolePolicyCommand: class extends GetCmd {},
+    GetUserPolicyCommand: class extends GetCmd {},
+    GetGroupPolicyCommand: class extends GetCmd {},
+    PutRolePolicyCommand: class extends Cmd {},
+    PutUserPolicyCommand: class extends Cmd {},
+    PutGroupPolicyCommand: class extends Cmd {},
     DeleteRolePolicyCommand: class extends Cmd {},
     DeleteUserPolicyCommand: class extends Cmd {},
     DeleteGroupPolicyCommand: class extends Cmd {},
@@ -196,6 +205,8 @@ function cfnClient(
     getTemplateThrows?: boolean;
     /** The `call`-th DescribeStacks of `name` (the first is the pre-flight absence check) throws. */
     describeStacksThrowsOn?: { name: string; call: number };
+    /** The status DescribeStacks reports once the stack exists. */
+    stackStatus?: string;
   } = {}
 ) {
   const seen = new Map<string, number>();
@@ -209,7 +220,15 @@ function cfnClient(
         if (on && on.name === name && on.call === n) throw new Error('DescribeStacks throttled');
         if (n === 1) throw new Error('Stack does not exist');
         return {
-          Stacks: [{ StackId: `arn:aws:cloudformation:us-east-1:1:stack/${name}/u`, StackName: name, Tags: [] }],
+          Stacks: [
+            {
+              StackId: `arn:aws:cloudformation:us-east-1:1:stack/${name}/u`,
+              StackName: name,
+              Tags: [],
+              // What a failed phase 2 settles at (go-to-k/cdkd#7435's put-back waits for it).
+              StackStatus: opts.stackStatus ?? 'UPDATE_ROLLBACK_COMPLETE',
+            },
+          ],
         };
       }
       case 'DescribeType':
@@ -244,6 +263,7 @@ function deps(client: AwsClients['cloudFormation']) {
     } as unknown as LockManager,
     uploadOpts: { stateBucket: 'b' },
     lockOwner: 'test',
+    publishAssets: async () => 0,
     ssmClient: UNUSED_SSM,
   };
 }
@@ -264,6 +284,8 @@ beforeEach(() => {
   waitStackUpdate.mockReset();
   waitStackUpdate.mockResolvedValue(undefined);
   iamSend.mockReset();
+  iamGet.mockReset();
+  iamGet.mockResolvedValue({ PolicyDocument: encodeURIComponent('{"Statement":[]}') });
 });
 
 describe('Phase 1A: the Cause line renders the waiter rethrow through displayAwsMessage', () => {
@@ -292,7 +314,7 @@ describe('Phase 1A: the Cause line renders the waiter rethrow through displayAws
       rootStackInfoNestedTemplates: {},
       rootTemplateFormat: 'json',
       tree,
-      rootTemplate: { Resources: { MyBucket: { Type: 'AWS::S3::Bucket', Properties: {} } } },
+      rootTemplate: { Resources: { MyBucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: {} } } },
       cfnStackNameOverrides: { childMap: new Map() },
       rootParameters: [],
       deps: deps(cfnClient({ describeChangeSetThrows: true })),
@@ -356,7 +378,7 @@ describe('Phase 1A with nothing imported names no shell-active stack in its two 
         rootStackInfoNestedTemplates: {},
         rootTemplateFormat: 'json',
         tree,
-        rootTemplate: { Resources: { MyBucket: { Type: 'AWS::S3::Bucket', Properties: {} } } },
+        rootTemplate: { Resources: { MyBucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: {} } } },
         cfnStackNameOverrides: { root: cfn, childMap: new Map() },
         rootParameters: [],
         deps: deps(cfnClient({ describeChangeSetThrows: true })),
@@ -390,7 +412,7 @@ describe('Phase 1A failing after a stack was imported gives the whole-tree recov
     const childPath = join(tmp, 'Child.template.json');
     writeFileSync(
       childPath,
-      JSON.stringify({ Resources: { ChildBucket: { Type: 'AWS::S3::Bucket', Properties: {} } } }),
+      JSON.stringify({ Resources: { ChildBucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: {} } } }),
       'utf-8'
     );
     // Child 1A succeeds; root 1A (the second changeset wait) fails.
@@ -422,7 +444,7 @@ describe('Phase 1A failing after a stack was imported gives the whole-tree recov
       },
       rootTemplate: {
         Resources: {
-          ParentBucket: { Type: 'AWS::S3::Bucket', Properties: {} },
+          ParentBucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: {} },
           Child: {
             Type: 'AWS::CloudFormation::Stack',
             Properties: { TemplateURL: 'https://x/Child.template.json' },
@@ -458,7 +480,7 @@ describe('Phase 1A failing after a stack was imported gives the whole-tree recov
   });
 
   it('asks for no adoption when the failed stack has no nested children', async () => {
-    const leaf = { Resources: { B: { Type: 'AWS::S3::Bucket', Properties: {} } } };
+    const leaf = { Resources: { B: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: {} } } };
     const aPath = join(tmp, 'A.template.json');
     const bPath = join(tmp, 'B.template.json');
     writeFileSync(aPath, JSON.stringify(leaf), 'utf-8');
@@ -543,7 +565,7 @@ describe('Phase 1B: the Cause line renders the waiter rethrow through displayAws
     const childPath = join(tmp, 'Child.template.json');
     writeFileSync(
       childPath,
-      JSON.stringify({ Resources: { ChildBucket: { Type: 'AWS::S3::Bucket', Properties: {} } } }),
+      JSON.stringify({ Resources: { ChildBucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: {} } } }),
       'utf-8'
     );
     // Child 1A, root 1A succeed; root 1B (the third changeset wait) fails.
@@ -579,7 +601,7 @@ describe('Phase 1B: the Cause line renders the waiter rethrow through displayAws
       tree,
       rootTemplate: {
         Resources: {
-          ParentBucket: { Type: 'AWS::S3::Bucket', Properties: {} },
+          ParentBucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: {} },
           Child: {
             Type: 'AWS::CloudFormation::Stack',
             Properties: { TemplateURL: 'https://x/Child.template.json' },
@@ -630,7 +652,7 @@ describe('the nested pre-delete renders its failure like the single-stack path',
       tree,
       rootTemplate: {
         Resources: {
-          MyBucket: { Type: 'AWS::S3::Bucket', Properties: {} },
+          MyBucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: {} },
           HandlerPolicy: {
             Type: 'AWS::IAM::Policy',
             Properties: { PolicyName: 'HandlerPolicyName', Roles: ['RoleA'] },
@@ -693,7 +715,7 @@ describe('a nested stack blocked on its own remedy says so, not destroy-or-remov
       tree: { stackName: 'Root', region: 'us-east-1', state: root, nestedChildren: new Map() },
       rootTemplate: {
         Resources: {
-          MyBucket: { Type: 'AWS::S3::Bucket', Properties: {} },
+          MyBucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: {} },
           HandlerPolicy: {
             Type: 'AWS::IAM::Policy',
             Properties: { PolicyName: 'HandlerPolicyName', Roles: ['RoleA'] },
@@ -737,7 +759,7 @@ function policyTree(): {
     tree: { stackName: 'Root', region: 'us-east-1', state: root, nestedChildren: new Map() },
     rootTemplate: {
       Resources: {
-        MyBucket: { Type: 'AWS::S3::Bucket', Properties: {} },
+        MyBucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: {} },
         HandlerPolicy: {
             Type: 'AWS::IAM::Policy',
             Properties: { PolicyName: 'HandlerPolicyName', Roles: ['RoleA'] },
@@ -853,7 +875,7 @@ describe('the tree-wide confirmation does not call the pre-deletes unchanged (go
       rootStackInfoNestedTemplates: {},
       rootTemplateFormat: 'json',
       tree: { stackName: 'Root', region: 'us-east-1', state: root, nestedChildren: new Map() },
-      rootTemplate: { Resources: { MyBucket: { Type: 'AWS::S3::Bucket', Properties: {} } } },
+      rootTemplate: { Resources: { MyBucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: {} } } },
       cfnStackNameOverrides: { childMap: new Map() },
       rootParameters: [],
       deps: deps(cfnClient()),
@@ -880,7 +902,7 @@ describe('a nested pre-delete failure in a child names the stacks after it', () 
       childPath,
       JSON.stringify({
         Resources: {
-          ChildBucket: { Type: 'AWS::S3::Bucket', Properties: {} },
+          ChildBucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: {} },
           ChildPolicy: {
             Type: 'AWS::IAM::Policy',
             Properties: { PolicyName: 'ChildPolicyName', Roles: ['RoleA'] },
@@ -929,7 +951,7 @@ describe('a nested pre-delete failure in a child names the stacks after it', () 
       },
       rootTemplate: {
         Resources: {
-          ParentBucket: { Type: 'AWS::S3::Bucket', Properties: {} },
+          ParentBucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: {} },
           Child: {
             Type: 'AWS::CloudFormation::Stack',
             Properties: { TemplateURL: 'https://x/Child.template.json' },
@@ -969,7 +991,7 @@ describe('a nested pre-delete failure in the ROOT, after its child was imported'
     const childPath = join(tmp, 'Child.template.json');
     writeFileSync(
       childPath,
-      JSON.stringify({ Resources: { ChildBucket: { Type: 'AWS::S3::Bucket', Properties: {} } } }),
+      JSON.stringify({ Resources: { ChildBucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: {} } } }),
       'utf-8'
     );
     const root = state('Root', {
@@ -1006,7 +1028,7 @@ describe('a nested pre-delete failure in the ROOT, after its child was imported'
       },
       rootTemplate: {
         Resources: {
-          ParentBucket: { Type: 'AWS::S3::Bucket', Properties: {} },
+          ParentBucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: {} },
           RootPolicy: {
             Type: 'AWS::IAM::Policy',
             Properties: { PolicyName: 'RootPolicyName', Roles: ['RoleA'] },
@@ -1088,7 +1110,7 @@ function childTree(
     rootTemplate: {
       ...(rootExtra.rootParameters && { Parameters: rootExtra.rootParameters }),
       Resources: {
-        ParentBucket: { Type: 'AWS::S3::Bucket', Properties: {} },
+        ParentBucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: {} },
         Child: {
           Type: 'AWS::CloudFormation::Stack',
           Properties: {
@@ -1113,7 +1135,7 @@ describe('a nested child policy naming a role through a Parameter is CHECKED (se
   const childTemplate = {
     Parameters: { ParentRoleRef: { Type: 'String' } },
     Resources: {
-      ChildBucket: { Type: 'AWS::S3::Bucket', Properties: {} },
+      ChildBucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: {} },
       ChildPolicy: {
         Type: 'AWS::IAM::Policy',
         Properties: { PolicyName: 'ChildPolicyName', Roles: [{ Ref: 'ParentRoleRef' }] },
@@ -1201,7 +1223,7 @@ describe('the nested pre-delete wrapper renders a forged logical id with its own
       tree: { stackName: 'Root', region: 'us-east-1', state: root, nestedChildren: new Map() },
       rootTemplate: {
         Resources: {
-          MyBucket: { Type: 'AWS::S3::Bucket', Properties: {} },
+          MyBucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: {} },
           [forged]: {
             Type: 'AWS::IAM::Policy',
             Properties: { PolicyName: 'HandlerPolicyName', Roles: ['RoleA'] },
@@ -1249,7 +1271,7 @@ describe('the nested pre-delete failure describes a non-inert recorded physical 
       tree: { stackName: 'Root', region: 'us-east-1', state: root, nestedChildren: new Map() },
       rootTemplate: {
         Resources: {
-          MyBucket: { Type: 'AWS::S3::Bucket', Properties: {} },
+          MyBucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: {} },
           HandlerPolicy: {
             Type: 'AWS::IAM::Policy',
             Properties: { PolicyName: physicalId, Roles: ['RoleA'] },
@@ -1287,12 +1309,12 @@ describe('a failure in the MIDDLE of a 3-stack tree gives the whole-tree recover
     // Grand (leaf) completes; Child's pre-delete fails; Root is not reached.
     writeFileSync(
       join(tmp, 'Grand.template.json'),
-      JSON.stringify({ Resources: { GrandBucket: { Type: 'AWS::S3::Bucket', Properties: {} } } }),
+      JSON.stringify({ Resources: { GrandBucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: {} } } }),
       'utf-8'
     );
     const childTemplate = {
       Resources: {
-        ChildBucket: { Type: 'AWS::S3::Bucket', Properties: {} },
+        ChildBucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: {} },
         ChildPolicy: {
           Type: 'AWS::IAM::Policy',
           Properties: { PolicyName: 'ChildPolicyName', Roles: ['RoleA'] },
@@ -1379,14 +1401,14 @@ describe('a failure in the MIDDLE of a 3-stack tree gives the whole-tree recover
       .mockRejectedValueOnce(new Error('adoption failed'));
     writeFileSync(
       join(tmp, 'Grand.template.json'),
-      JSON.stringify({ Resources: { GrandBucket: { Type: 'AWS::S3::Bucket', Properties: {} } } }),
+      JSON.stringify({ Resources: { GrandBucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: {} } } }),
       'utf-8'
     );
     const t = childTree(
       tmp,
       {
         Resources: {
-          ChildBucket: { Type: 'AWS::S3::Bucket', Properties: {} },
+          ChildBucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: {} },
           Grand: {
             Type: 'AWS::CloudFormation::Stack',
             Properties: { TemplateURL: 'https://x/Grand.template.json' },
@@ -1473,7 +1495,7 @@ describe('nested parameter values: the check reads what the changeset submits (g
   const childTemplate = (paramType = 'String') => ({
     Parameters: { RoleParam: { Type: paramType } },
     Resources: {
-      ChildBucket: { Type: 'AWS::S3::Bucket', Properties: {} },
+      ChildBucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: {} },
       ChildPolicy: {
         Type: 'AWS::IAM::Policy',
         Properties: { PolicyName: 'ChildPolicyName', Roles: [{ Ref: 'RoleParam' }] },
@@ -1740,7 +1762,7 @@ describe('nested parameter values carry through a grandparent chain', () => {
       JSON.stringify({
         Parameters: { G: { Type: 'String' } },
         Resources: {
-          GrandBucket: { Type: 'AWS::S3::Bucket', Properties: {} },
+          GrandBucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: {} },
           GrandPolicy: {
             Type: 'AWS::IAM::Policy',
             Properties: { PolicyName: 'GrandPolicyName', Roles: [{ Ref: 'G' }] },
@@ -1754,7 +1776,7 @@ describe('nested parameter values carry through a grandparent chain', () => {
       {
         Parameters: { C: { Type: 'String' } },
         Resources: {
-          ChildBucket: { Type: 'AWS::S3::Bucket', Properties: {} },
+          ChildBucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: {} },
           Grand: {
             Type: 'AWS::CloudFormation::Stack',
             Properties: { TemplateURL: 'https://x/Grand.template.json', Parameters: { G: { Ref: 'C' } } },
@@ -1860,7 +1882,7 @@ describe('the nested resume tail notes each withheld orphan command above it (go
     const rootName = names.root ?? 'Root';
     const idA = names.A ?? 'A';
     const idB = names.B ?? 'B';
-    const leaf = { Resources: { B: { Type: 'AWS::S3::Bucket', Properties: {} } } };
+    const leaf = { Resources: { B: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: {} } } };
     const aPath = join(tmp, 'A.template.json');
     const bPath = join(tmp, 'B.template.json');
     writeFileSync(aPath, JSON.stringify(leaf), 'utf-8');
@@ -2245,7 +2267,7 @@ describe('every failure after a Phase 1A IMPORT gives the recovery, and names on
   });
   afterEach(() => rmSync(tmp, { recursive: true, force: true }));
 
-  const LEAF_CHILD = { Resources: { ChildBucket: { Type: 'AWS::S3::Bucket', Properties: {} } } };
+  const LEAF_CHILD = { Resources: { ChildBucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: {} } } };
   const POLICY_RECORD = {
     HandlerPolicy: {
       physicalId: 'HandlerPolicyName',
@@ -2291,14 +2313,14 @@ describe('every failure after a Phase 1A IMPORT gives the recovery, and names on
   function grandTree(child: { rows?: Record<string, unknown>; records?: StackState['resources'] } = {}) {
     writeFileSync(
       join(tmp, 'Grand.template.json'),
-      JSON.stringify({ Resources: { GrandBucket: { Type: 'AWS::S3::Bucket', Properties: {} } } }),
+      JSON.stringify({ Resources: { GrandBucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: {} } } }),
       'utf-8'
     );
     const t = childTree(
       tmp,
       {
         Resources: {
-          ChildBucket: { Type: 'AWS::S3::Bucket', Properties: {} },
+          ChildBucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: {} },
           Grand: {
             Type: 'AWS::CloudFormation::Stack',
             Properties: { TemplateURL: 'https://x/Grand.template.json' },
@@ -2354,6 +2376,18 @@ describe('every failure after a Phase 1A IMPORT gives the recovery, and names on
     expect(message).not.toContain('Before this stack');
   });
 
+  it('A: a root whose only phase-2 work is its Outputs is told to run phase 2 (go-to-k/cdkd#7436)', async () => {
+    waitChangeSetCreate.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('boom'));
+    const t = childTree(tmp, LEAF_CHILD, { ChildBucket: bucket('b2') });
+    (t.rootTemplate as Record<string, unknown>)['Outputs'] = {
+      Name: { Value: { Ref: 'ParentBucket' } },
+    };
+    const { message } = await run(t);
+    expect(message).toContain("Phase 1A IMPORT changeset failed for cdkd stack 'Root'");
+    expect(message).toContain("Once this stack's IMPORT and phase 2 succeed by hand");
+    expect(message).not.toContain('Before this stack');
+  });
+
   it('B: a failed read of the stack right after its IMPORT; a non-root leaf still owes the closing tag update', async () => {
     // Child's DescribeStacks after its 1A (its second DescribeStacks) fails.
     const { message } = await run(
@@ -2373,6 +2407,36 @@ describe('every failure after a Phase 1A IMPORT gives the recovery, and names on
         "  cdkd state orphan 'Root~Child' --stack-region us-east-1\n"
     );
     expect(message).toContain("Stacks not yet imported (still cdkd-managed): 'Root'.");
+  });
+
+  it('B: a non-root leaf whose only phase-2 work is its Outputs owes the tag update only for a no-change phase 2 (go-to-k/cdkd#7436)', async () => {
+    const { message } = await run(
+      childTree(
+        tmp,
+        { ...LEAF_CHILD, Outputs: { Name: { Value: { Ref: 'ChildBucket' } } } },
+        { ChildBucket: bucket('b2') }
+      ),
+      cfnClient({ describeStacksThrowsOn: { name: 'Root-Child', call: 2 } })
+    );
+    expect(message).toContain(
+      "Once this stack's phase 2 and closing no-op tag update if CloudFormation answers that " +
+        'phase 2 with no changes (which moves it out of IMPORT_COMPLETE, for the adoption by its ' +
+        'parent) succeed by hand, clean up its record the same way:\n'
+    );
+  });
+
+  it('C: a failed phase 2 with nothing to create asks only for that phase 2 (go-to-k/cdkd#7436)', async () => {
+    // The child's IMPORT change set is created; its phase-2 UPDATE's is not.
+    waitChangeSetCreate.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('boom'));
+    const { message } = await run(
+      childTree(
+        tmp,
+        { ...LEAF_CHILD, Outputs: { Name: { Value: { Ref: 'ChildBucket' } } } },
+        { ChildBucket: bucket('b2') }
+      )
+    );
+    expect(message).toContain("Phase 2 (UPDATE) failed for cdkd stack 'Root~Child'");
+    expect(message).toContain("Once this stack's phase 2 succeeds by hand");
   });
 
   it('B: a failed read of a MIDDLE stack right after its IMPORT still asks for its adoption', async () => {
@@ -2551,5 +2615,167 @@ describe('every failure after a Phase 1A IMPORT gives the recovery, and names on
     expect(err.message).toContain('pre-delete of HandlerPolicy');
     expect(err.message.split('aws iam delete-role-policy')).toHaveLength(2);
     expect(err.message).not.toContain("Before this stack's phase 2");
+  });
+});
+
+describe('the nested path puts back the pre-deleted policies and publishes assets first (go-to-k/cdkd#7435)', () => {
+  const run = (d: Parameters<typeof runPerStackImportLoop>[0]['deps'], tree = policyTree()) =>
+    runPerStackImportLoop({
+      lockRecovery: {},
+      rootStackName: 'Root',
+      rootRegion: 'us-east-1',
+      rootStackInfoNestedTemplates: {},
+      rootTemplateFormat: 'json',
+      tree: tree.tree,
+      rootTemplate: tree.rootTemplate,
+      cfnStackNameOverrides: { childMap: new Map() },
+      rootParameters: [],
+      deps: d,
+      options: OPTIONS,
+    }).then(
+      () => {
+        throw new Error('expected a rejection');
+      },
+      (e: unknown) => e as Error
+    );
+  const puts = () =>
+    iamSend.mock.calls
+      .map((c) => (c[0] as { input: Record<string, unknown> }).input)
+      .filter((i) => i['PolicyDocument'] !== undefined);
+
+  it('puts the policy back after a failed phase 2, and says to delete it again', async () => {
+    iamSend.mockResolvedValue({});
+    waitStackUpdate.mockRejectedValue(new Error('Custom::CDKBucketDeployment failed'));
+    const client = cfnClient();
+    const err = await run(deps(client));
+    expect(puts()).toEqual([
+      { PolicyName: 'HandlerPolicyName', PolicyDocument: '{"Statement":[]}', RoleName: 'RoleA' },
+    ]);
+    expect(err.message).toContain('cdkd put back the 1 inline policy attachment(s)');
+    // The put-back read the stack's status after phase 2 failed, then wrote.
+    const send = client.send as unknown as {
+      mock: { calls: Array<[{ _name: string }]>; invocationCallOrder: number[] };
+    };
+    const describeOrders = send.mock.calls
+      .map((c, i) => [c[0]._name, send.mock.invocationCallOrder[i]!] as const)
+      .filter(([n]) => n === 'DescribeStacks')
+      .map(([, o]) => o);
+    const putOrders = iamSend.mock.invocationCallOrder.filter(
+      (_, i) => (iamSend.mock.calls[i]![0] as { input: Record<string, unknown> }).input['PolicyDocument'] !== undefined
+    );
+    const updateFailedAt = waitStackUpdate.mock.invocationCallOrder[0]!;
+    const settleReads = describeOrders.filter((o) => o > updateFailedAt);
+    expect(settleReads.length).toBeGreaterThan(0);
+    expect(Math.min(...putOrders)).toBeGreaterThan(Math.max(...settleReads));
+    expect(err.message).toContain(
+      "Delete them again right before that UPDATE:\n  aws iam delete-role-policy --role-name '<RoleName>'"
+    );
+  });
+
+  it('a phase 2 that settles UPDATE_COMPLETE puts nothing back and says to skip the UPDATE', async () => {
+    iamSend.mockResolvedValue({});
+    waitStackUpdate.mockRejectedValue(new Error('Waiter timed out'));
+    const err = await run(deps(cfnClient({ stackStatus: 'UPDATE_COMPLETE' })));
+    const puts = iamSend.mock.calls.filter(
+      (c) => (c[0] as { input: Record<string, unknown> }).input['PolicyDocument'] !== undefined
+    );
+    expect(puts).toEqual([]);
+    expect(err.message).toContain('Its phase 2 completed after all: skip that UPDATE');
+  });
+
+  it('puts back what an earlier entry removed when a later pre-delete fails', async () => {
+    const tree = policyTree();
+    tree.tree.state.resources['SecondPolicy'] = {
+      physicalId: 'SecondPolicyName',
+      resourceType: 'AWS::IAM::Policy',
+      properties: { Roles: ['RoleB'] },
+      attributes: {},
+      dependencies: [],
+    };
+    (tree.rootTemplate['Resources'] as Record<string, unknown>)['SecondPolicy'] = {
+      Type: 'AWS::IAM::Policy',
+      Properties: { PolicyName: 'SecondPolicyName', Roles: ['RoleB'] },
+    };
+    iamSend.mockImplementation(async (cmd) => {
+      const input = (cmd as { input: Record<string, unknown> }).input;
+      if (input['RoleName'] === 'RoleB' && input['PolicyDocument'] === undefined) {
+        throw new Error('AccessDenied');
+      }
+      return {};
+    });
+    const err = await run(deps(cfnClient()), tree);
+    expect(err.message).toContain('pre-delete of SecondPolicy');
+    // RoleA's policy was removed before RoleB's delete failed; both go back
+    // (RoleB's delete may have landed before it reported the failure).
+    expect(puts().map((p) => p['RoleName'])).toEqual(['RoleA', 'RoleB']);
+  });
+
+  it('publishes the assets after the confirmation and before the first IMPORT, and a failure changes nothing', async () => {
+    const client = cfnClient();
+    const publishAssets = vi.fn(async () => {
+      throw new Error('Refusing to export: asset publish failed');
+    });
+    // A custom resource phase 2 creates is what reads an asset.
+    const tree = policyTree();
+    tree.tree.state.resources['Seed'] = {
+      physicalId: 'seed-1',
+      resourceType: 'Custom::Seed',
+      properties: {},
+      attributes: {},
+      dependencies: [],
+    };
+    (tree.rootTemplate['Resources'] as Record<string, unknown>)['Seed'] = {
+      Type: 'Custom::Seed',
+      Properties: { ServiceToken: 'arn:aws:lambda:us-east-1:1:function:f' },
+    };
+    const err = await runPerStackImportLoop({
+      lockRecovery: {},
+      rootStackName: 'Root',
+      rootRegion: 'us-east-1',
+      rootStackInfoNestedTemplates: {},
+      rootTemplateFormat: 'json',
+      tree: tree.tree,
+      rootTemplate: tree.rootTemplate,
+      cfnStackNameOverrides: { childMap: new Map() },
+      rootParameters: [],
+      deps: { ...deps(client), publishAssets },
+      options: { ...OPTIONS, includeNonImportable: true },
+    }).then(
+      () => {
+        throw new Error('expected a rejection');
+      },
+      (e: unknown) => e as Error
+    );
+    expect(err.message).toBe('Refusing to export: asset publish failed');
+    const sentNames = (client.send as unknown as { mock: { calls: Array<[{ _name: string }]> } })
+      .mock.calls.map((c) => c[0]._name);
+    expect(sentNames).not.toContain('CreateChangeSet');
+    expect(iamSend).not.toHaveBeenCalled();
+  });
+
+  it('does not publish assets when phase 2 only re-creates an IAM policy', async () => {
+    iamSend.mockResolvedValue({});
+    const publishAssets = vi.fn(async () => 0);
+    await run({ ...deps(cfnClient()), publishAssets }).catch(() => undefined);
+    expect(publishAssets).not.toHaveBeenCalled();
+  });
+
+  it('does not publish assets for a tree with no phase-2 work', async () => {
+    const root = state('Root', { MyBucket: bucket('b1') });
+    const publishAssets = vi.fn(async () => 0);
+    await runPerStackImportLoop({
+      lockRecovery: {},
+      rootStackName: 'Root',
+      rootRegion: 'us-east-1',
+      rootStackInfoNestedTemplates: {},
+      rootTemplateFormat: 'json',
+      tree: { stackName: 'Root', region: 'us-east-1', state: root, nestedChildren: new Map() },
+      rootTemplate: { Resources: { MyBucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: {} } } },
+      cfnStackNameOverrides: { childMap: new Map() },
+      rootParameters: [],
+      deps: { ...deps(cfnClient()), publishAssets },
+      options: OPTIONS,
+    }).catch(() => undefined);
+    expect(publishAssets).not.toHaveBeenCalled();
   });
 });

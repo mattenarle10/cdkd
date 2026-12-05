@@ -44,7 +44,7 @@ vi.mock('../../../src/cli/config-loader.js', () => ({
 }));
 
 vi.mock('../../../src/state/s3-state-backend.js', () => ({
-  S3StateBackend: vi.fn().mockImplementation(() => ({
+  S3StateBackend: vi.fn(() => ({
     getRawObject: mocks.getRawObjectMock,
     verifyBucketExists: mocks.verifyBucketExistsMock,
     listStacks: mocks.listStacksMock,
@@ -53,14 +53,14 @@ vi.mock('../../../src/state/s3-state-backend.js', () => ({
 }));
 
 vi.mock('../../../src/state/export-index-store.js', () => ({
-  ExportIndexStore: vi.fn().mockImplementation(() => ({ lookup: mocks.lookupMock })),
+  ExportIndexStore: vi.fn(() => ({ lookup: mocks.lookupMock })),
 }));
 
 vi.mock('../../../src/utils/aws-clients.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../../src/utils/aws-clients.js')>();
   return {
     ...actual,
-    AwsClients: vi.fn().mockImplementation(() => ({ s3: {}, destroy: vi.fn() })),
+    AwsClients: vi.fn(() => ({ s3: {}, destroy: vi.fn() })),
   };
 });
 
@@ -130,7 +130,7 @@ describe('local-state-loader: an unconvertible rejection still degrades (#3361)'
     mocks.getStateMock.mockResolvedValue(stateWithExport('SharedName', 'from-scan'));
 
     await expect((await resolver()).resolveImport('SharedName')).resolves.toBe('from-scan');
-    expect(mocks.getStateMock).toHaveBeenCalledWith('Producer', 'us-east-1');
+    expect(mocks.getStateMock).toHaveBeenCalledWith('Producer', 'us-east-1', { readOnly: true });
     expect(debugLine('exports index lookup failed')).toContain(PLACEHOLDER);
   });
 

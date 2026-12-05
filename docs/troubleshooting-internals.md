@@ -57,7 +57,10 @@ treated as expired.
 
 `deploy`, `destroy`, `state destroy` and `rollback` handle both `SIGINT` and
 `SIGTERM`. The first signal finishes in-flight operations, saves state and
-releases the lock. On a deploy it also records a rollback journal.
+releases the lock. On a deploy it also records a rollback journal, except
+during the cleanup phase, after every change and output landed: the deploy
+already succeeded, so it records none, and what the cleanup had not deleted
+stays in state for the next deploy.
 
 GitHub Actions escalates `SIGINT` to `SIGTERM` about 7.5 s later and to
 `SIGKILL` about 2.5 s after that. A job whose in-flight AWS operation outlasts
@@ -157,12 +160,21 @@ schedule is chosen per error class.
 
 **Throttling and transient** covers rate limits, a resource still leaving
 `Pending`, an async delete releasing a dependency, and HTTP 500 / 502 / 503 /
-504, the same four the AWS SDK's own retry strategy treats as transient.
+504, the same four the AWS SDK's own retry strategy treats as transient. For a
+create of a type whose provider declares the create idempotent (a put of the
+whole document keyed by its parent: `AWS::S3::BucketPolicy`,
+`AWS::SQS::QueuePolicy`, `AWS::SNS::TopicPolicy`,
+`AWS::Lambda::EventInvokeConfig`), it also covers a connection reset, a broken
+pipe and a client-side timeout after the request was sent. Any other create
+stops on those, because one that may have landed is not made twice.
 
 **IAM propagation** covers `Invalid IAM Instance Profile`, `cannot be
 assumed`, `not authorized to perform`, `Policy Error: PrincipalNotFound`,
-`not authorized to access the Log Destination`, `does not have a trust
-relationship allowing` and similar. A message that also says `with an explicit
+`not authorized to access the Log Destination`, `is not authorized to create
+managed-rule` (a Step Functions `.sync` integration's first deploy in a
+region), `does not have a trust relationship allowing`, a resource policy
+refused for naming a role the same deploy just created (S3, SNS, SQS, KMS,
+Secrets Manager, ECR, Backup, EFS, EventBridge) and similar. A message that also says `with an explicit
 deny` is excluded and not retried at all: a policy's `Deny` does not
 propagate away ([#4969](https://github.com/go-to-k/cdkd/issues/4969)). cdkd creates an IAM entity and consumes it
 one to three seconds later, faster than IAM propagates, and this class usually
@@ -288,6 +300,107 @@ does, while Go's `net/http` prefers the upper-case one.
 
 A CIDR entry in `NO_PROXY` is ignored because a hostname never contains `/`,
 so the entry falls into the exact-match branch and can never match.
+
+## S3 endpoint overrides and path-style addressing
+
+The AWS SDK for JavaScript v3 honours an S3 endpoint override but keeps
+building virtual-hosted URLs against it (`http://<bucket>.s3:4566/<key>`),
+which an S3 emulator usually cannot answer. It also ignores the profile's
+`s3 = addressing_style` setting. cdkd therefore applies the AWS CLI's rule to
+every S3 client it builds, plus the AWS CDK CLI's `CDK_S3_FORCE_PATH_STYLE`:
+
+| Configuration | Addressing |
+| --- | --- |
+| No S3 endpoint override, no `addressing_style` | Virtual-hosted, unchanged |
+| An override: `AWS_ENDPOINT_URL_S3`, `AWS_ENDPOINT_URL`, or `endpoint_url` (in the profile or its `services` section) | Path-style: `http://s3:4566/<bucket>/<key>` |
+| An override plus `addressing_style = virtual` | Virtual-hosted |
+| `addressing_style = path` | Path-style, with or without an override |
+| `CDK_S3_FORCE_PATH_STYLE` set to any non-empty value | Path-style, even with `addressing_style = virtual` |
+
+`AWS_IGNORE_CONFIGURED_ENDPOINT_URLS=true` turns the override off, and with
+it the override-driven path-style switch (`addressing_style = path` and
+`CDK_S3_FORCE_PATH_STYLE` still apply). The profile is the one `--profile` or `AWS_PROFILE`
+selects. As in the AWS CLI, `addressing_style` is read from the profile's
+`s3` section in the config file, unless the same profile in the shared
+credentials file has an `s3` section, which then replaces it. With
+`--verbose`, cdkd prints a line saying why path-style is on.
+
+`CDK_S3_FORCE_PATH_STYLE` behaves exactly as in the AWS CDK CLI: any
+non-empty value turns path-style on, including `false` and `0`. Unset it, or
+set it to the empty string, to leave the decision to the table above.
+
+```ini
+[profile emulator]
+endpoint_url = http://localhost:4566
+s3 =
+  addressing_style = virtual   # opt back out of path-style
+```
+
+Path-style does not apply to S3 Express directory buckets; their URLs are the
+same either way.
+
+### The custom-resource response endpoint
+
+A custom resource's handler sends its result to a pre-signed S3 URL cdkd
+generates. When cdkd reaches the emulator under one name and the handler's
+Lambda must use another, set `CDKD_CR_S3_ENDPOINT_URL`. It is modelled on
+the AWS CDK CLI's `AWS_ENDPOINT_URL_S3_FOR_CLOUDFORMATION`, which does the same
+for the template URL the CDK CLI hands to CloudFormation; cdkd applies it to
+the custom-resource response URL instead.
+
+```bash
+AWS_ENDPOINT_URL_S3=http://localhost:4566 \
+CDKD_CR_S3_ENDPOINT_URL=http://s3:4566 \
+  cdkd deploy   # cdkd uses localhost; the response URL is signed for s3:4566
+```
+
+| `CDKD_CR_S3_ENDPOINT_URL` | Effect |
+| --- | --- |
+| Unset or empty | The response URL uses cdkd's own S3 endpoint |
+| An `http://` or `https://` URL | Only the response URL is signed for it, path-style unless `addressing_style = virtual` without `CDK_S3_FORCE_PATH_STYLE` |
+| Anything else (no scheme, user info, a query) | The custom resource fails before it is invoked, naming the variable |
+
+The URL is signed for that host rather than rewritten afterwards, because the
+host is part of the signature.
+
+> [!WARNING]
+> CDK's Node.js custom-resource handlers (for example S3 `autoDeleteObjects`,
+> `AwsCustomResource` and the `Provider` framework) send their response over
+> https to port 443, whatever scheme and port the response URL carries. Against
+> an endpoint such as `http://s3:4566` or `https://s3:8443` they cannot respond,
+> and the custom resource waits until it times out. Python `cfnresponse`
+> handlers use the full URL and are unaffected. cdkd warns once per run when
+> `CDKD_CR_S3_ENDPOINT_URL` is not https on port 443. For Node.js handlers,
+> serve the emulator's S3 over TLS on port 443 (for example behind a
+> TLS-terminating proxy), and set `CDKD_CR_S3_ENDPOINT_URL=https://<host>`.
+
+The handlers verify the proxy's certificate with Node's default TLS settings,
+so the Lambda runtime must trust it. Either point `NODE_EXTRA_CA_CERTS` at a
+PEM file of the CA inside the Lambda container, or, against the emulator only,
+turn verification off with `NODE_TLS_REJECT_UNAUTHORIZED=0` so a self-signed
+certificate works.
+
+If the emulator cannot set environment variables on every Lambda container,
+set `NODE_TLS_REJECT_UNAUTHORIZED` from the CDK app with an aspect. The aspect
+below turns verification off for every Lambda function in the app, not only
+the custom-resource handlers, so apply it only when you deploy to the
+emulator, never to real AWS. `LOCAL_EMULATOR` is a variable you set yourself
+for emulator deployments:
+
+```ts
+import { Aspects, CfnResource, IAspect } from 'aws-cdk-lib';
+import { IConstruct } from 'constructs';
+
+class InsecureTlsForEmulator implements IAspect {
+  visit(node: IConstruct) {
+    if (node instanceof CfnResource && node.cfnResourceType === 'AWS::Lambda::Function') {
+      node.addPropertyOverride('Environment.Variables.NODE_TLS_REJECT_UNAUTHORIZED', '0');
+    }
+  }
+}
+
+if (process.env.LOCAL_EMULATOR) Aspects.of(app).add(new InsecureTlsForEmulator());
+```
 
 ## Related
 

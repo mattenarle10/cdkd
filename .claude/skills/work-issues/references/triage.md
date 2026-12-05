@@ -23,22 +23,29 @@ gh api --paginate 'repos/{owner}/{repo}/issues?state=open&per_page=100' \
 ```
 
 **The `backfill-type` exclusion is load-bearing** (#2949): a
-slice's `created_at` moves with the coverage map, so §3-0 misreads it.
+slice's `created_at` moves with the coverage map, so §3-0 misreads it. It also
+hides the type issues, whose comments hold the claims: an empty pick comes
+only AFTER both commands below, naming each type issue and its unclaimed rows
+(#6052):
 
-To WORK the campaign, take a type's own issue (`gh issue list --label
-backfill-type`) and read its comments, which hold the claims and measurements —
-REQUIRED before returning an empty pick, since this query hides them
-(2026-11-02: a "0 picks" left four unclaimed type issues unread);
-§4's claim comment goes there, and `filing.md` §5-f says when to write `Closes`.
-A row no live run can prove (AWS-removed preview, third-party account)
-CLOSES via `unhandledByDesign` plus the measured reason: still a silent-drop
-row, so it CC-routes where a CC route exists (#5636).
+```bash
+gh issue list --label backfill-type
+gh issue view <n> --comments    # each one listed
+```
+
+§4's claim comment goes on that type issue, and `filing.md` §5-f says when to write `Closes`.
+A row no live run can prove (AWS-removed preview, third-party account, or
+one the maintainer ruled out of scope for its dedicated infrastructure)
+CLOSES via `unhandledByDesign` plus the measured reason or a link to the
+ruling: still a silent-drop row, so it CC-routes where a CC route exists
+(#5636). A type issue left with only such rows is a pick to DECLARE them, not
+to wire them, never "no actionable row" (#6212).
 
 ## 2. Map the collision landscape
 
 ```bash
 git fetch origin -q                    # REQUIRED before the ref probe below
-git worktree list
+git worktree list --porcelain           # skip your own tree and `prunable` ones
 gh pr list --state open --limit 200 --json number,title,headRefName,files,changedFiles
 # `files` stops at 100 per PR: where changedFiles is larger, page the rest with
 # `gh api --paginate repos/go-to-k/cdkd/pulls/<N>/files -q '.[].filename'`.
@@ -48,10 +55,11 @@ gh pr list --state open --limit 200 --json number,title,headRefName,files,change
 git for-each-ref --sort=-committerdate \
   --format='%(committerdate:iso) %(refname:short)' refs/remotes/origin | head -10
 
-# Per live worktree, under the ABSOLUTE <MAIN_CHECKOUT> the launch-mode probe
-# printed. The diff is EVERY file that lane holds.
-git -C "<MAIN_CHECKOUT>/.claude/worktrees/<w>" diff --name-only origin/main...HEAD
-git -C "<MAIN_CHECKOUT>/.claude/worktrees/<w>" status --porcelain
+# Per live worktree: every `worktree` path the list above prints, never a
+# glob of <MAIN_CHECKOUT>/.claude/worktrees/ (peer lanes in sibling workspaces
+# live outside it, #5890's run). The diff is EVERY file that lane holds.
+git -C "<worktree path>" diff --name-only origin/main...HEAD
+git -C "<worktree path>" status --porcelain
 ```
 
 Every probe is scoped to YOUR CLONE — a peer elsewhere is invisible until it
@@ -76,8 +84,8 @@ and stand down (claim.md) only when the fix needs those lines (#4516).
 The contested cross-cutting files:
 `src/deployment/{deploy-engine,intrinsic-function-resolver,retry,retryable-errors,rollback-executor}.ts` (and `src/deployment/{deploy-engine,intrinsic-resolver,retryable-errors,rollback-executor}/*.ts`),
 `src/analyzer/{dag-builder,template-parser}.ts`,
-`src/provisioning/{register-providers,provider-registry}.ts`,
-`src/cli/commands/{deploy,destroy,destroy-runner,export}.ts`,
+`src/provisioning/{register-providers,provider-registry}.ts` (and `src/provisioning/provider-registry/*.ts`),
+`src/cli/commands/{deploy,destroy,destroy-runner,export}.ts` (and `src/cli/commands/destroy-runner/*.ts`),
 `scripts/check-provider-update-context.ts` and
 `tests/unit/scripts/provider-update-context.test.ts` (the checker's
 `OMITS_UPDATE_CONTEXT` and the test's expected `declaring` list move when a
@@ -108,32 +116,72 @@ unreached ones stood down with a four-field comment.
   Taking a `next`, the claim says why it no longer applies ("an integ run" is
   no reason).
 
+**A candidate whose root cause a CLOSED issue already fixed is a RECURRENCE**
+(`gh issue list --state all --search '<root-cause concept>'`). Return that
+issue number in the table, and brief the lane with `implement.md` §5-b's class
+closure; never brief it as a second instance (#7037 of #6303).
+
 **Resolve every premise against the tree at CLAIM time**, the issue's OWN
 record included (its comments; a body's "conditional on #N": read N's `state`;
 an umbrella's row ticks lag its claim-release comments — `ship.md`'s "Release
 the claims" — so read those and the PRs they name BEFORE ranking a row, #1160) —
-already-done, not-yet-true and WRONG look identical from the title. Grep the
-asserted SYMBOL, not the body's paths or line numbers; a body PROPOSING a mechanism has no symbol, so resolve its EFFECT — what on
+done, not-yet-true and WRONG look alike by title. "WRONG" /
+"not cdkd" needs BOTH sides of the boundary read: the handler or asset that
+consumes cdkd's output too, from `node_modules` (#5871). An integ-FAIL
+issue's premise starts at its fixture's ledger rows (`git log -p --
+docs/_generated/integ-last-run.tsv`): a `flow`, bucket or `note` unlike every
+PASS's, or a last PASS older than an intended `src/**` change to what it
+asserts, puts the fix in the FIXTURE — 6 of sweep #7208's 7 (#7305, #7308,
+#7309, #7304, #7307), three of whose body premises were wrong. Grep the
+asserted SYMBOL, not the body's paths or line numbers; a `src/local/` hit
+headed `Shim:` puts the fix in go-to-k/cdk-local, which the claim names, and a
+cdkd bump PR closes the issue (#6717); a body PROPOSING a mechanism has no symbol, so resolve its EFFECT — what on
 `origin/main` already produces it (#2286). On an empty grep,
 `gh pr list --state all --search <symbol>` separates "premise wrong" from
 "premise on an unmerged branch". A fix choosing accept / refuse / replace /
 update, or a backfill wiring a shape (#5204), has a CFn premise:
 `aws cloudformation describe-type --type RESOURCE --type-name <T> --query
 Schema` (`required`, `createOnlyProperties`), else a throwaway change set
-(delete its stack, then its leftovers, e.g. FSx final backups, #5206),
-BEFORE design (#3769): measure a removal ALONE and BESIDE another change, poll
+(set `SkipFinalBackup` / `FinalBackup: false` where the type allows; delete its
+stack, then its leftovers — FSx final backups carry no tags, so sweep them by
+the persisted fs id before reporting zero resources, #5206; a cross-region RDS
+backup replication survives `DeleteAutomatedBackups: true`, so list
+`describe-db-instance-automated-backups` in the DESTINATION region, #7538),
+BEFORE design (#3769): measure a removal ALONE — ONE property at a time, in the
+shape of the case it will be cited for (read that type's `sdk-wire-cases-*.ts`
+row first: a sibling removed with it, or a config the PRIMARY type needs where
+the case drops an unused one, measures another case; #7538) — and BESIDE another change, from
+a set value ≠ the property's default (an equal one cannot tell KEEP from RESET),
+the consumer reading the verdict off the RAW readback (#7545 run), poll
 reads for minutes (lag reads as "CFn ignores it"), and measure an ORDER, never
-reason it (#5107). cdkd may refuse what CFn or the AWS CDK CLI rejects, never
+reason it (#5107). MEASURE an `Fn::GetAtt` value's shape and JSON type with a
+custom-resource echo: an inline python3.12 Lambda logging `ResourceProperties`
+and PUTting SUCCESS via `urllib` (never depend on `cfnresponse`),
+`ServiceTimeout: '60'` on the CR, else a lost response holds create AND delete
+an hour each; `Fn::ToJsonString` fails on an object attribute and Outputs
+stringify (#6309). cdkd may refuse what CFn or the AWS CDK CLI rejects, never
 what they accept; MEASURE a CDK CLI premise by running the inputs through its
-parser from `node_modules`, never by reading its source (#2221).
+parser from `node_modules`, never by reading its source (#2221). Before
+ranking an SDK-routed backfill row, grep its member in the installed SDK
+request type (`dist-types/models`; the serializer drops a missing one, #5825)
+and the provider's `unhandledByDesign` map — when the installed SDK lacks it,
+grep the client's npm `latest` (`npm pack --ignore-scripts` into an empty dir,
+then `tar -xzf`): a newer release is a bump in the lane with its floor raised,
+waiting out pnpm's `minimumReleaseAge` or pinned in `minimumReleaseAgeExclude`,
+never a blocker (#6167); MEASURE that the issue's named engine / class can
+host it (`describe-orderable-*`), and when no CFn handler source covers it, put `verify.md` §8-b's
+create→update→delete probe stack into triage's ONE `AskUserQuestion` (#5640).
 
 **An issue one maintainer answer unblocks is a candidate, not "blocked"** — a
 design choice, a go-ahead (a re-measure, a sibling repo's release, a
-maintainer-only step) or closing an AWS-side limit with
-docs: return its options, each fix and what CFn / the CDK CLI do, for ONE
-`AskUserQuestion` at triage (gotchas.md). An issue's "Undecided" line is no
-question: where the CFn premise settles it, take that, unasked (#5637, #5656:
-the maintainer asked why CFn had not settled it).
+maintainer-only step; re-measure as a consumer deploys it: a CDK PR's integ,
+#5984) or closing an AWS-side limit with docs: return its options, each fix and
+what CFn / the CDK CLI do (a flag: its CURRENT entry in aws-cdk-cli's
+`packages/aws-cdk/lib/cli/cli-config.ts`, #6504), for ONE `AskUserQuestion` at
+triage (gotchas.md),
+each cdkd-side premise in it TRACED through the code path, never read off a
+comment (#6463). An "Undecided" line is no question: where the CFn premise
+settles it, take that, unasked (#5637).
 
 ### 3-0. A FRESH issue belongs to the lane that FILED it
 

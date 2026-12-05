@@ -34,7 +34,7 @@ vi.mock('@aws-sdk/client-cloudformation', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@aws-sdk/client-cloudformation')>();
   return {
     ...actual,
-    CloudFormationClient: vi.fn().mockImplementation(() => ({
+    CloudFormationClient: vi.fn(() => ({
       send: () => Promise.reject(new Error('DescribeType unavailable in this test')),
     })),
   };
@@ -50,8 +50,13 @@ import {
   rollbackExecutorContext,
 } from '../../../src/deployment/deploy-engine/rollback.js';
 import { RollbackInlinePolicyWriters } from '../../../src/deployment/inline-policy-claims.js';
-import type { FailedOperation } from '../../../src/deployment/rollback-executor.js';
-import type { CloudFormationTemplate, UpdateContext } from '../../../src/types/resource.js';
+import { replayRollback, type FailedOperation } from '../../../src/deployment/rollback-executor.js';
+import { segmentCleanupOptions } from '../../../src/deployment/rollback-executor/replay-moved-id-cleanup.js';
+import {
+  RESOURCE_NOT_FOUND,
+  type CloudFormationTemplate,
+  type UpdateContext,
+} from '../../../src/types/resource.js';
 import type { ResourceState, StackState } from '../../../src/types/state.js';
 
 const TYPE = 'AWS::KinesisFirehose::DeliveryStream';
@@ -87,6 +92,8 @@ async function deploy(opts: {
   options?: Record<string, unknown>;
   /** Set the user's Ctrl-C (`userInterrupted`) when this answers true for a poll. */
   interruptAt?: (poll: number) => boolean;
+  /** `readCurrentState`'s answer; absent = no read path. */
+  read?: () => Promise<unknown>;
 }): Promise<Run> {
   const calls: Call[] = [];
   const segments: Array<Record<string, unknown>> = [];
@@ -122,6 +129,7 @@ async function deploy(opts: {
       return new Set(moving(poll));
     });
   }
+  if (opts.read !== undefined) provider['readCurrentState'] = vi.fn(opts.read);
   if (opts.live !== undefined) {
     const live = opts.live;
     provider['readUnsettled'] = vi.fn(async () => live(calls.length));
@@ -294,6 +302,26 @@ describe('the automatic rollback reverts what a failed update left unsettled (go
     expect(warned('could not revert what the failed update left unsettled')).toBe(true);
     // Not a rollback failure: the clean settle keeps it for `--revert-failed`.
     expect(keptForRevertFailed(run)).toBe(true);
+  });
+
+  // go-to-k/cdkd#6106: a revert that fails because the resource was deleted
+  // outside cdkd is skipped with the remedy, and no retry advice follows it.
+  it('names a resource deleted outside cdkd once, with no --revert-failed advice', async () => {
+    const run = await deploy({
+      template: encrypted,
+      update: failsThen(async () => {
+        throw failure('ResourceNotFoundException');
+      }),
+      moving: () => [],
+      // The unsettled read answers (so the revert runs); the existence read is gone.
+      live: () => ({}),
+      read: async () => RESOURCE_NOT_FOUND,
+    });
+    expect(run.calls).toHaveLength(2);
+    expect(warned('could not revert what the failed update left unsettled')).toBe(false);
+    expect(warned('AWS reports this resource no longer exists (deleted outside cdkd)')).toBe(true);
+    expect(warned('--revert-failed')).toBe(false);
+    expect(keptForRevertFailed(run)).toBe(false);
   });
 
   it('reverts nothing for a failed update that marked nothing (still opt-in)', async () => {
@@ -862,5 +890,67 @@ describe('revertUnsettledFailedUpdates, called directly (go-to-k/cdkd#5505 revie
     expect(out.warnings).toBeGreaterThanOrEqual(1);
     expect(warned('could not revert what the failed update left unsettled')).toBe(true);
     expect(hooks.onReverted).not.toHaveBeenCalled();
+  });
+
+  it('an abandoned custom-resource Update that moved its id: the revert keeps the id moved off in state and deletes it with the completed replay (#6120)', async () => {
+    const CR = 'Custom::Thing';
+    const calls: string[] = [];
+    const provider = {
+      update: vi.fn(async (logicalId: string, physicalId: string) => {
+        calls.push(`update ${logicalId} ${physicalId}`);
+        return { physicalId: 'name-9', wasReplaced: true, oldPhysicalIdLeftForCleanup: true };
+      }),
+      delete: vi.fn(async (logicalId: string, physicalId: string) => {
+        calls.push(`delete ${logicalId} ${physicalId}`);
+      }),
+    };
+    const { deps, ctx } = harness(() => ({ provider, provisionedBy: 'sdk' }));
+    const crRecord = (properties: Record<string, unknown>) =>
+      ({
+        physicalId: 'name-1',
+        resourceType: CR,
+        properties,
+        attributes: {},
+        dependencies: [],
+      }) as ResourceState;
+    const state: Record<string, ResourceState> = { Res: crRecord({ Name: 'new' }) };
+    const host: Pick<StackState, 'supersededResources'> = {};
+    const cleanup = segmentCleanupOptions(true, host);
+    const out = await revertUnsettledFailedUpdates(
+      deps,
+      ctx,
+      's',
+      state,
+      [
+        {
+          changeType: 'UPDATE',
+          logicalId: 'Res',
+          resourceType: CR,
+          physicalId: 'name-1',
+          previousState: crRecord({ Name: 'old' }),
+        } as FailedOperation,
+      ],
+      new Set(),
+      {
+        emitEnvelope: false,
+        inlinePolicyWriters: new RollbackInlinePolicyWriters(),
+        // No unsettled mark: the deadline-abandoned call is what selects it.
+        hooks: {
+          runMarks: () => ({ names: new Set<string>(), items: new Map() }),
+          stillRunning: () => Promise.resolve(true),
+          recordMarks: vi.fn(),
+          onReverted: vi.fn(),
+        },
+        cleanup,
+      }
+    );
+    expect(out.handled).toEqual([0]);
+    expect(state['Res']?.physicalId).toBe('name-9');
+    // Recorded, not yet deleted: the completed-op replay runs the queue.
+    expect(calls).toEqual(['update Res name-1']);
+    expect(host.supersededResources?.map((e) => e.state.physicalId)).toEqual(['name-1']);
+    await replayRollback([], state, 's', ctx, cleanup);
+    expect(calls).toEqual(['update Res name-1', 'delete Res name-1']);
+    expect(host.supersededResources ?? []).toEqual([]);
   });
 });

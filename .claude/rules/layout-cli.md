@@ -33,7 +33,7 @@ Index of every area: [code-layout.md](code-layout.md).
   `--app` and `--state-bucket`).
 - **src/cli/stack-matcher.ts** - shared stack-name matcher for deploy / diff /
   destroy / list / synth, CDK-compatible
-  ([#4474](https://github.com/go-to-k/cdkd/issues/4474)): a pattern is matched
+  (#4474): a pattern is matched
   against the hierarchical id with `pathGlobMatches` (`*` within a segment,
   `**` across), plus the EXACT physical name as a cdkd extension — never a glob
   over it, or `'*'` would reach every Stage's stacks — and consulted only when
@@ -68,29 +68,30 @@ Index of every area: [code-layout.md](code-layout.md).
   encoder is not the boundary for the `--long` / `--show-dependencies`
   payloads; the `--json` arm goes through `stringifyJsonPayload`
   ([#4045](https://github.com/go-to-k/cdkd/issues/4045)), which escapes only
-  what `displaySafe` leaves. Two
-  residuals, both on that issue's open helper-choice row: a control-only name
-  sanitizes to EMPTY, which reads as absent; and sanitizing is MANY-TO-ONE, so
-  two distinct manifest entries can emit one identical record — a `jq` select on
-  `name` can return two accounts for what reads as one stack. Selection is
-  unaffected (`matchStacks` matches the RAW name).
+  what `displaySafe` leaves. Residuals (#4045): a control-only name sanitizes
+  to EMPTY, and sanitizing is MANY-TO-ONE. Selection matches the RAW name.
+- **src/cli/options/stack-tags.ts** - `--tags` / cdk.json `tags` parsing (#6886).
 - **src/cli/region-options.ts** - shared region normalization
-  ([#2065](https://github.com/go-to-k/cdkd/issues/2065)). `foldRegionOption`
+  (#2065). `foldRegionOption`
   canonicalizes `--region` AND the `AWS_REGION` / `AWS_DEFAULT_REGION` env vars
   — the env half is what the AWS SDK's own chain reads. `namedCliRegion` answers "which region did the
   user NAME" (`undefined` when none); `rawCliRegion` preserves the spelling for
   the bootstrap marker's second probe alone. A region VALUE comes from
   `resolveEffectiveRegion`, held per stack by `stackRegionResolver` (#2100).
-  `adoptDeprecatedRegionFlag(cmd)`
+  `adoptRegionFlag(cmd)`
   serves the six `cdkd local start-*` ENGINE shims whose handler belongs to
-  cdk-local: it splices cdk-local's `--region` out, adds cdkd's hidden
-  deprecated option, and folds in a `preAction` hook, which runs BEFORE
+  cdk-local: it splices cdk-local's `--region` out, adds cdkd's
+  `regionOption`, and folds in a `preAction` hook, which runs BEFORE
   cdk-local builds an SDK client. `cli-region-fold.test.ts` fences it.
-- **src/cli/program.ts** - `buildProgram()` builds the whole Commander tree.
-  Split from `index.ts`, whose import runs `main()`.
+- **src/cli/program.ts** - `buildProgram()`, the whole Commander tree (apart
+  from `index.ts`, whose import runs `main()`).
+- **src/cli/aws-emulator.ts** - `--aws-emulator` on every `--profile` command
+  (#6138): drops real identity (not in local mixed mode, #6150), points
+  the env at the emulator, activates via `aws-emulator-activation.ts`. A client
+  setting `credentials` / `endpoint` past `awsClientDefaults` needs a reviewed
+  entry in `aws-emulator-client-factories.test.ts`.
 - **src/cli/pipe-close-handler.ts** - `installPipeCloseHandler()` exits 0 on
-  EPIPE when a downstream consumer closes the pipe early; non-EPIPE stream
-  errors re-throw. Its own module so it stays unit-testable.
+  EPIPE, ignores EIO (a hung-up terminal, #6894); other errors re-throw.
 - **src/cli/run-cli.ts** - `runCli(main)`, the ONE top-level runner: a `main()`
   rejection prints `Fatal error:` and exits 1, and a `beforeExit` with `main()`
   still PENDING (the event loop drained under an await) exits 70, replacing
@@ -116,7 +117,7 @@ Index of every area: [code-layout.md](code-layout.md).
   `cdkd destroy --purge-events` runs only after a CLEAN, non-interrupted destroy
   (a failed one keeps its events as post-mortem). Guide:
   [docs/deployment-events.md](../../docs/deployment-events.md).
-- **src/cli/commands/rollback.ts** - `cdkd rollback [STACK]`
+- **src/cli/commands/rollback.ts** (+ `rollback/`) - `cdkd rollback [STACK]`
   ([#1183](https://github.com/go-to-k/cdkd/issues/1183)): synth-free revert after
   a failed `--no-rollback` or interrupted deploy. Replays
   `rollback-journal.json` newest-first through `rollback-executor.ts`, saving
@@ -135,11 +136,11 @@ Index of every area: [code-layout.md](code-layout.md).
   one confirmed exception, drops one orphan entry; never AWS.
 - **src/cli/commands/refused-baseline-remedy.ts** - a refused import baseline's
   remedy text; see [state-schema.md](state-schema.md).
-- **src/cli/commands/gc.ts** - `cdkd gc` garbage-collects unreferenced objects /
+- **src/cli/commands/gc.ts** (+ `gc/`) - `cdkd gc` garbage-collects unreferenced objects /
   images from ONE region's cdkd-owned asset storage, with names read from the
-  bootstrap marker rather than the naming convention (CDK bootstrap storage is
+  bootstrap marker, not the naming convention (CDK bootstrap storage is
   never touched). It scans EVERY state file in the bucket for asset references;
-  guards are a lock.json abort, a malformed-state abort, the `--older-than` age
+  guards are lock.json and malformed-state aborts, the `--older-than` age
   guard (default 30d, inclusive-KEEP at the boundary) and `ExpectedBucketOwner`
   on every S3 call. It shares `state-file-keys.ts` with `bootstrap-destroy.ts` so
   the two commands' state discovery cannot drift. It also sweeps abandoned
@@ -152,11 +153,11 @@ Index of every area: [code-layout.md](code-layout.md).
   answer for any value cdkd renders into a command it tells an operator to RUN,
   not just a state-key segment: `--state-bucket=attacker` is plain-identifier
   clean and still an option when pasted. Its second consumer is
-  `resolveProfileCredentials` in `local-start-api.ts`, gating an
+  `resolveProfileCredentials` in `cli/commands/local-start-api/credentials.ts`, gating an
   `aws sso login --profile <name>` hint, so tightening either half must ask what
   it costs that caller (go-to-k/cdkd#3377).
-- **src/cli/commands/synth.ts** - `resolveVerboseTemplatePath` is the ONE place
-  cdkd turns an assembly-supplied string into a path it WRITES (`--verbose`
+- **src/cli/commands/synth.ts** - `resolveVerboseTemplatePath` turns an
+  assembly-supplied string into a path cdkd WRITES (`--verbose`
   dumps `<stackName>.template.json`, `<stackName>.<region>.template.json` for a
   shared name, #5176). Both parts come from the manifest, so the path is
   containment-checked like every read site, **and then `lstat`ed**
@@ -165,11 +166,11 @@ Index of every area: [code-layout.md](code-layout.md).
   never does. `lstat` does not follow the link, so a symbolic link is refused
   whatever it points at. Do not relax it to a containment test on the target.
 - **src/cli/commands/nested-template-preflight.ts** - `cdkd deploy`'s refusal
-  of a malformed nested-template tree (#3449). The call stays BEFORE macro
-  expansion and the work graph; `NestedStackProvider`'s per-row walk is the
-  backstop, not a duplicate. Not in `AssemblyReader`: `diff` owns its refusal.
+  of a malformed nested tree (#3449) BEFORE macro expansion, of a remote
+  `TemplateURL` row (#6385) AFTER it; both before the work graph.
+  `NestedStackProvider` is the backstop. Not in `AssemblyReader`: diff owns
+  its refusal.
 - **src/cli/commands/pin-cc-api-reachability.ts** - the pure decision behind
-  `--pin-cc-api`'s pre-flight: which pinned logical ids match NO stack (an error
-  — the flag prints nothing on success, so an id that matched nowhere is
-  otherwise invisible) and which match some but not all (normal under `--all`,
-  reported ONCE naming the stacks, never once per non-matching stack).
+  `--pin-cc-api`'s pre-flight: which pinned logical ids match NO stack (an
+  error, else invisible) and which match some but not all (normal under
+  `--all`, reported ONCE naming the stacks).

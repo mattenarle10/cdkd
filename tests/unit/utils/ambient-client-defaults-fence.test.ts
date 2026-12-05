@@ -52,15 +52,18 @@ const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
  * gone) both fail, so this list can only shrink.
  */
 const ALLOWED: Readonly<Record<string, string>> = {
-  'src/cli/commands/deploy.ts':
+  'src/cli/commands/deploy/prep.ts':
     'CLI-only: the command handler builds these clients, and no library entry point reaches it ' +
     '(won\'t-do in #3588)',
-  'src/cli/commands/export.ts':
+  'src/cli/commands/export/pre-delete.ts':
     'CLI-only: the command handler builds these clients, and no library entry point reaches it ' +
     '(won\'t-do in #3588)',
   'src/cli/config-loader.ts':
     "default-bucket probe deliberately reuses the STS client's resolved provider " +
     '(a CONDITIONAL credentials spread); CLI-only',
+  'src/utils/s3-client-defaults.ts':
+    "the S3 endpoint resolver's probe sends no request, so it has no identity to carry; and " +
+    'the module is in the literal-.ts closure aws-clients.ts heads, which ambient-client-defaults.ts is outside (#5745)',
 };
 
 const ROUTED_HELPERS = new Set(['ambientClientDefaults', 'clientDefaultsFor']);
@@ -304,7 +307,7 @@ describe('awsClientDefaults()-only client construction fence (#3588)', () => {
     ];
 
     it('reports a routed REAL site reverted to awsClientDefaults()', () => {
-      const file = 'src/provisioning/providers/glue-provider.ts';
+      const file = 'src/provisioning/providers/glue/names.ts';
       const original = readFileSync(join(repoRoot, file), 'utf8');
       const reverted = original.replace('...ambientClientDefaults(),', '...awsClientDefaults(),');
       expect(reverted, 'the anchor moved — re-point this probe').not.toBe(original);

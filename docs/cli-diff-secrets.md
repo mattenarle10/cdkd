@@ -116,6 +116,48 @@ again.
 
 ## An attribute that is a credential
 
+A property can read a credential attribute through `Fn::GetAtt`, such as an
+`AWS::IAM::AccessKey`'s `SecretAccessKey` stored into a Secrets Manager
+secret. When the state record holds that attribute, the diff prints `***`
+wherever its value appears, on both sides, and still reports the change:
+
+```text
+  [~] KeySecret (AWS::SecretsManager::Secret)
+      - SecretString: [replacement propagated]
+          old: "***"
+          new: {"Fn::GetAtt":["Key","SecretAccessKey"]} (known after deploy)
+```
+
+An attribute counts as a credential when its name says so and its value has at
+least 16 characters, or when cdkd knows the type's attribute holds one. cdkd
+knows from a list built over every `Fn::GetAtt` attribute in the AWS resource
+specification: each one whose name could name a credential (`Key`, `Token`,
+`Value`, ...) is classified by hand, and a new one fails cdkd's build until it
+is. An AppSync API key's `ApiKey` and an IVS ingest configuration's `StreamKey`
+are credentials by that list; a KMS key ARN is not. The name is read with its path (`MasterUserSecret.SecretArn`):
+it says so when it contains `Secret`, `Password` or `Credential` and does not
+end in `Arn`, `Id`, `Name`, `Url`, `Alias` or `Status`. A plural list name
+(`SecretArns`) does not end in one of those, so its values are masked too.
+
+The credential stays masked after it leaves its stack through an Output:
+
+- A nested child's Output built from it, read by the parent through
+  `Fn::GetAtt` on the child's `Outputs.<Key>`, prints `***` in the parent's
+  diff. A deploy records on the parent's nested-stack row which outputs of
+  the child hold a credential, and records an empty list when none does. When
+  the diff reads an output the row's list does not name, and the list is
+  missing (an older cdkd deployed the row) or names other outputs, the diff
+  reads the child's state once to find out. With `--recursive` that read also
+  serves the child's own diff. A child whose state cannot be read is named in
+  a warning.
+- A producer's export or output holding it, read by a consumer through
+  `Fn::ImportValue` or `Fn::GetStackOutput`, prints `***` in the consumer's
+  diff. The diff reads each producer's state once for this.
+
+`cdkd local` refuses to pass such an output to a container, as it refuses the
+child's own attribute. For a row with no such list, or one that names other
+outputs, it reads the child's state once when it loads the parent's.
+
 One case prints a credential in clear text. It applies when the diff reads an
 attribute from AWS because the state record lacks it, and the attribute is
 itself a credential that AWS returns unmasked. A Cognito user pool client's

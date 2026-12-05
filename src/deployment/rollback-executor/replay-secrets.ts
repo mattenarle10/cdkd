@@ -1,4 +1,10 @@
-import { plainOrDescribed, quotedOrDescribed } from '../../utils/pasteable-command.js';
+import { isMaskLeaf } from '../secret-redaction/recorded-secrecy.js';
+import {
+  cdkdRemedy,
+  plainOrDescribed,
+  proseQuoted,
+  quotedOrDescribed,
+} from '../../utils/pasteable-command.js';
 import type { ResourceState } from '../../types/state.js';
 import { canonicalizeRegion } from '../../utils/aws-partition.js';
 import { CdkdError } from '../../utils/error-handler.js';
@@ -11,8 +17,8 @@ import {
   scrubResourceRecord,
   redactForState,
   dynamicReferenceTokens,
-  SECRET_MASK,
   type RecordedSecretValues,
+  withSecretAttributeKeysDropped,
 } from '../secret-redaction.js';
 import { hasOwnKey, hasPlainPrototype } from '../../utils/own-keys.js';
 // `ReplayResolvers` below calls the classifier; `rollback-executor.ts`
@@ -80,10 +86,21 @@ export class ReplayResolvers {
   readonly primary: IntrinsicFunctionResolver;
   private readonly pinned = new Map<string, IntrinsicFunctionResolver>();
   private readonly stackRegion: string;
+  /**
+   * go-to-k/cdkd#6591: the ARNs / names of secrets this replay regenerated. A
+   * token addressing one resolves the CURRENT value, never its recorded pin.
+   * Set only on a resolver built fresh for the op, so no cache entry read
+   * before the regeneration can answer it.
+   */
+  readonly regeneratedSecrets: ReadonlySet<string>;
 
-  constructor(stackRegion: string) {
+  constructor(
+    stackRegion: string,
+    regeneratedSecrets: ReadonlySet<string> | undefined = new Set()
+  ) {
     this.stackRegion = stackRegion;
     this.primary = new IntrinsicFunctionResolver(stackRegion);
+    this.regeneratedSecrets = regeneratedSecrets ?? new Set();
   }
 
   /** The resolver that must answer for `region` — `primary` when it is the stack's own. */
@@ -112,8 +129,8 @@ export class ReplayResolvers {
  * The refusal an `ambiguous` replay reference throws (issue #2057).
  *
  * A plain throw, like the final-snapshot refusals in `names.ts` and for the same
- * reason: the per-op catch in {@link replaySingle} /
- * {@link replayFailedOperations} counts it as a failure, which keeps the
+ * reason: the per-op catch in `replaySingle` /
+ * `replayFailedOperations` counts it as a failure, which keeps the
  * journal segment and lets the user re-run once the reference is disambiguated
  * (a failed-CREATE orphan's content-checked delete settles instead, since it
  * re-resolves the journaled bag as it is, go-to-k/cdkd#4612).
@@ -147,7 +164,7 @@ function regionAmbiguousReplaySecretError(
       `independent values, so replaying this would write the WRONG secret to a live resource. ` +
       `Refusing instead. Resolve the reference in its own region and set the property ` +
       `directly (or spell it as a full ARN, which names its region and is resolved there), ` +
-      `then re-run ${rerunRollbackPhrase(execCtx, "'cdkd rollback'")}.`,
+      `then re-run ${rerunRollbackPhrase(execCtx, proseQuoted(cdkdRemedy('cdkd rollback')))}.`,
     'ROLLBACK_SECRET_REGION_AMBIGUOUS'
   );
   // Marked non-retryable: the journaled bag and the producer regions on record
@@ -218,7 +235,7 @@ function regionUnknownReplaySecretError(
       `run, roll back the top-level stack instead, which supplies its regions. Otherwise resolve ` +
       `the reference in its own region and set the property directly (or spell it as a full ` +
       `ARN, which names its region and is resolved there), then re-run ` +
-      `${rerunRollbackPhrase(execCtx, "'cdkd rollback'")}.`,
+      `${rerunRollbackPhrase(execCtx, proseQuoted(cdkdRemedy('cdkd rollback')))}.`,
     'ROLLBACK_SECRET_REGION_AMBIGUOUS'
   );
 }
@@ -392,15 +409,38 @@ export async function resolveLeafByRegion(
  * `properties` (against `journaledProps`) and `attributes` (against
  * `journaledAttributes`); see {@link keepPersistedPlainLeaves}.
  *
- * No-op when the op resolved no secret.
+ * When the op resolved no secret, only the go-to-k/cdkd#7153 attribute-key
+ * drop runs (a `NoEcho` attribute value is a needle of its own).
+ *
+ * `publicTokens` is the stack's region and name, as the deploy engine's persist
+ * passes them: a `NoEcho` attribute value equal to either is not a needle, so a
+ * fresh public key that merely spells the stack name (`Arn-<stack>`) is kept.
+ * Required, so that no restore arm can forget it.
  */
 export function redactRollbackRecord(
   record: ResourceState,
   secrets: RecordedSecretValues,
+  publicTokens: ReadonlySet<string>,
   journaledProps?: Record<string, unknown>,
   journaledAttributes?: Record<string, unknown>
 ): ResourceState {
-  if (secrets.size === 0) return record;
+  // go-to-k/cdkd#7153: a custom resource attribute whose KEY holds a secret
+  // (a re-created resource's fresh `Data`) is not restored. With no template
+  // in hand, the keys the persisted record already held stand for the ones a
+  // template `Fn::GetAtt` spells: its own save kept only those. This runs
+  // whether or not the op resolved a secret: a value the handler returned
+  // under a `NoEcho` attribute is a needle too.
+  const persistedAttributeNames =
+    journaledAttributes === undefined ? undefined : new Set(Object.keys(journaledAttributes));
+  if (secrets.size === 0) {
+    return withSecretAttributeKeysDropped(
+      record,
+      record,
+      secrets,
+      persistedAttributeNames,
+      publicTokens
+    );
+  }
   // Deliberately NOT passed as `sourceProperties`: that parameter means "a
   // TEMPLATE bag", which suppresses the trust-any-expression relaxation a state
   // bag is entitled to. Positioning `properties` against the journaled bag is
@@ -429,10 +469,17 @@ export function redactRollbackRecord(
   const scrubbed = scrubResourceRecord(positioned, secrets, undefined, undefined, {
     observed: isSameGenerationBag(positioned.observedProperties) ? 'same-generation' : 'unproven',
   });
-  return keepPersistedPlainRecordLeaves(scrubbed, record, {
-    properties: journaledProps,
-    attributes: journaledAttributes,
-  });
+  // go-to-k/cdkd#7153, as above.
+  return withSecretAttributeKeysDropped(
+    keepPersistedPlainRecordLeaves(scrubbed, record, {
+      properties: journaledProps,
+      attributes: journaledAttributes,
+    }),
+    record,
+    secrets,
+    persistedAttributeNames,
+    publicTokens
+  );
 }
 
 /**
@@ -500,7 +547,7 @@ export function keepPersistedPlainLeaves(
   if (typeof raw === 'string') {
     return typeof persisted === 'string' &&
       raw === persisted &&
-      redacted !== SECRET_MASK &&
+      !isMaskLeaf(redacted) &&
       dynamicReferenceTokens(persisted).length === 0
       ? persisted
       : redacted;

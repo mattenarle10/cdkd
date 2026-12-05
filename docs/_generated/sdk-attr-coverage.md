@@ -12,35 +12,45 @@ For every SDK-backed resource type (whose CFn schema is cached under `tests/fixt
 
 ## Summary
 
-- SDK-backed types classified: **138**
-- Covered (every Arn/Url readOnly resolvable): **67**
-- No Arn/Url readOnly attribute: **71**
+- SDK-backed types classified: **152**
+- Covered (every Arn/ARN/Url/URL readOnly resolvable): **79**
+- No Arn/ARN/Url/URL readOnly attribute: **73**
 - **Latent gaps (blocks CI): 0**
 - Allow-listed KNOWN GAPs (real debt, tracked, does not block CI): **0**
 
+## Read-only attributes cdkd refuses (CloudFormation parity gaps)
+
+**1** read-only attribute(s) of SDK-backed types that no provider records and no resolver arm builds: `Fn::GetAtt` of one fails the deploy with a clear error, where CloudFormation would answer a value (go-to-k/cdkd#6242). Closing a row means recording the value AWS returns, or adding a resolver arm that builds or reads it. Names are top-level: a recorded dotted member of an object-valued one (`Endpoint.Address`) is still served. The list is coarse (a name a resolver arm spells for any type counts as handled), so it can omit some.
+
+| Resource type | Refused attributes |
+| --- | --- |
+| `AWS::BedrockAgentCore::Runtime` | `FailureReason` |
+
 ## Latent gaps
 
-None. Every `Arn`/`Url` read-only attribute on a cached SDK-backed type is cached or constructAttribute-resolvable.
+None. Every `Arn`/`ARN`/`Url`/`URL` read-only attribute on a cached SDK-backed type is cached or constructAttribute-resolvable.
 
-## Full classification (types with an Arn/Url readOnly)
+## Full classification (types with an Arn/ARN/Url/URL readOnly)
 
-| Resource type | Bucket | Arn/Url attributes (status) |
+| Resource type | Bucket | Arn/ARN/Url/URL attributes (status) |
 | --- | --- | --- |
 | `AWS::ApiGatewayV2::Api` | covered | `ExecuteApiArn` (cached) |
 | `AWS::AppSync::ApiKey` | covered | `Arn` (cached) |
 | `AWS::AppSync::DataSource` | covered | `DataSourceArn` (cached) |
-| `AWS::AppSync::GraphQLApi` | covered | `Arn` (cached), `GraphQLEndpointArn` (ctor), `GraphQLUrl` (cached), `RealtimeUrl` (ctor) |
+| `AWS::AppSync::GraphQLApi` | covered | `Arn` (cached), `GraphQLEndpointArn` (ctor), `GraphQLUrl` (cached), `RealtimeUrl` (cached) |
 | `AWS::AppSync::Resolver` | covered | `ResolverArn` (cached) |
+| `AWS::AutoScaling::AutoScalingGroup` | covered | `AutoScalingGroupARN` (cached) |
 | `AWS::BedrockAgentCore::Browser` | covered | `BrowserArn` (cached) |
 | `AWS::BedrockAgentCore::CodeInterpreter` | covered | `CodeInterpreterArn` (cached) |
 | `AWS::BedrockAgentCore::Evaluator` | covered | `EvaluatorArn` (cached) |
 | `AWS::BedrockAgentCore::Runtime` | covered | `AgentRuntimeArn` (cached) |
 | `AWS::CertificateManager::Certificate` | covered | `CertificateArn` (cached) |
-| `AWS::CloudTrail::Trail` | covered | `Arn` (cached), `SnsTopicArn` (ctor) |
+| `AWS::CloudTrail::Trail` | covered | `Arn` (cached), `SnsTopicArn` (cached) |
 | `AWS::CloudWatch::Alarm` | covered | `Arn` (cached) |
 | `AWS::CodeBuild::Project` | covered | `Arn` (cached) |
 | `AWS::CodeCommit::Repository` | covered | `Arn` (cached) |
-| `AWS::Cognito::UserPool` | covered | `Arn` (cached) |
+| `AWS::Cognito::UserPool` | covered | `Arn` (cached), `ProviderURL` (cached) |
+| `AWS::Connect::Instance` | covered | `Arn` (cached) |
 | `AWS::DLM::LifecyclePolicy` | covered | `Arn` (cached) |
 | `AWS::DynamoDB::GlobalTable` | covered | `Arn` (cached), `StreamArn` (cached) |
 | `AWS::DynamoDB::Table` | covered | `Arn` (cached), `StreamArn` (cached) |
@@ -53,14 +63,18 @@ None. Every `Arn`/`Url` read-only attribute on a cached SDK-backed type is cache
 | `AWS::ElasticLoadBalancingV2::Listener` | covered | `ListenerArn` (cached) |
 | `AWS::ElasticLoadBalancingV2::LoadBalancer` | covered | `LoadBalancerArn` (cached) |
 | `AWS::ElasticLoadBalancingV2::TargetGroup` | covered | `TargetGroupArn` (cached) |
+| `AWS::Events::Archive` | covered | `Arn` (cached) |
 | `AWS::Events::EventBus` | covered | `Arn` (cached) |
 | `AWS::Events::Rule` | covered | `Arn` (cached) |
+| `AWS::FSx::FileSystem` | covered | `ResourceARN` (cached) |
+| `AWS::GameLift::GameServerGroup` | covered | `AutoScalingGroupArn` (cached), `GameServerGroupArn` (cached) |
 | `AWS::IAM::Group` | covered | `Arn` (cached) |
 | `AWS::IAM::InstanceProfile` | covered | `Arn` (cached) |
 | `AWS::IAM::ManagedPolicy` | covered | `PolicyArn` (cached) |
 | `AWS::IAM::Role` | covered | `Arn` (cached) |
 | `AWS::IAM::User` | covered | `Arn` (cached) |
 | `AWS::Kinesis::Stream` | covered | `Arn` (cached) |
+| `AWS::Kinesis::StreamConsumer` | covered | `ConsumerARN` (cached) |
 | `AWS::KinesisFirehose::DeliveryStream` | covered | `Arn` (cached) |
 | `AWS::KMS::Key` | covered | `Arn` (cached) |
 | `AWS::Lambda::EventSourceMapping` | covered | `EventSourceMappingArn` (cached) |
@@ -71,6 +85,10 @@ None. Every `Arn`/`Url` read-only attribute on a cached SDK-backed type is cache
 | `AWS::Lambda::Url` | covered | `FunctionArn` (cached), `FunctionUrl` (cached) |
 | `AWS::Lambda::WebFunctionEndpoint` | covered | `EndpointArn` (cached), `FunctionArn` (cached) |
 | `AWS::Lambda::WebFunctionRevision` | covered | `FunctionArn` (cached), `RevisionArn` (cached) |
+| `AWS::Lightsail::Alarm` | covered | `AlarmArn` (cached) |
+| `AWS::Logs::Delivery` | covered | `Arn` (cached) |
+| `AWS::Logs::DeliveryDestination` | covered | `Arn` (cached) |
+| `AWS::Logs::DeliverySource` | covered | `Arn` (cached) |
 | `AWS::Logs::LogGroup` | covered | `Arn` (cached) |
 | `AWS::Pipes::Pipe` | covered | `Arn` (cached) |
 | `AWS::RDS::DBCluster` | covered | `DBClusterArn` (ctor) |
@@ -79,8 +97,10 @@ None. Every `Arn`/`Url` read-only attribute on a cached SDK-backed type is cache
 | `AWS::RDS::DBProxyEndpoint` | covered | `DBProxyEndpointArn` (cached) |
 | `AWS::RDS::DBProxyTargetGroup` | covered | `TargetGroupArn` (cached) |
 | `AWS::RDS::DBSubnetGroup` | covered | `DBSubnetGroupArn` (cached) |
-| `AWS::S3::Bucket` | covered | `Arn` (cached) |
+| `AWS::S3::Bucket` | covered | `Arn` (cached), `WebsiteURL` (cached) |
 | `AWS::S3Express::DirectoryBucket` | covered | `Arn` (cached) |
+| `AWS::S3Tables::Table` | covered | `TableARN` (cached) |
+| `AWS::S3Tables::TableBucket` | covered | `TableBucketARN` (cached) |
 | `AWS::S3Vectors::VectorBucket` | covered | `VectorBucketArn` (cached) |
 | `AWS::Scheduler::Schedule` | covered | `Arn` (cached) |
 | `AWS::ServiceDiscovery::HttpNamespace` | covered | `Arn` (cached) |

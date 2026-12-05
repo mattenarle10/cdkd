@@ -7,7 +7,7 @@ vi.mock('@aws-sdk/client-cognito-identity-provider', async () => {
   const actual = await vi.importActual('@aws-sdk/client-cognito-identity-provider');
   return {
     ...actual,
-    CognitoIdentityProviderClient: vi.fn().mockImplementation(() => ({
+    CognitoIdentityProviderClient: vi.fn(() => ({
       send: mockSend,
       config: { region: () => Promise.resolve('us-east-1') },
     })),
@@ -17,16 +17,16 @@ vi.mock('@aws-sdk/client-cognito-identity-provider', async () => {
 // Hoisted so the tests can assert on the provider's own warnings (the
 // unrecognized-EnabledMfas warn below); the module factory closes over the
 // same object.
-const { childLogger } = vi.hoisted(() => ({
-  childLogger: {
+const { childLogger } = vi.hoisted(() => {
+  const childLogger = {
     debug: vi.fn(),
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn(),
-  },
-}));
-childLogger.child.mockReturnValue(childLogger);
+    child: vi.fn((): unknown => childLogger),
+  };
+  return { childLogger };
+});
 
 vi.mock('../../../src/utils/logger.js', () => {
   return {
@@ -57,6 +57,7 @@ import { ProvisioningError } from '../../../src/utils/error-handler.js';
 import {
   isIamPropagationError,
   isRetryableTransientError,
+  retryClassificationText,
 } from '../../../src/deployment/retryable-errors.js';
 
 /**
@@ -370,8 +371,6 @@ describe('CognitoUserPoolProvider', () => {
     });
 
     it('throws ResourceUpdateNotSupportedError when an existing custom attribute is removed', async () => {
-      mockSend.mockResolvedValueOnce({}); // UpdateUserPool
-
       await expect(
         provider.update(
           'MyUserPool',
@@ -386,11 +385,11 @@ describe('CognitoUserPoolProvider', () => {
           }
         )
       ).rejects.toMatchObject({ name: 'ResourceUpdateNotSupportedError' });
+      // Refused before the first write (go-to-k/cdkd#6375).
+      expect(mockSend).not.toHaveBeenCalled();
     });
 
     it('throws ResourceUpdateNotSupportedError when an existing custom attribute is modified', async () => {
-      mockSend.mockResolvedValueOnce({}); // UpdateUserPool
-
       await expect(
         provider.update(
           'MyUserPool',
@@ -400,11 +399,11 @@ describe('CognitoUserPoolProvider', () => {
           { Schema: [{ Name: 'tenantId', AttributeDataType: 'String', Mutable: true }] }
         )
       ).rejects.toMatchObject({ name: 'ResourceUpdateNotSupportedError' });
+      // Refused before the first write (go-to-k/cdkd#6375).
+      expect(mockSend).not.toHaveBeenCalled();
     });
 
     it('the immutable-Schema rejection points at --replace --force-stateful-recreation (UserPool is stateful)', async () => {
-      mockSend.mockResolvedValueOnce({}); // UpdateUserPool
-
       await expect(
         provider.update(
           'MyUserPool',
@@ -419,11 +418,11 @@ describe('CognitoUserPoolProvider', () => {
           }
         )
       ).rejects.toThrow(/--replace --force-stateful-recreation/);
+      // Refused before the first write (go-to-k/cdkd#6375).
+      expect(mockSend).not.toHaveBeenCalled();
     });
 
     it('throws on a Schema entry with no Name (malformed template), not a silent skip', async () => {
-      mockSend.mockResolvedValueOnce({}); // UpdateUserPool
-
       await expect(
         provider.update(
           'MyUserPool',
@@ -433,6 +432,117 @@ describe('CognitoUserPoolProvider', () => {
           { Schema: [] }
         )
       ).rejects.toThrow(/Schema attribute with no Name/);
+      // Refused before the first write (go-to-k/cdkd#6375).
+      expect(mockSend).not.toHaveBeenCalled();
+    });
+
+    describe('a rollback revert dropping a custom attribute the forward deploy added (go-to-k/cdkd#6375)', () => {
+      // The live repro: the forward deploy added `level` and raised the
+      // password minimum; a later failure rolled it back. Before the fix the
+      // revert applied the old password policy, THEN refused the schema, so
+      // state kept the forward record over a pool holding the old settings.
+      const forward = {
+        Policies: { PasswordPolicy: { MinimumLength: 12 } },
+        Schema: [
+          { Name: 'team', AttributeDataType: 'String', Mutable: true },
+          { Name: 'level', AttributeDataType: 'Number' },
+        ],
+      };
+      const reverted = {
+        Policies: { PasswordPolicy: { MinimumLength: 8 } },
+        Schema: [{ Name: 'team', AttributeDataType: 'String', Mutable: true }],
+      };
+      const sent = (name: string): Array<Record<string, unknown>> =>
+        mockSend.mock.calls
+          .filter((c: unknown[]) => (c[0] as { constructor: { name: string } }).constructor.name === name)
+          .map((c: unknown[]) => (c[0] as { input: Record<string, unknown> }).input);
+
+      beforeEach(() => {
+        mockSend.mockImplementation((command: { constructor: { name: string } }) =>
+          Promise.resolve(
+            command.constructor.name === 'DescribeUserPoolCommand'
+              ? { UserPool: { Arn: 'arn:aws:cognito-idp:us-east-1:123456789012:userpool/us-east-1_abc123' } }
+              : {}
+          )
+        );
+      });
+      afterEach(() => {
+        mockSend.mockReset();
+      });
+
+      it('applies the rest, keeps the attribute, and records the Schema the pool holds', async () => {
+        const result = await provider.update(
+          'MyUserPool',
+          'us-east-1_abc123',
+          'AWS::Cognito::UserPool',
+          reverted,
+          forward,
+          { replayingState: true }
+        );
+
+        expect(sent('UpdateUserPoolCommand')[0]?.['Policies']).toMatchObject({
+          PasswordPolicy: { MinimumLength: 8 },
+        });
+        expect(sent('AddCustomAttributesCommand')).toEqual([]);
+        expect(result.effectiveProperties?.['Schema']).toEqual(forward.Schema);
+        expect(result.effectiveProperties?.['Policies']).toEqual(reverted.Policies);
+        expect(childLogger.warn).toHaveBeenCalledWith(
+          expect.stringContaining("removed attribute 'level'")
+        );
+      });
+
+      it('still adds what the revert adds, and records the old attributes first, then the added ones', async () => {
+        // A revert that both drops `level` and brings `tier` back: `tier` is
+        // sent, `level` is kept, and the recorded order is the one a template
+        // listing the old attributes first would diff equal against.
+        const tier = { Name: 'tier', AttributeDataType: 'String', Mutable: true };
+        const result = await provider.update(
+          'MyUserPool',
+          'us-east-1_abc123',
+          'AWS::Cognito::UserPool',
+          { ...reverted, Schema: [...reverted.Schema, tier] },
+          forward,
+          { replayingState: true }
+        );
+
+        expect(sent('AddCustomAttributesCommand')).toEqual([
+          { UserPoolId: 'us-east-1_abc123', CustomAttributes: [tier] },
+        ]);
+        expect(result.effectiveProperties?.['Schema']).toEqual([...forward.Schema, tier]);
+      });
+
+      it('drift --revert keeps the refusal: its previous side is the AWS-shaped readback', async () => {
+        // `readCurrentState` returns `SchemaAttributes` verbatim: every
+        // standard attribute, custom ones as `custom:<name>`. Recording that
+        // would leave a Schema no template matches.
+        const readback = {
+          ...reverted,
+          Schema: [
+            { Name: 'sub', AttributeDataType: 'String', Mutable: false, Required: true },
+            { Name: 'email', AttributeDataType: 'String', Mutable: true, Required: false },
+            { Name: 'custom:team', AttributeDataType: 'String', Mutable: true, Required: false },
+          ],
+        };
+        await expect(
+          provider.update(
+            'MyUserPool',
+            'us-east-1_abc123',
+            'AWS::Cognito::UserPool',
+            forward,
+            readback,
+            { desiredFromAwsReadback: true }
+          )
+        ).rejects.toMatchObject({ name: 'ResourceUpdateNotSupportedError' });
+        expect(sent('UpdateUserPoolCommand')).toEqual([]);
+        expect(sent('AddCustomAttributesCommand')).toEqual([]);
+      });
+
+      it('on the template path refuses before sending the password policy', async () => {
+        await expect(
+          provider.update('MyUserPool', 'us-east-1_abc123', 'AWS::Cognito::UserPool', reverted, forward)
+        ).rejects.toMatchObject({ name: 'ResourceUpdateNotSupportedError' });
+        expect(sent('UpdateUserPoolCommand')).toEqual([]);
+      });
     });
 
     it('should send a renamed UserPoolName as PoolName (issue #5358)', async () => {
@@ -666,6 +776,79 @@ describe('CognitoUserPoolProvider', () => {
     }, 20_000);
   });
 
+  // go-to-k/cdkd#5809: the race's SECOND stage. The double carries the SDK's
+  // `$fault` / `$metadata`, so the provider treats it as AWS-authored: the
+  // thrown message is the shortened class-name summary (#5271) and AWS's text
+  // survives only in the cause chain, which is what `withRetry` classifies.
+  describe('SMS-role sns:Publish propagation reaches the engine classifier (#5809)', () => {
+    const AWS_TEXT = 'Role does not have permission to publish with SNS';
+    const accessPolicyError = () =>
+      Object.assign(new Error(AWS_TEXT), {
+        name: 'InvalidSmsRoleAccessPolicyException',
+        $fault: 'client',
+        $metadata: { httpStatusCode: 400 },
+      });
+    const SMS_MFA_PROPS = {
+      MfaConfiguration: 'ON',
+      EnabledMfas: ['SMS_MFA'],
+      SmsConfiguration: { SnsCallerArn: 'arn:aws:iam::1:role/UserPoolsmsRole' },
+    };
+    const assertClassified = (error: Error) => {
+      expect(error.message).not.toContain(AWS_TEXT);
+      expect(isIamPropagationError(retryClassificationText(error))).toBe(true);
+      expect(isRetryableTransientError(error, retryClassificationText(error))).toBe(true);
+    };
+
+    it.each([
+      ['CreateUserPool', 1, () => mockSend.mockRejectedValueOnce(accessPolicyError())],
+      [
+        'SetUserPoolMfaConfig',
+        3,
+        () => {
+          mockSend.mockResolvedValueOnce({ UserPool: { Id: 'us-east-1_abc123', Arn: 'arn:p' } });
+          mockSend.mockRejectedValueOnce(accessPolicyError());
+          mockSend.mockResolvedValueOnce({}); // the catch's DeleteUserPool cleanup
+        },
+      ],
+    ])('a create rejection from %s is classified, with no inner retry', async (_site, calls, prime) => {
+      prime();
+      const error = await rejectionOf(
+        provider.create('UserIdentityUserPool', 'AWS::Cognito::UserPool', SMS_MFA_PROPS)
+      );
+      assertClassified(error);
+      expect(mockSend).toHaveBeenCalledTimes(calls);
+    });
+
+    it('an UPDATE-path rejection is classified, with one SetUserPoolMfaConfig', async () => {
+      mockSend.mockImplementation((command: { constructor: { name: string } }) => {
+        if (command.constructor.name === 'SetUserPoolMfaConfigCommand') {
+          return Promise.reject(accessPolicyError());
+        }
+        return Promise.resolve({ UserPool: { Id: 'us-east-1_abc123', Arn: 'arn:p' } });
+      });
+      try {
+        const error = await rejectionOf(
+          provider.update(
+            'UserIdentityUserPool',
+            'us-east-1_abc123',
+            'AWS::Cognito::UserPool',
+            SMS_MFA_PROPS,
+            { MfaConfiguration: 'OFF' }
+          )
+        );
+        assertClassified(error);
+        const mfaSends = mockSend.mock.calls.filter(
+          (c: unknown[]) =>
+            (c[0] as { constructor: { name: string } }).constructor.name ===
+            'SetUserPoolMfaConfigCommand'
+        );
+        expect(mfaSends).toHaveLength(1);
+      } finally {
+        mockSend.mockReset();
+      }
+    }, 20_000);
+  });
+
   // Issue #609 backfill: UserPoolTier (CreateUserPool/UpdateUserPool direct)
   // + EnabledMfas / EmailAuthenticationMessage+Subject / WebAuthn* (routed
   // through the SetUserPoolMfaConfig post-create control-plane API).
@@ -723,6 +906,74 @@ describe('CognitoUserPoolProvider', () => {
         );
 
         expect(result.wasReplaced).toBe(false);
+      });
+    });
+
+    // PR #6630: dynamic client registration. UpdateUserPool keeps an omitted
+    // block, CloudFormation turns it off on removal, `{}` turns it ON.
+    describe('DcrConfiguration', () => {
+      const DCR = {
+        EnableStatus: 'Enabled',
+        OpenDcrEnabled: true,
+        AuthenticatedGrantTypes: ['client_credentials'],
+        AllowedScopes: ['openid'],
+      };
+      const updateInput = async (
+        properties: Record<string, unknown>,
+        previous: Record<string, unknown>
+      ): Promise<Record<string, unknown>> => {
+        mockSend.mockResolvedValueOnce({}).mockResolvedValueOnce({ UserPool: { Arn: 'arn' } });
+        await provider.update('Pool', 'us-east-1_dcr', 'AWS::Cognito::UserPool', properties, previous);
+        return mockSend.mock.calls[0]![0].input;
+      };
+
+      it('forwards the block to CreateUserPool', async () => {
+        mockSend.mockResolvedValueOnce({ UserPool: { Id: 'us-east-1_dcr', Arn: 'arn' } });
+        await provider.create('Pool', 'AWS::Cognito::UserPool', { DcrConfiguration: DCR });
+        expect(mockSend.mock.calls[0]![0].input.DcrConfiguration).toEqual(DCR);
+      });
+
+      it('forwards a declared block to UpdateUserPool, empty included', async () => {
+        expect((await updateInput({ DcrConfiguration: DCR }, {})).DcrConfiguration).toEqual(DCR);
+        mockSend.mockClear();
+        expect((await updateInput({ DcrConfiguration: {} }, { DcrConfiguration: DCR })).DcrConfiguration).toEqual({});
+      });
+
+      it('turns registration off when the template drops a declared block', async () => {
+        const input = await updateInput({ UserPoolName: 'p' }, { UserPoolName: 'p', DcrConfiguration: DCR });
+        expect(input.DcrConfiguration).toEqual({ EnableStatus: 'Disabled' });
+      });
+
+      // AWS refuses `UserPoolTier: LITE` alone on a pool with registration on
+      // and accepts it beside a `Disabled` block (measured, PR #6630).
+      it('a downgrade to LITE that drops the block sends the reset in the same call', async () => {
+        const input = await updateInput(
+          { UserPoolTier: 'LITE' },
+          { UserPoolTier: 'ESSENTIALS', DcrConfiguration: DCR }
+        );
+        expect(input.UserPoolTier).toBe('LITE');
+        expect(input.DcrConfiguration).toEqual({ EnableStatus: 'Disabled' });
+      });
+
+      // A revert / rollback sends the read-back block back; a LITE pool was
+      // measured to accept it as is (PR #6630).
+      it('sends a read-back Disabled block on a LITE pool verbatim', async () => {
+        const readBack = {
+          EnableStatus: 'Disabled',
+          OpenDcrEnabled: false,
+          AllowedScopes: ['openid'],
+          AuthenticatedGrantTypes: ['client_credentials'],
+        };
+        const input = await updateInput(
+          { UserPoolTier: 'LITE', DcrConfiguration: readBack },
+          { UserPoolTier: 'LITE', DcrConfiguration: { EnableStatus: 'Enabled' } }
+        );
+        expect(input.DcrConfiguration).toEqual(readBack);
+      });
+
+      it('sends nothing when neither side declares it', async () => {
+        const input = await updateInput({ UserPoolName: 'p' }, { UserPoolName: 'q' });
+        expect(input).not.toHaveProperty('DcrConfiguration');
       });
     });
 
@@ -3984,8 +4235,8 @@ describe('CognitoUserPoolProvider', () => {
 
     // Every case here is a plain update with no Schema change and no
     // MFA-routed property, so the call sequence is exactly
-    // UpdateUserPool -> DescribeUserPool (pinned per test — the once-leak
-    // rule's companion guard).
+    // UpdateUserPool -> DescribeUserPool (pinned per test, so a primer this
+    // path stops consuming fails here instead of being reset away unseen).
     function primeUpdate() {
       mockSend.mockResolvedValueOnce({});
       mockSend.mockResolvedValueOnce({

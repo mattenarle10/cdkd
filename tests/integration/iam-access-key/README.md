@@ -17,6 +17,11 @@ provider's `update()` must omit attributes so the cached value survives.
 1. **create** — deploy user + Active key + secret; assert the key is Active on
    AWS and the secret holds a resolved 40-char secret access key (no
    unresolved intrinsic).
+   **1b** — the user has a console login profile whose password is a
+   generated secret (go-to-k/cdkd#6755): drift is clean right after the
+   deploy, drifted at `LoginProfile.PasswordResetRequired` once the flag is
+   flipped out of band, and clean again once flipped back; the password
+   appears in neither state nor drift output.
 2. **update** (`CDKD_TEST_UPDATE=true`) — flip `Status` to `Inactive` (the
    only in-place-mutable property; `UserName` / `Serial` are createOnly).
    Assert the flip landed, the physical id survived, and BOTH the Secrets
@@ -24,6 +29,12 @@ provider's `update()` must omit attributes so the cached value survives.
    same update moves the user and a group from `/` to `/cdkd-moved/` (#3723:
    `Path` is mutable in place, and cdkd used to drop it); assert IAM holds the
    new path and state records the moved principals' ARNs.
+   **2c** (`CDKD_TEST_REMOVAL=true`, go-to-k/cdkd#7538) — `Path` removed from
+   both (absent in the synthesized template), beside a companion tag / inline
+   policy; both stay at `/cdkd-moved/` in place, as CloudFormation keeps them,
+   and drift reports neither. **2d** (`CDKD_TEST_PATH_ROLLBACK=true`) —
+   `/cdkd-rollback/` declared beside a queue SQS refuses; the rollback puts
+   both back at `/cdkd-moved/` from the restored record's observed snapshot.
 3. **destroy** — assert the user (with its key), the group, the secret, and
    the state file are gone.
 

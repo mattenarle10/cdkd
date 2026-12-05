@@ -11,7 +11,7 @@ import {
   wrapConstructableImplementation,
   type MockableImplementation,
 } from './constructable-implementation.js';
-import { installOnceLeakDetector } from './once-leak-detector.js';
+import { installEventLoopWatchdog } from './event-loop-watchdog.js';
 import { installStreamFence } from './stream-fence.js';
 import { resetInjectedAwsRegionForTests } from '../src/utils/injected-aws-region.js';
 
@@ -40,6 +40,14 @@ for (const name of [
   'all_proxy',
   'NO_PROXY',
   'no_proxy',
+  // ...and the S3 addressing inputs (go-to-k/cdkd#5745): any of them turns
+  // every S3 client path-style, which changes URLs a test may pin. The tests
+  // of that behaviour set them themselves.
+  'AWS_ENDPOINT_URL',
+  'AWS_ENDPOINT_URL_S3',
+  'AWS_IGNORE_CONFIGURED_ENDPOINT_URLS',
+  'CDK_S3_FORCE_PATH_STYLE',
+  'CDKD_CR_S3_ENDPOINT_URL',
 ]) {
   delete process.env[name];
 }
@@ -69,8 +77,27 @@ delete process.env['AWS_DEFAULT_REGION'];
 // The `AWS_REGION` cdkd copies in from `AWS_DEFAULT_REGION` is remembered in
 // module state (`src/utils/injected-aws-region.ts`); forget it after every
 // case, or a later case's NAMED region of the same value reads as inferred.
+// The emulator run's default region (`src/utils/emulator-default-region.ts`)
+// likewise. That module loads all of cdk-local (about 1.8 MB), so instead of
+// importing it here, keep a handle when a test file loads it, and reset it
+// only then. The handle is on `globalThis` because under `--no-isolate`, a
+// later test file can reuse the loaded module without running this factory.
+type EmulatorDefaultRegion = typeof import('../src/utils/emulator-default-region.js');
+const holder = globalThis as { cdkdEmulatorDefaultRegion?: EmulatorDefaultRegion };
+vi.mock('../src/utils/emulator-default-region.js', async (importOriginal) => {
+  holder.cdkdEmulatorDefaultRegion = await importOriginal<EmulatorDefaultRegion>();
+  return holder.cdkdEmulatorDefaultRegion;
+});
+// go-to-k/cdkd#7270: a deploy ends by checking each region for an unused
+// NoEcho value MAC key with its own KMS client and the user's cache home. Every
+// test running the deploy command gets a no-op; its own tests load the real
+// module with `vi.importActual`, and a call-site test reads this mock.
+vi.mock('../src/cli/commands/deploy/noecho-mac-key-notice.js', () => ({
+  printNoEchoMacKeyNotices: vi.fn(async () => undefined),
+}));
 afterEach(() => {
   resetInjectedAwsRegionForTests();
+  holder.cdkdEmulatorDefaultRegion?.resetEmulatorDefaultRegionForTests();
 });
 
 /**
@@ -146,15 +173,15 @@ vi.fn = ((implementation?: MockableImplementation) => {
   return wrapMockImplementationSetters(originalViFn(implementation as never));
 }) as typeof vi.fn;
 
-// Runtime `*Once`-leak detector (issue #1618). Installed AFTER the `vi.fn`
-// patch above so it composes over it rather than being overwritten by it, and
-// inert unless `CDKD_ONCE_LEAK_DETECT=1`.
-installOnceLeakDetector();
-
 // Buffer raw `process.stdout` / `process.stderr` writes made inside a test and
 // replay them only when that test FAILS. See tests/stream-fence.ts for why a
 // green run printing 20 KB of product notices is a problem worth solving.
 installStreamFence();
+
+// Fail a test whose event loop stopped turning (a wait spinning on a sleep
+// double that resolves at once) instead of hanging the run. See
+// tests/event-loop-watchdog.ts.
+installEventLoopWatchdog();
 
 const originalExit = process.exit;
 

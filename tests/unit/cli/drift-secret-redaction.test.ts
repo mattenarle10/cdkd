@@ -111,7 +111,7 @@ const mockSsmSend = vi.hoisted(() =>
   )
 );
 vi.mock('../../../src/utils/aws-clients.js', () => ({
-  AwsClients: vi.fn().mockImplementation(() => ({
+  AwsClients: vi.fn(() => ({
     get s3() {
       return {};
     },
@@ -147,7 +147,7 @@ const mockSaveState =
     ) => Promise<string>
   >();
 vi.mock('../../../src/state/s3-state-backend.js', () => ({
-  S3StateBackend: vi.fn().mockImplementation(() => ({
+  S3StateBackend: vi.fn(() => ({
     destroyClient: vi.fn(),
     getState: mockGetState,
     listStacks: mockListStacks,
@@ -159,22 +159,20 @@ vi.mock('../../../src/state/s3-state-backend.js', () => ({
 const mockAcquireLock = vi.fn<() => Promise<boolean>>();
 const mockReleaseLock = vi.fn<() => Promise<void>>();
 vi.mock('../../../src/state/lock-manager.js', () => ({
-  LockManager: vi.fn().mockImplementation(() => ({
+  LockManager: vi.fn(() => ({
     acquireLock: mockAcquireLock,
     releaseLock: mockReleaseLock,
   })),
 }));
 
 const mockRegistryGetProvider = vi.fn<(resourceType: string) => unknown>();
-const mockRegistryShouldSkip = vi.fn<(resourceType: string) => boolean>().mockReturnValue(false);
-const mockRegistryGetProviderFor = vi
-  .fn<(input: { resourceType: string }) => unknown>()
-  .mockImplementation((input) => ({
+const mockRegistryShouldSkip = vi.fn<(resourceType: string) => boolean>(() => false);
+const mockRegistryGetProviderFor = vi.fn<(input: { resourceType: string }) => unknown>((input) => ({
     provider: mockRegistryGetProvider(input.resourceType),
     provisionedBy: 'sdk',
   }));
 vi.mock('../../../src/provisioning/provider-registry.js', () => ({
-  ProviderRegistry: vi.fn().mockImplementation(() => ({
+  ProviderRegistry: vi.fn(() => ({
     getProvider: mockRegistryGetProvider,
     getProviderFor: mockRegistryGetProviderFor,
     shouldSkipResource: mockRegistryShouldSkip,
@@ -188,7 +186,7 @@ vi.mock('../../../src/provisioning/register-providers.js', () => ({
 }));
 
 vi.mock('../../../src/provisioning/cloud-control-provider.js', () => ({
-  CloudControlProvider: vi.fn().mockImplementation(() => ({
+  CloudControlProvider: vi.fn(() => ({
     readCurrentState: vi.fn(async () => undefined),
   })),
 }));
@@ -420,6 +418,40 @@ describe('cdkd drift — secret dynamic references (issue #1914)', () => {
     expect(output).not.toContain(SECRET_MASK);
   });
 
+  it('shows a declared literal that CONTAINS the secret text as written (issue #7351)', async () => {
+    // `properties` keeps the template's literal (#6303) and the observed
+    // baseline keeps the readback's copy of it, as the deploy persists them
+    // (measured: RDS `EnableCloudwatchLogsExports: ["postgresql"]` beside the
+    // generated username `postgres`). The report re-spelled both sides.
+    const literal = `${SECRET_PLAINTEXT}-suffix`;
+    const resource = lambdaResource({
+      FunctionName: 'fn',
+      LogTypes: [`${SECRET_PLAINTEXT}-suffix`],
+      Environment: { Variables: { SECRET_PASSWORD: SECRET_EXPR, PLAIN: 'ok' } },
+    });
+    resource.properties = { ...resource.properties, LogTypes: [literal] };
+    mockListStacks.mockResolvedValueOnce([{ stackName: 'TestStack', region: 'us-east-1' }]);
+    mockGetState.mockResolvedValueOnce(makeState({ Consumer: resource }));
+    mockRegistryGetProvider.mockReturnValue({
+      readCurrentState: async () => ({
+        ...awsEnv(),
+        LogTypes: [literal, `${SECRET_PLAINTEXT}-edited`],
+      }),
+    });
+
+    const { output } = await runDrift(['TestStack', '--json']);
+
+    const payload = JSON.parse(output) as Array<{
+      drifted: Array<{ changes: Array<{ path: string; stateValue: unknown; awsValue: unknown }> }>;
+    }>;
+    expect(payload[0]!.drifted).toHaveLength(1);
+    const change = payload[0]!.drifted[0]!.changes.find((c) => c.path === 'LogTypes');
+    expect(change?.stateValue).toEqual([literal]);
+    // The readback's copy of the literal is shown; its other text is no
+    // recorded literal and is still redacted.
+    expect(change?.awsValue).toEqual([literal, `${SECRET_EXPR}-edited`]);
+  });
+
   it('treats a SecureString ssm reference as secret and a String one as public (issue #1901)', async () => {
     // Both references have the SAME spelling, so nothing but the resolver's
     // TYPE verdict can separate them — and drift has to inherit it on both
@@ -591,6 +623,37 @@ describe('cdkd drift — secret dynamic references (issue #1914)', () => {
   });
 
   // --- Defect 3: --accept --------------------------------------------------
+
+  it('--accept keeps a declared literal containing the secret text and records it (issue #7351)', async () => {
+    // The readback list no longer pairs with `properties`, so the
+    // `state-baseline` walk value-scans it: the literal used to be written as
+    // `{{resolve:...}}-suffix` and the accept warned that it was NOT recorded.
+    const literal = `${SECRET_PLAINTEXT}-suffix`;
+    const resource = lambdaResource({
+      FunctionName: 'fn',
+      LogTypes: [literal],
+      Environment: { Variables: { SECRET_PASSWORD: SECRET_EXPR, PLAIN: 'ok' } },
+    });
+    resource.properties = { ...resource.properties, LogTypes: [literal] };
+    mockListStacks.mockResolvedValueOnce([{ stackName: 'TestStack', region: 'us-east-1' }]);
+    mockGetState.mockResolvedValueOnce(makeState({ Consumer: resource }));
+    mockRegistryGetProvider.mockReturnValue({
+      readCurrentState: async () => ({
+        ...awsEnv(),
+        LogTypes: [literal, 'upgrade', `${SECRET_PLAINTEXT}-edited`],
+      }),
+    });
+
+    await runDrift(['TestStack', '--accept', '--yes']);
+
+    expect(mockSaveState).toHaveBeenCalledTimes(1);
+    const saved = mockSaveState.mock.calls[0]![2];
+    const observed = saved.resources['Consumer']!.observedProperties as { LogTypes: unknown };
+    expect(observed.LogTypes).toEqual([literal, 'upgrade', `${SECRET_EXPR}-edited`]);
+    expect(JSON.stringify(saved)).not.toContain(`${SECRET_PLAINTEXT}-edited`);
+    const warned = warnSpy.mock.calls.map((call) => String(call[0])).join('\n');
+    expect(warned).not.toContain('was NOT recorded');
+  });
 
   it('--accept persists the {{resolve:...}} expression, never the AWS-current plaintext', async () => {
     mockListStacks.mockResolvedValueOnce([{ stackName: 'TestStack', region: 'us-east-1' }]);
@@ -1551,7 +1614,12 @@ describe('cdkd drift — secret dynamic references (issue #1914)', () => {
     const warned = warnSpy.mock.calls.map((c) => String(c[0])).join('\n');
     expect(warned).toContain('could not revert');
     expect(warned).not.toContain(SECRET_PLAINTEXT);
-    expect(warned).toContain(SECRET_MASK);
+    // go-to-k/cdkd#7362: a refusal that is not the revert's own goes to the
+    // debug log (its remedy is a deploy-path one); it is masked there too.
+    const debugged = debugSpy.mock.calls.map((c) => String(c[0])).join('\n');
+    expect(debugged).toContain('is immutable');
+    expect(debugged).not.toContain(SECRET_PLAINTEXT);
+    expect(debugged).toContain(SECRET_MASK);
   });
 
   it('does not mark a PUBLIC reference secret-bearing on a sub-threshold substring match', async () => {
@@ -1771,9 +1839,16 @@ describe('cdkd drift — secret dynamic references (issue #1914)', () => {
 
     expect(mockSaveState).toHaveBeenCalledTimes(1);
     const saved = mockSaveState.mock.calls[0]![2];
-    const props = saved.resources['Db']!.properties;
-    expect(props['MasterUserPassword']).toBe(SECRET_EXPR);
-    expect(props['DBInstanceClass']).toBe('db.t3.small');
+    // go-to-k/cdkd#6125: the accepted bag is a baseline captured from the
+    // readback, never `properties`, which keep the reference as they were. A
+    // write-only key the readback cannot return is absent from that capture,
+    // as from every observed capture.
+    const observed = saved.resources['Db']!.observedProperties!;
+    expect(observed).toEqual({ DBInstanceClass: 'db.t3.small' });
+    expect(saved.resources['Db']!.properties).toEqual({
+      DBInstanceClass: 'db.t3.micro',
+      MasterUserPassword: SECRET_EXPR,
+    });
     expect(JSON.stringify(saved)).not.toContain(SECRET_PLAINTEXT);
   });
 
@@ -3039,21 +3114,30 @@ describe('cdkd drift — secret dynamic references (issue #1914)', () => {
       makeState({
         Consumer: lambdaResource({
           FunctionName: 'fn',
+          Description: 'declared-description',
           [SECRET_PLAINTEXT]: { Nested: 'v' },
         }),
       })
     );
     mockRegistryGetProvider.mockReturnValue({
-      readCurrentState: async () => ({ FunctionName: 'fn', [SECRET_PLAINTEXT]: { Nested: 'w' } }),
+      readCurrentState: async () => ({
+        FunctionName: 'fn',
+        Description: 'edited-description',
+        [SECRET_PLAINTEXT]: { Nested: 'w' },
+      }),
       update,
     });
 
     const { output } = await runDrift(['TestStack', '--revert', '--yes']);
 
     expect(output).not.toContain(SECRET_PLAINTEXT);
-    expect(
-      warnSpy.mock.calls.some((c) => typeof c[0] === 'string' && c[0].includes('cannot revert'))
-    ).toBe(true);
+    const cannot = warnSpy.mock.calls
+      .map((c) => c[0])
+      .filter((m): m is string => typeof m === 'string' && m.includes('cannot revert'));
+    expect(cannot.length).toBe(1);
+    // go-to-k/cdkd#7061: only the path whose first segment is masked is named;
+    // an ordinary drifted path beside it is reverted, not listed.
+    expect(cannot[0]).not.toContain('Description');
   });
 
   it('counts an unresolvable reference apart from an AWS update failure', async () => {
@@ -4456,12 +4540,12 @@ describe('cdkd drift — the state-baseline walk and the destination-selected ru
   // --- #2939 -----------------------------------------------------------------
   //
   // `--accept` re-redacts the bag it persists and passed the NON-failing
-  // `STATE_SOURCED_READBACK_RULES` unconditionally, though the same site had
-  // already computed the destination two lines away: on the `hasObserved` arm
-  // the bag IS a drift baseline (`observedProperties`), where an uncertifiable
-  // position must be masked rather than left holding a stored plaintext; on
-  // the `properties` arm a mask is a regression and the readback constant
-  // stays. One case per arm, each wanting the non-default direction.
+  // `STATE_SOURCED_READBACK_RULES` unconditionally, though the bag IS a drift
+  // baseline (`observedProperties`), where an uncertifiable position must be
+  // masked rather than left holding a stored plaintext. Since go-to-k/cdkd#6125
+  // every accept writes `observedProperties` — a record with no baseline gets
+  // one captured from the readback — so the fail-closed constant applies to both
+  // record shapes. One case per shape.
 
   it('#2939: on the observedProperties arm, a stored plaintext at an UNPAIRABLE position is MASKED', async () => {
     // A pre-#2852 record: `observedProperties` holds last week's (rotated-away)
@@ -4501,25 +4585,22 @@ describe('cdkd drift — the state-baseline walk and the destination-selected ru
     expect(JSON.stringify(saved.resources['Consumer']!.properties)).not.toContain(SECRET_MASK);
   });
 
-  it('#2939: on the properties arm (no observed baseline), an uncertifiable position is NOT masked', async () => {
-    // The half the issue keeps: a record with NO `observedProperties` writes
-    // its accepted bag into `properties`, where a mask blocks `cdkd export` and
-    // the rollback replay over a template value that was never unknown. A
-    // PUBLIC ssm reference in `properties` (the `cdkd import` warn path) whose
-    // live value came back as a container is an accepted, non-secret change
-    // that lands at a position the walk cannot pair — the fail-closed constant
-    // would mask it, the readback constant keeps it.
+  it('#2939 / #6125: a record with NO observed baseline gets one, masked at an uncertifiable position', async () => {
+    // A PUBLIC ssm reference in `properties` (the `cdkd import` warn path)
+    // whose live value came back as a container lands at a position the walk
+    // cannot pair. The accepted bag is a baseline captured from the readback, so
+    // the fail-closed constant masks it — and the user is told the value was
+    // not recorded. `properties` keep the reference: a mask there would block
+    // `cdkd export` and the rollback replay, and the readback there would be
+    // the next deploy's previous side.
     mockListStacks.mockResolvedValueOnce([{ stackName: 'TestStack', region: 'us-east-1' }]);
+    const properties = {
+      FunctionName: 'fn',
+      Environment: { Variables: { CFG: PUBLIC_SSM_EXPR, PLAIN: 'ok' } },
+    };
     mockGetState.mockResolvedValueOnce(
       makeState({
-        Consumer: {
-          physicalId: 'fn',
-          resourceType: LAMBDA_TYPE,
-          properties: {
-            FunctionName: 'fn',
-            Environment: { Variables: { CFG: PUBLIC_SSM_EXPR, PLAIN: 'ok' } },
-          },
-        },
+        Consumer: { physicalId: 'fn', resourceType: LAMBDA_TYPE, properties },
       })
     );
     mockRegistryGetProvider.mockReturnValue({
@@ -4534,12 +4615,41 @@ describe('cdkd drift — the state-baseline walk and the destination-selected ru
     expect(mockSaveState).toHaveBeenCalledTimes(1);
     const saved = mockSaveState.mock.calls[0]![2];
     const record = saved.resources['Consumer']!;
-    expect(record.observedProperties).toBeUndefined();
-    const props = record.properties as { Environment: { Variables: Record<string, unknown> } };
-    expect(props.Environment.Variables['CFG']).toEqual({ Nested: 'live-cfg-2939' });
-    expect(JSON.stringify(saved)).not.toContain(SECRET_MASK);
+    expect(record.properties).toEqual(properties);
+    const observed = record.observedProperties as {
+      Environment: { Variables: Record<string, unknown> };
+    };
+    expect(observed.Environment.Variables['CFG']).toEqual({ Nested: SECRET_MASK });
+    expect(observed.Environment.Variables['PLAIN']).toBe('ok');
     const warned = warnSpy.mock.calls.map((c) => String(c[0])).join('\n');
-    expect(warned).not.toContain('was NOT recorded');
+    expect(warned).toContain("'Environment.Variables.CFG' was NOT recorded");
+  });
+
+  it('#6125: a baseline captured from the readback keeps an UNDRIFTED secret as its expression', async () => {
+    // The seed is the live readback, which carries the RESOLVED secret at a
+    // position that did not drift. Only the redaction against `properties`
+    // turns it back into the expression; skipping it for a record with no
+    // baseline would persist the plaintext with nothing in the report to show.
+    mockListStacks.mockResolvedValueOnce([{ stackName: 'TestStack', region: 'us-east-1' }]);
+    const resource = lambdaResource();
+    delete resource.observedProperties;
+    mockGetState.mockResolvedValueOnce(makeState({ Consumer: resource }));
+    mockRegistryGetProvider.mockReturnValue({
+      readCurrentState: async () => awsEnv({ PLAIN: 'x' }),
+    });
+
+    await runDrift(['TestStack', '--accept', '--yes']);
+
+    expect(mockSaveState).toHaveBeenCalledTimes(1);
+    const saved = mockSaveState.mock.calls[0]![2];
+    expect(JSON.stringify(saved)).not.toContain(SECRET_PLAINTEXT);
+    const record = saved.resources['Consumer']!;
+    const observed = record.observedProperties as {
+      Environment: { Variables: Record<string, unknown> };
+    };
+    expect(observed.Environment.Variables['SECRET_PASSWORD']).toBe(SECRET_EXPR);
+    expect(observed.Environment.Variables['PLAIN']).toBe('x');
+    expect(record.properties).toEqual(lambdaResource().properties);
   });
 
   it('#2939 sibling: the --revert narrowing write masks an UNPAIRABLE echo on the observed arm', async () => {

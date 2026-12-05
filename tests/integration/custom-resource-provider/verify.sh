@@ -5,7 +5,8 @@
 #
 #   A. The pre-existing async CDK Provider framework resource (onEvent +
 #      isComplete + Step Functions), which this fixture has always exercised as
-#      a plain deploy / destroy.
+#      a plain deploy / destroy. Its `Timestamp` changes on every synth, so the
+#      phase 2 redeploy must UPDATE it and re-run the handler (issue #6853).
 #
 #   B. Failure-seeking, issues #2054 / #1866. A SECOND custom resource manages
 #      an SSM parameter and can be told to REFUSE its own Delete. cdkd used to
@@ -21,7 +22,10 @@
 #      (the synthetic StackId is handler-visible input and appears in no cdkd
 #      output). Before #1866 it was
 #      `arn:aws:cloudformation:us-east-1:000000000000:stack/cdkd-<id>/cdkd`
-#      regardless of where the deploy ran.
+#      regardless of where the deploy ran. Since #7400 it is this stack's own
+#      `AWS::StackId` (`stack/<stack>/<uuid tail>`), recorded on the custom
+#      resource's state record. The handler writes it on Create / Update only,
+#      so what the Delete is sent is not observable here.
 #
 #   C. CDK's own `autoDeleteObjects`, which is issue #1866's OWN verification
 #      bar: a handler cdkd did not author, from the family known to read
@@ -329,7 +333,9 @@ case "${ACCOUNT_ID}" in
     ;;
 esac
 AUTODELETE_BUCKET="cdkd-integ-cr-autodelete-${ACCOUNT_ID}-${REGION}"
-EXPECTED_STACK_ID="arn:aws:cloudformation:${REGION}:${ACCOUNT_ID}:stack/cdkd-${CR_LOGICAL_ID}/cdkd"
+# The pre-#7400 value, shared by every stack whose custom resource has this
+# logical id (#7400). EXPECTED_STACK_ID is read from state after phase 1.
+LEGACY_STACK_ID="arn:aws:cloudformation:${REGION}:${ACCOUNT_ID}:stack/cdkd-${CR_LOGICAL_ID}/cdkd"
 # The value EVERY handler saw before issue #1866, in every account and region.
 FABRICATED_STACK_ID="arn:aws:cloudformation:us-east-1:000000000000:stack/cdkd-${CR_LOGICAL_ID}/cdkd"
 
@@ -428,6 +434,19 @@ if [ -z "${STATE}" ]; then
 fi
 echo "    OK: state file written"
 
+# Issue #6853: the async resource's `Timestamp` and the one its isComplete
+# handler echoed back (`SeenTimestamp`). Phase 2's redeploy synthesizes a new
+# Timestamp, so it must UPDATE the resource and re-run the handler.
+cr_timestamps() { # usage: cr_timestamps <state-json>; prints "<Timestamp> <SeenTimestamp>"
+  printf '%s' "$1" | jq -r '.resources.AsyncResource | "\(.properties.Timestamp // "") \(.attributes.SeenTimestamp // "")"'
+}
+read -r CR_TS1 CR_SEEN1 <<<"$(cr_timestamps "${STATE}")" || true
+if [ -z "${CR_TS1:-}" ] || [ "${CR_TS1}" != "${CR_SEEN1:-}" ]; then
+  echo "FAIL: AsyncResource Timestamp '${CR_TS1:-}' vs handler-seen '${CR_SEEN1:-}' after phase 1" >&2
+  exit 1
+fi
+echo "    OK: the async handler saw Timestamp ${CR_TS1}"
+
 # Read the waiter state machine's ARN out of STATE rather than rebuilding it
 # from `<stack>-<logicalId>`: that IS cdkd's naming rule, but the logical id
 # carries a CDK-generated hash (`Providerwaiterstatemachine5D4A9DF0`) that moves
@@ -445,8 +464,25 @@ fi
 echo "    OK: waiter state machine is ${SM_ARN}"
 
 # --- Assertion: issue #1866, the StackId the handler actually received ------
+# #7400: the value is this stack's own AWS::StackId (the tail is a UUID on a
+# stack first deployed with schema v16+), recorded on the record. The survivor
+# checks below compare against it: the refused Deletes left the value as is.
+EXPECTED_STACK_ID=$(printf '%s' "${STATE}" \
+  | jq -r --arg id "${CR_LOGICAL_ID}" '.resources[$id].customResourceStackId // ""')
+case "${EXPECTED_STACK_ID}" in
+  "arn:aws:cloudformation:${REGION}:${ACCOUNT_ID}:stack/${STACK}/"????????-????-????-????-????????????) ;;
+  *)
+    echo "FAIL: #7400: ${CR_LOGICAL_ID}'s record holds customResourceStackId '${EXPECTED_STACK_ID}'" >&2
+    echo "    expected this stack's AWS::StackId, arn:aws:cloudformation:${REGION}:${ACCOUNT_ID}:stack/${STACK}/<uuid>" >&2
+    exit 1
+    ;;
+esac
 OBSERVED_STACK_ID=$(aws ssm get-parameter --region "${REGION}" --name "${PARAM}" \
   --query 'Parameter.Value' --output text)
+if [ "${OBSERVED_STACK_ID}" = "${LEGACY_STACK_ID}" ]; then
+  echo "FAIL: #7400: the handler received the per-logical-id StackId another stack shares: ${OBSERVED_STACK_ID}" >&2
+  exit 1
+fi
 if [ "${OBSERVED_STACK_ID}" = "${FABRICATED_STACK_ID}" ]; then
   echo "FAIL: the handler received the pre-#1866 fabricated StackId: ${OBSERVED_STACK_ID}" >&2
   echo "    => the account (000000000000) and region (us-east-1) are both invented." >&2
@@ -454,7 +490,7 @@ if [ "${OBSERVED_STACK_ID}" = "${FABRICATED_STACK_ID}" ]; then
 fi
 if [ "${OBSERVED_STACK_ID}" != "${EXPECTED_STACK_ID}" ]; then
   echo "FAIL: the handler received StackId '${OBSERVED_STACK_ID}'" >&2
-  echo "    expected '${EXPECTED_STACK_ID}' (this deploy's real partition / region / account)" >&2
+  echo "    expected '${EXPECTED_STACK_ID}' (the value recorded on its state record)" >&2
   exit 1
 fi
 echo "    OK: handler observed the REAL StackId (${OBSERVED_STACK_ID})"
@@ -480,6 +516,23 @@ CDKD_TEST_UPDATE=cr-delete-fails node "${LOCAL_DIST}" deploy "${STACK}" \
   --state-bucket "${STATE_BUCKET}" \
   --region "${REGION}" \
   --yes
+
+# --- Assertion: issue #6853, a Timestamp-only change re-ran the handler -------
+# Before the fix the diff ignored a custom resource's `Timestamp`: this redeploy
+# left AsyncResource NO_CHANGE, so state kept phase 1's Timestamp and the
+# handler never saw the new one.
+STATE2=$(aws s3 cp "s3://${STATE_BUCKET}/${STATE_KEY}" - 2>/dev/null)
+read -r CR_TS2 CR_SEEN2 <<<"$(cr_timestamps "${STATE2}")" || true
+if [ -z "${CR_TS2:-}" ] || [ "${CR_TS2}" = "${CR_TS1}" ]; then
+  echo "FAIL: AsyncResource Timestamp stayed '${CR_TS2:-}' over the phase 2 redeploy (issue #6853)" >&2
+  echo "    => a new custom-resource Timestamp was not deployed as an UPDATE." >&2
+  exit 1
+fi
+if [ "${CR_SEEN2:-}" != "${CR_TS2}" ]; then
+  echo "FAIL: the async handler saw '${CR_SEEN2:-}', expected the redeployed Timestamp ${CR_TS2} (issue #6853)" >&2
+  exit 1
+fi
+echo "    OK: the redeploy updated AsyncResource and its handler saw Timestamp ${CR_TS2} (issue #6853)"
 
 # --- Phase 3: destroy — the handler refuses, cdkd must NOT report deleted ---
 echo "==> Phase 3: destroy (the delete handler will answer FAILED)"
@@ -881,6 +934,33 @@ if grep -q 'Destroy skipped ' <<<"${DESTROY3_TXT}"; then
   exit 1
 fi
 echo "    OK: clean destroy, no skips"
+
+# Issue #7208: the destroy deletes the custom resource BEFORE the standalone
+# policy on its handler's role. Nothing references that policy, so without the
+# delete edge the event-driven destroy starts it at once, beside the custom
+# resource. Read from the destroy run's own events, in record order.
+EVENTS_JSON=$(node "${LOCAL_DIST}" events "${STACK}" --state-bucket "${STATE_BUCKET}" \
+  --stack-region "${REGION}" --format json) || { echo "FAIL: cdkd events failed" >&2; exit 1; }
+DESTROY_RUN=$(jq -r '[.runs[] | select(.command == "destroy")][0].runId // empty' <<<"${EVENTS_JSON}")
+if [ -z "${DESTROY_RUN}" ]; then
+  echo "FAIL: no destroy run in cdkd events" >&2
+  exit 1
+fi
+RUN_EVENTS=$(node "${LOCAL_DIST}" events "${STACK}" --state-bucket "${STATE_BUCKET}" \
+  --stack-region "${REGION}" --run "${DESTROY_RUN}" --format json) ||
+  { echo "FAIL: cdkd events --run failed" >&2; exit 1; }
+CR_DONE=$(jq '[to_entries[] | select(.value.eventType == "RESOURCE_SUCCEEDED" and .value.logicalId == "DeleteRefusalResource") | .key][0] // -1' <<<"${RUN_EVENTS}")
+POLICY_START=$(jq '[to_entries[] | select(.value.eventType == "RESOURCE_STARTED" and (.value.logicalId | startswith("DeleteRefusalHandlerExtraGrants"))) | .key][0] // -1' <<<"${RUN_EVENTS}")
+# Sentinel: the run must carry both rows, or the order below proves nothing.
+if [ "${CR_DONE}" -lt 0 ] || [ "${POLICY_START}" -lt 0 ]; then
+  echo "FAIL: the destroy run lacks the custom resource's success (${CR_DONE}) or the policy's start (${POLICY_START})" >&2
+  exit 1
+fi
+if [ "${POLICY_START}" -lt "${CR_DONE}" ]; then
+  echo "FAIL: the handler's policy started deleting (event ${POLICY_START}) before the custom resource finished (event ${CR_DONE})" >&2
+  exit 1
+fi
+echo "    OK: the custom resource was deleted before its handler's standalone policy (#7208)"
 
 assert_gone "SSM parameter ${PARAM} still exists after the clean destroy (orphan)" \
   aws ssm get-parameter --region "${REGION}" --name "${PARAM}"

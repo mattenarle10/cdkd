@@ -143,6 +143,22 @@ describe('extractAwsInvocations', () => {
     expect([inv[0]!.service, inv[0]!.verb]).toEqual(['s3api', 'head-object']);
   });
 
+  // #6810: `_revert_identity_aws emr list-instance-groups` reached real AWS
+  // because the call site has no literal `aws` token.
+  it('finds a call through a function that forwards aws "$@"', () => {
+    const inv = extractAwsInvocations(
+      [
+        '_probe_aws() {',
+        '  AWS_CLI_AUTO_PROMPT=off AWS_PAGER= aws "$@" --output text',
+        '}',
+        'v="$(_probe_aws emr list-instance-groups --cluster-id j-1)"',
+        'other_aws emr list-clusters',
+      ].join('\n')
+    );
+    expect(inv.map((i) => `${i.service} ${i.verb}`)).toEqual(['emr list-instance-groups']);
+    expect(lintScriptAwsCommands('x', 'f() { aws "$@"; }\nf emr list-instance-groups\n', TABLE)).toHaveLength(1);
+  });
+
   it('joins a backslash continuation and reports the first line', () => {
     const inv = extractAwsInvocations('x=1\naws emr \\\n  list-clusters --active\n');
     expect(inv).toHaveLength(1);
@@ -418,6 +434,9 @@ describe('integ fixture aws invocations (#1402)', () => {
     const scanned = readFixtureScripts(INTEG_ROOT);
     const helper = scanned.find((f) => f.fixture === 's3-versions.sh');
     expect(helper, 'tests/integration/s3-versions.sh is not being scanned').toBeDefined();
+    // Per-shape floor for the `aws "$@"` forwarder path (55 calls when added).
+    const forwarder = scanned.find((f) => f.fixture === 'revert-identity.sh');
+    expect(extractAwsInvocations(forwarder?.content ?? '').length).toBeGreaterThan(40);
     expect(helper?.content).toContain('aws s3api list-object-versions');
     expect(helper?.content).toContain('aws s3api delete-objects');
     // Current: 3022 invocations (3002 before the `nlb-source-nat` fixture of
@@ -477,7 +496,13 @@ describe('integ fixture aws invocations (#1402)', () => {
     // #4946's replaced-delete-failed-rollback arm crossed the old ceiling).
     // Raised 7090 -> 8040 with the ceiling below at a re-measured 8653 (issue
     // #5478's ec2-sg-source-group-name fixture crossed the old ceiling).
-    expect(stats.total).toBeGreaterThan(8040);
+    // Raised 8040 -> 9150 with the ceiling below at a re-measured 9844
+    // (2026-11-13 measurement, go-to-k/cdkd#5640's rds-dbinstance-snapshot-restore).
+    // Raised 9150 -> 10400 with the ceiling below at a re-measured 11186
+    // (re-measured at go-to-k/cdkd#6577, whose logs-delivery fixture crossed the old ceiling).
+    // Raised 10400 -> 11810 with the ceiling below at a re-measured 12706
+    // (go-to-k/cdkd#7126's sagemaker-domain-vpc fixture crossed the old ceiling).
+    expect(stats.total).toBeGreaterThan(11810);
     // Re-tracked with the total (issue #2057): 55 / 290 sat 21% and 28% below
     // the measured 70 / 404, so either could have lost a fifth of its coverage
     // silently — the same argument the total's floor rests on. A floor is only
@@ -532,7 +557,13 @@ describe('integ fixture aws invocations (#1402)', () => {
     // #4946). Same ~1.135x headroom.
     // Raised 8650 -> 9820 with the floor above, at a re-measured 8653 (issue
     // #5478). Same ~1.135x headroom.
-    expect(stats.total).toBeLessThan(9820);
+    // Raised 9820 -> 11170 with the floor above, at a re-measured 9844
+    // (2026-11-13 measurement, go-to-k/cdkd#5640). Same ~1.135x headroom.
+    // Raised 11170 -> 12700 with the floor above, at a re-measured 11186
+    // (go-to-k/cdkd#6577). Same ~1.135x headroom.
+    // Raised 12700 -> 14420 with the floor above, at a re-measured 12706
+    // (go-to-k/cdkd#7126). Same ~1.135x headroom.
+    expect(stats.total).toBeLessThan(14420);
     // The highest-traffic services must always be represented.
     for (const svc of ['s3api', 'lambda', 'ec2', 'iam', 'logs']) {
       expect(stats.services.has(svc), `no aws ${svc} invocation parsed`).toBe(true);

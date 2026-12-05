@@ -20,7 +20,7 @@ import {
   probeAndRevalidateStateful,
   type RecreateTarget,
 } from '../../../src/deployment/recreate-targets.js';
-import type { CloudFormationTemplate } from '../../../src/types/resource.js';
+import type { CloudFormationTemplate, ResourceProvider } from '../../../src/types/resource.js';
 import { ProviderRegistry } from '../../../src/provisioning/provider-registry.js';
 import { loadProviderClasses, registerAllProviders } from '../../../src/provisioning/register-providers.js';
 import type { ResourceState, StackState } from '../../../src/types/state.js';
@@ -2405,13 +2405,18 @@ describe('probeAndRevalidateStateful (#648)', () => {
 // #2558 too; the log-group client doubles the surface, so it is pinned here.
 describe('deploy.ts hands the probes the DEPLOY-region clients (source-level pin)', () => {
   const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
-  const src = readFileSync(join(repoRoot, 'src', 'cli', 'commands', 'deploy.ts'), 'utf8');
-  // Live lines only: a commented-out spelling must fail this pin, not satisfy
-  // it — the failure mode a whole-file `toContain` walks straight into.
-  const liveLines = src
-    .split('\n')
-    .filter((line) => !line.trimStart().startsWith('//') && !line.trimStart().startsWith('*'))
-    .join('\n');
+  // `deploy.ts` split into `deploy/` (go-to-k/cdkd#5835): the probes are
+  // called in the per-stack deploy, and `stackAwsClients` is built by the
+  // handler that hands it there. Each module is read on its own.
+  const live = (file: string): string =>
+    readFileSync(join(repoRoot, 'src', 'cli', 'commands', 'deploy', file), 'utf8')
+      // Live lines only: a commented-out spelling must fail this pin, not
+      // satisfy it — the failure mode a whole-file `toContain` walks straight into.
+      .split('\n')
+      .filter((line) => !line.trimStart().startsWith('//') && !line.trimStart().startsWith('*'))
+      .join('\n');
+  const liveLines = live('stack-deploy.ts');
+  const handlerLiveLines = live('command.ts');
 
   // Issue #3887: without this argument only the NON_PROVISIONABLE fallback
   // refuses, and a provider opting out via `disableCcApiFallback`
@@ -2442,9 +2447,9 @@ describe('deploy.ts hands the probes the DEPLOY-region clients (source-level pin
     // The discriminator: `stackAwsClients` must be constructed with
     // `stackRegion`. A probe issued against `baseRegion` would report an
     // us-east-1 log group empty while the stack deploys to another region.
-    const ctorIdx = liveLines.indexOf('const stackAwsClients = new AwsClients({');
+    const ctorIdx = handlerLiveLines.indexOf('const stackAwsClients = new AwsClients({');
     expect(ctorIdx, 'stackAwsClients construction not found').toBeGreaterThan(-1);
-    expect(liveLines.slice(ctorIdx, ctorIdx + 200)).toContain('region: stackRegion');
+    expect(handlerLiveLines.slice(ctorIdx, ctorIdx + 200)).toContain('region: stackRegion');
   });
 });
 
@@ -2478,14 +2483,14 @@ describe('--recreate-via-cc-api on a type Cloud Control cannot create (#3887)', 
   }
 
   it('refuses a NON_PROVISIONABLE SDK type, naming why and that nothing was changed', () => {
-    const v = validate('AWS::CodeBuild::Project', 'AWS::CodeBuild::Project');
+    const v = validate('AWS::FSx::FileSystem', 'AWS::FSx::FileSystem');
     expect(v.blockedNoCcRoute.map((t) => [t.logicalId, t.templateType])).toEqual([
-      ['Target', 'AWS::CodeBuild::Project'],
+      ['Target', 'AWS::FSx::FileSystem'],
     ]);
     const error = renderRecreateTargetsErrors(v);
     expect(error).toContain('--recreate-via-cc-api named 1 resource(s) of types Cloud Control API cannot create:');
     expect(error).toContain(
-      '  - Target (AWS::CodeBuild::Project) — ProvisioningType: NON_PROVISIONABLE — Cloud Control has no handlers for it'
+      '  - Target (AWS::FSx::FileSystem) — ProvisioningType: NON_PROVISIONABLE — Cloud Control has no handlers for it'
     );
     expect(error).toContain('None of these resources was touched.');
     expect(error).toContain('There is no bypass flag.');
@@ -2498,10 +2503,30 @@ describe('--recreate-via-cc-api on a type Cloud Control cannot create (#3887)', 
   });
 
   it('refuses a provisionable type whose provider opts out of Cloud Control, via the registry predicate', () => {
-    // AWS::EMR::InstanceGroupConfig: not NON_PROVISIONABLE, provider declares
-    // disableCcApiFallback — only the registry knows.
-    expect(validate('AWS::EMR::InstanceGroupConfig', 'AWS::EMR::InstanceGroupConfig', { withRegistry: false }).blockedNoCcRoute).toEqual([]);
-    const v = validate('AWS::EMR::InstanceGroupConfig', 'AWS::EMR::InstanceGroupConfig');
+    // No registered provider opts a provisionable type out today but the
+    // nested stack, which has its own refusal, so the opt-out is a stub
+    // registered over a provisionable type: only the registry knows.
+    const optedOut = new ProviderRegistry();
+    optedOut.register('AWS::SQS::Queue', {
+      disableCcApiFallback: true,
+      create: vi.fn(),
+      update: vi.fn(),
+      delete: vi.fn(),
+    } as unknown as ResourceProvider);
+    const run = (withRegistry: boolean) =>
+      validateRecreateTargets({
+        template: { Resources: { Target: { Type: 'AWS::SQS::Queue', Properties: {} } } },
+        state: st('S', { Target: res('AWS::SQS::Queue', { physicalId: 'phys', provisionedBy: 'sdk' }) }),
+        recreateViaCcApi: ['Target'],
+        recreateViaSdkProvider: [],
+        allowUnsupportedProperties: new Set(),
+        forceStatefulRecreation: true,
+        ...(withRegistry && {
+          ccRouteUnavailableReason: (rt: string) => optedOut.ccRouteUnavailableReason(rt),
+        }),
+      });
+    expect(run(false).blockedNoCcRoute).toEqual([]);
+    const v = run(true);
     expect(v.blockedNoCcRoute.map((t) => t.logicalId)).toEqual(['Target']);
     expect(v.blockedNoCcRoute[0]!.reason).toContain('disableCcApiFallback');
   });
@@ -2546,12 +2571,12 @@ describe('--recreate-via-cc-api on a type Cloud Control cannot create (#3887)', 
   });
 
   it('judges the TEMPLATE type, which the Cloud Control create runs on', () => {
-    expect(validate('AWS::CodeBuild::Project', 'AWS::Lambda::Function').blockedNoCcRoute.map((t) => t.templateType)).toEqual(['AWS::CodeBuild::Project']);
-    expect(validate('AWS::Lambda::Function', 'AWS::CodeBuild::Project').blockedNoCcRoute).toEqual([]);
+    expect(validate('AWS::FSx::FileSystem', 'AWS::Lambda::Function').blockedNoCcRoute.map((t) => t.templateType)).toEqual(['AWS::FSx::FileSystem']);
+    expect(validate('AWS::Lambda::Function', 'AWS::FSx::FileSystem').blockedNoCcRoute).toEqual([]);
   });
 
   it('does not apply to --recreate-via-sdk-provider, whose create runs on the SDK provider', () => {
-    const v = validate('AWS::CodeBuild::Project', 'AWS::CodeBuild::Project', {
+    const v = validate('AWS::FSx::FileSystem', 'AWS::FSx::FileSystem', {
       direction: 'to-sdk',
       provisionedBy: 'cc-api',
     });

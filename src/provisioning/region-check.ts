@@ -207,6 +207,16 @@ export interface DeleteContext extends SecretMaskingContext {
     | undefined;
 
   /**
+   * go-to-k/cdkd#7117: an `AWS::IAM::ManagedPolicy` delete detaches every
+   * attached principal, not only those its record declares. Set only by that
+   * provider's in-`update()` replacement, which deletes the old policy before
+   * the stack's roles, users and groups attaching it by ARN have moved to the
+   * new one. Every other delete detaches the declared principals and refuses
+   * over the rest, as CloudFormation does.
+   */
+  detachUndeclaredPrincipals?: boolean;
+
+  /**
    * The user passed `--skip-final-snapshot`: no final snapshot of any kind,
    * whatever the policy. Set by the destroy, deploy-removal and rollback
    * create deletes. `CloudControlProvider.delete` reads it to keep an RDS
@@ -237,6 +247,17 @@ export interface DeleteContext extends SecretMaskingContext {
   recordedAttributes?: Readonly<Record<string, unknown>> | undefined;
 
   /**
+   * The same record's `ResourceState.acceptedCreateOnlyDrops`
+   * (go-to-k/cdkd#6104), the delete twin of
+   * `UpdateContext.recordedCreateOnlyDrops`: threaded beside
+   * `recordedAttributes`, from the same record, verbatim (malformed = none);
+   * a delete of a resource no record names yet passes neither. An
+   * `AWS::RDS::DBCluster` delete reads it to tell a plain create from a
+   * restore. ABSENT keeps the pre-#6104 reading.
+   */
+  recordedCreateOnlyDrops?: readonly string[] | undefined;
+
+  /**
    * The record's `noEchoLeaves` (go-to-k/cdkd#4043, schema v11): the
    * coordinates at which its `properties` hold `***` for a `NoEcho` parameter
    * value. Threaded beside `recordedAttributes` by every `delete()` caller.
@@ -247,6 +268,22 @@ export interface DeleteContext extends SecretMaskingContext {
    * whole-`***` leaf of it counts there.
    */
   recordedNoEchoLeaves?: readonly (readonly (string | number)[])[] | undefined;
+
+  /**
+   * The record's `typedPayloadLeaves` (go-to-k/cdkd#6309): the coordinates of
+   * its `properties` a custom resource's `Delete` payload keeps with their
+   * JSON type. Threaded beside `recordedNoEchoLeaves`. ABSENT means not
+   * known, and the payload keeps the pre-#6309 rule.
+   */
+  recordedTypedPayloadLeaves?: readonly (readonly (string | number)[])[] | undefined;
+
+  /**
+   * The record's `customResourceStackId` (go-to-k/cdkd#7400): the `StackId`
+   * a custom resource's `Create` was sent, which its `Delete` sends again.
+   * Threaded beside `recordedTypedPayloadLeaves`. ABSENT (a record an earlier
+   * cdkd wrote) sends the legacy synthetic `StackId` it was created under.
+   */
+  recordedCustomResourceStackId?: string | undefined;
 
   /**
    * Today's values at the record's masked `recordedNoEchoLeaves`
@@ -282,6 +319,56 @@ export interface DeleteContext extends SecretMaskingContext {
    * records of the stack's live resources (go-to-k/cdkd#4596).
    */
   stackDestroy?: boolean | undefined;
+
+  /**
+   * The stack's own holders of this resource may still hold it at this
+   * delete, and are pointed at its replacement afterwards
+   * (go-to-k/cdkd#6770): an `AWS::IAM::InstanceProfile` holding a role, a
+   * user's membership in a group. Set only where that is so: a same-name
+   * re-create's delete-first (`replacement/delete-first.ts`,
+   * `update-replace/recreate.ts`, `update-in-place/replace-fallback.ts`, and
+   * the rollback's delete-new-first in
+   * `replay-reverse-replacement/recreate.ts`), and the role provider's own
+   * old-role delete in a `RoleName` update, which runs before the profile's
+   * update (go-to-k/cdkd#4461); and every rollback delete of what the
+   * rolled-back run created (`replay-orphan-delete.ts`, `replay-failed.ts`,
+   * `replay-revert.ts`, `replay-reverse-replacement/finish.ts` /
+   * `failures.ts`), whose holders are that run's: a membership a failed
+   * create already added, or one no dependency edge orders first. The role
+   * and group deletes then remove the resource from the stack's OWN holders
+   * before deleting it, and from no other (go-to-k/cdkd#6808): those the
+   * records bound around the delete name (`stack-own-holders.ts`: the
+   * stack's instance profiles naming the role, its users and
+   * `UserToGroupAddition`s naming the group, plus a replayed journal's failed
+   * writes), each matched by name and by its recorded `InstanceProfileId` /
+   * `UserId` where one is. Any other holder is refused as below.
+   *
+   * ABSENT on every other delete — a destroy, a template removal, a nested
+   * child's teardown, a replaced copy's cleanup-phase or superseded delete —
+   * and there those deletes refuse a holder the
+   * run did not remove, as CloudFormation's delete handler (which holds no
+   * `iam:RemoveRoleFromInstanceProfile` / `iam:RemoveUserFromGroup`) fails
+   * with `DeleteConflict`. Absent is the safe side: a new delete site that
+   * forgets it refuses rather than changing a resource outside the stack.
+   */
+  stackHoldersStillAttached?: boolean | undefined;
+
+  /**
+   * A PRINTING masker over the secret-derived name needles of EVERY record of
+   * the stack, retained ones included (go-to-k/cdkd#6772), for a refusal that
+   * names resources OTHER than the one deleted: the profiles still holding a
+   * role, a group's members, a bucket's tables or indexes. `maskSecrets` holds
+   * only the deleted record's own names and those it reads, and a role does
+   * not read the profile that blocks it. The builders also union in the bags
+   * `maskSecrets` masks with, so one pass masks overlapping needles
+   * (go-to-k/cdkd#4049). Apply it through {@link holderRefusalMask}.
+   *
+   * PRINTING ONLY, NEVER A JUDGE: a provider asks `maskSecrets` whether a
+   * value is secret-derived (`isSecretDerivedValue`, a withheld pasteable
+   * command), and a stack-wide needle there would misjudge every sibling's
+   * name. Absent, the refusal masks with `maskSecrets` alone.
+   */
+  maskStackSecretNames?: ((text: string) => string) | undefined;
 
   /**
    * The delete removes what a CREATE proved it made before failing
@@ -321,6 +408,37 @@ export interface DeleteContext extends SecretMaskingContext {
         properties?: unknown;
       }>
     | undefined;
+}
+
+/**
+ * How a role or group delete's holder refusal (go-to-k/cdkd#6750, #6770)
+ * names the run it refused in, and the step after the fix: a destroy's
+ * wording only on a destroy, since the same refusal also fires on a deploy's
+ * removal and on a rollback.
+ */
+export function holderRefusalRun(context: DeleteContext | undefined): {
+  noun: string;
+  again: string;
+  rerun: string;
+} {
+  return context?.stackDestroy === true
+    ? { noun: 'destroy', again: 'destroy again', rerun: 'run the destroy again' }
+    : { noun: 'run', again: 'run the command again', rerun: 'run the command again' };
+}
+
+/**
+ * The masker of a refusal naming resources other than the one deleted
+ * (go-to-k/cdkd#6772): the stack-wide names first
+ * ({@link DeleteContext.maskStackSecretNames}, a superset union where its
+ * builder could form one), then the delete's own `mask`. For a printed
+ * message only; never hand it to a judge.
+ */
+export function holderRefusalMask(
+  context: DeleteContext | undefined,
+  mask: (text: string) => string
+): (text: string) => string {
+  const stack = context?.maskStackSecretNames;
+  return stack === undefined ? mask : (text) => mask(stack(text));
 }
 
 /**

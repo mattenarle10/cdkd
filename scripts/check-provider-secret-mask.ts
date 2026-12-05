@@ -35,7 +35,7 @@
  *   - `asg-provider.ts` builds `const expectedSorted = [...expected].sort()
  *     .map((a) => maskSecrets(a))` one line above the interpolation. Every
  *     element is already masked.
- *   - `cloudfront-distribution-provider.ts` assigns
+ *   - `cloudfront-distribution/core.ts` assigns
  *     `const comment = typeof config['Comment'] === 'string'
  *       ? maskSecrets(config['Comment']) : ''` and interpolates `comment`.
  *
@@ -86,7 +86,7 @@
  *    (apigatewayv2, sns-topic), `maskLeaves` (cognito), `maskLeafValue`
  *    (both DynamoDB providers);
  *  - a PARAMETER that every call site hands a masker becomes a masker inside
- *    that function — `sns-topic-provider.ts`'s
+ *    that function — `sns-topic/shared.ts`'s
  *    `normalizeDeliveryStatusProtocolOrThrow(..., maskValue)`, whose single
  *    caller passes `maskLeaf`. EVERY call site must pass one and there must be
  *    at least one; an EXPORTED function is refused outright, since its callers
@@ -165,11 +165,15 @@
  *      and over-crediting are both possible; the shape does not occur today.
  *  (3) A constant is accepted as masked. A string literal cannot carry a
  *      resolved secret, and refusing it would red the `: ''` arm of the real
- *      `cloudfront-distribution-provider.ts` binding.
+ *      `cloudfront-distribution/core.ts` binding.
  *  (4) A no-op DECLARED to be the capability is believed. This critic is
  *      syntactic: the declaration is the only evidence it has, so
  *      `const M: MaskerFn = someNoOp` and `{ maskSecrets: (t) => t }` are both
- *      accepted in the masker-ARGUMENT position. MEASURED, not assumed — both
+ *      accepted in the masker-ARGUMENT position. NARROWED: a `someNoOp` that is
+ *      a function DECLARATION, at any scope, returning its own first parameter
+ *      unchanged is now refused as an identity, like an identity `const` (a
+ *      `SecretMasker`-typed parameter of the same NAME used to keep it in the
+ *      pool); a no-op the syntax cannot see through is still believed. MEASURED, not assumed — both
  *      run green today and are pinned as self-probes expecting `masked`, so
  *      closing the bound fails here and forces this paragraph to change with
  *      it. What the argument allow-list buys is that the DEFAULT flipped: an
@@ -259,6 +263,41 @@
  *          dataflow this counter does not have — following a binding to the
  *          `throw` that consumes it.
  *
+ *  (6) The population is `${JSON.stringify(...)}` ONLY. A bare `${x}` — a
+ *      value interpolated without stringifying — is NOT a site, by decision
+ *      (issue #5845), not by oversight. Pre-stringify masking exists because
+ *      of ESCAPING, and a bare value is not escaped: it occurs verbatim in the
+ *      finished line, so the SINK masks it — `currentLogLineMasker()`
+ *      (`src/utils/log-line-masker.ts`) on every line emitted inside
+ *      `withCurrentResourceSecrets`, `DeployEngine` on a thrown message, and
+ *      a provider's own `warn = (m) => this.logger.warn(maskSecrets(m))`.
+ *      A per-value wrap still buys two things over the sink, stated in
+ *      `.claude/rules/provider-masking.md`: a secret shorter than
+ *      `BASE_MASKER_SUBSTRING_FLOOR` (4), and a line emitted where the
+ *      resolved-secret bag is not bound. No such create / update path is
+ *      known: `drift --revert`'s provider `update()` path bound only
+ *      secret-NAME needles until #5848 bound the resolved bag around it as
+ *      well. Neither is fenced HERE; a site whose wrap matters is pinned by
+ *      a RUNTIME twin instead — `dynamodb-table/update-billing.ts`'s
+ *      `${unspecified.map((n) => maskSecrets(n)).join(', ')}` by
+ *      `tests/unit/provisioning/dynamodb-table-provider-masked-warn.test.ts`
+ *      (a 3-character index name; deleting that `maskSecrets(n)` reds it and
+ *      nothing here).
+ *
+ *      MEASURED before deciding (2026-11-06, `src/provisioning/providers/**`
+ *      plus `composite-id.ts`, 147 files): 8719 template spans, 5088 in a
+ *      message sink (a `warn` / `debug` / `info` / `error` / `log` / `trace`
+ *      call, a `*Error` / `wrap*` call, or a `throw`). A syntactic taint
+ *      rooted at `properties`-named parameters marks 591 of those as
+ *      properties-derived: 37 reach a masker this critic recognises, 554 do
+ *      not. Of the 554: 147 go through `createMaskedLogSinks`' `log.value`
+ *      (destructured `v(...)`) or `this.shown(...)` — masked at runtime, but
+ *      not a derived masker here; 33 are counts / lengths; 131 are physical
+ *      names / ids / regions; 243 are pre-built refusal strings and similar.
+ *      Fencing that population would demand ~400 wraps the sink already
+ *      supplies, and would STILL miss the issue's own site: `unspecified` is
+ *      filled from the DescribeTable READBACK, not from `properties`.
+ *
  * USAGE
  *   node --experimental-strip-types scripts/check-provider-secret-mask.ts
  *   node --experimental-strip-types scripts/check-provider-secret-mask.ts --json
@@ -271,6 +310,8 @@ import { dirname, join, normalize, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import ts from 'typescript-v6';
+
+import { companionFiles } from './provider-companion-files.ts';
 
 const SCRIPT_DIR = fileURLToPath(new URL('.', import.meta.url));
 const REPO_ROOT = resolve(SCRIPT_DIR, '..');
@@ -289,6 +330,25 @@ const DEFAULT_PROVIDERS_DIR = join(REPO_ROOT, PROVIDERS_ROOT_REL);
  * A missing entry FAILS rather than being skipped.
  */
 const EXTRA_FILES: readonly string[] = ['composite-id.ts'];
+
+/**
+ * The Cloud Control provider family, named relative to the providers
+ * directory's PARENT like {@link EXTRA_FILES} (issue #5880).
+ *
+ * It sits outside `providers/**` yet is the fallback for every type without an
+ * SDK provider, so it handles arbitrary properties and readback attributes —
+ * the values this critic exists to fence. It is the `<stem>-provider.ts` +
+ * `<stem>/` split `companionFiles` already pairs: the class file
+ * `cloud-control-provider.ts` and its `cloud-control/**` method modules. BOTH
+ * are REQUIRED (issue #5894): either one missing is a scan failure, so a rename
+ * of the file or the directory turns the run red instead of silently dropping
+ * that half — the directory alone would otherwise satisfy every floor. If the
+ * class file is ever retired, drop {@link CLOUD_CONTROL_FILE} here in the same
+ * change. {@link MIN_CLOUD_CONTROL_FILES} / {@link MIN_CLOUD_CONTROL_SITES} fail
+ * a run that stopped reading the family.
+ */
+const CLOUD_CONTROL_FILE = 'cloud-control-provider.ts';
+const CLOUD_CONTROL_DIR = 'cloud-control';
 
 /** The shared deep-mask walk, and the module that exports it. */
 const MASK_WALK_FN = 'maskDeep';
@@ -362,7 +422,7 @@ export interface Exemption {
  * nobody re-checks goes inert exactly when it stops being needed, and then
  * hides the next real entry.
  *
- * TWO categories, and they retire differently. A THIRD is gone: nine OTHER-LANE
+ * TWO categories, and they retire differently. Two more are gone: nine OTHER-LANE
  * rows recorded raw sites in `dynamodb-table-provider.ts`,
  * `dynamodb-globaltable-provider.ts` and `s3-bucket-provider.ts` while issue
  * #2177's per-family lanes owned those files. Both lanes merged (PRs #2248 and
@@ -370,7 +430,9 @@ export interface Exemption {
  * is the retirement this mechanism exists to force, and it is the case the
  * verdict check below had to be added for: those sites now read `masked`, and
  * an audit that never looked at a verdict would have kept reporting them
- * exempt.
+ * exempt. The other, two value-free Cloud Control debug lines (issue #5880),
+ * retired the same way once both were routed through the caller's masker
+ * (issue #5894).
  *
  * The remaining categories:
  *
@@ -418,7 +480,7 @@ const EXEMPT: readonly Exemption[] = [
   },
   // --- DELETE PATH -------------------------------------------------------
   {
-    file: 'src/provisioning/providers/custom-resource-provider.ts',
+    file: 'src/provisioning/providers/custom-resource/lambda-payload.ts',
     expression: 'parsed',
     count: 1,
     reason:
@@ -466,6 +528,18 @@ const MIN_SITES = 30;
 const MIN_MASKED_SITES = 20;
 /** Minimum distinct files carrying at least one site. Measured 18. */
 const MIN_FILES_WITH_SITES = 12;
+/**
+ * Minimum Cloud Control family files scanned (issue #5880). Two: the class file
+ * plus at least one `cloud-control/**` module, both required by
+ * {@link cloudControlFamily}; the floor's job is the input-list collapse.
+ */
+const MIN_CLOUD_CONTROL_FILES = 2;
+/**
+ * Minimum interpolated `JSON.stringify` sites found in the Cloud Control family
+ * (issue #5880) — the proof its files are PARSED, not merely listed. Measured 2:
+ * the CREATE keys and UPDATE op/path debug lines, both masked (issue #5894).
+ */
+const MIN_CLOUD_CONTROL_SITES = 1;
 /**
  * Minimum DERIVED masker names across the scanned tree.
  *
@@ -515,7 +589,7 @@ const MAX_CONCAT_SITES = 0;
  * is entirely NON-message: 228 deep-equality comparisons (`!==` 172, `===` 56),
  * 41 `?:` value arms, 10 `return`s, 6 arrow bodies, one `??`, one `=`, one
  * `Message: JSON.stringify(request)` on an SNS `PublishCommand` at
- * `custom-resource-provider.ts:2182`, one `createHash('sha256').update(...)` at
+ * `custom-resource/dispatch.ts` (`publishToSns`), one `createHash('sha256').update(...)` at
  * `cloudwatch-anomaly-detector-provider.ts:421` and one `Buffer.from(...)`.
  * None is a sink; whether such a VALUE later reaches a message is decided at
  * the interpolation, which is already in the population.
@@ -606,6 +680,22 @@ const MESSAGE_SINK_RECEIVERS: ReadonlySet<string> = new Set([
  * throws none today, so adding one lands inside the fence.
  */
 const MESSAGE_SINK_FACTORIES: ReadonlySet<string> = new Set([
+  // The refusal of a create whose key a holder outside the stack holds
+  // (go-to-k/cdkd#7433); its callers pass a masked message.
+  'foreignHolderRefusal',
+  // The #7132 settle waits' terminal-status failures (ECS cluster attachments, EMR scaling policy).
+  'clusterSettleFailure',
+  'scalingPolicyFailure',
+  // EventBridgeBusProvider's has-rules refusal (go-to-k/cdkd#6479).
+  'busHasRulesError',
+  // Route53 RecordSetGroup's pre-call refusals (go-to-k/cdkd#6530).
+  'groupRefusalError',
+  // Route 53's zone-key switch refusal (go-to-k/cdkd#6537).
+  'zoneSwitchRefusalError',
+  // A drift revert's refusal to replace a resource (go-to-k/cdkd#6638).
+  'revertReplacementRefusal',
+  // VPC endpoint pre-call refusals (go-to-k/cdkd#6939).
+  'vpcEndpointRefusal',
   'handleError',
   'wrapError',
   'wrapUpdateError',
@@ -639,6 +729,10 @@ export interface StringifySite {
 
 export interface MaskReport {
   readonly filesScanned: number;
+  /** Files of the Cloud Control family scanned (issue #5880). */
+  readonly cloudControlFiles: number;
+  /** Interpolated `JSON.stringify` sites found in those files. */
+  readonly cloudControlSites: number;
   readonly filesWithSites: number;
   readonly sites: number;
   readonly masked: number;
@@ -921,10 +1015,20 @@ export interface IdentityInfo {
   readonly defaulters: ReadonlySet<string>;
 }
 
-/** Is `node` a function that returns its own first parameter unchanged? */
+/**
+ * Is `node` a function that returns its own first parameter unchanged? A
+ * `function` DECLARATION counts too (see the module-scope refusal in
+ * {@link maskerRoots}).
+ */
 function isIdentityFunction(node: ts.Node): boolean {
-  const inner = unwrap(node);
-  if (!ts.isArrowFunction(inner) && !ts.isFunctionExpression(inner)) return false;
+  const inner = ts.isFunctionDeclaration(node) ? node : unwrap(node);
+  if (
+    !ts.isArrowFunction(inner) &&
+    !ts.isFunctionExpression(inner) &&
+    !(ts.isFunctionDeclaration(inner) && inner.body !== undefined)
+  ) {
+    return false;
+  }
   const parameter = inner.parameters[0];
   if (parameter === undefined || !ts.isIdentifier(parameter.name)) return false;
   const first = parameter.name.text;
@@ -1090,6 +1194,20 @@ function maskerRoots(source: ts.SourceFile): {
         if (callee !== undefined && defaulters.has(callee)) names.add(node.name.text);
         else if (readsContextMasker(node.initializer)) names.add(node.name.text);
       }
+    } else if (ts.isFunctionDeclaration(node) && node.name !== undefined && isIdentityFunction(node)) {
+      // An identity `function maskSecrets(v) { return v; }` DECLARATION is
+      // refused like an identity `const`, at whatever scope it is declared: a
+      // `SecretMasker`-typed PARAMETER of the same name elsewhere in the file
+      // puts the NAME in the file-wide pool, and a wrapper calling the function
+      // (`return maskSecrets(v)`) would then be credited as a masker — in this
+      // file, or in another one through {@link companionImportedMaskers}.
+      // Recorded with the function that OWNS it, as the const path does, so a
+      // NESTED one is refused inside its enclosing function only.
+      const bindingName = node.name.text;
+      const owner = enclosingFunction(node);
+      if (!refused.some((record) => record.owner === owner && record.name === bindingName)) {
+        refused.push({ owner, name: bindingName });
+      }
     } else if (
       ts.isBindingElement(node) &&
       ts.isIdentifier(node.name) &&
@@ -1151,7 +1269,7 @@ function enclosingFunction(node: ts.Node): ts.Node | undefined {
  *  - a local function whose every `return` is `<known masker>(<its own first
  *    parameter>, ...)` is a masker. Four files spell the shared walk this way.
  *  - a PARAMETER every call site hands a masker is a masker inside that
- *    function. Required by `sns-topic-provider.ts`'s
+ *    function. Required by `sns-topic/shared.ts`'s
  *    `normalizeDeliveryStatusProtocolOrThrow(input, logicalId, maskValue)`,
  *    whose body stringifies `maskValue(input)` and whose single caller passes
  *    `maskLeaf`. STRICT on purpose: at least one call site, and EVERY call site
@@ -1208,8 +1326,14 @@ function wrapsFirstParameter(
   });
 }
 
-export function buildMaskerSet(source: ts.SourceFile): MaskerSet {
+export function buildMaskerSet(
+  source: ts.SourceFile,
+  importedMaskers: ReadonlySet<string> = new Set()
+): MaskerSet {
   const { names, identities, scopedIdentities, defaulters } = maskerRoots(source);
+  // Maskers a sibling file of the same provider derived and exports
+  // (see {@link companionImportedMaskers}).
+  for (const name of importedMaskers) if (!identities.has(name)) names.add(name);
   const functions = collectFunctions(source);
   const scoped = new Map<ts.Node, Set<string>>();
 
@@ -1941,9 +2065,13 @@ export interface AnalyzedFile {
   readonly fixpointTruncated: boolean;
 }
 
-export function analyzeFile(file: string, text: string): AnalyzedFile {
+export function analyzeFile(
+  file: string,
+  text: string,
+  importedMaskers: ReadonlySet<string> = new Set()
+): AnalyzedFile {
   const source = parseSource(file, text);
-  const maskerSet = buildMaskerSet(source);
+  const maskerSet = buildMaskerSet(source, importedMaskers);
   const sites: StringifySite[] = [];
   const bareSinkLocations: string[] = [];
   let concatSites = 0;
@@ -2435,9 +2563,21 @@ const SELF_PROBES: readonly SelfProbe[] = [
   // believed. These probes exist so that closing the bound fails here and
   // forces the header's claim to be updated with it.
   {
-    name: 'KNOWN BOUND: a no-op ANNOTATED MaskerFn is believed',
+    // NARROWED bound: an IDENTITY function declaration is refused at the root,
+    // so the annotated binding initialised from it is refused too.
+    name: 'an ANNOTATED MaskerFn bound to an identity function declaration is refused',
     source: `${MASK_IMPORT}
     function noMask(value: unknown): unknown { return value; }
+    const FAKE: MaskerFn = noMask;
+    function f(p: Record<string, unknown>) {
+      return \`got \${JSON.stringify(maskDeep(p, FAKE))}\`;
+    }`,
+    expected: ['raw'],
+  },
+  {
+    name: 'KNOWN BOUND: a no-op ANNOTATED MaskerFn is believed',
+    source: `${MASK_IMPORT}
+    function noMask(value: unknown): unknown { return structuredClone(value); }
     const FAKE: MaskerFn = noMask;
     function f(p: Record<string, unknown>) {
       return \`got \${JSON.stringify(maskDeep(p, FAKE))}\`;
@@ -3148,6 +3288,112 @@ function listSourceFiles(dir: string): string[] {
   return out;
 }
 
+/**
+ * A provider split into `<stem>-provider.ts` plus its companion directory
+ * (scripts/provider-companion-files.ts) derives a masker in one file and calls
+ * it from another: per-file derivation would call every such use `raw`. So, per
+ * file of a group, the local names of its imports that resolve to a masker
+ * another file of the group derives and EXPORTS, grown to a fixpoint (a
+ * wrapper around an imported masker is a masker too).
+ *
+ * Credited only when ALL hold: the import resolves to a file of the SAME group
+ * (the provider file or its own companion directory — never another provider,
+ * never a shared helper); the exported name is a top-level `function`
+ * DECLARATION there (an exported `const` binding is not credited: its value
+ * can be reassigned or built from a refused identity elsewhere); that
+ * function's OWN BODY wraps its first parameter in a known masker on every
+ * return (`wrapsFirstParameter`, judged against that file's derivation) —
+ * membership in the file-wide pool is NOT enough, since the pool also holds
+ * every `SecretMasker`-typed parameter NAME; and the name is in that pool. A
+ * file the scan does not list credits nothing.
+ *
+ * BOUND: a seeded name is believed FILE-WIDE, so a local of the same name that
+ * shadows the import (and is not a masker) is believed too.
+ */
+export function companionImportedMaskers(input: readonly string[]): Map<string, Set<string>> {
+  // Absolute, so a relative providers dir resolves imports the same way.
+  const files = input.map((f) => resolve(f));
+  const imported = new Map<string, Set<string>>();
+  const fileSet = new Set(files);
+  for (const provider of files) {
+    const group = companionFiles(provider).filter((f) => fileSet.has(f));
+    if (group.length === 0) continue;
+    group.push(provider);
+    const sources = new Map(group.map((f) => [f, parseSource(f, readFileSync(f, 'utf8'))]));
+    const exported = new Map<string, Set<string>>();
+    for (let round = 0; round < MAX_FIXPOINT_ROUNDS; round += 1) {
+      let changed = false;
+      for (const [file, source] of sources) {
+        const seeds = new Set<string>();
+        for (const stmt of source.statements) {
+          if (!ts.isImportDeclaration(stmt) || !ts.isStringLiteral(stmt.moduleSpecifier)) continue;
+          const bindings = stmt.importClause?.namedBindings;
+          if (!bindings || !ts.isNamedImports(bindings)) continue;
+          const target = resolve(dirname(file), stmt.moduleSpecifier.text.replace(/\.js$/, '.ts'));
+          const theirs = exported.get(target);
+          if (theirs === undefined) continue;
+          for (const element of bindings.elements) {
+            if (theirs.has((element.propertyName ?? element.name).text)) seeds.add(element.name.text);
+          }
+        }
+        imported.set(file, seeds);
+        const { names, identities, defaulters } = buildMaskerSet(source, seeds);
+        const mine = exported.get(file) ?? new Set<string>();
+        for (const stmt of source.statements) {
+          const declared = ts.isFunctionDeclaration(stmt) ? stmt.name && [stmt.name.text] : undefined;
+          if (!declared || !isExportedDeclaration(stmt)) continue;
+          // Judged by its OWN BODY, never by pool membership alone: the pool
+          // also holds every `x: SecretMasker` PARAMETER name, so an exported
+          // identity `function maskSecrets(v) { return v; }` is IN it, and
+          // crediting it would launder a raw value through another file.
+          if (!ts.isFunctionDeclaration(stmt) || !wrapsFirstParameter(stmt, names, { identities, defaulters })) continue;
+          for (const name of declared) {
+            if (names.has(name) && !mine.has(name)) {
+              mine.add(name);
+              changed = true;
+            }
+          }
+        }
+        exported.set(file, mine);
+      }
+      if (!changed) break;
+    }
+  }
+  return imported;
+}
+
+/**
+ * The Cloud Control family's files next to `providersDir`: the class file AND
+ * its companion directory. EITHER missing is a {@link ScanFailure} (issue
+ * #5894) — a moved or renamed half must update the constants, never drop out
+ * of the scan while the other half keeps the floors green.
+ */
+function cloudControlFamily(providersDir: string): string[] {
+  const file = resolve(providersDir, '..', CLOUD_CONTROL_FILE);
+  const dir = resolve(providersDir, '..', CLOUD_CONTROL_DIR);
+  // Only ENOENT reads as "this half is absent"; any other stat error (EACCES,
+  // ELOOP) is a broken tree, reported as such rather than as a rename.
+  const statOrAbsent = (path: string): ReturnType<typeof statSync> | undefined => {
+    try {
+      return statSync(path);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+      throw new ScanFailure(
+        `cannot stat ${path}: ${error instanceof Error ? error.message : String(error)}`
+      );
+    }
+  };
+  const missing = (what: string): ScanFailure =>
+    new ScanFailure(
+      `the Cloud Control provider family's ${what} is missing next to ${providersDir} — it is ` +
+        `in scope for issue #5880; if it moved, update CLOUD_CONTROL_FILE / CLOUD_CONTROL_DIR ` +
+        `rather than dropping the coverage`
+    );
+  if (!statOrAbsent(file)?.isFile()) throw missing(`class file ${CLOUD_CONTROL_FILE}`);
+  if (!statOrAbsent(dir)?.isDirectory()) throw missing(`directory ${CLOUD_CONTROL_DIR}/`);
+  return [file, ...listSourceFiles(dir)];
+}
+
 export function buildReport(providersDir: string): MaskReport {
   const files = listSourceFiles(providersDir);
   for (const extra of EXTRA_FILES) {
@@ -3163,12 +3409,17 @@ export function buildReport(providersDir: string): MaskReport {
     }
     files.push(full);
   }
+  const cloudControl = cloudControlFamily(providersDir);
+  files.push(...cloudControl);
+  const cloudControlSet = new Set(cloudControl);
 
   const sites: StringifySite[] = [];
+  let cloudControlSites = 0;
   let maskerNames = 0;
   let concatSites = 0;
   const bareSinkFiles: string[] = [];
   const truncatedFiles: string[] = [];
+  const imported = companionImportedMaskers(files);
 
   for (const file of files) {
     // Reported relative to the REPO, and relative to the PROVIDERS ROOT when
@@ -3177,11 +3428,12 @@ export function buildReport(providersDir: string): MaskReport {
     const rel = isInsideDirectory(REPO_ROOT, file)
       ? relative(REPO_ROOT, file)
       : join(PROVIDERS_ROOT_REL, relative(providersDir, file));
-    const analyzed = analyzeFile(rel, readFileSync(file, 'utf8'));
+    const analyzed = analyzeFile(rel, readFileSync(file, 'utf8'), imported.get(resolve(file)));
     maskerNames += analyzed.maskerNames;
     concatSites += analyzed.concatSites;
     bareSinkFiles.push(...analyzed.bareSinkLocations);
     if (analyzed.fixpointTruncated) truncatedFiles.push(rel);
+    if (cloudControlSet.has(file)) cloudControlSites += analyzed.sites.length;
     for (const site of analyzed.sites) {
       const exemption = site.verdict === 'raw' ? exemptionFor(site) : undefined;
       sites.push(
@@ -3192,6 +3444,10 @@ export function buildReport(providersDir: string): MaskReport {
 
   return {
     filesScanned: files.length,
+    // Counted from the list actually SCANNED, not from the family lookup, so
+    // dropping the family from `files` zeroes it.
+    cloudControlFiles: files.filter((file) => cloudControlSet.has(file)).length,
+    cloudControlSites,
     filesWithSites: new Set(sites.map((s) => s.file)).size,
     sites: sites.length,
     masked: sites.filter((s) => s.verdict === 'masked').length,
@@ -3312,6 +3568,12 @@ export function main(
       [report.masked, MIN_MASKED_SITES, 'pre-stringify masked sites'],
       [report.filesWithSites, MIN_FILES_WITH_SITES, 'files carrying a site'],
       [report.maskerNames, MIN_MASKER_NAMES, 'derived masker names'],
+      [report.cloudControlFiles, MIN_CLOUD_CONTROL_FILES, 'Cloud Control family files scanned'],
+      [
+        report.cloudControlSites,
+        MIN_CLOUD_CONTROL_SITES,
+        'interpolated `JSON.stringify` sites in the Cloud Control family',
+      ],
     ];
     for (const [actual, minimum, label] of floors) {
       if (actual < minimum) {
@@ -3369,7 +3631,7 @@ export function main(
           `is reachable. Mask the VALUE first — \`maskDeep(<value>, maskerOrIdentity(` +
           `context?.maskSecrets))\` from \`src/provisioning/masked-retry-logger.ts\` — or mask it ` +
           `anywhere upstream on this path; both are accepted. Reference: ` +
-          `src/provisioning/providers/ssm-parameter-provider.ts, rule: ` +
+          `src/provisioning/providers/ssm-parameter/create.ts, rule: ` +
           `.claude/rules/provider-masking.md.`
       );
     }

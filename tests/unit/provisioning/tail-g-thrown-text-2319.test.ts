@@ -33,7 +33,7 @@ const { mockSend, debug, warn, error, info, waitStable, fakeClient } = vi.hoiste
 
 vi.mock('@aws-sdk/client-ecs', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@aws-sdk/client-ecs')>()),
-  ECSClient: vi.fn().mockImplementation(() => fakeClient()),
+  ECSClient: vi.fn(() => fakeClient()),
   waitUntilServicesStable: waitStable,
 }));
 for (const [mod, client] of [
@@ -47,7 +47,7 @@ for (const [mod, client] of [
 ] as const) {
   vi.doMock(mod, async (importOriginal) => ({
     ...(await importOriginal<Record<string, unknown>>()),
-    [client]: vi.fn().mockImplementation(() => fakeClient()),
+    [client]: vi.fn(() => fakeClient()),
   }));
 }
 
@@ -67,7 +67,7 @@ vi.mock('../../../src/provisioning/providers/lambda-web-function-arns.js', async
 }));
 
 vi.mock('../../../src/utils/logger.js', () => {
-  const childLogger = { debug, info, warn, error, child: vi.fn().mockReturnThis() };
+  const childLogger = { debug, info, warn, error, child: vi.fn(function (this: unknown) { return this; }) };
   return { getLogger: () => ({ ...childLogger, child: () => childLogger }) };
 });
 
@@ -118,7 +118,9 @@ const {
 const { hasRedactedCause, isNameCollisionErrorFrom, retryClassificationText } = await import(
   '../../../src/deployment/retryable-errors.js'
 );
-const { VERBOSE_POINTER } = await import('../../../src/utils/aws-failure-text.js');
+const { VERBOSE_POINTER, registerVerboseRunProbe } = await import(
+  '../../../src/utils/aws-failure-text.js'
+);
 const { isMarkedNotGone } = await import('../../../src/provisioning/not-gone.js');
 const { allowUnscopedCreateTokensForTests, resetIdempotencyTokensForTests } = await import(
   '../../../src/provisioning/providers/idempotency-token.js'
@@ -973,6 +975,19 @@ describe('the IAM inline policy partial-create detach warn', () => {
     await caught(run());
     expect(detachWarn()).toContain(`${HEAD}${SECRET_CLASS_SHOWN}): `);
     expect(detachWarn()).not.toContain('s3cr3t');
+  });
+
+  it('on a --verbose run: the bare class, and no pointer (go-to-k/cdkd#6162)', async () => {
+    registerVerboseRunProbe(() => true);
+    try {
+      arm(denied);
+      await caught(run());
+      expect(detachWarn()).toContain(`${HEAD}AccessDenied): `);
+      expect(detachWarn()).toContain('removed by hand: role role-a');
+      expect(detachWarn()).not.toContain('--verbose');
+    } finally {
+      registerVerboseRunProbe(() => false);
+    }
   });
 
   it("keeps a cdkd-authored failure's text (polarity)", async () => {

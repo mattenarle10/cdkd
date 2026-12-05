@@ -1,11 +1,15 @@
-import { describeAwsFailure } from '../../utils/aws-failure-text.js';
+import { displayPhysicalId } from '../../provisioning/secret-physical-id.js';
+import { describeAwsFailure, verbosePointerSentence } from '../../utils/aws-failure-text.js';
 import type { IntrinsicFunctionResolver } from '../intrinsic-function-resolver.js';
-import { displayMasked } from './masking-display.js';
+import { displayMasked, logOperand } from './masking-display.js';
 import { displaySafe } from '../../utils/display-safe.js';
 import { IntrinsicResolutionRefusalError } from '../../utils/error-handler.js';
 import { type ResolverContext, quotedRender } from './support.js';
 import { markNonRetryable } from '../retryable-errors.js';
+import type { ResourceState } from '../../types/state.js';
 import { StaleAttributeMissSignal } from '../stale-attribute-heal.js';
+import { getPropertyCoverage } from '../../provisioning/property-coverage.js';
+import { isUnexposedRecordedIdentity } from '../unexposed-identity-attribute.js';
 import {
   healWithheld,
   staleRecordRemedy,
@@ -89,7 +93,7 @@ export function refuseUnservedAttribute(
   // every future caller.
   throw new IntrinsicResolutionRefusalError(
     `Cannot resolve Fn::GetAtt [${displayMasked(resolver, logicalId, context)}, ${displayMasked(resolver, attributeName, context)}] for ${displayMasked(resolver, resourceType, context)}: ` +
-      `${observed}. The physical id ${quotedRender(displayMasked(resolver, physicalId, context), '"')} is not a usable ` +
+      `${observed}. The physical id ${quotedRender(logOperand(resolver, displayPhysicalId(resourceType, physicalId), context, { render: 'plain' }), '"')} is not a usable ` +
       `${displayMasked(resolver, attributeName, context)}, so cdkd refuses to substitute it. ${remedy}`
   );
 }
@@ -108,7 +112,7 @@ export function refuseUnservedAttribute(
  * re-raises, `Conditions` absorb it).
  *
  * Reached only after the #1852 heal settled (every caller runs
- * {@link healBeforeConstructing} first), so the remedy is worded from its
+ * `healBeforeConstructing` first), so the remedy is worded from its
  * outcome. Marked non-retryable: the verdict is the record plus the heal's
  * memoized outcome, which a retry cannot change, and the message
  * interpolates the template's logical id.
@@ -194,7 +198,7 @@ export function describeFailureObserved(
 ): string {
   // `displaySafe` rather than `stripControlChars`: the latter keeps
   // `U+2028` / `U+2029`, which a terminal renders as a line break (the
-  // `error-handler.ts` `formatError` rule). An SDK error name is ASCII.
+  // `error-handler/format.ts` `formatError` rule). An SDK error name is ASCII.
   // Slice THEN trim, so a cut at a space leaves no trailing one; a name
   // with no ASCII in it (a hand-rolled mock — SDK names are ASCII) blanks
   // to nothing, and `Error` is the honest class to print then.
@@ -214,20 +218,105 @@ export function describeFailureObserved(
   // not-in-class(read): the AWS API name the calling arm issued, a literal at every call site.
   // not-in-class(errorClass): the thrown error's CLASS name plus its numeric HTTP status, bounded and display-safe; the message is masked beside it.
   resolver.logger.debug(
-    `${read} failed (${errorClass}): ${displayMasked(resolver, describeAwsFailure(err).detail, context)}`
+    `${read} failed (${errorClass}): ${logOperand(resolver, describeAwsFailure(err).detail, context, { render: 'plain' })}`
   );
-  return `${read} failed (${errorClass}); re-run with --verbose for the AWS error text`;
+  return verbosePointerSentence()
+    ? `${read} failed (${errorClass}); re-run with --verbose for the AWS error text`
+    : `${read} failed (${errorClass}); the AWS error text is in the debug output above`;
 }
+
+/**
+ * go-to-k/cdkd#6242: the attribute is a member of the type's
+ * `primaryIdentifier`. The fallback keeps serving such an attribute exactly
+ * as before this guard existed — an SDK provider's physical id is, for
+ * nearly every type, that identifier or one member of it (an API Gateway
+ * child's `ResourceId`, an ApiGatewayV2 `IntegrationId`), and a record
+ * `import()` wrote may hold no copy of it — so the guard never refuses what
+ * it served correctly. The one exclusion is a type whose physical id is
+ * provably NOT its identifier.
+ */
+export function isPhysicalIdIdentifier(
+  resourceType: string,
+  primaryIdentifier: ReadonlySet<string>,
+  attribute: string
+): boolean {
+  if (IDENTIFIER_NOT_PHYSICAL_ID_TYPES.has(resourceType)) return false;
+  return primaryIdentifier.has(attribute);
+}
+
+/**
+ * Types whose cdkd physical id is not their CloudFormation `primaryIdentifier`:
+ * `AWS::CodeCommit::Repository` records the repository NAME
+ * (`codecommit-repository/create.ts`), while its identifier is `RepositoryId`.
+ * `AWS::EC2::VPCGatewayAttachment` records `<gatewayId>|<vpcId>`, while its
+ * identifier's `AttachmentType` is `IGW` / `VGW` (go-to-k/cdkd#7009).
+ */
+const IDENTIFIER_NOT_PHYSICAL_ID_TYPES: ReadonlySet<string> = new Set([
+  'AWS::CodeCommit::Repository',
+  'AWS::EC2::VPCGatewayAttachment',
+]);
+
+/**
+ * `Arn`, or the type's own `<Type>Arn` / `<Type>ARN` (`TopicArn`,
+ * `TableBucketARN`): the resource's own ARN, which an ARN physical id is. Not
+ * another resource's ARN it carries (CloudTrail's `SnsTopicArn`).
+ */
+export function isOwnArnAttribute(resourceType: string, attributeName: string): boolean {
+  const typeName = resourceType.split('::').pop() ?? '';
+  const lower = attributeName.toLowerCase();
+  return lower === 'arn' || lower === `${typeName.toLowerCase()}arn`;
+}
+
+/**
+ * go-to-k/cdkd#6242: schema read-only attributes CloudFormation itself REJECTS
+ * in `Fn::GetAtt` at template validation ("resource X does not support
+ * attribute type Id in Fn::GetAtt", measured us-east-1, 2026-11-14). Each is
+ * its type's `primaryIdentifier`, which the fallback would otherwise keep
+ * serving; refused instead, for parity. A nested stack's are every read-only
+ * attribute but a dotted `Outputs.<Key>` (each probed by a change set,
+ * us-east-1, 2026-11-14), refused for the same parity.
+ */
+export const CFN_REJECTED_GETATT_ATTRIBUTES: ReadonlySet<string> = new Set([
+  'AWS::CloudFormation::WaitConditionHandle.Id',
+  'AWS::IAM::UserToGroupAddition.Id',
+  'AWS::CloudFormation::Stack.ChangeSetId',
+  'AWS::CloudFormation::Stack.CreationTime',
+  'AWS::CloudFormation::Stack.LastUpdateTime',
+  'AWS::CloudFormation::Stack.Outputs',
+  'AWS::CloudFormation::Stack.ParentId',
+  'AWS::CloudFormation::Stack.RootId',
+  'AWS::CloudFormation::Stack.StackId',
+  'AWS::CloudFormation::Stack.StackStatus',
+]);
+
+/**
+ * go-to-k/cdkd#6242: CloudFormation read-only attributes whose value IS the
+ * physical id cdkd records, each MEASURED against a CloudFormation stack
+ * deploying the same template (us-east-1, 2026-11-14): CloudFormation answers
+ * the same value as the resource's own `Ref`, and so does cdkd. Anything not
+ * listed here that reaches the physical-id fallback is refused (see
+ * `guardedPhysicalIdFallback`, which also keeps a Cloud Control record's and
+ * the type's own identifier / ARN). Measured and deliberately ABSENT:
+ * `AWS::CloudFormation::WaitConditionHandle.Id` and
+ * `AWS::IAM::UserToGroupAddition.Id`, which CloudFormation rejects at
+ * template validation ("does not support attribute type Id").
+ */
+export const PHYSICAL_ID_ATTRIBUTES: ReadonlySet<string> = new Set([
+  'AWS::ApiGateway::Account.Id',
+  'AWS::Budgets::Budget.Id',
+  'AWS::EFS::MountTarget.Id',
+  'AWS::SQS::QueuePolicy.Id',
+]);
 
 /**
  * Shared unknown-attribute physicalId fallback (issues #1106 / #1111).
  *
  * Applied by BOTH the final unknown-type fallback of
- * {@link constructAttribute} and every per-type handler's
+ * `constructAttribute` and every per-type handler's
  * `default:`-for-an-unknown-attribute branch:
  *
- * - An attribute name ending in `Arn` whose fallback value is not
- *   ARN-shaped (or ending in `Url` whose fallback is not an http(s) URL)
+ * - An attribute name ending in `Arn` / `ARN` whose fallback value is not
+ *   ARN-shaped (or ending in `Url` / `URL` whose fallback is not an http(s) URL)
  *   cannot be what CloudFormation would return — hard-fail. The #1103
  *   incident shipped four resource NAMES into stack Outputs where ARNs
  *   were requested, with a green deploy. A physicalId that already IS an
@@ -261,6 +350,21 @@ export function guardedPhysicalIdFallback(
   // caller has had one since this PR renamed `_context`.
   context?: ResolverContext
 ): string {
+  // go-to-k/cdkd#6242: CloudFormation rejects these at template validation,
+  // so the verdict depends on nothing recorded: decided first, before the heal
+  // probe (a re-read cannot change it) and the strict arm (whose "drop
+  // --strict-getatt" remedy would not help).
+  if (CFN_REJECTED_GETATT_ATTRIBUTES.has(`${resourceType}.${attributeName}`)) {
+    throw markNonRetryable(
+      new IntrinsicResolutionRefusalError(
+        `Cannot resolve Fn::GetAtt [${displayMasked(resolver, logicalId, context)}, ${displayMasked(resolver, attributeName, context)}] for ${displayMasked(resolver, resourceType, context)}: ` +
+          `CloudFormation does not support this attribute in Fn::GetAtt and rejects the template at validation. ` +
+          (resourceType === 'AWS::CloudFormation::Stack'
+            ? `Remove the reference; a nested stack supports only Outputs.<Key> attributes.`
+            : `Remove the reference.`)
+      )
+    );
+  }
   // Issue #1852: under the heal wrapper's PROBE context, do not decide — the
   // record may simply be stale, and the wrapper re-reads it before any
   // verdict. Raised before the shape test on purpose: the warn-and-return
@@ -279,8 +383,12 @@ export function guardedPhysicalIdFallback(
   // `constructAttribute`), so it is arbitrary template text: through the
   // builder once, for all four renders (issue #3441).
   const loggedType = displayMasked(resolver, resourceType, context);
-  const expectsArnShape = attributeName.endsWith('Arn') && !physicalId.startsWith('arn:');
-  const expectsUrlShape = attributeName.endsWith('Url') && !/^https?:\/\//.test(physicalId);
+  // Both spellings (go-to-k/cdkd#6268): CloudFormation names several
+  // attributes `*ARN` / `*URL` (`AutoScalingGroupARN`, `ResourceARN`,
+  // `ProviderURL`, `EndpointURL`), and a name or id physical id is no more
+  // their value than an `*Arn` one's.
+  const expectsArnShape = /(?:Arn|ARN)$/.test(attributeName) && !physicalId.startsWith('arn:');
+  const expectsUrlShape = /(?:Url|URL)$/.test(attributeName) && !/^https?:\/\//.test(physicalId);
   if (expectsArnShape || expectsUrlShape) {
     const expectedShape = expectsArnShape ? 'an ARN (arn:...)' : 'a URL (http(s)://...)';
     // Terminal (issue #1838 / #1874 review): the verdict is a function of the
@@ -294,7 +402,7 @@ export function guardedPhysicalIdFallback(
           (recordMayBeStale
             ? `the state record holds no value for it, and the physical ID `
             : `attributes are not enriched for this resource type, and the physical ID `) +
-          `fallback ${quotedRender(displayMasked(resolver, physicalId, context), '"')} is not ${expectedShape}. CloudFormation would return ` +
+          `fallback ${quotedRender(logOperand(resolver, displayPhysicalId(resourceType, physicalId), context, { render: 'plain' }), '"')} is not ${expectedShape}. CloudFormation would return ` +
           `a different value here, so falling back to the physical ID would silently ` +
           `produce a wrong value (e.g. in stack Outputs). ` +
           (recordMayBeStale
@@ -313,8 +421,50 @@ export function guardedPhysicalIdFallback(
           (recordMayBeStale
             ? `the state record holds no value for it, and --strict-getatt `
             : `attributes are not enriched for this resource type, and --strict-getatt `) +
-          `rejects the physical ID fallback ${quotedRender(displayMasked(resolver, physicalId, context), '"')} (which may not be the value ` +
+          `rejects the physical ID fallback ${quotedRender(logOperand(resolver, displayPhysicalId(resourceType, physicalId), context, { render: 'plain' }), '"')} (which may not be the value ` +
           `CloudFormation would return). Drop --strict-getatt to fall back with a warning. ` +
+          (recordMayBeStale
+            ? staleRecordRemedy(resolver, healOutcome, context)
+            : unenrichedRemedy(resolver, resourceType, attributeName, healOutcome, context))
+      )
+    );
+  }
+  // go-to-k/cdkd#6242: an attribute CloudFormation DEFINES (a read-only
+  // property of the type's schema) that an SDK provider's record cannot
+  // answer is refused, not served as the physical id: measured against
+  // CloudFormation across 60 such attributes, the physical id was the wrong
+  // value for all but `PHYSICAL_ID_ATTRIBUTES`. A Cloud Control record keeps
+  // the warning (it records the whole model, and its identifier often IS the
+  // value), as does an `*Arn` attribute whose physical id is an ARN.
+  // The type's own identifier (a `primaryIdentifier` member, which the
+  // physical id holds) and its own ARN on an ARN physical id keep the warning
+  // too: there the physical id is the value.
+  const topAttribute = attributeName.split('.')[0] ?? attributeName;
+  // `Object.hasOwn`: `logicalId` is template text, and a plain read would
+  // serve `Object.prototype` members for `constructor` / `__proto__`.
+  const resources = context?.resources;
+  const record =
+    resources !== undefined && Object.hasOwn(resources, logicalId)
+      ? resources[logicalId]
+      : undefined;
+  const coverage = getPropertyCoverage(resourceType);
+  if (
+    record?.provisionedBy !== 'cc-api' &&
+    coverage?.readOnly.has(topAttribute) === true &&
+    !isPhysicalIdIdentifier(resourceType, coverage.primaryIdentifier, topAttribute) &&
+    !PHYSICAL_ID_ATTRIBUTES.has(`${resourceType}.${attributeName}`) &&
+    !(isOwnArnAttribute(resourceType, attributeName) && physicalId.startsWith('arn:'))
+  ) {
+    throw markNonRetryable(
+      new IntrinsicResolutionRefusalError(
+        `Cannot resolve Fn::GetAtt [${displayMasked(resolver, logicalId, context)}, ${displayMasked(resolver, attributeName, context)}] for ${loggedType}: ` +
+          (recordMayBeStale
+            ? `the state record holds no value for it, and its physical ID `
+            : healOutcome?.kind === 'read'
+              ? `the provider's re-read of the resource reports no value for it (one still creating has none yet), and its physical ID `
+              : `cdkd does not record it for this resource type, and its physical ID `) +
+          `${quotedRender(logOperand(resolver, displayPhysicalId(resourceType, physicalId), context, { render: 'plain' }), '"')} is not the value CloudFormation returns, ` +
+          `so serving it would silently produce a wrong value. ` +
           (recordMayBeStale
             ? staleRecordRemedy(resolver, healOutcome, context)
             : unenrichedRemedy(resolver, resourceType, attributeName, healOutcome, context))
@@ -346,4 +496,95 @@ export function guardedPhysicalIdFallback(
     `Unknown attribute ${displayMasked(resolver, attributeName, context)} for resource type ${loggedType}, returning physical ID${withheld}`
   );
   return physicalId;
+}
+
+/**
+ * The endpoint attribute an ElastiCache cache cluster's engine does not have
+ * (go-to-k/cdkd#6242, maintainer decision): `RedisEndpoint` on a Memcached
+ * cluster, `ConfigurationEndpoint` on a Redis / Valkey one — whole or dotted.
+ * CloudFormation answers `{"Address": "", "Port": ""}` for both (measured
+ * us-east-1, 2026-11-14); cdkd refuses rather than serve an empty value. The
+ * check reads the cluster's recorded `Engine`, so it also covers a Memcached
+ * record written before this change, which holds the node endpoint under
+ * `RedisEndpoint.*`. A record with no string `Engine` gets no verdict:
+ * CloudFormation requires `Engine`, so only a hand-edited state lands there,
+ * and the attribute then resolves (or heals) as any other.
+ */
+function endpointTheEngineLacks(
+  resource: ResourceState,
+  attributeName: string
+): string | undefined {
+  if (resource.resourceType !== 'AWS::ElastiCache::CacheCluster') return undefined;
+  const engine = resource.properties?.['Engine'];
+  if (typeof engine !== 'string') return undefined;
+  const top = attributeName.split('.')[0];
+  const isMemcached = engine.toLowerCase() === 'memcached';
+  if (top === 'RedisEndpoint' && isMemcached) return 'RedisEndpoint';
+  if (top === 'ConfigurationEndpoint' && !isMemcached) return 'ConfigurationEndpoint';
+  return undefined;
+}
+
+/** Throw the refusal {@link endpointTheEngineLacks} names, if any. */
+export function refuseEndpointTheEngineLacks(
+  resolver: IntrinsicFunctionResolver,
+  resource: ResourceState,
+  logicalId: string,
+  attributeName: string,
+  context: ResolverContext | undefined
+): void {
+  const lacking = endpointTheEngineLacks(resource, attributeName);
+  if (lacking === undefined) return;
+  const engine = String(resource.properties?.['Engine']);
+  const other = lacking === 'RedisEndpoint' ? 'ConfigurationEndpoint' : 'RedisEndpoint';
+  // `markNonRetryable`: the verdict is read off the recorded Engine, which no
+  // retry of this deploy changes, and the message interpolates template text.
+  throw markNonRetryable(
+    new IntrinsicResolutionRefusalError(
+      `Cannot resolve Fn::GetAtt [${displayMasked(resolver, logicalId, context)}, ` +
+        `${displayMasked(resolver, attributeName, context)}]: the cache cluster's engine is ` +
+        `${logOperand(resolver, engine, context, { render: 'plain' })}, which has no ${lacking}. CloudFormation answers an ` +
+        `empty Address and Port for it; cdkd refuses instead of passing an empty endpoint on. ` +
+        `Reference ${other} instead.`
+    )
+  );
+}
+
+/**
+ * go-to-k/cdkd#6655: the AWS-minted identity id cdkd records for its own
+ * delete and re-adopt checks (`SURVIVOR_IDENTITY_ATTRIBUTES`) is NOT
+ * always a CloudFormation attribute. `AWS::DynamoDB::Table` exposes only `Arn`
+ * and `StreamArn`, so CloudFormation rejects `Fn::GetAtt [Table, TableId]`;
+ * served from the record, the same template deployed under cdkd, and a missing
+ * record fell through to the physical-id fallback instead. Refused here, BEFORE
+ * the record is read and whatever `--strict-getatt` says, so a template cdkd
+ * accepts is one CloudFormation accepts. An id the type does expose (`RoleId`,
+ * `PolicyId`, `DbiResourceId`, `DBClusterResourceId`) is untouched, and so is
+ * every other recorded attribute: the committed schema's list is short of the
+ * resource specification's for a few types, so it can certify an identity key
+ * as unexposed but not refuse an arbitrary one.
+ *
+ * `cdkd orphan`'s attribute fetcher takes the same check
+ * (`analyzer/orphan-rewriter/attribute-fetcher.ts`). cdkd's own identity
+ * readers (`recorded-identity.ts`, the rollback re-adopt check) read
+ * `attributes` directly and never come through either.
+ */
+export function refuseUnexposedRecordedIdentity(
+  resolver: IntrinsicFunctionResolver,
+  resourceType: string,
+  logicalId: string,
+  attributeName: string,
+  context: ResolverContext | undefined
+): void {
+  if (!isUnexposedRecordedIdentity(resourceType, attributeName)) return;
+  // `markNonRetryable`: the verdict is the template's own spelling, which no
+  // retry changes, and the message interpolates template text.
+  throw markNonRetryable(
+    new IntrinsicResolutionRefusalError(
+      `Cannot resolve Fn::GetAtt [${displayMasked(resolver, logicalId, context)}, ` +
+        `${displayMasked(resolver, attributeName, context)}] for ${displayMasked(resolver, resourceType, context)}: ` +
+        `CloudFormation does not expose ${displayMasked(resolver, attributeName, context)} as an attribute ` +
+        `of this type and rejects the template. cdkd records it for its own identity checks only. ` +
+        `Read an attribute the type exposes, or use Ref.`
+    )
+  );
 }

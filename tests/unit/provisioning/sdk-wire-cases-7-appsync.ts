@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vite-plus/test';
 import {
   ACCOUNT,
   TAG_THROWS,
+  addOutputOverrides,
   armFor,
   createOnlyOf,
   record,
@@ -141,13 +142,33 @@ const GRAPHQL_API_CASE: TypeCase = {
       expectedSilent: {
         // Not a gap: Name is required (CFn and CreateGraphqlApi), so a desired
         // bag without one keeps the API's name rather than renaming it
-        // (appsync-provider.ts:1016-1020): there is nothing to send.
+        // (`updateGraphQLApi` in appsync/create-update.ts): there is nothing to send.
         'update-remove:Name': 'a desired bag without Name keeps the recorded name',
       },
       expectedRemovalThrows: {
         'create:Name': {
-          why: 'CreateGraphqlApi requires a name (appsync-provider.ts:2913-2920)',
+          why: 'CreateGraphqlApi requires a name (`createGraphQLApi` in appsync/graphql-api.ts)',
           says: /Name is required for GraphQLApi/,
+        },
+        // go-to-k/cdkd#7538: AppSync refuses an AuthenticationType without its
+        // config block (measured), as CloudFormation's deploy fails on it; a
+        // template-path update refuses it before any call
+        // (`updateGraphQLApi` in appsync/create-update.ts).
+        'update-remove:UserPoolConfig': {
+          why: 'the primary AMAZON_COGNITO_USER_POOLS needs UserPoolConfig (#7538)',
+          says: /AuthenticationType AMAZON_COGNITO_USER_POOLS requires UserPoolConfig/,
+        },
+        'update-remove:AdditionalAuthenticationProviders.0.OpenIDConnectConfig': {
+          why: 'an additional OPENID_CONNECT provider needs OpenIDConnectConfig (#7538)',
+          says: /AdditionalAuthenticationProviders\[0\] \(AuthenticationType OPENID_CONNECT\) requires OpenIDConnectConfig/,
+        },
+        'update-remove:AdditionalAuthenticationProviders.1.UserPoolConfig': {
+          why: 'an additional AMAZON_COGNITO_USER_POOLS provider needs UserPoolConfig (#7538)',
+          says: /AdditionalAuthenticationProviders\[1\] \(AuthenticationType AMAZON_COGNITO_USER_POOLS\) requires UserPoolConfig/,
+        },
+        'update-remove:AdditionalAuthenticationProviders.2.LambdaAuthorizerConfig': {
+          why: 'an additional AWS_LAMBDA provider needs LambdaAuthorizerConfig (#7538)',
+          says: /AdditionalAuthenticationProviders\[2\] \(AuthenticationType AWS_LAMBDA\) requires LambdaAuthorizerConfig/,
         },
         ...TAG_THROWS(ALL_DIRECTIONS, 2),
       },
@@ -158,18 +179,18 @@ const GRAPHQL_API_CASE: TypeCase = {
 // --- AWS::AppSync::GraphQLSchema ------------------------------------------------
 
 // Not a gap: StartSchemaCreation is sent only when the SDL source changes
-// (appsync-provider.ts:1213-1230). Adding or varying `ApiId` on ONE side
+// (`updateGraphQLSchema` in appsync/update-children.ts). Adding or varying `ApiId` on ONE side
 // leaves the definition equal, so neither side sends anything; an `ApiId`
 // changed on BOTH sides is refused instead, pinned by `describeAppsyncExtras`.
 const SCHEMA_APIID =
   'StartSchemaCreation follows a definition change only; an ApiId move is refused (extras)';
 // Not a gap: AppSync has no schema delete, and CFn requires one of the two
 // definition sources, so a removed source leaves the live schema as it is
-// (appsync-provider.ts:1228-1229).
+// (`updateGraphQLSchema` in appsync/update-children.ts).
 const SCHEMA_SOURCE_REMOVED = 'a removed definition source leaves the live schema in place';
 const SCHEMA_ID_THROWS = {
   'create:ApiId': {
-    why: 'StartSchemaCreation is addressed by the API id (appsync-provider.ts:3279-3286)',
+    why: 'StartSchemaCreation is addressed by the API id (`createGraphQLSchema` in appsync/children.ts)',
     says: /ApiId is required for GraphQLSchema/,
   },
 };
@@ -179,7 +200,14 @@ const GRAPHQL_SCHEMA_CASE: TypeCase = {
   provider: () => new AppSyncProvider(),
   physicalId: API_ID,
   createOnly: createOnlyOf('AWS::AppSync::GraphQLSchema'),
-  arm: () => armS3Object(),
+  arm: () => {
+    armS3Object();
+    // A submitted schema is waited for until AppSync applies it (#7127).
+    addOutputOverrides({
+      StartSchemaCreationCommand: () => ({ status: 'PROCESSING' }),
+      GetSchemaCreationStatusCommand: () => ({ status: 'SUCCESS' }),
+    });
+  },
   exempt: {},
   targets: [],
   bags: [
@@ -215,7 +243,7 @@ const DS_REQUIRED: Record<string, { why: string; says: RegExp }> = Object.fromEn
   ['ApiId', 'Name', 'Type'].map((key) => [
     `create:${key}`,
     {
-      why: 'CreateDataSource requires ApiId, Name and Type (appsync-provider.ts:3364-3370)',
+      why: 'CreateDataSource requires ApiId, Name and Type (`createDataSource` in appsync/children.ts)',
       says: /ApiId, Name, and Type are required for DataSource/,
     },
   ])
@@ -306,7 +334,7 @@ const RESOLVER_REQUIRED: Record<string, { why: string; says: RegExp }> = Object.
   ['ApiId', 'TypeName', 'FieldName'].map((key) => [
     `create:${key}`,
     {
-      why: 'CreateResolver is addressed by ApiId, TypeName and FieldName (appsync-provider.ts:3540-3546)',
+      why: 'CreateResolver is addressed by ApiId, TypeName and FieldName (`createResolver` in appsync/children.ts)',
       says: /ApiId, TypeName, and FieldName are required for Resolver/,
     },
   ])
@@ -380,7 +408,7 @@ const API_KEY_CASE: TypeCase = {
       bag: { ApiId: API_ID, Description: 'd', Expires: 1_900_000_000 },
       expectedRemovalThrows: {
         'create:ApiId': {
-          why: 'CreateApiKey is addressed by the API id (appsync-provider.ts:3708-3715)',
+          why: 'CreateApiKey is addressed by the API id (`createApiKey` in appsync/api-key.ts)',
           says: /ApiId is required for ApiKey/,
         },
       },

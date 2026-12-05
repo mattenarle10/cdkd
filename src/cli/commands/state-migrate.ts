@@ -17,6 +17,7 @@ import {
 import { GetCallerIdentityCommand } from '@aws-sdk/client-sts';
 import { commonOptions } from '../options.js';
 import { getLogger } from '../../utils/logger.js';
+import { cdkdRemedy, pasteableCommand, proseQuoted } from '../../utils/pasteable-command.js';
 import { confirmOrRefuse } from './confirm-prompt.js';
 import { withErrorHandling } from '../../utils/error-handler.js';
 import { setAwsClients, AwsClients } from '../../utils/aws-clients.js';
@@ -33,6 +34,7 @@ import { expectedOwnerParam } from '../../utils/expected-bucket-owner.js';
 import { buildDenyExternalAccessPolicy } from '../../utils/deny-external-access-policy.js';
 import { ambientClientDefaults } from '../../utils/ambient-client-defaults.js';
 import { LISTING_ENCODING_TYPE, decodeListingKey } from '../../utils/s3-listing-keys.js';
+import { s3ClientDefaults } from '../../utils/s3-client-defaults.js';
 
 interface MigrateOptions {
   region?: string;
@@ -105,7 +107,11 @@ async function stateMigrateCommand(options: MigrateOptions): Promise<void> {
     // Probe source existence with a region-agnostic client. 301/403 both mean
     // "exists somewhere" — we resolve the actual region next.
     const probeRegion = 'us-east-1';
-    const probe = new S3Client({ ...ambientClientDefaults(), region: probeRegion });
+    const probe = new S3Client({
+      ...ambientClientDefaults(),
+      ...s3ClientDefaults(),
+      region: probeRegion,
+    });
     let legacyBucket: string;
     let sourceRegionLabel = region;
     let sourceExists: boolean;
@@ -155,14 +161,18 @@ async function stateMigrateCommand(options: MigrateOptions): Promise<void> {
     if (!sourceExists) {
       throw new Error(
         `Source bucket '${legacyBucket}' does not exist. ` +
-          `Nothing to migrate. (Tip: run \`cdkd state info\` to confirm which bucket cdkd is reading from.)`
+          `Nothing to migrate. (Tip: run ${proseQuoted(cdkdRemedy('cdkd state info'), '`')} to confirm which bucket cdkd is reading from.)`
       );
     }
 
     const legacyRegion = await resolveBucketRegion(legacyBucket);
     logger.info(`  source bucket actual region: ${legacyRegion}`);
 
-    const legacyS3 = new S3Client({ ...ambientClientDefaults(), region: legacyRegion });
+    const legacyS3 = new S3Client({
+      ...ambientClientDefaults(),
+      ...s3ClientDefaults(),
+      region: legacyRegion,
+    });
 
     try {
       await assertNoActiveLocks(legacyS3, legacyBucket);
@@ -361,7 +371,7 @@ async function assertNoActiveLocks(s3: S3Client, bucket: string): Promise<void> 
     const more = locks.length > 3 ? ` (+${locks.length - 3} more)` : '';
     throw new Error(
       `Refusing to migrate: ${locks.length} active lock file(s) found in '${bucket}': ${sample}${more}. ` +
-        `Wait for in-flight cdkd operations to complete, or run 'cdkd force-unlock <stack>' if a lock is stale.`
+        `Wait for in-flight cdkd operations to complete, or run ${pasteableCommand('cdkd force-unlock', [{ hole: 'stack' }]).command} if a lock is stale.`
     );
   }
 }
@@ -373,7 +383,7 @@ async function ensureDestinationBucket(
   logger: Logger
 ): Promise<S3Client> {
   // Probe: if the destination already exists, reuse it (idempotent re-run).
-  const probe = new S3Client({ ...ambientClientDefaults(), region });
+  const probe = new S3Client({ ...ambientClientDefaults(), ...s3ClientDefaults(), region });
   let exists: boolean;
   try {
     exists = await bucketExists(probe, bucketName);
@@ -390,12 +400,12 @@ async function ensureDestinationBucket(
           `Cross-region copy is supported but slower; objects will be replicated to ${actual}.`
       );
     }
-    return new S3Client({ ...ambientClientDefaults(), region: actual });
+    return new S3Client({ ...ambientClientDefaults(), ...s3ClientDefaults(), region: actual });
   }
 
   // Create the destination in the same region as the source for parity.
   logger.info(`Creating destination bucket ${bucketName} in ${region}...`);
-  const s3 = new S3Client({ ...ambientClientDefaults(), region });
+  const s3 = new S3Client({ ...ambientClientDefaults(), ...s3ClientDefaults(), region });
 
   const createParams: {
     Bucket: string;

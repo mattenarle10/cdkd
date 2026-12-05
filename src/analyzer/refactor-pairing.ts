@@ -10,6 +10,9 @@
  * proposal is therefore allowed to be loose, never to guess: two candidates
  * that look the same are reported AMBIGUOUS and left to the user.
  */
+import type { CloudFormationTemplate } from '../types/resource.js';
+import { cdkdRemedy } from '../utils/pasteable-command.js';
+import { dynamicReferenceTokens, SECRET_MASK } from '../deployment/secret-redaction.js';
 
 /** Types `cdkd refactor` never pairs. */
 const UNPAIRABLE_TYPES: ReadonlySet<string> = new Set([
@@ -167,6 +170,134 @@ export function proposeRenames(
   return { renames, ambiguous, refusedOverrides };
 }
 
+/**
+ * The logical ids one template resource references: `Ref`, `Fn::GetAtt` (both
+ * forms), `Fn::Sub` placeholders and `DependsOn`. Exported for its unit tests.
+ */
+export function referencedLogicalIds(
+  template: CloudFormationTemplate,
+  logicalId: string
+): Set<string> {
+  const out = new Set<string>();
+  const resources = template.Resources ?? {};
+  if (!Object.hasOwn(resources, logicalId)) return out;
+  const resource = resources[logicalId] as { Properties?: unknown; DependsOn?: unknown };
+  const dependsOn = resource.DependsOn;
+  for (const id of Array.isArray(dependsOn) ? dependsOn : [dependsOn]) {
+    if (typeof id === 'string') out.add(id);
+  }
+  const walk = (value: unknown): void => {
+    if (Array.isArray(value)) {
+      value.forEach(walk);
+      return;
+    }
+    if (value === null || typeof value !== 'object') return;
+    for (const [key, arg] of Object.entries(value as Record<string, unknown>)) {
+      if (key === 'Ref' && typeof arg === 'string') out.add(arg);
+      else if (key === 'Fn::GetAtt') {
+        if (Array.isArray(arg) && typeof arg[0] === 'string') out.add(arg[0]);
+        else if (typeof arg === 'string') out.add(arg.split('.')[0]!);
+      } else if (key === 'Fn::Sub') {
+        const text = typeof arg === 'string' ? arg : Array.isArray(arg) ? arg[0] : undefined;
+        // A name the variable map binds is a local, not a resource.
+        const vars: unknown = Array.isArray(arg) ? arg[1] : undefined;
+        const local = (name: string): boolean =>
+          vars !== null && typeof vars === 'object' && Object.hasOwn(vars, name);
+        if (typeof text === 'string') {
+          for (const match of text.matchAll(/\$\{([^}!][^}.]*)/g)) {
+            if (!local(match[1]!)) out.add(match[1]!);
+          }
+        }
+      }
+      walk(arg);
+    }
+  };
+  walk(resource.Properties);
+  return out;
+}
+
+/**
+ * The first resource `logicalId` depends on, directly or through other
+ * resources, that `isChanged` names, or `undefined` (go-to-k/cdkd#6097).
+ *
+ * The AWS CDK CLI pairs a removed and an added resource only when their
+ * digests match, and a digest covers the digests of everything the resource
+ * references. A `fn.currentVersion` after a code change, or an API Gateway
+ * deployment after a method change, is a NEW resource whose logical id CDK
+ * derived from that change, while its own properties (`FunctionName: {Ref}`)
+ * still match the old one's. Renaming the old record into its place would
+ * mean the new one is never created: the alias or stage stays on the old code.
+ */
+export function changedDependencyOf(
+  template: CloudFormationTemplate,
+  logicalId: string,
+  isChanged: (logicalId: string) => boolean
+): string | undefined {
+  const resources = template.Resources ?? {};
+  const seen = new Set([logicalId]);
+  const queue = [logicalId];
+  while (queue.length > 0) {
+    for (const dep of [...referencedLogicalIds(template, queue.shift()!)].sort()) {
+      if (seen.has(dep) || !Object.hasOwn(resources, dep)) continue;
+      seen.add(dep);
+      if (isChanged(dep)) return dep;
+      queue.push(dep);
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The first resource a pair's new side references whose row in this diff of
+ * the template is not `NO_CHANGE` ({@link changedDependencyOf}), or
+ * `undefined`. A resource with no row counts as unchanged.
+ */
+export function changedReferenceInDiff(
+  template: CloudFormationTemplate,
+  logicalId: string,
+  changes: ReadonlyMap<string, { changeType: string }>
+): string | undefined {
+  return changedDependencyOf(template, logicalId, (id) => {
+    const change = changes.get(id);
+    return change !== undefined && change.changeType !== 'NO_CHANGE';
+  });
+}
+
+const REFERENCE_PATH_PREFIX = 'the resource it references, ';
+
+/** The change a pair {@link changedReferenceInDiff} names shows, as a `differing` path. */
+export function changedReferencePath(reference: string): string {
+  return `${REFERENCE_PATH_PREFIX}${reference}`;
+}
+
+/** What a `differing` row tells the user to do, after the paths it changes. */
+export function differingRemedy(paths: readonly string[]): string {
+  return paths.some((p) => p.startsWith(REFERENCE_PATH_PREFIX))
+    ? 'As cdk refactor does, cdkd treats it as a new resource (a Lambda version or an API ' +
+        'Gateway deployment after a change is one). If it was renamed, revert that change, run ' +
+        `${cdkdRemedy('cdkd refactor')}, then deploy the change.`
+    : 'cdkd refactor keeps only an unchanged resource: revert the property change, run ' +
+        `${cdkdRemedy('cdkd refactor')}, then deploy the change.`;
+}
+
+/** Why a mapping-file pair {@link changedReferenceInDiff} names is refused. */
+export function changedReferenceReason(reference: string): string {
+  return (
+    `it references ${reference}, which the next deploy changes, so cdkd treats it as a new ` +
+    `resource, as cdk refactor does (a Lambda version or an API Gateway deployment after a ` +
+    `change is one). If it is a renamed one, revert the change to ${reference}, run ` +
+    `${cdkdRemedy('cdkd refactor')}, then deploy the change`
+  );
+}
+
+/** Why a mapping-file pair whose new side still changes `paths` is refused. */
+export function propertiesChangedReason(paths: readonly string[]): string {
+  return (
+    `its properties also changed (${paths.join(', ')}); cdkd refactor keeps only an ` +
+    `unchanged resource. Revert the property change, run ${cdkdRemedy('cdkd refactor')}, then deploy the change`
+  );
+}
+
 /** An object with exactly one key naming an intrinsic function. */
 function isIntrinsic(value: unknown): boolean {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -174,15 +305,119 @@ function isIntrinsic(value: unknown): boolean {
   return keys.length === 1 && (keys[0] === 'Ref' || keys[0]!.startsWith('Fn::'));
 }
 
+/** Stands for any text: the value of an intrinsic the pairing cannot resolve. */
+const ANY_TEXT = Symbol('any text');
+
+/** Literal text, and wildcards standing for any text. */
+type TextPattern = Array<string | typeof ANY_TEXT>;
+
+/**
+ * A template literal as a pattern: a dynamic reference inside it
+ * (`{{resolve:...}}`) is recorded resolved, so it stands for any text.
+ */
+function literalPattern(text: string): TextPattern {
+  const pattern: TextPattern = [];
+  let rest = text;
+  for (const token of dynamicReferenceTokens(text)) {
+    const at = rest.indexOf(token);
+    pattern.push(rest.slice(0, at), ANY_TEXT);
+    rest = rest.slice(at + token.length);
+  }
+  pattern.push(rest);
+  return pattern;
+}
+
+/** Is `part` an element `Fn::Join` may drop (`Ref: AWS::NoValue`, maybe behind `Fn::If`)? */
+function mayDropFromList(part: unknown): boolean {
+  return (
+    isIntrinsic(part) &&
+    ('Fn::If' in (part as object) || (part as { Ref?: unknown }).Ref === 'AWS::NoValue')
+  );
+}
+
+/**
+ * The pattern of the strings `value` can resolve to: its literal text kept, and
+ * each intrinsic or `Fn::Sub` placeholder inside it standing for any text.
+ * `undefined` when `value` is not a string-valued shape it can read.
+ */
+function stringPattern(value: unknown): TextPattern | undefined {
+  if (typeof value === 'string') return literalPattern(value);
+  if (typeof value === 'number' || typeof value === 'boolean') return [String(value)];
+  if (!isIntrinsic(value)) return undefined;
+  const [fn, args] = Object.entries(value as Record<string, unknown>)[0]!;
+  if (fn === 'Fn::Join') {
+    if (!Array.isArray(args) || args.length !== 2) return [ANY_TEXT];
+    const [delimiter, parts] = args as [unknown, unknown];
+    if (typeof delimiter !== 'string' || !Array.isArray(parts)) return [ANY_TEXT];
+    // A dropped element takes its delimiter with it: not a fixed shape.
+    if (parts.some(mayDropFromList)) return [ANY_TEXT];
+    return parts.flatMap((part, i) => [
+      ...(i > 0 ? literalPattern(delimiter) : []),
+      ...(stringPattern(part) ?? [ANY_TEXT]),
+    ]);
+  }
+  if (fn === 'Fn::Sub') {
+    const body = Array.isArray(args) ? args[0] : args;
+    if (typeof body !== 'string') return [ANY_TEXT];
+    // `${!Name}` is the literal `${Name}`; any other `${...}` is a value.
+    return body
+      .split(/(\$\{[^}]*\})/)
+      .flatMap((piece) =>
+        !piece.startsWith('${')
+          ? literalPattern(piece)
+          : piece.startsWith('${!')
+            ? literalPattern('${' + piece.slice(3))
+            : [ANY_TEXT]
+      );
+  }
+  return [ANY_TEXT];
+}
+
+/**
+ * Does `text` match `pattern`? Linear: the first literal run is a prefix, the
+ * last a suffix, and each one between is found leftmost, which is exact when
+ * the only wildcard stands for any text. A regular expression of several
+ * wildcards backtracks exponentially on a long record.
+ */
+function matchesPattern(pattern: TextPattern, text: string): boolean {
+  // Literal runs between wildcards: `runs.length - 1` wildcards in all.
+  const runs: string[] = [''];
+  for (const token of pattern) {
+    if (token === ANY_TEXT) runs.push('');
+    else runs[runs.length - 1] += token;
+  }
+  if (runs.length === 1) return text === runs[0];
+  const first = runs[0]!;
+  const last = runs[runs.length - 1]!;
+  if (first.length + last.length > text.length) return false;
+  if (!text.startsWith(first) || !text.endsWith(last)) return false;
+  let at = first.length;
+  const end = text.length - last.length;
+  for (const run of runs.slice(1, -1)) {
+    const found = text.indexOf(run, at);
+    if (found < 0 || found + run.length > end) return false;
+    at = found + run.length;
+  }
+  return true;
+}
+
 /**
  * Do a CREATE row's desired properties and a record's properties agree,
  * treating every intrinsic the diff left unresolved on the template side as
  * matching anything? Loose by design -- an unresolved `Ref` to a renamed
  * resource cannot be compared before the rename -- because the command's
- * confirming diff is the authority. Exported for its unit tests.
+ * confirming diff is the authority. A `Fn::Join` or `Fn::Sub` is compared to a
+ * recorded string by its literal text, though: one differing there resolves to
+ * another value whatever its intrinsics resolve to (go-to-k/cdkd#7389). A
+ * record masked for a secret it embeds (`***`) stays loose. Exported for its
+ * unit tests.
  */
 export function looselyEqual(desired: unknown, recorded: unknown): boolean {
-  if (isIntrinsic(desired)) return true;
+  if (isIntrinsic(desired)) {
+    if (typeof recorded !== 'string' || recorded.includes(SECRET_MASK)) return true;
+    const pattern = stringPattern(desired);
+    return pattern === undefined || matchesPattern(pattern, recorded);
+  }
   if (Array.isArray(desired)) {
     return (
       Array.isArray(recorded) &&

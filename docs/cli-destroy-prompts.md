@@ -46,10 +46,20 @@ About to destroy 12 resources from stack MyStack, REMOVING DELETION PROTECTION o
 
 - **Nested stacks** are destroyed as part of their parent and never prompt
   separately.
+- **A stack cdkd added because it depends on a stack you named.** Its prompt
+  names the stack it depends on: `Are you sure you want to destroy stack
+  Consumer (it depends on Producer) and delete all 2 resources? (Y/n):`. See
+  [Stacks that depend on a selected stack](cli-destroy.md#stacks-that-depend-on-a-selected-stack).
 - **A stack with resources that only the rollback journal lists.** The prompt
   adds `and J recorded only in its rollback journal` after the resource count,
   and the count of protected resources includes them. See
   [Resources only the rollback journal records](cli-destroy-skipped.md#resources-only-the-rollback-journal-records).
+- **A stack with resources its `DeletionPolicy` keeps** (`Retain` or
+  `RetainExceptOnCreate`). The list above the prompt shows them under
+  `Resources kept in AWS by their DeletionPolicy`, the resource count leaves
+  them out, and the prompt adds `(N kept in AWS by their DeletionPolicy)`.
+  Under `--remove-protection` they are not counted as losing their protection,
+  since cdkd does not touch them.
 - **An unusual stack name.** A stack name that is not a plain identifier is
   shown JSON-quoted, with its control characters removed.
 

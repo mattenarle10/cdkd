@@ -52,7 +52,9 @@ template.
   configuration that cdkd keeps for `cdkd drift`.
 - `orphans`: records of resources that a rollback left in AWS because their
   `DeletionPolicy` is `Retain`. Scrub checks these even when you have since
-  removed the resource from the app.
+  removed the resource from the app. It masks a `NoEcho` value in them too,
+  and in a superseded record (one a replacement has not deleted yet), where
+  it can tell the position.
 - `outputs`: the stack's output values. See [Stack outputs](#stack-outputs).
 - The names of exports and outputs the stack read from other stacks. See
   [Names of values read from another stack](cli-scrub-multi-stack.md#names-of-values-read-from-another-stack).
@@ -79,6 +81,14 @@ secret, a secret inside a list, a reference embedded in a longer string) is in
   secret, scrub has nothing to match the plaintext against, and the stack
   reports clean. `cdkd diff` still shows the record and `cdkd state show`
   prints it.
+- **A plain template string with a secret's text inside it.** A short secret
+  value can also occur inside an ordinary string, such as the generated
+  username `postgres` inside `Engine: aurora-postgresql`. State stores that
+  string as written. An older cdkd stored it with the reference spliced in
+  (`aurora-{{resolve:...}}ql`), which `cdkd diff` reports as a change. Scrub
+  puts the template's string back when the reference, looked up again, gives
+  exactly that string. The next `cdkd deploy` makes the same repair without
+  sending anything to AWS.
 
 ## What scrub leaves alone
 

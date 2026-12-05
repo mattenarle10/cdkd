@@ -137,7 +137,68 @@ describe('cdkd export of a NoEcho-parameter-fed property (schema v11)', () => {
       { recreateImportUnsupported: true }
     );
     expect(result.blocked).toHaveLength(1);
-    expect(result.blocked[0]!.reason).toMatch(/pre-delete reads \(its principals or its name\)/);
+    expect(result.blocked[0]!.reason).toMatch(/pre-delete reads \(its principals, its name/);
+  });
+
+  it('blocks a topic policy whose pre-delete would read a marked topic, with the NoEcho reason (go-to-k/cdkd#7437)', async () => {
+    const topic = 'arn:aws:sns:us-east-1:123456789012:t';
+    const state = stateWith({}, [['Topics', 0]]);
+    state.resources['Param'] = {
+      physicalId: topic,
+      resourceType: 'AWS::SNS::TopicPolicy',
+      properties: { Topics: ['***'], PolicyDocument: { Statement: [] } },
+      attributes: {},
+      dependencies: [],
+      noEchoLeaves: [['Topics', 0]],
+    };
+    const result = await buildImportPlan(
+      state,
+      {
+        Parameters: { Token: { Type: 'String', NoEcho: true } },
+        Resources: {
+          Param: {
+            Type: 'AWS::SNS::TopicPolicy',
+            Properties: { Topics: [{ Ref: 'Token' }], PolicyDocument: { Statement: [] } },
+          },
+        },
+      },
+      cfnClientStub,
+      'Root',
+      { recreateImportUnsupported: true }
+    );
+    expect(result.recreateBeforePhase2).toEqual([]);
+    expect(result.blocked[0]!.reason).toMatch(/or the queues or topics it clears\), and cdkd state/);
+  });
+
+  it('blocks a queue policy whose pre-delete would read a marked queue, with the NoEcho reason (go-to-k/cdkd#7437)', async () => {
+    const queue = 'https://sqs.us-east-1.amazonaws.com/123456789012/q';
+    const state = stateWith({}, [['Queues', 0]]);
+    state.resources['Param'] = {
+      physicalId: queue,
+      resourceType: 'AWS::SQS::QueuePolicy',
+      properties: { Queues: ['***'], PolicyDocument: { Statement: [] } },
+      attributes: {},
+      dependencies: [],
+      noEchoLeaves: [['Queues', 0]],
+    };
+    const result = await buildImportPlan(
+      state,
+      {
+        Parameters: { Token: { Type: 'String', NoEcho: true } },
+        Resources: {
+          Param: {
+            Type: 'AWS::SQS::QueuePolicy',
+            Properties: { Queues: [{ Ref: 'Token' }], PolicyDocument: { Statement: [] } },
+          },
+        },
+      },
+      cfnClientStub,
+      'Root',
+      { recreateImportUnsupported: true }
+    );
+    expect(result.recreateBeforePhase2).toEqual([]);
+    expect(result.blocked).toHaveLength(1);
+    expect(result.blocked[0]!.reason).toMatch(/or the queues or topics it clears\), and cdkd state/);
   });
 
   it('lets an IAM policy through whose marked leaf is in its PolicyDocument, which the pre-delete never reads', async () => {
@@ -197,5 +258,55 @@ describe('cdkd export of a NoEcho-parameter-fed property (schema v11)', () => {
       'Root'
     );
     expect(result.blocked[0]!.reason).toMatch(/four ways a record comes to hold it/);
+  });
+
+  // go-to-k/cdkd#7189: the deploy also names a leaf that EMBEDS a custom
+  // resource's NoEcho attribute; no parameter carries that value, so the
+  // record is blocked with the general reason, as before it was named.
+  it('keeps the general reason for a mask that embeds a NoEcho custom-resource attribute', async () => {
+    const embeddedTemplate = {
+      Resources: {
+        Cr: { Type: 'Custom::Thing', Properties: { ServiceToken: 'arn:aws:lambda:us-east-1:123456789012:function:h' } },
+        Param: {
+          Type: 'AWS::SSM::Parameter',
+          Properties: {
+            Name: '/app/token',
+            Value: { 'Fn::Join': ['', ['postgres://u:', { 'Fn::GetAtt': ['Cr', 'Secret'] }, '@db']] },
+          },
+        },
+      },
+    };
+    const state = stateWith({ Name: '/app/token', Value: '***' }, [['Value']]);
+    state.resources['Cr'] = {
+      physicalId: 'cr-phys',
+      resourceType: 'Custom::Thing',
+      properties: { ServiceToken: 'arn:aws:lambda:us-east-1:123456789012:function:h' },
+      attributes: { Secret: '***' },
+      noEchoAttributeNames: ['Secret'],
+      dependencies: [],
+    } as never;
+
+    const result = await buildImportPlan(state, embeddedTemplate, cfnClientStub, 'Root');
+
+    const param = result.blocked.find((b) => b.logicalId === 'Param');
+    expect(param?.reason).toMatch(/four ways a record comes to hold it/);
+  });
+
+  it('still lets through a record whose embedded leaf reads a NoEcho PARAMETER', async () => {
+    const result = await buildImportPlan(
+      stateWith({ Name: '/app/token', Value: '***' }, [['Value']]),
+      {
+        ...template,
+        Resources: {
+          Param: {
+            Type: 'AWS::SSM::Parameter',
+            Properties: { Name: '/app/token', Value: { 'Fn::Join': ['', ['t-', { Ref: 'Token' }]] } },
+          },
+        },
+      },
+      cfnClientStub,
+      'Root'
+    );
+    expect(result.blocked).toEqual([]);
   });
 });

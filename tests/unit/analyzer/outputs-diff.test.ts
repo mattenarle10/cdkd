@@ -6,7 +6,7 @@
  * stayed byte-identical previewed as "No changes detected" and `--fail` exited
  * 0 — while the apply wrote new outputs and republished the exports index.
  *
- * The fix deliberately does NOT share code with `resolveOutputs` (`deploy-engine/outputs.ts`)
+ * The fix deliberately does NOT share code with `resolveOutputs` (`deploy-engine/outputs/resolve.ts`)
  * (that file is in the `integ-destroy` gate scope and was held
  * by a parallel lane). The last describe block is the anti-drift fence that
  * trade requires: it watches the deploy-side semantics this module
@@ -28,7 +28,7 @@ vi.mock('../../../src/utils/logger.js', () => {
   return { getLogger: () => fns };
 });
 
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import * as path from 'node:path';
 import {
@@ -1251,6 +1251,30 @@ describe('anti-drift fence vs resolveOutputs (issue #1921)', () => {
   // (#4200, #4350): `resolveOutputs`, the no-change `outputMapsEqual` gate and
   // the save that persists the merged bag. The fence reads the whole family.
   const source = readEngineFamily();
+  // The twin is `src/analyzer/outputs-diff.ts` plus the modules split out of it
+  // under `outputs-diff/` (go-to-k/cdkd#5835), the directory read recursively,
+  // comments stripped so a needle quoted in prose cannot stand in for the code.
+  // Each assertion below is a `toContain` of one line, so the join order is
+  // not read.
+  function readOutputsDiffFamily(): string {
+    const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '../../..');
+    const dir = 'src/analyzer/outputs-diff';
+    const modules = readdirSync(path.join(root, dir), { recursive: true, encoding: 'utf8' })
+      .filter((name) => name.endsWith('.ts'))
+      .map((name) => `${dir}/${name.split('\\').join('/')}`);
+    // A floor: a renamed directory would leave the twin as the barrel alone,
+    // which holds no code, and every needle below would red for the wrong reason.
+    expect(modules.length, `${dir}/ holds no modules`).toBeGreaterThan(0);
+    return ['src/analyzer/outputs-diff.ts', ...modules]
+      .map((rel) => {
+        const text = readFileSync(path.join(root, rel), 'utf8')
+          .replace(/\/\*[\s\S]*?\*\//g, '')
+          .replace(/(^|[^:])\/\/.*$/gm, '$1');
+        expect(text.trim(), `${rel} is empty`).not.toBe('');
+        return text;
+      })
+      .join('\n');
+  }
 
   it('deploy still writes the Export.Name alias as a second bag key, and GUARDS it', () => {
     // This fence went VACUOUS once (issue #1919 review) and the way it did is
@@ -1266,10 +1290,7 @@ describe('anti-drift fence vs resolveOutputs (issue #1921)', () => {
     // either side reds this.
     expect(source).toContain('outputs[exportName] = value;');
     expect(source).toContain('isExportAliasCollision(exportName, outputKey, publishedOutputNames)');
-    const twin = readFileSync(
-      path.join(path.dirname(fileURLToPath(import.meta.url)), '../../../src/analyzer/outputs-diff.ts'),
-      'utf8'
-    );
+    const twin = readOutputsDiffFamily();
     expect(twin).toContain('isExportAliasCollision(exportName, outputKey, publishedOutputNames)');
   });
 
@@ -1282,10 +1303,7 @@ describe('anti-drift fence vs resolveOutputs (issue #1921)', () => {
     // substituted; the diff never substitutes and asks whether the resolved
     // name still carries a secret's `{{resolve:...}}` TOKEN (issue #4056),
     // gated on the name being intrinsic. Losing either arm reds this.
-    const twin = readFileSync(
-      path.join(path.dirname(fileURLToPath(import.meta.url)), '../../../src/analyzer/outputs-diff.ts'),
-      'utf8'
-    );
+    const twin = readOutputsDiffFamily();
     expect(source).toContain('exportNameSecretExposure(');
     // TWO INDEPENDENT ASSERTIONS rather than one pinned call spelling. A
     // first cut normalised whitespace and pinned the whole argument list --
@@ -1325,7 +1343,7 @@ describe('anti-drift fence vs resolveOutputs (issue #1921)', () => {
     // The predicate MOVED (issue #1919): the deploy engine now shares it with
     // `cdkd scrub` through `outputs-export-alias.ts`, because the outputs bag
     // has two key writers that must agree about which outputs are published.
-    // Behavior is unchanged — `outputs-diff.ts:283` still spells it inline, and
+    // Behavior is unchanged — `outputs-diff/resolve.ts:343` still spells it inline, and
     // this fence still watches exactly that parity — so the fence follows the
     // predicate rather than being relaxed. BOTH halves are asserted: the rule
     // itself, and that the deploy engine still calls it. Either one moving on

@@ -9,6 +9,8 @@ import * as ecs from 'aws-cdk-lib/aws-ecs';
 import * as glue from 'aws-cdk-lib/aws-glue';
 import * as apigwv2 from 'aws-cdk-lib/aws-apigatewayv2';
 import * as ssm from 'aws-cdk-lib/aws-ssm';
+import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
+import * as lambda from 'aws-cdk-lib/aws-lambda';
 
 /**
  * Drift-revert E2E test stack.
@@ -58,10 +60,17 @@ import * as ssm from 'aws-cdk-lib/aws-ssm';
  *    their observed baselines and reverts an out-of-band change, which must
  *    land on the prefixed resources rather than replace them under the bare
  *    template name.
+ *  - An unnamed IAM ManagedPolicy whose `Statement` is one OBJECT, a `Deny`
+ *    (issue #6622). Step 6g strips its observed baseline, adds a `Condition`
+ *    out of band, and requires drift to name it and `--revert` to remove it.
  *  - An Advanced-tier SSM Parameter declaring `Policies: '[]'` (issue #4884).
  *    verify.sh attaches a NoChangeNotification policy out of band; the
  *    declared, captured-empty baseline makes it drift, and `--revert` must
  *    clear it (PutParameter keeps policies when `Policies` is omitted).
+ *  - A DynamoDB table with a stream, read by a Lambda event source mapping
+ *    and the `grantStreamRead` policy (issue #7673). Step 6i turns the stream
+ *    off out of band; `--revert` turns it back on under a NEW stream ARN and
+ *    must name the mapping and the policy still on the old one.
  */
 export class DriftRevertStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props?: cdk.StackProps) {
@@ -125,6 +134,20 @@ export class DriftRevertStack extends cdk.Stack {
           resources: ['arn:aws:s3:::cdkd-drift-revert-placeholder/*'],
         }),
       ],
+    });
+
+    // go-to-k/cdkd#6622: a single-OBJECT `Statement`, which IAM accepts and the
+    // L2 never renders. Step 6g adds a `Condition` to it out of band on a
+    // template-only baseline: drift must report it and `--revert` remove it.
+    new iam.CfnManagedPolicy(this, 'DriftDenyPolicy', {
+      policyDocument: {
+        Version: '2012-10-17',
+        Statement: {
+          Effect: 'Deny',
+          Action: 's3:DeleteBucket',
+          Resource: 'arn:aws:s3:::cdkd-drift-revert-placeholder',
+        },
+      },
     });
 
     const key = new kms.Key(this, 'DriftKey', {
@@ -209,6 +232,24 @@ export class DriftRevertStack extends cdk.Stack {
       tier: 'Advanced',
       policies: '[]',
     });
+
+    // Issue #7673: a table stream and its two readers.
+    const streamTable = new dynamodb.Table(this, 'StreamTable', {
+      partitionKey: { name: 'pk', type: dynamodb.AttributeType.STRING },
+      billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
+      stream: dynamodb.StreamViewType.NEW_AND_OLD_IMAGES,
+      removalPolicy: cdk.RemovalPolicy.DESTROY,
+    });
+    const streamFn = new lambda.Function(this, 'StreamFn', {
+      runtime: lambda.Runtime.PYTHON_3_12,
+      handler: 'index.handler',
+      code: lambda.Code.fromInline('def handler(event, context):\n    return None\n'),
+    });
+    streamFn.addEventSourceMapping('StreamEsm', {
+      eventSourceArn: streamTable.tableStreamArn!,
+      startingPosition: lambda.StartingPosition.LATEST,
+    });
+    streamTable.grantStreamRead(streamFn);
 
     new cdk.CfnOutput(this, 'BucketName', {
       value: bucket.bucketName,

@@ -16,24 +16,38 @@
 **Run the integ LAST — after every reviewer RETURNS and the final edit to any
 `integ-destroy`-scoped file.** A lane runs no integ (it still runs `triage.md`'s
 throwaway CFn change set itself: never brief it down to read-only probes,
-#5401), so only the parent finds an integ-time AWS-side rejection:
+#5401. Its permissions refuse a create→update→delete STACK, so the PARENT plans
+that one and asks via `AskUserQuestion` before the lane starts, #5830), so only
+the parent finds an integ-time AWS-side rejection:
 run a NEW or edited arm EARLY, to GREEN, once the lane writes it, from a
 `--detach` sibling at the pushed sha (§8-d's `worktree add`, no revert), so no
-fix round waits on it (#2762). It sets no marker and is no §8-d proof (#4618).
-Sequence: reviewers → early run → EVERY finding, nits included → §8-d probe →
-rebase → integ → marker (an hour-long probe stales the base, #5475). A
-UNIT-test-only fix round may overlap the parent's integ in the lane's tree.
+fix round waits on it (#2762). It and §8-d's probe set no marker and commit no
+ledger row (`/run-integ` step 11; the final run's row replaces theirs, #5795),
+and it is no §8-d proof (#4618).
+Sequence: reviewers → early run → EVERY finding, nits included → §8-d probe
+(§8-d says when it follows instead) → rebase (#5475) → FULL suite on rx, whose
+file-reading fences (the 1000-line cap) `--changed` skips (#7481) → integ → marker.
+A UNIT-test-only fix round may overlap an integ in the integ's tree, whoever runs either; a `src/**` one, even unpushed, takes
+ship.md §9's `--detach` sibling, IN-PLACE's one tree too (#7427).
 Brief the lane: no build, `/check` or `/verify-pr` there (a build rewrites the
 live fixture's `dist/`), no rebase or install, never the live fixture's
 directory, and stage only its own test files (the integ's ledger row lands
 there, #4302). A lane REPORTS
 `mise exec -- markgate status integ-destroy --explain`'s line, never "integ not
-needed": comment-only edits count (#3873).
+needed": comment- and display-only edits count (#3873). The PARENT names the
+fixture at DISPATCH whenever the plan touches a scoped file, not at merge
+(#6762).
 The gate's `hash: diff` stales on a rebase only when main changed a scoped
 file THIS branch changes too, so a set marker on a MERGEABLE PR needs no
-rebase (`mise exec -- markgate status`) — unless main changed code the fixture
+rebase (`mise exec -- markgate status`; after ANY rebase or main merge, re-read
+`markgate status integ-destroy` before `gh pr merge`) — unless main changed code the fixture
 EXERCISES (a code path its run takes, not merely a file it loads; #4683):
-re-run it on the rebased head (#3726).
+re-run it on the rebased head (#3726). With the marker still set, a commit
+that only MOVES that code is no such change — proven by
+`git show -M --color=always --color-moved=dimmed-zebra <sha>` showing no
+non-dimmed `+`/`-` line beyond import/export plumbing, never by its
+`refactor(...)` title: merge over it (#6019). A split of a file
+THIS branch changes stales the marker and re-runs (ship.md §9, #5873).
 
 - **DECLARE the tree final to whoever is still editing it.** The one
   exception to §8-h's "nits
@@ -60,14 +74,19 @@ checks.
   `/pick-integ` picks the fixture(s).
 - **Non-deletion source change** → still live-test the fixed path end to end
   (deploy → the redeploy that reproduced it → destroy). A lane barred from
-  real-AWS RUNS still WRITES the arm; the parent runs it. "No fixture can reach
+  real-AWS RUNS still WRITES the arm; the parent runs it. A REMOVAL arm synths
+  its removal phase and `jq`s the key ABSENT first: an L2 re-emits its default
+  (#7545). "No fixture can reach
   it" needs `grep -rl '<type's last segment>' tests/integration/*/lib` empty
   first (an L2 need not spell the full type; a resource it creates
   IMPLICITLY needs a synthed template grepped) — an existing fixture takes the new arm
-  (#4369). A mode behind an env flag `verify.sh` does not set itself
+  (#4369); a `cdkd rollback` path's arm is a `--no-rollback` failing deploy then
+  the rollback command (#7341). A mode behind an env flag `verify.sh` does not set itself
   (`grep -n 'CDKD_INTEG_[A-Z_]*:-' <fixture>/verify.sh`, `RUN_ID` aside) is its
   own run: a PR on its path runs the flag and the ledger NOTE names the mode
-  (#5577).
+  (#5577). A publish / upload path is SKIPPED when the destination already
+  holds the object (the asset bucket persists across runs): take a fixture
+  with a fresh destination and name the evidence the path ran (#6184).
 - **A change to what cdkd PRINTS or DECIDES** (a message's text or line split,
   a refuse / adopt outcome) → `grep -rlF --include='*.sh' --include='*.ts'
   --include='*.mjs' --exclude-dir=node_modules '<old text>' tests/integration`
@@ -75,7 +94,7 @@ checks.
   fixture sourcing it); dropped AWS text (an id an SDK error echoes) has no
   literal, so grep its error code and API call, in fixtures the PR never edits
   too (#5268). Run each fixture named before merge, whatever the change's own
-  tier: no vitest run executes them, so one stays red on `main` (#4394, #5046).
+  tier: no vitest run executes them, so one stays red on `main` (#5046).
 - **Any diff with no `src/**` change** (docs, toolchain, CI, hooks, skills,
   tests, config) → exempt from the tiers above, never from `/verify-pr` step 9;
   never conclude a CI job cannot fail on your diff from its NAME. Both arms
@@ -94,29 +113,41 @@ checks.
 
 ### 8-d. Integ arms owe a discrimination proof (mutation-probe on real AWS)
 
-BEFORE the final integ, and only once the arm AS IT STANDS at the final sha has
-PASSED (§8-b's early run; a red on an unproven fixture is unattributable),
+Once the arm AS IT STANDS at the final sha has PASSED (a red on an unproven
+fixture is unattributable): BEFORE the final integ when §8-b's early run is
+that PASS, else AFTER it, never BESIDE any run of that fixture in any region
+(`ship.md` §9), the merge waiting on the probe's RED (#5827) —
 revert the fix, rebuild, run, confirm the arm goes RED
-**at YOUR assertion — read which one fired**. A red
+**at YOUR assertion — the probe's report QUOTES the line that fired**
+(#6652). A red
 ELSEWHERE proves nothing: at the CREATE, a refusal of the shape under test
 means it is unreachable, so redo `triage.md`'s CFn premise (#5204), while a
 feature hitting an UNRELATED pre-fix limitation is dropped or worked around in
 the throwaway tree only, never the PR, and re-run (#5414), at most two such workarounds
 (#5528) — a third stops the probe for the parent; at an older step, harden it and
 re-run (#5218). A refusal at the arm's OWN deploy, emitted by the route the
-fix replaces while the fixed route accepts the shape, IS the symptom (#5507);
-one on either route is #5204's. A GREEN pre-fix run BLOCKS the merge: rework
-the arm so the symptom reaches AWS (#4927). A NEEDLE (hint, retry regex,
+fix replaces while the fixed route accepts the shape, IS the symptom (#5507) —
+so is the fixture's SDK-route assertion (`provisionedBy` not sdk) failing on
+the pre-fix run when cdkd's routing log line names the fix's property as the
+cause (#5992); a refusal on either route is #5204's. A
+GREEN pre-fix run BLOCKS the merge: rework the arm so the symptom reaches AWS
+(#4927); a TIMING symptom (a cdkd wait racing an AWS-side duration) is made
+deterministic by shrinking that wait with a per-type `--resource-timeout
+'<Type>=<n>m'` on the fixture's command (per-type only: a global value shrinks
+the competing resource's budget too), plus a verdict that the shrink took
+effect (#5975). An AWS-side window no flag shrinks goes to the maintainer via
+`AskUserQuestion` with the GREEN counts; a unit-test proof only on their answer
+(#7731: 0/3 per shape). A NEEDLE (hint, retry regex,
 fixture refusal grep) is copied from cdkd's red output on EACH route, never
-reasoned nor the `aws` CLI's (#4336, #5592; #5680: masked account ids,
-code-only SDK errors); a refusal the
+reasoned nor the `aws` CLI's (#5680); a refusal the
 log tail lacks is the failed resource's `error.message` / `awsErrorCode` in
-`s3://<bucket>/<prefix>/<Stack>/<region>/deployments/*.jsonl`. **Revert in a
-THROWAWAY detached tree at the PUSHED final sha, never the lane's** — the lane
-tree then has nothing to restore (a SECOND probe in the throwaway tree restores
-the first's edit with `CDKD_ALLOW_DIRTY_RESTORE=1`, never `git show >` around
-the gate: #5657), and a restore in the lane tree is refused by
-`dirty-path-restore-gate`, and `cp` by the classifier. Inside
+`s3://<bucket>/<prefix>/<Stack>/<region>/deployments/*.jsonl`; when that holds
+only the code, AWS's text is the CloudTrail event's `errorMessage` (`aws
+cloudtrail lookup-events ... --output json`; `text` breaks the parse). **Revert in a
+THROWAWAY detached tree at the PUSHED final sha, never the lane's** (there
+`dirty-path-restore-gate` refuses the restore and the classifier `cp`; a SECOND
+probe in the throwaway tree restores the first's edit with
+`CDKD_ALLOW_DIRTY_RESTORE=1`, never `git show >` around the gate: #5657). Inside
 `bash -c` (zsh mangles `$B:src`), each copy written beside the file FIRST — a
 redirect onto the file truncates it even when `git show` fails:
 
@@ -138,11 +169,14 @@ BEFORE tree, replace `src/` with the changed command's own paths. A file NEW in
 the PR stays, unimported by pre-fix code; one the fix DELETED or moved is
 restored by hand. The pre-fix run can mint resources the fixture's sweep cannot
 name: scan the account by stack prefix and resource family too. Probe each HALF
-of a multi-part fix separately (a pre-fix run stops at its first failing arm:
-remove that phase to prove the next; where the kept half WAITS for the removed
-call's effect, the RED is that wait's timeout, ~30 min per resource, before any
-fixture assertion — predict and budget it, #5657), and add a NEGATIVE CONTROL. Where the fix
-SKIPS
+of a multi-part fix separately (per-resource checks collect FAILs and exit
+after the last, #6169; a DEPLOY failure stops the run: drop that phase to prove
+the next; where the kept half WAITS for the dropped call's effect, the RED is
+that wait's timeout, before any assertion — budget it, #5657), and add a
+NEGATIVE CONTROL. A fixture that EXITS at its first failing check proves only
+its first new arm: probe the rest from a throwaway copy that prints each FAIL
+and continues, then each arm alone on a clean stack, because an earlier
+pre-fix arm's leftovers skew the next (#7751). Where the fix SKIPS
 something, give the fixture a second, ORDINARY difference — a phase redeploying
 a byte-identical template diffs as `NO_CHANGE` and never reads the flag under
 test. More vacuity shapes:
@@ -153,7 +187,7 @@ test. More vacuity shapes:
   issue is that slot: make it a `FAIL` before the run (#4548).
 - **When a fix REMOVES a behaviour, an assertion that it HAPPENS goes
   over-determined, not red.**
-- **A self-compared baseline, or a 0 count with no prior 1, proves nothing**: change the value out of band first (#5648, #5649).
+- **A self-compared baseline, or a 0 count with no prior 1, proves nothing**: change the value out of band first (#5649).
 
 ### 8-e. Watching runs and pollers
 
@@ -168,15 +202,15 @@ SOLE command.
 
 ### 8-f. Fixture environment prechecks
 
-**Check a fixture's unstated PRECONDITIONS before spending a run**:
+**Check a fixture's unstated PRECONDITIONS first**:
 
 ```bash
 aws s3api head-bucket --bucket "cdk-hnb659fds-assets-<acct>-<region>"   # bootstrapped?
 aws s3 ls "s3://cdkd-state-<acct>/cdkd-bootstrap/"                      # cdkd regions
 ```
 
-**A docker-dependent fixture is an environment blocker — prefer one reaching
-the same code without it.** Where docker is required (any `local-*` fixture),
+**Docker is an environment blocker: prefer a fixture reaching the same code
+without it.** Where docker is required (any `local-*` fixture),
 verify registry reach FIRST: `docker pull hello-world` under a 120s cap. A
 `[verify] SKIP` exits 0 and is NOT a pass.
 
@@ -195,8 +229,10 @@ verify registry reach FIRST: `docker pull hello-world` under a 120s cap. A
 - **Fix what a reviewer DEMONSTRATES, nits included** — "pre-existing" or "not
   a regression" is no decline in a file the PR holds (#3640;
   `filing.md`'s scope tripwire still applies); WITHDRAW an addition whose part
-  keeps producing blockers. A right finding can carry a wrong FIX: check the
-  PREMISE, and record a decline in the PR body.
+  draws new findings, of any severity, three rounds running (#7392's prose
+  parser). A right finding can carry a wrong FIX: check the
+  PREMISE (PR text: the live `gh pr view --json body`, #6198), and record a
+  decline in the PR body.
 
 ### 8-i. Fresh deploys, and who verifies what
 
@@ -209,14 +245,24 @@ run AGENTS.md's leftover check, which the `deployments/` store survives.
 
 **The independent review round is the ORCHESTRATOR's; a LANE's own reviewers
 never substitute for it** (#2383) — they are its children and
-inherit its premise. The parent runs its round once the lane reports
-merge-ready, ONCE, on the final sha — brief each reviewer with the maintainer's
-design answers and "what does this break that CFn or the CDK CLI accepts?" (a
+inherit its premise. The parent runs its round once the lane's push
+is CI-green, ONCE, on the final sha — brief each reviewer with the maintainer's
+design answers, "what does this break that CFn or the CDK CLI accepts?" and
+"does each fix have the integ arm and §5-c TLA pair the lane report names
+(`implement.md` §5-g)?", a missing one being a finding, #7663 (a
+recurrence of a closed issue adds "can a THIRD instance of the class land?",
+`implement.md` §5-b, #7037; a
 redaction slice adds: "sweep every helper that returns or mutates the ORIGINAL
 SDK error after the try — created-before-failure cleanup, orphan notes, retire
 paths", #5161; a state machine adds the table to walk: path × previous side ×
-desired side, #5611), to read by explicit sha after
+desired side, #5611; a refusal or forward-only guard in `update()` adds "does
+it fire on the rollback replay, whose diff runs BACKWARD?" —
+`provider-replay-and-refusals.md`, #5730; so does the parent's FIX-ROUND brief that ADDS one, #5640; a PR-body "cannot be reached" line
+(an unfiled deferral, an untested case) goes to the reviewer as a claim to break, #6133; a HAND replacement rule on a newly wired schema-mutable property
+adds "does a record LACKING the key replace?" — #5572's guard covers schema
+create-only drops only, #5730), to read by explicit sha after
 `git fetch origin +refs/pull/<N>/head:refs/review/pr-<N>`: `FETCH_HEAD` is
 shared across worktrees, `fetch.prune` DELETES a ref fetched from the short
-`pull/<N>/head`, and without `+` a force-push is rejected. A later fix round goes to the same reviewer with the delta. **The reviewer set is
+`pull/<N>/head`, and without `+` a force-push is rejected. A later fix round goes with the delta to the reviewer whose finding it fixes —
+a security finding's fix to the SECURITY reviewer (#5890). **The reviewer set is
 `/review-pr`'s**, which sizes `src/**` only: count the FIXTURE into it too.

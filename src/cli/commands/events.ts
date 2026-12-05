@@ -1,4 +1,5 @@
 import { Command, Option } from 'commander';
+import { cliArgParser } from '../arg-parser.js';
 import {
   pasteableCommand,
   plainOrDescribed,
@@ -6,10 +7,9 @@ import {
 } from '../../utils/pasteable-command.js';
 import {
   commonOptions,
-  deprecatedRegionOption,
+  regionOption,
   parseDuration,
   stateOptions,
-  warnIfDeprecatedRegion,
   parseStackRegion,
 } from '../options.js';
 import { getLogger, reserveStdoutForPayload } from '../../utils/logger.js';
@@ -41,6 +41,7 @@ import {
   stringifyJsonPayload,
 } from '../../utils/display-safe.js';
 import { UNRENDERABLE } from '../../state/lock-contention-message.js';
+import { displayPhysicalId } from '../../provisioning/secret-physical-id.js';
 
 /**
  * Issue [#2438](https://github.com/go-to-k/cdkd/issues/2438): every string
@@ -166,7 +167,7 @@ function residueSweepNote(
 /**
  * Options accepted by `cdkd events`. `stateBucket` / `statePrefix` /
  * `region` / `profile` / `verbose` come from the shared option blocks
- * (`commonOptions` + `stateOptions` + the deprecated region option).
+ * (`commonOptions` + `stateOptions` + `regionOption`).
  */
 interface EventsCommandOptions {
   /** `--role-arn`: declared by `commonOptions`, applied before any AWS call. */
@@ -217,7 +218,6 @@ export async function eventsCommand(
     reserveStdoutForPayload();
   }
 
-  warnIfDeprecatedRegion(options);
   // Issue #2065 - fold `--region` ONCE, at the boundary, so no raw spelling
   // reaches an SDK client, an ARN segment or a state key. Rationale (and why
   // this is per-command rather than per-consumer) in `src/cli/region-options.ts`.
@@ -281,7 +281,9 @@ export async function eventsCommand(
       // `stringifyJsonPayload` writes each of them as a `\uXXXX` escape: the
       // payload parses back to the same values, so a consumer sees no change.
       if (asJson) {
-        process.stdout.write(`${stringifyJsonPayload(events)}\n`);
+        // A physical id that IS a bearer credential (an AppSync key, a wait
+        // condition handle's signed URL) is shown masked, as `state show` does.
+        process.stdout.write(`${stringifyJsonPayload(events.map(withDisplayedPhysicalId))}\n`);
         return;
       }
       printRunEvents(stackName, targetRegion, options.run, events);
@@ -433,7 +435,6 @@ export async function eventsPruneCommand(
   if (options.verbose) {
     logger.setLevel('debug');
   }
-  warnIfDeprecatedRegion(options);
   // Issue #2065 - fold `--region` ONCE, at the boundary, so no raw spelling
   // reaches an SDK client, an ARN segment or a state key. Rationale (and why
   // this is per-command rather than per-consumer) in `src/cli/region-options.ts`.
@@ -573,6 +574,13 @@ export async function confirmPrompt(prompt: string): Promise<boolean> {
       'environment. Pass -y / --yes to confirm the prune, or run the command from a ' +
       'real terminal. Nothing has been deleted.',
   });
+}
+
+/** An event whose `physicalId` is a bearer credential, with that id masked for display. */
+export function withDisplayedPhysicalId(event: DeploymentEvent): DeploymentEvent {
+  if (typeof event.physicalId !== 'string') return event;
+  const shown = displayPhysicalId(event.resourceType, event.physicalId);
+  return shown === event.physicalId ? event : { ...event, physicalId: shown };
 }
 
 /**
@@ -873,7 +881,7 @@ export function createEventsCommand(): Command {
     );
 
   [...commonOptions, ...stateOptions].forEach((opt) => cmd.addOption(opt));
-  cmd.addOption(deprecatedRegionOption);
+  cmd.addOption(regionOption);
 
   cmd.addCommand(createEventsPruneCommand());
 
@@ -885,7 +893,7 @@ export function createEventsCommand(): Command {
  *
  * Only the prune-SPECIFIC options (`--keep` / `--older-than` / `--all`) are
  * declared here. The shared option blocks (`commonOptions` + `stateOptions`
- * + the deprecated region option) and `--stack-region` are inherited from
+ * + `regionOption`) and `--stack-region` are inherited from
  * the parent `events` command — declaring the same flag on BOTH parent and
  * child makes Commander route a post-subcommand flag (`events prune X --yes`)
  * to the PARENT's storage, leaving the child's value at its default. The
@@ -900,17 +908,19 @@ export function createEventsPruneCommand(): Command {
     )
     .argument('<stack>', 'Stack name (physical CloudFormation name)')
     .addOption(
-      new Option('--keep <N>', 'Retain only the newest N runs').argParser((v) => {
-        const n = parseInt(v, 10);
-        if (!Number.isInteger(n) || n < 0) {
-          // An empty value is spelled `""`, not `<unrenderable>`: nothing was
-          // lost in rendering it, there was simply nothing in it.
-          throw new Error(
-            `Invalid --keep value ${v === '' ? '""' : displayIdent(v)}: expected a non-negative integer.`
-          );
-        }
-        return n;
-      })
+      new Option('--keep <N>', 'Retain only the newest N runs').argParser(
+        cliArgParser((v: string) => {
+          const n = parseInt(v, 10);
+          if (!Number.isInteger(n) || n < 0) {
+            // An empty value is spelled `""`, not `<unrenderable>`: nothing was
+            // lost in rendering it, there was simply nothing in it.
+            throw new Error(
+              `Invalid --keep value ${v === '' ? '""' : displayIdent(v)}: expected a non-negative integer.`
+            );
+          }
+          return n;
+        })
+      )
     )
     .option('--older-than <duration>', 'Delete runs older than this duration (e.g. 24h, 90m)')
     .option(

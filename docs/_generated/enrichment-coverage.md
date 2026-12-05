@@ -16,12 +16,12 @@ Gap severity depends on the tier. A gap on an **SDK-backed** type (`sdk-fallback
 
 ## Summary
 
-- Classified types (cached schema): **138**
-- Fully enriched: **47**
+- Classified types (cached schema): **152**
+- Fully enriched: **52**
 - No computed attribute (Ref == physicalId is correct): **18**
 - **Pure-CC latent gaps (unenriched-computed, blocks CI): 0**
-- SDK-fallback gaps (informational, #614 path only): **73**
-- Types with allow-listed (not-a-gap) attributes: **86**
+- SDK-fallback gaps (informational, #614 path only): **82**
+- Types with allow-listed (not-a-gap) attributes: **94**
 
 ## Pure-CC latent gaps
 
@@ -42,12 +42,14 @@ SDK-backed types whose computed attribute is unenriched: only exposed on the #61
 | `AWS::BedrockAgentCore::Evaluator` | `CreatedAt`, `EvaluatorId`, `EvaluatorType`, `Provider`, `Status`, `UpdatedAt` |
 | `AWS::BedrockAgentCore::Runtime` | `AgentRuntimeArn`, `AgentRuntimeVersion`, `CreatedAt`, `FailureReason`, `LastUpdatedAt`, `Status`, `WorkloadIdentityDetails` |
 | `AWS::CloudFormation::Stack` | `ChangeSetId`, `CreationTime`, `LastUpdateTime`, `Outputs`, `ParentId`, `RootId`, `StackStatus` |
+| `AWS::CloudFormation::WaitCondition` | `Data` |
 | `AWS::CloudFront::Distribution` | `DomainName` |
 | `AWS::CloudTrail::Trail` | `Arn`, `SnsTopicArn` |
 | `AWS::CloudWatch::Alarm` | `Arn` |
 | `AWS::CodeBuild::Project` | `Arn` |
 | `AWS::CodeCommit::Repository` | `Arn`, `CloneUrlHttp`, `CloneUrlSsh`, `Name` |
 | `AWS::Cognito::UserPool` | `Arn`, `ProviderName`, `ProviderURL` |
+| `AWS::Connect::Instance` | `CreatedTime`, `Id`, `InstanceStatus`, `ServiceRole` |
 | `AWS::DLM::LifecyclePolicy` | `Arn` |
 | `AWS::DocDB::DBCluster` | `ClusterResourceId`, `Endpoint`, `ReadEndpoint`, `ServerlessV2PlatformVersion` |
 | `AWS::DocDB::DBInstance` | `Endpoint`, `Port` |
@@ -58,6 +60,7 @@ SDK-backed types whose computed attribute is unenriched: only exposed on the #61
 | `AWS::EC2::SecurityGroup` | `GroupId` |
 | `AWS::EC2::Subnet` | `BlockPublicAccessStates`, `Ipv6CidrBlocks`, `NetworkAclAssociationId` |
 | `AWS::EC2::VPC` | `CidrBlockAssociations`, `DefaultNetworkAcl`, `DefaultSecurityGroup`, `Ipv6CidrBlocks` |
+| `AWS::EC2::VPCEndpoint` | `CreationTimestamp`, `DnsEntries`, `NetworkInterfaceIds` |
 | `AWS::ECS::Cluster` | `Arn` |
 | `AWS::ECS::Service` | `Name` |
 | `AWS::EFS::AccessPoint` | `Arn` |
@@ -66,9 +69,11 @@ SDK-backed types whose computed attribute is unenriched: only exposed on the #61
 | `AWS::ElasticLoadBalancingV2::LoadBalancer` | `CanonicalHostedZoneID`, `DNSName`, `LoadBalancerFullName`, `LoadBalancerName` |
 | `AWS::ElasticLoadBalancingV2::TargetGroup` | `LoadBalancerArns`, `TargetGroupFullName`, `TargetGroupName` |
 | `AWS::EMR::Cluster` | `MasterPublicDNS` |
+| `AWS::Events::Archive` | `Arn` |
 | `AWS::Events::EventBus` | `Arn` |
 | `AWS::Events::Rule` | `RuleName` |
-| `AWS::FSx::FileSystem` | `DNSName`, `LustreMountName`, `ResourceARN`, `RootVolumeId` |
+| `AWS::FSx::FileSystem` | `DNSName`, `LustreMountName`, `OntapInterclusterIpAddresses`, `ResourceARN`, `RootVolumeId` |
+| `AWS::GameLift::GameServerGroup` | `AutoScalingGroupArn` |
 | `AWS::IAM::AccessKey` | `SecretAccessKey` |
 | `AWS::IAM::Group` | `Arn` |
 | `AWS::IAM::InstanceProfile` | `Arn` |
@@ -84,11 +89,15 @@ SDK-backed types whose computed attribute is unenriched: only exposed on the #61
 | `AWS::Lambda::NetworkConnector` | `LatestVersion`, `LatestVersionArn`, `State` |
 | `AWS::Lambda::WebFunctionEndpoint` | `CreatedAt`, `DomainName`, `FunctionArn`, `RegionalEndpoints`, `State`, `StateReason`, `UpdatedAt`, `UpdateStatus`, `UpdateStatusReason` |
 | `AWS::Lambda::WebFunctionRevision` | `CreatedAt`, `FunctionArn`, `RevisionId`, `State`, `StateReason` |
+| `AWS::Lightsail::Alarm` | `AlarmArn`, `State` |
+| `AWS::Logs::Delivery` | `Arn`, `DeliveryDestinationType` |
+| `AWS::Logs::DeliveryDestination` | `Arn` |
+| `AWS::Logs::DeliverySource` | `Arn`, `ResourceArns`, `Service`, `Status`, `StatusReason` |
 | `AWS::Logs::LogGroup` | `Arn` |
 | `AWS::Neptune::DBCluster` | `ClusterResourceId`, `Endpoint`, `Port`, `ReadEndpoint` |
 | `AWS::Neptune::DBInstance` | `Endpoint`, `Port` |
-| `AWS::RDS::DBCluster` | `DBClusterArn`, `StorageEncryptionType`, `StorageThroughput` |
-| `AWS::RDS::DBInstance` | `AutomaticRestartTime`, `CertificateDetails`, `DBInstanceArn`, `DBInstanceStatus`, `DbiResourceId`, `InstanceCreateTime`, `IsStorageConfigUpgradeAvailable`, `LatestRestorableTime`, `ListenerEndpoint`, `PercentProgress`, `ReadReplicaDBClusterIdentifiers`, `ReadReplicaDBInstanceIdentifiers`, `ResumeFullAutomationModeTime`, `SecondaryAvailabilityZone`, `StatusInfos`, `StorageOperationPercentProgress`, `StorageOperationStatus` |
+| `AWS::RDS::DBCluster` | `DBClusterArn` |
+| `AWS::RDS::DBInstance` | `DBInstanceArn` |
 | `AWS::RDS::DBProxy` | `DBProxyArn`, `Endpoint`, `VpcId` |
 | `AWS::RDS::DBProxyEndpoint` | `DBProxyEndpointArn`, `Endpoint`, `IsDefault`, `VpcId` |
 | `AWS::RDS::DBSubnetGroup` | `DBSubnetGroupArn` |
@@ -116,12 +125,14 @@ SDK-backed types whose computed attribute is unenriched: only exposed on the #61
 | `AWS::ApiGateway::Deployment` | yes | enriched | `DeploymentId` (allow) |
 | `AWS::ApiGateway::Method` | yes | no-computed-attr | _(none)_ |
 | `AWS::ApiGateway::Resource` | yes | enriched | `ResourceId` (allow) |
+| `AWS::ApiGateway::RestApi` | yes | enriched | `RestApiId` (OK), `RootResourceId` (OK) |
 | `AWS::ApiGateway::Stage` | yes | no-computed-attr | _(none)_ |
 | `AWS::ApiGatewayV2::Api` | yes | sdk-fallback-gap | `ApiEndpoint` (GAP), `ApiId` (allow), `ExecuteApiArn` (GAP) |
 | `AWS::ApiGatewayV2::Authorizer` | yes | enriched | `AuthorizerId` (allow) |
 | `AWS::ApiGatewayV2::Integration` | yes | enriched | `IntegrationId` (allow) |
 | `AWS::ApiGatewayV2::Route` | yes | enriched | `RouteId` (allow) |
 | `AWS::ApiGatewayV2::Stage` | yes | no-computed-attr | _(none)_ |
+| `AWS::AppConfig::Environment` | yes | enriched | `EnvironmentId` (allow) |
 | `AWS::AppSync::ApiKey` | yes | sdk-fallback-gap | `ApiKey` (GAP), `ApiKeyId` (allow), `Arn` (GAP) |
 | `AWS::AppSync::DataSource` | yes | enriched | `DataSourceArn` (allow) |
 | `AWS::AppSync::GraphQLApi` | yes | sdk-fallback-gap | `ApiId` (GAP), `Arn` (allow), `GraphQLDns` (GAP), `GraphQLEndpointArn` (GAP), `GraphQLUrl` (GAP), `RealtimeDns` (GAP), `RealtimeUrl` (GAP) |
@@ -135,6 +146,7 @@ SDK-backed types whose computed attribute is unenriched: only exposed on the #61
 | `AWS::Budgets::Budget` | yes | enriched | `Id` (allow) |
 | `AWS::CertificateManager::Certificate` | yes | enriched | `CertificateArn` (allow) |
 | `AWS::CloudFormation::Stack` | yes | sdk-fallback-gap | `ChangeSetId` (GAP), `CreationTime` (GAP), `LastUpdateTime` (GAP), `Outputs` (GAP), `ParentId` (GAP), `RootId` (GAP), `StackId` (allow), `StackStatus` (GAP) |
+| `AWS::CloudFormation::WaitCondition` | yes | sdk-fallback-gap | `Data` (GAP), `Id` (allow) |
 | `AWS::CloudFormation::WaitConditionHandle` | yes | enriched | `Id` (allow) |
 | `AWS::CloudFront::CloudFrontOriginAccessIdentity` | yes | enriched | `Id` (allow), `S3CanonicalUserId` (OK) |
 | `AWS::CloudFront::Distribution` | yes | sdk-fallback-gap | `DomainName` (GAP), `Id` (allow) |
@@ -145,9 +157,10 @@ SDK-backed types whose computed attribute is unenriched: only exposed on the #61
 | `AWS::CodeBuild::Project` | yes | sdk-fallback-gap | `Arn` (GAP) |
 | `AWS::CodeCommit::Repository` | yes | sdk-fallback-gap | `Arn` (GAP), `CloneUrlHttp` (GAP), `CloneUrlSsh` (GAP), `Name` (GAP), `RepositoryId` (allow) |
 | `AWS::Cognito::UserPool` | yes | sdk-fallback-gap | `Arn` (GAP), `ProviderName` (GAP), `ProviderURL` (GAP), `UserPoolId` (allow) |
+| `AWS::Connect::Instance` | yes | sdk-fallback-gap | `Arn` (allow), `CreatedTime` (GAP), `Id` (GAP), `InstanceStatus` (GAP), `ServiceRole` (GAP) |
 | `AWS::DLM::LifecyclePolicy` | yes | sdk-fallback-gap | `Arn` (GAP), `PolicyId` (allow) |
 | `AWS::DocDB::DBCluster` | yes | sdk-fallback-gap | `ClusterResourceId` (GAP), `Endpoint` (GAP), `Id` (allow), `ReadEndpoint` (GAP), `ServerlessV2PlatformVersion` (GAP) |
-| `AWS::DocDB::DBInstance` | yes | sdk-fallback-gap | `Endpoint` (GAP), `Id` (allow), `Port` (GAP) |
+| `AWS::DocDB::DBInstance` | yes | sdk-fallback-gap | `Endpoint` (GAP), `Port` (GAP) |
 | `AWS::DocDB::DBSubnetGroup` | yes | no-computed-attr | _(none)_ |
 | `AWS::DynamoDB::GlobalTable` | yes | sdk-fallback-gap | `Arn` (GAP), `StreamArn` (GAP), `TableId` (GAP) |
 | `AWS::DynamoDB::Table` | yes | sdk-fallback-gap | `Arn` (GAP), `StreamArn` (OK) |
@@ -165,7 +178,9 @@ SDK-backed types whose computed attribute is unenriched: only exposed on the #61
 | `AWS::EC2::SubnetNetworkAclAssociation` | yes | enriched | `AssociationId` (allow) |
 | `AWS::EC2::SubnetRouteTableAssociation` | yes | enriched | `Id` (allow) |
 | `AWS::EC2::VPC` | yes | sdk-fallback-gap | `CidrBlockAssociations` (GAP), `DefaultNetworkAcl` (GAP), `DefaultSecurityGroup` (GAP), `Ipv6CidrBlocks` (GAP), `VpcId` (allow) |
+| `AWS::EC2::VPCEndpoint` | yes | sdk-fallback-gap | `CreationTimestamp` (GAP), `DnsEntries` (GAP), `Id` (allow), `NetworkInterfaceIds` (GAP) |
 | `AWS::EC2::VPCGatewayAttachment` | yes | enriched | `AttachmentType` (allow) |
+| `AWS::EC2::VPNGatewayRoutePropagation` | yes | enriched | `Id` (allow) |
 | `AWS::ECR::Repository` | yes | enriched | `Arn` (OK), `RepositoryUri` (OK) |
 | `AWS::ECS::Cluster` | yes | sdk-fallback-gap | `Arn` (GAP) |
 | `AWS::ECS::Service` | yes | sdk-fallback-gap | `Name` (GAP), `ServiceArn` (allow) |
@@ -176,14 +191,17 @@ SDK-backed types whose computed attribute is unenriched: only exposed on the #61
 | `AWS::ElastiCache::CacheCluster` | yes | sdk-fallback-gap | `ConfigurationEndpoint` (GAP), `RedisEndpoint` (GAP) |
 | `AWS::ElastiCache::SubnetGroup` | yes | no-computed-attr | _(none)_ |
 | `AWS::ElasticLoadBalancingV2::Listener` | yes | enriched | `ListenerArn` (allow) |
+| `AWS::ElasticLoadBalancingV2::ListenerCertificate` | yes | enriched | `Id` (allow) |
 | `AWS::ElasticLoadBalancingV2::LoadBalancer` | yes | sdk-fallback-gap | `CanonicalHostedZoneID` (GAP), `DNSName` (GAP), `LoadBalancerArn` (allow), `LoadBalancerFullName` (GAP), `LoadBalancerName` (GAP) |
 | `AWS::ElasticLoadBalancingV2::TargetGroup` | yes | sdk-fallback-gap | `LoadBalancerArns` (GAP), `TargetGroupArn` (allow), `TargetGroupFullName` (GAP), `TargetGroupName` (GAP) |
 | `AWS::EMR::Cluster` | yes | sdk-fallback-gap | `Id` (allow), `MasterPublicDNS` (GAP) |
 | `AWS::EMR::InstanceFleetConfig` | yes | enriched | `InstanceFleetId` (allow) |
 | `AWS::EMR::InstanceGroupConfig` | yes | enriched | `InstanceGroupId` (allow) |
+| `AWS::Events::Archive` | yes | sdk-fallback-gap | `Arn` (GAP) |
 | `AWS::Events::EventBus` | yes | sdk-fallback-gap | `Arn` (GAP) |
 | `AWS::Events::Rule` | yes | sdk-fallback-gap | `Arn` (allow), `RuleName` (GAP) |
-| `AWS::FSx::FileSystem` | yes | sdk-fallback-gap | `DNSName` (GAP), `Id` (allow), `LustreMountName` (GAP), `ResourceARN` (GAP), `RootVolumeId` (GAP) |
+| `AWS::FSx::FileSystem` | yes | sdk-fallback-gap | `DNSName` (GAP), `Id` (allow), `LustreMountName` (GAP), `OntapInterclusterIpAddresses` (GAP), `ResourceARN` (GAP), `RootVolumeId` (GAP) |
+| `AWS::GameLift::GameServerGroup` | yes | sdk-fallback-gap | `AutoScalingGroupArn` (GAP), `GameServerGroupArn` (allow) |
 | `AWS::Glue::Connection` | yes | enriched | `Name` (allow) |
 | `AWS::Glue::Crawler` | yes | no-computed-attr | _(none)_ |
 | `AWS::Glue::Database` | yes | no-computed-attr | _(none)_ |
@@ -215,19 +233,24 @@ SDK-backed types whose computed attribute is unenriched: only exposed on the #61
 | `AWS::Lambda::Url` | yes | enriched | `FunctionArn` (OK), `FunctionUrl` (OK) |
 | `AWS::Lambda::WebFunctionEndpoint` | yes | sdk-fallback-gap | `CreatedAt` (GAP), `DomainName` (GAP), `EndpointArn` (allow), `FunctionArn` (GAP), `RegionalEndpoints` (GAP), `State` (GAP), `StateReason` (GAP), `UpdatedAt` (GAP), `UpdateStatus` (GAP), `UpdateStatusReason` (GAP) |
 | `AWS::Lambda::WebFunctionRevision` | yes | sdk-fallback-gap | `CreatedAt` (GAP), `FunctionArn` (GAP), `RevisionArn` (allow), `RevisionId` (GAP), `State` (GAP), `StateReason` (GAP) |
+| `AWS::Lightsail::Alarm` | yes | sdk-fallback-gap | `AlarmArn` (GAP), `State` (GAP) |
+| `AWS::Logs::Delivery` | yes | sdk-fallback-gap | `Arn` (GAP), `DeliveryDestinationType` (GAP), `DeliveryId` (allow) |
+| `AWS::Logs::DeliveryDestination` | yes | sdk-fallback-gap | `Arn` (GAP) |
+| `AWS::Logs::DeliverySource` | yes | sdk-fallback-gap | `Arn` (GAP), `ResourceArns` (GAP), `Service` (GAP), `Status` (GAP), `StatusReason` (GAP) |
 | `AWS::Logs::LogGroup` | yes | sdk-fallback-gap | `Arn` (GAP) |
 | `AWS::Neptune::DBCluster` | yes | sdk-fallback-gap | `ClusterResourceId` (GAP), `Endpoint` (GAP), `Port` (GAP), `ReadEndpoint` (GAP) |
 | `AWS::Neptune::DBInstance` | yes | sdk-fallback-gap | `Endpoint` (GAP), `Port` (GAP) |
 | `AWS::Neptune::DBSubnetGroup` | yes | no-computed-attr | _(none)_ |
 | `AWS::Pipes::Pipe` | yes | enriched | `Arn` (OK), `CreationTime` (OK), `CurrentState` (OK), `LastModifiedTime` (OK), `StateReason` (OK) |
-| `AWS::RDS::DBCluster` | yes | sdk-fallback-gap | `DBClusterArn` (GAP), `DBClusterResourceId` (OK), `Endpoint` (OK), `ReadEndpoint` (OK), `StorageEncryptionType` (GAP), `StorageThroughput` (GAP) |
-| `AWS::RDS::DBInstance` | yes | sdk-fallback-gap | `AutomaticRestartTime` (GAP), `CertificateDetails` (GAP), `DBInstanceArn` (GAP), `DBInstanceStatus` (GAP), `DbiResourceId` (GAP), `Endpoint` (OK), `InstanceCreateTime` (GAP), `IsStorageConfigUpgradeAvailable` (GAP), `LatestRestorableTime` (GAP), `ListenerEndpoint` (GAP), `PercentProgress` (GAP), `ReadReplicaDBClusterIdentifiers` (GAP), `ReadReplicaDBInstanceIdentifiers` (GAP), `ResumeFullAutomationModeTime` (GAP), `SecondaryAvailabilityZone` (GAP), `StatusInfos` (GAP), `StorageOperationPercentProgress` (GAP), `StorageOperationStatus` (GAP) |
+| `AWS::RDS::DBCluster` | yes | sdk-fallback-gap | `DBClusterArn` (GAP), `DBClusterResourceId` (OK), `Endpoint` (OK), `ReadEndpoint` (OK), `StorageEncryptionType` (OK), `StorageThroughput` (OK) |
+| `AWS::RDS::DBInstance` | yes | sdk-fallback-gap | `AutomaticRestartTime` (OK), `CertificateDetails` (OK), `DBInstanceArn` (GAP), `DBInstanceStatus` (OK), `DbiResourceId` (OK), `Endpoint` (OK), `InstanceCreateTime` (OK), `IsStorageConfigUpgradeAvailable` (OK), `LatestRestorableTime` (OK), `ListenerEndpoint` (OK), `PercentProgress` (OK), `ReadReplicaDBClusterIdentifiers` (OK), `ReadReplicaDBInstanceIdentifiers` (OK), `ResumeFullAutomationModeTime` (OK), `SecondaryAvailabilityZone` (OK), `StatusInfos` (OK), `StorageOperationPercentProgress` (OK), `StorageOperationStatus` (OK) |
 | `AWS::RDS::DBProxy` | yes | sdk-fallback-gap | `DBProxyArn` (GAP), `Endpoint` (GAP), `VpcId` (GAP) |
 | `AWS::RDS::DBProxyEndpoint` | yes | sdk-fallback-gap | `DBProxyEndpointArn` (GAP), `Endpoint` (GAP), `IsDefault` (GAP), `VpcId` (GAP) |
 | `AWS::RDS::DBProxyTargetGroup` | yes | enriched | `TargetGroupArn` (allow) |
 | `AWS::RDS::DBSubnetGroup` | yes | sdk-fallback-gap | `DBSubnetGroupArn` (GAP) |
 | `AWS::Route53::HostedZone` | yes | sdk-fallback-gap | `Id` (allow), `NameServers` (GAP) |
 | `AWS::Route53::RecordSet` | yes | no-computed-attr | _(none)_ |
+| `AWS::Route53::RecordSetGroup` | yes | enriched | `Id` (allow) |
 | `AWS::S3::Bucket` | yes | sdk-fallback-gap | `Arn` (OK), `DomainName` (GAP), `DualStackDomainName` (GAP), `RegionalDomainName` (GAP), `WebsiteURL` (GAP) |
 | `AWS::S3::BucketPolicy` | yes | no-computed-attr | _(none)_ |
 | `AWS::S3Express::DirectoryBucket` | yes | sdk-fallback-gap | `Arn` (GAP), `AvailabilityZoneName` (GAP) |
@@ -254,7 +277,6 @@ SDK-backed types whose computed attribute is unenriched: only exposed on the #61
 
 These types have an `enrichResourceAttributes` case but no cached CFn schema, so their readOnly coverage cannot be verified offline. Refresh the fixture (`node scripts/refresh-cfn-schemas.mjs`) to bring them under the matrix.
 
-- `AWS::ApiGateway::RestApi`
 - `AWS::Backup::BackupPlan`
 - `AWS::Backup::BackupSelection`
 - `AWS::Backup::BackupVault`

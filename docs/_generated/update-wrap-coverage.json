@@ -1,8 +1,8 @@
 {
   "summary": {
-    "classifiedCount": 91,
-    "wrapped": 84,
-    "noAws": 7,
+    "classifiedCount": 103,
+    "wrapped": 95,
+    "noAws": 8,
     "gap": 0,
     "unguardedWrap": 0,
     "allowListed": 0,
@@ -60,6 +60,14 @@
     {
       "file": "apigatewayv2-provider.ts",
       "className": "ApiGatewayV2Provider",
+      "bucket": "wrapped",
+      "unwrappedSendMethods": [],
+      "unguardedWrapMethods": [],
+      "unresolvedCallees": []
+    },
+    {
+      "file": "appconfig-environment-provider.ts",
+      "className": "AppConfigEnvironmentProvider",
       "bucket": "wrapped",
       "unwrappedSendMethods": [],
       "unguardedWrapMethods": [],
@@ -162,6 +170,14 @@
       "unresolvedCallees": []
     },
     {
+      "file": "connect-instance-provider.ts",
+      "className": "ConnectInstanceProvider",
+      "bucket": "wrapped",
+      "unwrappedSendMethods": [],
+      "unguardedWrapMethods": [],
+      "unresolvedCallees": []
+    },
+    {
       "file": "custom-resource-provider.ts",
       "className": "CustomResourceProvider",
       "bucket": "wrapped",
@@ -218,6 +234,22 @@
       "unresolvedCallees": []
     },
     {
+      "file": "ec2-vpc-endpoint-provider.ts",
+      "className": "EC2VPCEndpointProvider",
+      "bucket": "wrapped",
+      "unwrappedSendMethods": [],
+      "unguardedWrapMethods": [],
+      "unresolvedCallees": []
+    },
+    {
+      "file": "ec2-vpn-gateway-route-propagation-provider.ts",
+      "className": "EC2VPNGatewayRoutePropagationProvider",
+      "bucket": "wrapped",
+      "unwrappedSendMethods": [],
+      "unguardedWrapMethods": [],
+      "unresolvedCallees": []
+    },
+    {
       "file": "ecr-provider.ts",
       "className": "ECRProvider",
       "bucket": "wrapped",
@@ -244,6 +276,14 @@
     {
       "file": "elasticache-provider.ts",
       "className": "ElastiCacheProvider",
+      "bucket": "wrapped",
+      "unwrappedSendMethods": [],
+      "unguardedWrapMethods": [],
+      "unresolvedCallees": []
+    },
+    {
+      "file": "elbv2-listener-certificate-provider.ts",
+      "className": "ELBv2ListenerCertificateProvider",
       "bucket": "wrapped",
       "unwrappedSendMethods": [],
       "unguardedWrapMethods": [],
@@ -282,6 +322,14 @@
       "unresolvedCallees": []
     },
     {
+      "file": "eventbridge-archive-provider.ts",
+      "className": "EventBridgeArchiveProvider",
+      "bucket": "wrapped",
+      "unwrappedSendMethods": [],
+      "unguardedWrapMethods": [],
+      "unresolvedCallees": []
+    },
+    {
       "file": "eventbridge-bus-provider.ts",
       "className": "EventBridgeBusProvider",
       "bucket": "wrapped",
@@ -308,6 +356,14 @@
     {
       "file": "fsx-filesystem-provider.ts",
       "className": "FSxFileSystemProvider",
+      "bucket": "wrapped",
+      "unwrappedSendMethods": [],
+      "unguardedWrapMethods": [],
+      "unresolvedCallees": []
+    },
+    {
+      "file": "gamelift-game-server-group-provider.ts",
+      "className": "GameLiftGameServerGroupProvider",
       "bucket": "wrapped",
       "unwrappedSendMethods": [],
       "unguardedWrapMethods": [],
@@ -517,6 +573,38 @@
       "file": "lambda-web-function-revision-provider.ts",
       "className": "LambdaWebFunctionRevisionProvider",
       "bucket": "no-aws",
+      "unwrappedSendMethods": [],
+      "unguardedWrapMethods": [],
+      "unresolvedCallees": []
+    },
+    {
+      "file": "lightsail-alarm-provider.ts",
+      "className": "LightsailAlarmProvider",
+      "bucket": "wrapped",
+      "unwrappedSendMethods": [],
+      "unguardedWrapMethods": [],
+      "unresolvedCallees": []
+    },
+    {
+      "file": "logs-delivery-destination-provider.ts",
+      "className": "LogsDeliveryDestinationProvider",
+      "bucket": "wrapped",
+      "unwrappedSendMethods": [],
+      "unguardedWrapMethods": [],
+      "unresolvedCallees": []
+    },
+    {
+      "file": "logs-delivery-provider.ts",
+      "className": "LogsDeliveryProvider",
+      "bucket": "wrapped",
+      "unwrappedSendMethods": [],
+      "unguardedWrapMethods": [],
+      "unresolvedCallees": []
+    },
+    {
+      "file": "logs-delivery-source-provider.ts",
+      "className": "LogsDeliverySourceProvider",
+      "bucket": "wrapped",
       "unwrappedSendMethods": [],
       "unguardedWrapMethods": [],
       "unresolvedCallees": []
@@ -732,6 +820,14 @@
     {
       "file": "wait-condition-handle-provider.ts",
       "className": "WaitConditionHandleProvider",
+      "bucket": "no-aws",
+      "unwrappedSendMethods": [],
+      "unguardedWrapMethods": [],
+      "unresolvedCallees": []
+    },
+    {
+      "file": "wait-condition-provider.ts",
+      "className": "WaitConditionProvider",
       "bucket": "no-aws",
       "unwrappedSendMethods": [],
       "unguardedWrapMethods": [],

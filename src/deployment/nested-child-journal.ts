@@ -36,11 +36,14 @@
  * that failed and rolled itself back leaves a segment the parent never reverts,
  * so "the newest child segment" is not the one a given parent segment means.
  */
+import { cdkdRemedy, proseQuoted } from '../utils/pasteable-command.js';
 import { withPrintingSecrets } from './resource-secrets-scope.js';
+import { displayPhysicalId } from '../provisioning/secret-physical-id.js';
 import {
   completedReplayEntries,
   journaledOrphanPrintingBag,
   maskEventTextWithBoundBags,
+  stackSecretNamesMasker,
 } from './secret-name-needles.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { S3StateBackend } from '../state/s3-state-backend.js';
@@ -53,10 +56,11 @@ import type {
   SupersededResourceRecord,
 } from '../types/state.js';
 import {
-  addSuperseded,
-  removeSuperseded,
   supersededAfterRollback,
+  supersededResourcesOf,
+  withoutSuperseded,
 } from './superseded-resources.js';
+import { segmentCleanupOptions } from './rollback-executor/replay-moved-id-cleanup.js';
 import {
   isMarkFor,
   journalOpPhysicalId,
@@ -85,6 +89,7 @@ import {
 } from './rollback-executor.js';
 import { createOpMasker } from './rollback-executor/names.js';
 import { makeForeignHolderScan } from './rollback-executor/journaled-orphans.js';
+import { snapshotSegmentSurvivors } from './rollback-executor/replaced-survivor.js';
 import { RollbackInlinePolicyWriters } from './inline-policy-claims.js';
 import { producerRegionsFromState } from './secret-region-classification.js';
 import { inheritProducerRegions, type ProducerRegionEvidence } from './producer-regions-scope.js';
@@ -105,6 +110,8 @@ import {
   type RolledBackCreate,
 } from '../state/name-generation.js';
 import { displayIdent, displaySafe, displayStackName, safeMsg } from '../utils/display-safe.js';
+import { withRecordedDependencies } from './deploy-engine/record-shape.js';
+import { childStateSaver } from './nested-child-state-saver.js';
 import { describeAwsFailure } from '../utils/aws-failure-text.js';
 import {
   ledgerForStack,
@@ -176,7 +183,13 @@ export function nestedPendingSnapshot(
 export function displacedPhysicalIdShown(
   op: DisplacedOp,
   logger: Logger,
-  physicalId: string | undefined = journalOpPhysicalId(op)
+  physicalId: string | undefined = journalOpPhysicalId(op),
+  /**
+   * The type of the resource `physicalId` names, which decides how a secret
+   * id is shown (go-to-k/cdkd#6716): the op's own by default, the OLD
+   * record's for a replacement's old id.
+   */
+  idType: unknown = op.resourceType
 ): string | undefined {
   if (physicalId === undefined) return undefined;
   const masker = createOpMasker(logger, new Map());
@@ -191,7 +204,7 @@ export function displacedPhysicalIdShown(
   }
   // `displaySafe` strips control characters and never truncates, so a long
   // ARN is named whole.
-  return displaySafe(String(masker.mask(physicalId)));
+  return displaySafe(String(masker.mask(String(displayPhysicalId(idType, physicalId)))));
 }
 
 /** A journal op as the displaced-op lines read it. */
@@ -222,15 +235,22 @@ export function displacedOpClause(
 ): string {
   const retainedOld = retainedOldPhysicalId(op);
   if (retainedOld !== undefined && marks.some((m) => isMarkFor(m, op))) {
-    const shownOld = displacedPhysicalIdShown(op, logger, retainedOld);
+    const shownOld = displacedPhysicalIdShown(
+      op,
+      logger,
+      retainedOld,
+      op.previousState?.resourceType ?? op.resourceType
+    );
     // Only a completed op of a current binary records whether it kept the old
     // resource (`retainedOldPhysicalId`); otherwise say it MAY have.
     const kept =
       op.oldResourceRetained === true
         ? 'but kept it (UpdateReplacePolicy: Retain)'
-        : op.oldResourceMaySurvive !== undefined
-          ? 'and may have kept it (its delete was not confirmed)'
-          : 'and may have kept it (the journal records no verdict)';
+        : op.oldResourceMaySurvive === 'deferred'
+          ? 'and may have kept it (its delete waits for the deploy to succeed)'
+          : op.oldResourceMaySurvive !== undefined
+            ? 'and may have kept it (its delete was not confirmed)'
+            : 'and may have kept it (the journal records no verdict)';
     return (
       `replaced ${shownOld} ${kept}; cdkd import adopted the replacement, so ${shownOld} ` +
       `is left untracked`
@@ -370,7 +390,12 @@ export async function dropNestedChildJournals(args: {
    * journal (go-to-k/cdkd#4600: a proven orphan it still records was not
    * deleted).
    */
-  beforeDelete?: (child: string, state: StackState | undefined) => Promise<boolean>;
+  beforeDelete?: (
+    child: string,
+    state: StackState | undefined,
+    /** The re-read record's etag, for a save under the same lock (go-to-k/cdkd#6314). */
+    etag?: string
+  ) => Promise<boolean>;
   /**
    * Run under the child's lock when its journal delete fails (throws or
    * reports `false`), so a caller
@@ -414,9 +439,8 @@ export async function dropNestedChildJournals(args: {
         if (args.beforeDelete) {
           // Re-read under the lock: what decides whether a record owns a
           // resource must be the record no other command can be rewriting.
-          if (!(await args.beforeDelete(child, await readOwnRecord(stateBackend, child, region)))) {
-            return false;
-          }
+          const own = await readOwnRecord(stateBackend, child, region);
+          if (!(await args.beforeDelete(child, own?.state, own?.etag))) return false;
         }
         let gone: boolean | void;
         try {
@@ -441,12 +465,63 @@ export async function dropNestedChildJournals(args: {
   }
 }
 
-/** `child`'s record when it reads as its own, else undefined (never throws). */
+/**
+ * go-to-k/cdkd#6314: the ROOT's success writes onto a nested child's records
+ * the full dependency lists its template derives, which the child's own
+ * success could only trim (a failed parent may still have reverted it). Read
+ * from this run's newest `nested-pending-parent` segment, out of the journal
+ * the success settle already loaded; saved under the child's lock the caller
+ * holds, over the etag read under it. Nothing is written when the lists are
+ * already held or would record a dependency cycle. Best-effort.
+ */
+export async function recordChildTemplateDependencies(args: {
+  stateBackend: Pick<S3StateBackend, 'saveState'>;
+  child: string;
+  region: string;
+  state: StackState;
+  etag: string;
+  segments: readonly RollbackJournalSegment[];
+  runId: string | undefined;
+  logger: Pick<Logger, 'debug' | 'warn'>;
+}): Promise<void> {
+  const { child, state, runId, logger } = args;
+  if (runId === undefined) return;
+  const lists = args.segments.findLast(
+    (segment) => segment.runId === runId && segment.reason === NESTED_PENDING_PARENT_REASON
+  )?.templateDependencies;
+  if (lists === undefined) return;
+  const resources = withRecordedDependencies(state.resources, lists, () =>
+    logger.debug(
+      safeMsg`Kept the recorded dependencies of nested stack ${displaySafe(child)}: the template's would form a cycle.`
+    )
+  );
+  if (resources === undefined) return;
+  try {
+    await args.stateBackend.saveState(
+      child,
+      args.region,
+      {
+        ...state,
+        ...stackInstanceIdCarriedFrom(state),
+        resources,
+        lastModified: Date.now(),
+      },
+      { expectedEtag: args.etag }
+    );
+  } catch (error) {
+    logger.warn(
+      safeMsg`Could not record the template's dependencies on nested stack ${displaySafe(child)}: ` +
+        safeMsg`${errorText(error)}. A destroy may order its resources by an older template.`
+    );
+  }
+}
+
+/** `child`'s record (and etag) when it reads as its own, else undefined (never throws). */
 async function readOwnRecord(
   stateBackend: S3StateBackend,
   child: string,
   region: string
-): Promise<StackState | undefined> {
+): Promise<{ state: StackState; etag: string | undefined } | undefined> {
   try {
     const data = await stateBackend.getState(child, region);
     if (
@@ -455,7 +530,7 @@ async function readOwnRecord(
       isPlainRecord(data.state.resources) &&
       (data.state.stackName === undefined || data.state.stackName === child)
     ) {
-      return data.state;
+      return { state: data.state, etag: data.etag };
     }
   } catch {
     // Unreadable: the caller treats it as a record that may own anything.
@@ -618,7 +693,7 @@ export async function revertNestedChildFromJournal(args: {
       new Error(
         `Cannot revert nested stack ${shownChild} (row ${displayIdent(logicalId)}): ${detail} ` +
           `The child was NOT (fully) reverted and may still hold the failed deploy's configuration. ` +
-          `Inspect it with 'cdkd state show'; re-run the rollback once the cause is fixed (its ` +
+          `Inspect it with ${proseQuoted(cdkdRemedy('cdkd state show'))}; re-run the rollback once the cause is fixed (its ` +
           `journal is kept), or re-deploy the parent to converge.`
       )
     );
@@ -679,8 +754,6 @@ export async function revertNestedChildFromJournal(args: {
     // the oldest segment is its own failure segment, which carries none.
     const restoredOutputs = segments.find((s) => s.previousOutputs)?.previousOutputs;
     const restoredReads = segments.find((s) => s.previousCrossStackReads)?.previousCrossStackReads;
-    let currentEtag = stateData!.etag;
-    let persisted = false;
     // Off during the replay: the per-op saves record the resources only, and
     // the outputs / reads are restored only once no op has failed — otherwise
     // consumers would read the pre-run exports over resources that still hold
@@ -688,11 +761,12 @@ export async function revertNestedChildFromJournal(args: {
     let restoring = false;
     // `skippedOutputs` is dropped for the reason `cdkd rollback`'s own save
     // drops it: the replay can change what an output reads.
-    const { skippedOutputs: _dropped, ...carried } = base;
+    const { skippedOutputs: _dropped, ...carried } = withoutSuperseded(base);
     const next = (): StackState => ({
       ...carried,
-      ...stackInstanceIdCarriedFrom(base),
-      ...supersededAfterRollback(base, supersededHost),
+      // The superseded entries are `supersededAfterRollback`'s to write.
+      ...stackInstanceIdCarriedFrom(withoutSuperseded(base)),
+      ...supersededAfterRollback(base, supersededHost, stateResources),
       version: STATE_SCHEMA_VERSION_CURRENT,
       region,
       resources: { ...stateResources },
@@ -724,30 +798,17 @@ export async function revertNestedChildFromJournal(args: {
       if (restoredReads && !restoredReads.outputReads) delete state.outputReads;
       return state;
     };
-    // Best-effort, mirroring `cdkd rollback`: the AWS revert already happened,
-    // so a failed save is a warning, not a failed revert.
-    const save = async (): Promise<void> => {
-      persisted = false;
-      try {
-        currentEtag = await ctx.stateBackend.saveState(childStackName, region, nextState(), {
-          ...(currentEtag !== undefined && { expectedEtag: currentEtag }),
-        });
-        persisted = true;
-      } catch {
-        try {
-          const fresh = await ctx.stateBackend.getState(childStackName, region);
-          currentEtag = await ctx.stateBackend.saveState(childStackName, region, nextState(), {
-            ...(fresh?.etag !== undefined && { expectedEtag: fresh.etag }),
-          });
-          persisted = true;
-        } catch (retryError) {
-          logger.warn(
-            safeMsg`Failed to persist the state of nested stack ${shownChild} after reverting it: ` +
-              safeMsg`${errorText(retryError)}. The resources were reverted in AWS.`
-          );
-        }
-      }
-    };
+    const saver = childStateSaver({
+      stateBackend: ctx.stateBackend,
+      childStackName,
+      region,
+      etag: stateData!.etag,
+      nextState,
+      shownChild,
+      logicalId,
+      logger,
+    });
+    const save = saver.save;
 
     // The UNION of the record and the pre-run reads: `base` was saved by the
     // deploy being undone and holds only ITS reads, while the replay restores
@@ -763,6 +824,8 @@ export async function revertNestedChildFromJournal(args: {
     );
     const execCtx: RollbackExecutorContext = {
       providerRegistry: ctx.providerRegistry,
+      // go-to-k/cdkd#6399: a later deploy may have deleted a deferred old resource.
+      supersededResources: supersededResourcesOf(base),
       region,
       logger,
       ...(ctx.options?.eventRecorder && {
@@ -774,15 +837,13 @@ export async function revertNestedChildFromJournal(args: {
       finalSnapshotClients: ctx.options?.finalSnapshotClients,
       skipFinalSnapshot:
         ctx.options?.skipFinalSnapshot === true || ctx.destroyOptions?.skipFinalSnapshot === true,
-      // go-to-k/cdkd#4703: `cdkd rollback --remove-protection` reaches a
-      // protected resource the failed deploy created inside this child. Read
-      // from `destroyOptions` alone, which `cdkd rollback` sets only on that
-      // flag; never from `ctx.options`: a deploy's automatic rollback, the
-      // other driver of this replay, carries the deploy's context, which has
-      // no such flag. The foreign-holder scan travels with it, scoped to the
-      // CHILD: its own record is not "another stack", every other one is. Only
-      // a journaled orphan's delete asks it, and this replay passes completed
-      // ops alone, so today it guards nothing but a future failed-ops arm.
+      // go-to-k/cdkd#4703: `cdkd rollback --remove-protection` reaches a protected resource the
+      // failed deploy created inside this child. Read from `destroyOptions` alone, which `cdkd
+      // rollback` sets only on that flag; never from `ctx.options`: a deploy's automatic rollback,
+      // the other driver of this replay, carries the deploy's context, which has no such flag. The
+      // foreign-holder scan travels with it, scoped to the CHILD: its own record is not "another
+      // stack", every other one is. Only a journaled orphan's delete asks it, and this replay
+      // passes completed ops alone, so today it guards nothing but a future failed-ops arm.
       ...(ctx.destroyOptions?.removeProtection === true && {
         removeProtection: true,
         foreignHolder: makeForeignHolderScan(ctx.stateBackend)({
@@ -795,6 +856,7 @@ export async function revertNestedChildFromJournal(args: {
       // No `--orphan` reaches this replay: the flag feeds only the replay of
       // the stack it is run on (go-to-k/cdkd#3845).
       nestedChildRevert: true,
+      maskStackSecretNames: stackSecretNamesMasker(stateResources, undefined), // #6772
     };
     // The child is the "parent" of its own rows: a grandchild row reverted by
     // this replay derives `<child>~<Grandchild>` from here. No templates — a
@@ -812,6 +874,8 @@ export async function revertNestedChildFromJournal(args: {
     const inlinePolicyWriters = new RollbackInlinePolicyWriters();
     // The grandchildren THIS replay completed, merged over its segments.
     const settledBelow: SettledNestedRows = new Map();
+    // go-to-k/cdkd#6621: who holds each bucket survivor, before any revert writes.
+    await snapshotSegmentSurvivors(execCtx, segments);
     for (let s = segments.length - 1; s >= 0; s--) {
       const segment = segments[s]!;
       // Issue #4018: the child's segment was written by the same deploy run as
@@ -842,8 +906,8 @@ export async function revertNestedChildFromJournal(args: {
                       onRolledBackCreate: (create) => rolledBackCreates.push(create),
                       inlinePolicyWriters,
                       failedOperations: segment.failedOperations,
-                      onSuperseded: (entry) => addSuperseded(supersededHost, entry),
-                      onSupersededSettled: (entry) => removeSuperseded(supersededHost, entry),
+                      // go-to-k/cdkd#6120: a settled id leaves the loaded base too.
+                      ...segmentCleanupOptions(false, supersededHost, base),
                     })
                 );
                 for (const [id, below] of inner.settled) settledBelow.set(id, below);
@@ -865,10 +929,36 @@ export async function revertNestedChildFromJournal(args: {
       }
     }
     restoring = failures === 0;
+    // go-to-k/cdkd#6314: the dependency ids the child's success trimmed from
+    // records no op rewrote, as the run first found them. Only once nothing failed, as the outputs: a record a failed op
+    // left on the new template could otherwise close a cycle with one.
+    if (restoring) {
+      // Oldest first; a record an op of the run touched is decided there:
+      // the replay put that op's previous record back, and a later segment's
+      // list is the run's own.
+      const lists: Record<string, string[]> = {};
+      const decided = new Set<string>();
+      for (const segment of segments) {
+        for (const [id, list] of Object.entries(segment.previousDependencies ?? {})) {
+          if (!decided.has(id)) lists[id] = list;
+          decided.add(id);
+        }
+        for (const op of segment.operations) decided.add(op.logicalId);
+      }
+      Object.assign(
+        stateResources,
+        withRecordedDependencies(stateResources, lists, () =>
+          logger.debug(
+            safeMsg`Kept the dependencies of nested stack ${shownChild} as the replay left them: the pre-run ones would form a cycle.`
+          )
+        )
+      );
+    }
     await save();
+    saver.throwIfDeclined();
     // Only what was PERSISTED is published: the index must not serve outputs
     // the child's record does not hold.
-    if (restoring && persisted && restoredOutputs && ctx.exportIndexStore) {
+    if (restoring && saver.persisted() && restoredOutputs && ctx.exportIndexStore) {
       await ctx.exportIndexStore.updateForStack(
         childStackName,
         region,

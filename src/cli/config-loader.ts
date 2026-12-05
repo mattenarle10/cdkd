@@ -11,6 +11,9 @@ import {
 import { awsClientDefaults } from '../utils/aws-client-defaults.js';
 import { displayIdent, safeMsg } from '../utils/display-safe.js';
 import { StateError } from '../utils/error-handler.js';
+import { missingStateBucketRemedy } from '../utils/missing-state-bucket-remedy.js';
+import { cdkdRemedy, proseQuoted } from '../utils/pasteable-command.js';
+import { s3ClientDefaults } from '../utils/s3-client-defaults.js';
 
 /**
  * CDK configuration loaded from cdk.json and environment variables
@@ -21,6 +24,10 @@ export interface CdkConfig {
   context?: Record<string, unknown>;
   /** `cdk deploy --require-approval`'s cdk.json key; validated by `resolveRequireApproval`. */
   requireApproval?: unknown;
+  /** `cdk deploy --outputs-file`'s cdk.json key; validated by `resolveOutputsFile`. */
+  outputsFile?: unknown;
+  /** `cdk deploy --tags`'s cdk.json key; validated by `resolveStackTagsOverride`. */
+  tags?: unknown;
 }
 
 /**
@@ -195,6 +202,26 @@ export function resolveCaptureObservedState(cliValue: boolean): boolean {
   const v = cdkdContext?.['captureObservedState'];
   if (typeof v === 'boolean') return v;
   return true;
+}
+
+/**
+ * Resolve the `--update-policy` / `--no-update-policy` pair (go-to-k/cdkd#6437).
+ * Both flags are declared, with no default, so Commander reports `undefined`
+ * when neither was passed. Priority: CLI > `cdk.json
+ * context.cdkd.updatePolicy` (boolean) > `undefined`.
+ *
+ * `undefined` is kept distinct from `false`: the deploy engine reads it as the
+ * DEFAULT (skip today, honor from v1 — go-to-k/cdkd#6443), and only the
+ * default prints the "pass --update-policy" hint; an explicit `false` is
+ * silent.
+ */
+export function resolveUpdatePolicy(cliValue: boolean | undefined): boolean | undefined {
+  if (typeof cliValue === 'boolean') return cliValue;
+  const cdkJson = loadCdkJson();
+  const cdkdContext = cdkJson?.context?.['cdkd'] as Record<string, unknown> | undefined;
+  const v = cdkdContext?.['updatePolicy'];
+  if (typeof v === 'boolean') return v;
+  return undefined;
 }
 
 /**
@@ -558,6 +585,7 @@ export async function resolveStateBucketWithDefaultAndSource(
   // exactly the profile-less chain this site fell back to before.
   const probe = new S3Client({
     ...awsClientDefaults(),
+    ...s3ClientDefaults(),
     region: 'us-east-1',
     ...(typeof stsCredentials === 'function' && { credentials: stsCredentials as never }),
   });
@@ -640,7 +668,7 @@ export async function resolveStateBucketWithDefaultAndSource(
           logger.warn(
             `Both '${newName}' (new default) and '${legacyName}' (legacy default) exist, ` +
               `but the new bucket is empty and the legacy one has state. Reading from legacy. ` +
-              `Run \`cdkd state migrate --region ${displayIdent(legacyRegion)}\` to copy the state into the new ` +
+              `Run ${proseQuoted(cdkdRemedy('cdkd state migrate', '--region', displayIdent(legacyRegion)), '`')} to copy the state into the new ` +
               `bucket and stop seeing this warning.`
           );
           return { bucket: legacyName, source: 'default-legacy', probe: legacyProbe };
@@ -662,7 +690,7 @@ export async function resolveStateBucketWithDefaultAndSource(
       logger.warn(
         `Using legacy state bucket name '${legacyName}'. ` +
           `The default has changed to '${newName}'. To migrate, run:\n\n` +
-          `    cdkd state migrate --region ${displayIdent(legacyRegion)}\n\n` +
+          `    ${cdkdRemedy('cdkd state migrate', '--region', displayIdent(legacyRegion))}\n\n` +
           `(add --remove-legacy to delete the legacy bucket after a successful copy; ` +
           `legacy support will be dropped in a future release.)`
       );
@@ -677,7 +705,7 @@ export async function resolveStateBucketWithDefaultAndSource(
         `Looked for '${newName}' (current default) and '${legacyName}'` +
         (fallbackName === undefined ? '' : ` / '${fallbackName}'`) +
         ` (legacy default). ` +
-        `Run 'cdkd bootstrap' to create '${newName}'.`
+        missingStateBucketRemedy(`'${newName}'`)
     );
   } finally {
     probe.destroy();

@@ -24,7 +24,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: warnSpy,
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -40,6 +40,11 @@ vi.mock('../../../src/utils/logger.js', () => {
 import { NoSuchBucket } from '@aws-sdk/client-s3';
 import { S3BucketProvider } from '../../../src/provisioning/providers/s3-bucket-provider.js';
 import { isMarkedNonRetryable } from '../../../src/deployment/retryable-errors.js';
+import { ResourceUpdateNotSupportedError } from '../../../src/utils/error-handler.js';
+import {
+  GUARD_READ_MAX_THROTTLE_RETRIES,
+  guardReadRetryDelays,
+} from '../../../src/deployment/guard-read-retry.js';
 
 const RESOURCE_TYPE = 'AWS::S3::Bucket';
 const BUCKET = 'my-globally-unique-bucket';
@@ -133,6 +138,18 @@ function throttled(): Error {
 }
 
 /**
+ * go-to-k/cdkd#7269: the probe retries a throttle, so a probe that "could not
+ * answer" on a throttle is one throttled on every attempt.
+ */
+function throttleEveryProbeAttempt(): void {
+  for (let i = 0; i <= GUARD_READ_MAX_THROTTLE_RETRIES; i++) mockSend.mockRejectedValueOnce(throttled());
+}
+const PROBE_ATTEMPTS = Array.from(
+  { length: GUARD_READ_MAX_THROTTLE_RETRIES + 1 },
+  () => 'GetBucketLocationCommand'
+);
+
+/**
  * A 403 whose headers echo the region of the ENDPOINT that answered.
  *
  * This is what a bucket-policy `Deny` on `s3:GetBucketLocation` looks like, and
@@ -196,6 +213,7 @@ describe('S3BucketProvider state-record region guard (issue #2245)', () => {
     vi.clearAllMocks();
     clientRegion.value = 'us-east-1';
     provider = new S3BucketProvider();
+    guardReadRetryDelays.sleep = async () => {};
   });
 
   describe('update() refuses a recorded bucket that lives elsewhere', () => {
@@ -226,7 +244,7 @@ describe('S3BucketProvider state-record region guard (issue #2245)', () => {
       // resources are live, so a whole-stack orphan would re-create them all
       // (go-to-k/cdkd#3996).
       expect(error?.message).toContain(
-        "drop this bucket's record with 'cdkd orphan <StackPath>/<Path/To/Bucket>', which removes " +
+        "drop this bucket's record with cdkd orphan '<StackPath>/<Path/To/Bucket>', which removes " +
           'only that record'
       );
       expect(error?.message).toContain(
@@ -319,7 +337,7 @@ describe('S3BucketProvider state-record region guard (issue #2245)', () => {
       // that has nothing to do with this defect; the defect itself needs a
       // bucket that exists and is owned by this account, for which the probe
       // does answer.
-      mockSend.mockRejectedValueOnce(throttled());
+      throttleEveryProbeAttempt();
       mockSend.mockResolvedValue({});
 
       await expect(
@@ -328,9 +346,11 @@ describe('S3BucketProvider state-record region guard (issue #2245)', () => {
     });
 
     it('does not probe at all when the update is a REPLACEMENT', async () => {
-      // A renamed bucket short-circuits before any AWS call. The probe must not
-      // move ahead of that: there is nothing to identify yet.
-      const result = await provider.update(
+      // A renamed bucket is refused before any AWS call. The probe must not
+      // move ahead of that: there is nothing to identify yet. The refusal is
+      // the typed error `--replace` acts on; it used to claim
+      // `wasReplaced: true` with no new bucket (go-to-k/cdkd#6370).
+      const result = provider.update(
         'MyBucket',
         BUCKET,
         RESOURCE_TYPE,
@@ -338,7 +358,8 @@ describe('S3BucketProvider state-record region guard (issue #2245)', () => {
         {}
       );
 
-      expect(result).toMatchObject({ wasReplaced: true });
+      await expect(result).rejects.toBeInstanceOf(ResourceUpdateNotSupportedError);
+      await expect(result).rejects.toThrow(/BucketName .*cannot be changed after creation/);
       expect(mockSend).not.toHaveBeenCalled();
     });
   });
@@ -521,7 +542,7 @@ describe('S3BucketProvider state-record region guard (issue #2245)', () => {
       expect(error?.message).toContain('delete it deliberately in us-west-2');
       // No `stackDestroy`: a deploy-side delete, so this record only (go-to-k/cdkd#4602).
       expect(error?.message).toContain(
-        "'cdkd state orphan <stack> --stack-region <region> --resource MyBucket', which drops only this record"
+        "cdkd state orphan '<stack>' --stack-region '<region>' --resource MyBucket, which drops only this record"
       );
     });
 
@@ -539,7 +560,7 @@ describe('S3BucketProvider state-record region guard (issue #2245)', () => {
         );
 
       expect(error?.message).toContain(
-        "'cdkd state orphan <stack> --stack-region <region>', which drops every record the stack " +
+        "cdkd state orphan '<stack>' --stack-region '<region>', which drops every record the stack " +
           "still has in that region, not just this one (add '--resource MyBucket' to drop only this one)"
       );
     });
@@ -599,7 +620,7 @@ describe('S3BucketProvider state-record region guard (issue #2245)', () => {
       // fixture: an earlier revision threw `new Error('ThrottlingException:
       // slow down')`, whose `name` is `Error`, and it passed only because the
       // warning was interpolating the message. The SDK puts the code on `name`.
-      mockSend.mockRejectedValueOnce(throttled());
+      throttleEveryProbeAttempt();
       mockSend.mockResolvedValue({});
 
       await provider.delete('MyBucket', BUCKET, RESOURCE_TYPE, undefined, {
@@ -755,14 +776,14 @@ describe('S3BucketProvider state-record region guard (issue #2245)', () => {
     });
 
     it('PROCEEDS when the probe could not answer at all', async () => {
-      mockSend.mockRejectedValueOnce(throttled());
+      throttleEveryProbeAttempt();
       mockSend.mockResolvedValue({});
 
       await provider.delete('MyBucket', BUCKET, RESOURCE_TYPE, undefined, {
         expectedRegion: 'us-east-1',
       });
 
-      expect(sentCommands()).toEqual(['GetBucketLocationCommand', 'DeleteBucketCommand']);
+      expect(sentCommands()).toEqual([...PROBE_ATTEMPTS, 'DeleteBucketCommand']);
     });
 
     it('still empties and deletes a non-empty in-region bucket that opted in', async () => {

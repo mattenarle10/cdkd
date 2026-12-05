@@ -9,6 +9,7 @@ import type { RollbackInlinePolicyWriters } from '../inline-policy-claims.js';
 import type { RecordedSecretValues } from '../secret-redaction.js';
 import { withPrintingSecrets } from '../resource-secrets-scope.js';
 import type { OpMasker } from './names.js';
+import type { MovedIdCleanupQueue } from './replay-moved-id-cleanup.js';
 import type { ReplayResolvers } from './replay-secrets.js';
 import type {
   CompletedOperation,
@@ -52,6 +53,37 @@ export interface ReplayOpScope {
   createRollbackRoute: 'sdk' | 'cc-api' | undefined;
   /** go-to-k/cdkd#5064: set when the replay runs this op ahead of its slot. */
   readonly deferral: ReplayDeferral | undefined;
+  /**
+   * go-to-k/cdkd#6120: where a rollback UPDATE arm queues the delete of an id
+   * its `update()` moved off; the replay runs the queue after its last op.
+   */
+  readonly movedIdCleanups?: MovedIdCleanupQueue | undefined;
+  /**
+   * go-to-k/cdkd#7724: the logical ids of the resources whose revert failed
+   * or was skipped in this replay and that still use this op's new copy (or,
+   * go-to-k/cdkd#7736, the resource a rolled-back CREATE made). A re-adopt of
+   * the old copy, or the CREATE's delete, leaves it to a re-run while any does.
+   */
+  readonly readersOnNewCopy?: (() => NewCopyReaders) | undefined;
+}
+
+/** What {@link ReplayOpScope.readersOnNewCopy} reports (go-to-k/cdkd#7724 / #7736). */
+export interface NewCopyReaders {
+  /** Resources whose revert failed (a re-run reverts them) that still use the copy. */
+  readonly blocking: readonly string[];
+  /**
+   * Resources skipped as a later attempt's record that still use it: no re-run
+   * reverts them, so the copy is kept as a warned, settled keep instead.
+   */
+  readonly settled: readonly string[];
+  /**
+   * go-to-k/cdkd#7747: those of `settled` whose revert was settled because its
+   * old configuration names a copy lost before the deploy (the rest are a
+   * later attempt's records).
+   */
+  readonly settledLost?: readonly string[] | undefined;
+  /** The driver's superseded-resource writer, when it has one. */
+  readonly recordSuperseded?: ((entry: SupersededResourceRecord) => void) | undefined;
 }
 
 /**
@@ -94,6 +126,22 @@ export function withReplayDeletePrinting<T>(
   return withPrintingSecrets(scope.secrets, () =>
     deployBag === undefined ? fn() : withPrintingSecrets(deployBag, fn)
   );
+}
+
+/**
+ * A replay delete's `DeleteContext.maskStackSecretNames` (go-to-k/cdkd#6772):
+ * the stack-wide masker over the bags {@link withReplayDeletePrinting} binds,
+ * the op's and the failed deploy's, so the refusal masks in one pass.
+ */
+export function replayStackMask(scope: {
+  ctx: Pick<ReplayOpScope['ctx'], 'maskStackSecretNames' | 'logOnlyNeedlesFor'>;
+  op: { logicalId: string };
+  secrets: RecordedSecretValues;
+}): ((text: string) => string) | undefined {
+  return scope.ctx.maskStackSecretNames?.([
+    scope.secrets,
+    scope.ctx.logOnlyNeedlesFor?.(scope.op.logicalId),
+  ]);
 }
 
 /**

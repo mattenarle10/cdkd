@@ -6,7 +6,7 @@ vi.mock('@aws-sdk/client-rds', async () => {
   const actual = await vi.importActual('@aws-sdk/client-rds');
   return {
     ...actual,
-    RDSClient: vi.fn().mockImplementation(() => ({
+    RDSClient: vi.fn(() => ({
       send: rdsSend,
       config: { region: () => Promise.resolve('us-east-1') },
     })),
@@ -19,7 +19,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -108,8 +108,10 @@ describe('RDSProvider DBCluster delete marks a refusal after a global-cluster de
 
   it('marks the failure of the wait that confirms an accepted detach', async () => {
     const base = rdsSend.getMockImplementation()!;
+    // The pre-detach read (go-to-k/cdkd#5853) answers; the confirming poll fails.
+    let reads = 0;
     rdsSend.mockImplementation((cmd: { constructor: { name: string } }) =>
-      cmd.constructor.name === 'DescribeGlobalClustersCommand'
+      cmd.constructor.name === 'DescribeGlobalClustersCommand' && reads++ > 0
         ? Promise.reject(awsError('AccessDenied', 'not authorized: rds:DescribeGlobalClusters'))
         : base(cmd)
     );

@@ -74,18 +74,27 @@ Docker is required. The first run also pulls the ECS metadata sidecar image,
 | --- | --- | --- |
 | `<target>` | — | The `AWS::ECS::TaskDefinition` to run. Required. |
 | `--assume-task-role [arn]` | off | Give the containers the task role's credentials, or those of the ARN you pass. See [AWS credentials in containers](#aws-credentials-in-containers). |
+| `--emulate-role-via <arn>` | — | Role to emulate the task role through when its assume is refused. See [When the role does not trust you](local-emulation.md#when-the-role-does-not-trust-you). |
 | `--detach` | off | Start the containers and exit. No log streaming and no teardown. |
 | `--keep-running` | off | Leave the containers in place when the task exits. The network and sidecar are still removed. |
 | `--cluster <name>` | `cdkd-local` | Cluster name the metadata endpoint reports, and the prefix of the Docker network name. |
 | `--platform <platform>` | from `RuntimePlatform.CpuArchitecture` | Force `linux/amd64` or `linux/arm64`. |
 | `--no-pull` | off | Skip `docker pull` for every container image and the sidecar. |
 | `--ecr-role-arn <arn>` | — | Role to assume before authenticating to ECR, for another account's registry. No effect with `--no-pull`. |
+| `--image-override <task=dockerfile or dockerfile>` | — | Build the task's image from a local Dockerfile instead. |
+| `--image-build-arg <KEY=VAL>` | — | `docker build --build-arg` for the override build. |
+| `--image-build-secret <id=src>` | — | `docker build --secret` for the override build. |
+| `--image-target <stage or task=stage>` | — | `docker build --target` for the override build. |
+| `--image-context <dir or task=dir>` | the Dockerfile's directory | `docker build` context for the override build. |
+| `--no-interactive-overrides` | off | Do not prompt for a Dockerfile at startup. |
+| `--strict-overrides` | off | Refuse to start while the task still runs a registry image. |
 
 The command also accepts every
 [common flag](local-emulation.md#common-flags). Three of them behave in a
 way specific to this command:
 
-- `--env-vars` is keyed by container name.
+- `--env-vars` is keyed by container name. A `Secrets` entry whose key the
+  file gives is not fetched from AWS.
 - `--container-host` is the IP that published ports bind to.
 - `--profile` credentials are passed to the containers.
 
@@ -142,14 +151,20 @@ Inside the network:
   `ECS_CONTAINER_METADATA_URI_V4=http://169.254.170.2/v4/<container-name>`
   set, as on ECS.
 - **Credentials.** With `--assume-task-role`, every container also has
-  `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI=/role/<task-role-arn>` set.
+  `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI=/creds` set. The sidecar holds the
+  assumed role's credentials and serves them there, so an AWS SDK in the
+  container runs as the task role.
 - **Your machine.** A container reaches it as
   [`host.docker.internal`](local-emulation.md#reaching-a-server-on-the-host),
   where the Docker daemon supports that name.
 
 The network is named `cdkd-local-task-<random>`, or
 `<cluster>-task-<random>` when you pass `--cluster`. Its subnet is always
-`169.254.170.0/24`.
+`169.254.170.0/24`: AWS SDKs read task-role credentials only from
+`169.254.170.2`. So only one `run-task` can be active at a time, and a
+`run-task` cannot run beside a `start-service` or `start-alb` started with
+`--assume-role`, which takes the same subnet. The second run fails to create
+its network.
 
 ### Reaching a container from the host
 
@@ -196,20 +211,65 @@ cdkd local run-task MyStack/Worker --profile dev
 - With no flag, the containers get whatever the default credential chain
   resolves on your machine.
 - `--assume-task-role` assumes the role once at startup and gives the
-  containers its temporary credentials. Use it to see IAM errors locally.
+  containers its temporary credentials. Use it to see IAM errors locally on
+  real AWS; AWS Emulator checks IAM policies only on IAM and STS calls.
 - `--profile <name>` gives the containers the profile's credentials. They
   come from the sidecar, and also from a read-only credentials file mounted
   in every container, where they are stored under `[<name>]`.
 
 When you pass both, `--assume-task-role` wins over `--profile`.
 
+Under [`--aws-emulator`](local-emulation.md#aws-emulator) no real
+credential reaches the task: no credentials file is mounted, and `--profile`
+adds nothing. The containers get the emulator's keys. With
+`--assume-task-role`, cdkd assumes the role in the emulator (deploy it there
+with `cdkd deploy --aws-emulator`, and let its trust policy allow the
+emulator's own identity), and every container and the sidecar get the role's
+credentials instead, so `sts get-caller-identity` answers with the role's
+emulator ARN. In [mixed mode](local-emulation.md#aws-emulator-mixed-mode),
+calls to the emulator are signed with its keys whatever the container holds,
+so the role is assumed in real AWS, and only for a container that marks STS as
+an exception (`AWS_ENDPOINT_URL_STS` set to `"real-aws"`). That container
+gets the role as its real identity. A container that marks only other
+services gets your own identity, as without the flag. When no container marks
+STS, cdkd warns that the flag has no effect.
+
+With a loopback AWS endpoint (`--aws-emulator`, or a forwarded
+`AWS_ENDPOINT_URL` on `127.0.0.1`), cdkd starts each task container's forwarder
+first and waits until it can reach the endpoint. The container then starts in
+the forwarder's network namespace, so its first AWS call already goes through.
+The forwarder holds the container's network identity: its network aliases,
+published ports, host mappings and links. Docker allows none of them on a
+container that shares another container's network. The container's sidecar
+credentials and its aliases work as before. Two things change:
+
+- The task metadata endpoint reports no networks for the container.
+- The container cannot listen on the endpoint's own port, because the
+  forwarder holds it on `127.0.0.1`. When the essential container exits with
+  an error and maps that port, cdkd prints a warning that names the clash.
+
 ### Credential edge cases
 
 **A `TaskRoleArn` cdkd cannot resolve.** The bare `--assume-task-role` needs
 a `TaskRoleArn` that is a literal ARN or a reference to an `AWS::IAM::Role`
-in the same stack. cdkd turns the reference into
-`arn:aws:iam::<account>:role/<RoleLogicalId>`, using your account ID. For any
-other shape the command stops with an error telling you to pass the ARN.
+in the same stack. For any other shape the command stops with an error telling
+you to pass the ARN.
+
+A role CDK names for you is deployed as `<Stack>-<LogicalId>-<suffix>`, and
+only the deployed stack knows that name. With `--from-state` or
+`--from-cfn-stack`, cdkd reads the role's deployed ARN from there. Under
+`--from-cfn-stack` it builds the ARN from the role name and the template's
+`Path`, so a `Path` that is not a literal string cannot be used.
+
+Otherwise cdkd turns the reference into
+`arn:<partition>:iam::<account>:role/<RoleLogicalId>`, using the partition and
+account ID of your identity. That is the right role only when its name is its
+logical ID, so cdkd prints a warning that says why it could not read the
+deployed name, and AssumeRole fails for a role CDK named. The fix is a state
+source, or the ARN itself. In
+[mixed mode](local-emulation.md#aws-emulator-mixed-mode) the role is assumed in
+real AWS, so cdkd reads it from the state record only when IAM is a
+`"real-aws"` exception under `Parameters`.
 
 **The `--profile` credentials file.** cdkd writes the file to a temporary
 directory with mode `0600` and removes it when the run ends. Under `--detach`
@@ -234,9 +294,37 @@ assume a role in the target account.
 
 An image from `ContainerImage.fromEcrRepository(repo)`, where `repo` is in
 the same stack, needs `--from-state` or `--from-cfn-stack` so that cdkd can
-find the deployed repository's name.
+find the deployed repository's name, or `--image-override` to build it
+locally instead.
 [Images in cdkd local run-task](local-run-task-images.md) covers that case,
 which registry hosts count as ECR, and how an asset image is recognized.
+
+### Building the image from a local Dockerfile
+
+A registry image (ECR or public) runs the bytes that were pushed, so local
+source edits never reach the container. `--image-override` builds the task's
+image from a Dockerfile in your working copy instead, and runs that:
+
+```bash
+# the task's essential container, from a local Dockerfile
+cdkd local run-task MyStack/TaskDef --from-state \
+  --image-override MyStack/TaskDef=./web/Dockerfile
+
+# a monorepo: the Dockerfile sits below the build context it needs
+cdkd local run-task MyStack/TaskDef \
+  --image-override TaskDef=apps/web/Dockerfile --image-context TaskDef=.
+```
+
+The override replaces the image of the task's essential container (the first
+one, when none is marked essential). The key before `=` is the target you
+passed, the task definition's logical id, `Stack:LogicalId`, or its construct
+id. In a terminal, cdkd asks for a Dockerfile at startup whenever the task's
+image is a registry image, and a bare `--image-override <dockerfile>` asks
+which task it is for; `--no-interactive-overrides` turns both questions off. The other flags work as in
+[Image overrides for local ECS services](local-start-service-image-overrides.md).
+
+When the image stays a registry image, cdkd warns that local edits will not
+take effect; `--strict-overrides` makes that an error.
 
 ## Environment variables and secrets
 
@@ -262,12 +350,106 @@ the flags. On this command they resolve the following:
 | --- | --- |
 | `Ref`, `Fn::Sub`, `Fn::Join`, pseudo parameters | Resolved under either flag. |
 | `Fn::GetAtt` | Resolved under `--from-state`. Dropped with a warning under `--from-cfn-stack`. |
-| `Fn::ImportValue`, `Fn::GetStackOutput` | Resolved from the active state source. With neither flag, a warning names both. |
+| `Fn::ImportValue`, `Fn::GetStackOutput` | Resolved from the active state source, also when nested inside `Fn::Join`, `Fn::Sub` or `Fn::Select`. With neither flag, a warning names both. |
 | `{{resolve:...}}` in `Environment` | Looked up before any container starts. |
 | `{{resolve:...}}` in `Command`, `EntryPoint` or a health-check command | Refused. Move it to `Environment` or `Secrets`. |
+| A secret attribute (`AWS::IAM::AccessKey`'s `SecretAccessKey`, a masked custom resource attribute, a nested stack output carrying a child's secret) in `Command`, `EntryPoint` or a health-check command | Refused. Move it to `Environment` or `Secrets`. |
+| A `Ref` (or a `${Id}` of `Fn::Sub`) to an `AWS::AppSync::ApiKey`, or its `Arn`, both holding the key, in `Command`, `EntryPoint` or a health-check command | Refused. Move it to `Environment` or `Secrets`. |
+| A secret attribute or such a `Ref` in `Environment` | Resolved, and kept off the `docker run` command line. |
+| Any secret above as a `Secrets` `ValueFrom` (a nested stack output only when its stack records it as a secret) | Dropped with a warning naming the resource, not the value. |
+| Any such secret in a volume's `Host.SourcePath` | Refused. |
 
-When cdkd cannot resolve a value, it drops the value, prints a warning that
-names it, and continues the run.
+Where the table says a value is dropped or warned about, an element of
+`Command`, `EntryPoint` or a health-check command is refused instead (see
+below).
+
+These references resolve in `Environment`, `Secrets`, and in each element of
+`Command`, `EntryPoint` and a health-check command.
+
+When cdkd cannot resolve an `Environment` or `Secrets` value, it drops the
+value, prints a warning that names it, and continues the run. An element of
+`Command`, `EntryPoint` or a health-check command that cannot be resolved
+(no state flag, a resource missing from state, a producer output that is not
+deployed) stops the run before any container starts, and the error names the
+container and the element's index: running without the argument would run a
+different command than the deployed task.
+
+### Values another stack exports
+
+The secret check also covers a value another stack exports, read through
+`Fn::ImportValue` (or, under `--from-state`, `Fn::GetStackOutput`). A value
+holding a secret of the producer stack (an `AWS::AppSync::ApiKey`'s key, a
+secret attribute above) is treated like a secret in the consumer's own state:
+
+- refused in `Command`, `EntryPoint` or a health-check command;
+- resolved off the command line in `Environment`;
+- dropped as a `Secrets` `ValueFrom`.
+
+A value cdkd cannot check is handled the same way, with one exception: as a
+`Secrets` `ValueFrom`, it is kept when it is a well-formed Secrets Manager or
+SSM parameter ARN, since an ARN names the secret rather than holding it. In
+every case, passing the value through `Environment` instead keeps it
+resolving. A value recorded as
+the secret mask (`***`) is refused in `Command`, `EntryPoint` or a
+health-check command.
+
+#### Under `--from-state`
+
+cdkd reads the producer stack's state, its nested stacks' state, and the state
+of every stack the producer itself reads across stacks. A value it cannot check
+is one whose state record it cannot read, or an exports-index entry the
+producer no longer exports. One upstream record cdkd cannot use withholds
+every value of the producer that re-exports from it, and the refusal says why:
+
+- unreadable: it names the upstream stack and region. Retry, or upgrade cdkd
+  when a newer version wrote the record.
+- recorded masked: the upstream's stack name is stored as `***`, so cdkd
+  cannot find its state.
+- too deep: the upstream lies beyond the 32-level re-export bound.
+
+#### Under `--from-cfn-stack`
+
+cdkd makes these CloudFormation calls to judge the value:
+
+| Call | What it reads |
+| --- | --- |
+| `cloudformation:ListExports` | The export's value, and the stack that exports it. The value itself needs only this call. |
+| `cloudformation:ListStackResources` | That stack's resources and its nested stacks' resources (an `AWS::AppSync::ApiKey`'s physical ID ends in the key). |
+| `cloudformation:DescribeStacks` | That stack's outputs, to find the output behind the export. |
+| `cloudformation:GetTemplate` | That stack's template (and each nested stack's), to trace what the output reads. |
+
+The trace follows `NoEcho` parameters, attributes that are secret by type or
+by name, any custom-resource attribute, nested stack outputs and re-exports.
+Each branch of an `Fn::If` is read, so an output whose other branch reads a
+secret is judged a secret too.
+
+A value cdkd cannot check fails closed, and the refusal names the reason.
+Some of the reasons:
+
+- a `ListStackResources`, `DescribeStacks` or `GetTemplate` call that fails,
+  such as for a missing permission (the refusal names the call and the stack);
+- a template that is not JSON (a YAML template cannot be read);
+- a re-export whose export name is computed, or an export the producer no
+  longer declares;
+- a producer tree past the 32-level bound or past 256 stacks.
+
+A failed `ListExports` call is different: cdkd warns, and the value does not
+resolve at all, so it is handled like any other unresolved value (see above).
+
+#### Limits
+
+The check does not cover:
+
+- under `--from-state`, a secret the producer received as a stack parameter,
+  which its state does not record as one; under `--from-cfn-stack`, one
+  received as a parameter that is not `NoEcho`;
+- a key the producer transforms (`Fn::Base64`, `Fn::Select` of `Fn::Split`);
+- under `--from-state`, a value the producer re-exports from a stack cdkd does
+  not manage, or reads cross-account (`RoleArn`) or through the CloudFormation
+  fallback, which its state does not record.
+
+Under `--from-cfn-stack`, `Fn::GetStackOutput` has no CloudFormation
+equivalent and does not resolve.
 
 ### Secrets
 
@@ -331,9 +513,9 @@ template. The task ends when that container exits:
 3. cdkd removes the sidecar and the network.
 4. cdkd exits with the essential container's exit code.
 
-{kbd:ctrl+c} runs the same teardown, including for anything still being
-created. A second {kbd:ctrl+c} exits `130` at once and skips the remaining
-cleanup. See [Stopping a server](local-emulation.md#stopping-a-server).
+{kbd:ctrl+c} or `SIGTERM` runs the same teardown, including for anything
+still being created, then exits `130` or `143`. A second signal exits at once
+and skips the remaining cleanup. See [Stopping a server](local-emulation.md#stopping-a-server).
 
 ### `--detach` and `--keep-running`
 
@@ -341,7 +523,10 @@ Two flags change the teardown.
 
 `--detach` makes cdkd exit as soon as the containers are started. Nothing is
 torn down. cdkd prints the network name, and you find the containers with
-`docker ps --filter network=<name>` and remove them yourself.
+`docker ps --filter network=<name>` and remove them yourself. With a loopback
+AWS endpoint, that filter lists the forwarders but not the task containers,
+which share the forwarders' networks. cdkd prints the names of both. Remove
+the task containers first, then the forwarders.
 
 `--keep-running` skips step 2: the other containers are neither stopped nor
 removed, so you can `docker exec` into them. The network and the sidecar are
@@ -370,6 +555,7 @@ still removed.
 | `0` | The essential container exited `0`, or `--detach` started the containers and returned. |
 | `1` | The essential container exited `1`, or cdkd failed: Docker unavailable, target not found, network creation failed, a secret could not be fetched, an unsupported volume type. |
 | `130` | {kbd:ctrl+c}. |
+| `143` | Stopped by `SIGTERM`, after the same teardown. |
 | `N` | Any other code the essential container exited with. |
 
 Exit code `1` can mean either a container failure or a cdkd failure. Read the

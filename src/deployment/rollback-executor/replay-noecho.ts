@@ -1,8 +1,8 @@
+import { holdsMaskLeaf, isMaskRun } from '../secret-redaction/recorded-secrecy.js';
 import type { ResourceState } from '../../types/state.js';
 import { CdkdError } from '../../utils/error-handler.js';
-import { plainOrDescribed } from '../../utils/pasteable-command.js';
+import { cdkdRemedy, plainOrDescribed, proseQuoted } from '../../utils/pasteable-command.js';
 import {
-  carriesSecretMask,
   isMarkedCoordinate,
   maskAtCoordinates,
   maskReadbackAtCoordinates,
@@ -21,7 +21,9 @@ import {
 import { canonicalJson } from '../secret-redaction/noecho-leaves.js';
 import { markNonRetryable } from '../retryable-errors.js';
 import { shownLogicalId } from './messages.js';
+import { type ReadDenial, grantSentence, readDenialOf } from '../deploy-value-equality.js';
 import type { RollbackExecutorContext } from './types.js';
+import { withGuardReadRetry } from '../guard-read-retry.js';
 
 /**
  * The rollback replay of a `NoEcho` leaf (go-to-k/cdkd#4043, Phase C, design
@@ -80,6 +82,10 @@ export interface NoEchoReplaySubstitution {
 const NESTED_STACK_TYPE = 'AWS::CloudFormation::Stack';
 
 type ReadFailure = 'not-readable' | 'read-failed';
+interface FailedRead {
+  readonly failure: ReadFailure;
+  readonly denied?: ReadDenial;
+}
 
 /** One value the revert put at a marked coordinate. */
 export interface SubstitutedLeaf {
@@ -110,12 +116,15 @@ function shownPaths(coordinates: readonly NoEchoCoordinate[]): string {
 function unreadableNoEchoLeafRefusal(
   logicalId: string,
   coordinates: readonly NoEchoCoordinate[],
-  failure: ReadFailure
+  failure: ReadFailure,
+  denied?: ReadDenial
 ): CdkdError {
   const why =
     failure === 'read-failed'
       ? 'reading the resource back from AWS failed, so cdkd could not learn the value AWS holds ' +
-        'there (re-running the rollback retries the read)'
+        (denied !== undefined
+          ? `there (${grantSentence(denied)} the rollback)`
+          : 'there (re-running the rollback retries the read)')
       : 'cdkd cannot read the value AWS holds there (the property is write-only, AWS does not ' +
         'return it, or cdkd has no readback for this resource type)';
   return markNonRetryable(
@@ -123,7 +132,7 @@ function unreadableNoEchoLeafRefusal(
       `Cannot roll ${shownLogicalId(logicalId)} back: its recorded baseline holds a NoEcho value ` +
         `only as the redaction mask ('${SECRET_MASK}') at ${shownPaths(coordinates)}, and ${why}. ` +
         `cdkd sent nothing rather than write the mask to the live resource. Restore the property ` +
-        `with 'cdkd deploy', which sends the NoEcho parameter's value again (a NoEcho attribute ` +
+        `with ${proseQuoted(cdkdRemedy('cdkd deploy'))}, which sends the NoEcho parameter's value again (a NoEcho attribute ` +
         `of a custom resource is sent again only when that custom resource updates in the same ` +
         `deploy).`,
       'ROLLBACK_REDACTED_BASELINE'
@@ -153,14 +162,14 @@ export function refuseMarkedNoEchoRecreate(
       `baseline holds a NoEcho value only as the redaction mask ('${SECRET_MASK}') at ` +
       `${shownPaths(shown)}, and there is no live resource to read that value back from, so cdkd ` +
       `sent nothing rather than create the resource with the mask. Restore the stack with ` +
-      `'cdkd deploy', which sends the NoEcho parameter's value again.`,
+      `${proseQuoted(cdkdRemedy('cdkd deploy'))}, which sends the NoEcho parameter's value again.`,
     'ROLLBACK_REDACTED_BASELINE'
   );
 }
 
 /**
  * Does every mask `props` carries sit at (or inside) one of `marked`? A mask
- * is a whole `***` leaf, as {@link carriesSecretMask} reads it; one elsewhere
+ * is a whole `***` leaf, as {@link holdsMaskLeaf} reads it; one elsewhere
  * is another population's, which keeps its own refusal.
  */
 export function masksOnlyAt(
@@ -175,7 +184,7 @@ export function masksOnlyAt(
  * all-asterisk placeholder (`****`), anywhere inside it.
  */
 function holdsPlaceholder(value: unknown): boolean {
-  if (typeof value === 'string') return /^\*{3,}$/.test(value);
+  if (typeof value === 'string') return isMaskRun(value);
   if (Array.isArray(value)) return value.some(holdsPlaceholder);
   if (value !== null && typeof value === 'object') {
     return Object.values(value as Record<string, unknown>).some(holdsPlaceholder);
@@ -217,7 +226,7 @@ async function readLive(
   marked: readonly NoEchoCoordinate[],
   logicalId: string,
   ctx: RollbackExecutorContext
-): Promise<{ live: Record<string, unknown> } | { failure: ReadFailure }> {
+): Promise<{ live: Record<string, unknown> } | FailedRead> {
   let readCurrentState;
   try {
     const { provider } = ctx.providerRegistry.getProviderFor({
@@ -241,10 +250,16 @@ async function readLive(
     marked
   );
   let timer: ReturnType<typeof setTimeout> | undefined;
+  // go-to-k/cdkd#7269: a throttle is re-asked inside the deadline, never the
+  // refusal at once; the retry prints nothing (the error could echo the value)
+  // and stops when the deadline passes.
+  const done = new AbortController();
   try {
     const result = await Promise.race([
-      Promise.resolve().then(() =>
-        readCurrentState(live.physicalId, logicalId, live.resourceType, handed)
+      withGuardReadRetry(
+        () => readCurrentState(live.physicalId, logicalId, live.resourceType, handed),
+        logicalId,
+        { signal: done.signal, silent: true }
       ),
       new Promise<never>((_, reject) => {
         timer = setTimeout(
@@ -257,10 +272,13 @@ async function readLive(
       return { failure: 'not-readable' };
     }
     return { live: result };
-  } catch {
+  } catch (error) {
     // The error is dropped, never printed: its message could echo the value.
-    return { failure: 'read-failed' };
+    // Only an access denial's identifier-shaped action and class are kept.
+    const denied = readDenialOf(error);
+    return { failure: 'read-failed', ...(denied !== undefined && { denied }) };
   } finally {
+    done.abort();
     if (timer !== undefined) clearTimeout(timer);
   }
 }
@@ -299,7 +317,7 @@ export async function substituteMarkedNoEchoLeaves(input: {
   };
   if (desired === undefined) return identity;
   const pending = (noEchoLeavesOf(baseline) ?? []).filter((coordinate) =>
-    carriesSecretMask(valueAtCoordinate(desired, coordinate))
+    holdsMaskLeaf(valueAtCoordinate(desired, coordinate))
   );
   if (pending.length === 0) return identity;
   // Not on a Cloud Control route, which WOULD send the row's properties:
@@ -313,7 +331,9 @@ export async function substituteMarkedNoEchoLeaves(input: {
     return { ...identity, inert: pending };
   }
   const read = await readLive(live, baseline, pending, logicalId, ctx);
-  if ('failure' in read) throw unreadableNoEchoLeafRefusal(logicalId, pending, read.failure);
+  if ('failure' in read) {
+    throw unreadableNoEchoLeafRefusal(logicalId, pending, read.failure, read.denied);
+  }
   const values: Array<{ coordinate: NoEchoCoordinate; value: unknown }> = [];
   const unreadable: NoEchoCoordinate[] = [];
   for (const coordinate of pending) {
@@ -351,7 +371,7 @@ export async function substituteMarkedNoEchoLeaves(input: {
       if (bag === undefined) return bag;
       let out = bag;
       for (const { coordinate, value } of values) {
-        if (carriesSecretMask(valueAtCoordinate(out, coordinate))) {
+        if (holdsMaskLeaf(valueAtCoordinate(out, coordinate))) {
           out = replaceAtCoordinate(out, coordinate, value);
         }
       }

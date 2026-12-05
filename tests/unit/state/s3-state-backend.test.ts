@@ -10,8 +10,10 @@ import {
   NoSuchKey,
 } from '@aws-sdk/client-s3';
 import { S3StateBackend } from '../../../src/state/s3-state-backend.js';
+import { stateBodyText } from '../../../src/state/state-body-text.js';
+import { registerVerboseRunProbe } from '../../../src/utils/aws-failure-text.js';
 import type { StateBackendConfig } from '../../../src/types/config.js';
-import { STATE_SCHEMA_VERSION_CURRENT, type StackState } from '../../../src/types/state.js';
+import { STATE_SCHEMA_VERSION_WITHOUT_NOECHO_MACS, type StackState } from '../../../src/types/state.js';
 import { StateError, formatError } from '../../../src/utils/error-handler.js';
 import { clearBucketRegionCache } from '../../../src/utils/aws-region-resolver.js';
 
@@ -21,18 +23,18 @@ import { clearBucketRegionCache } from '../../../src/utils/aws-region-resolver.j
 // catch). With the mock, every state-bucket command is asserted to carry
 // ExpectedBucketOwner (the positive pin for the squatting hardening).
 vi.mock('@aws-sdk/client-sts', () => ({
-  STSClient: vi.fn().mockImplementation(() => ({
+  STSClient: vi.fn(() => ({
     send: vi.fn().mockResolvedValue({ Account: '999999999999' }),
     destroy: vi.fn(),
   })),
-  GetCallerIdentityCommand: vi.fn().mockImplementation((input) => ({ ...input })),
+  GetCallerIdentityCommand: vi.fn((input) => ({ ...input })),
 }));
 
 vi.mock('@aws-sdk/client-s3', async () => {
   const actual = await vi.importActual<typeof import('@aws-sdk/client-s3')>('@aws-sdk/client-s3');
   return {
     ...actual,
-    S3Client: vi.fn().mockImplementation(() => ({
+    S3Client: vi.fn(() => ({
       send: vi.fn(),
       destroy: vi.fn(),
     })),
@@ -148,6 +150,39 @@ describe('S3StateBackend.verifyBucketExists', () => {
     expect((caught as Error).message).toMatch(/does not exist/);
     expect((caught as Error).message).toMatch(/cdkd bootstrap/);
   });
+
+  it('names the real-AWS remedy without an override, and the emulator one with it (go-to-k/cdkd#6245)', async () => {
+    const { resetAwsClientDefaults, setAwsEndpointOverrideSource } = await import(
+      '../../../src/utils/aws-client-defaults.js'
+    );
+    const { buildProgram } = await import('../../../src/cli/program.js');
+    const { setPasteableRunFlags, setPasteableVerbFlags } = await import(
+      '../../../src/utils/pasteable-run-context.js'
+    );
+    const err = Object.assign(new Error('Not Found'), { name: 'NotFound' });
+    s3Client.send.mockRejectedValue(err);
+    const real = (await backend.verifyBucketExists().catch((e: unknown) => e)) as Error;
+    expect(real.message).toBe(
+      "State bucket 'my-state-bucket' does not exist. Run 'cdkd bootstrap' to create it, or " +
+        'specify an existing bucket via --state-bucket, CDKD_STATE_BUCKET, or cdk.json context.cdkd.stateBucket.'
+    );
+    buildProgram();
+    setAwsEndpointOverrideSource(() => ({ endpoint: 'https://127.0.0.1:9493' }) as never);
+    setPasteableRunFlags({ awsEmulator: 'https://127.0.0.1:9493' });
+    try {
+      const emu = (await backend.verifyBucketExists().catch((e: unknown) => e)) as Error;
+      expect(emu.message).toBe(
+        "State bucket 'my-state-bucket' does not exist. AWS Emulator keeps nothing across restarts, " +
+          'so a new or restarted emulator has no cdkd bootstrap yet. A cdkd deploy without --dry-run ' +
+          'creates the state bucket on its own; or bootstrap the emulator now with:\n' +
+          'cdkd bootstrap --aws-emulator=https://127.0.0.1:9493'
+      );
+    } finally {
+      resetAwsClientDefaults();
+      setPasteableRunFlags({});
+      setPasteableVerbFlags(undefined);
+    }
+  }, 30_000);
 
   it('threads the underlying AWS error as `cause` on the missing-bucket arm', async () => {
     // go-to-k/cdkd#2075. Without the cause the retry classifiers
@@ -339,6 +374,102 @@ describe('deploy preflight composition: source -> verifyBucketExists (issue #128
       expect(client.send).not.toHaveBeenCalled();
     }
   );
+});
+
+describe('S3StateBackend.rewriteRawObjectIfUnchanged (go-to-k/cdkd#7270)', () => {
+  let s3Client: ReturnType<typeof makeFakeClient>;
+  let backend: S3StateBackend;
+
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    clearBucketRegionCache();
+    const { resolveBucketRegion } = await import('../../../src/utils/aws-region-resolver.js');
+    vi.mocked(resolveBucketRegion).mockResolvedValue('us-east-1');
+    s3Client = makeFakeClient('us-east-1');
+    backend = new S3StateBackend(s3Client as unknown as S3Client, { bucket: 'b', prefix: 'cdkd' }, {
+      region: 'us-east-1',
+    });
+  });
+
+  const got = (body: string) => ({ Body: { transformToString: async () => body }, ETag: '"e1"' });
+
+  it('puts the rewritten body If-Match the version it read', async () => {
+    s3Client.send.mockResolvedValueOnce(got('{"a":1}')).mockResolvedValueOnce({});
+    expect(await backend.rewriteRawObjectIfUnchanged('k', (body) => `${body}!`)).toBe('written');
+    const put = s3Client.send.mock.calls[1]![0];
+    expect(put).toBeInstanceOf(PutObjectCommand);
+    expect(put.input).toMatchObject({ Bucket: 'b', Key: 'k', Body: '{"a":1}!', IfMatch: '"e1"' });
+  });
+
+  it('a refused rewrite, a missing object or a version written in between puts nothing', async () => {
+    s3Client.send.mockResolvedValueOnce(got('{}'));
+    expect(await backend.rewriteRawObjectIfUnchanged('k', () => undefined)).toBe('unchanged');
+    expect(s3Client.send).toHaveBeenCalledTimes(1);
+    s3Client.send.mockRejectedValueOnce(new NoSuchKey({ message: 'x', $metadata: {} }));
+    expect(await backend.rewriteRawObjectIfUnchanged('k', () => 'x')).toBe('unchanged');
+    s3Client.send
+      .mockResolvedValueOnce(got('{}'))
+      .mockRejectedValueOnce(Object.assign(new Error('x'), { name: 'PreconditionFailed', $metadata: { httpStatusCode: 412 } }));
+    expect(await backend.rewriteRawObjectIfUnchanged('k', () => 'x')).toBe('unchanged');
+    expect(s3Client.send.mock.calls[0]![0]).toBeInstanceOf(GetObjectCommand);
+  });
+
+  it('a NotFound read is unchanged; any other failure propagates', async () => {
+    s3Client.send.mockRejectedValueOnce(Object.assign(new Error('x'), { name: 'NotFound' }));
+    expect(await backend.rewriteRawObjectIfUnchanged('k', () => 'x')).toBe('unchanged');
+    s3Client.send.mockRejectedValueOnce(Object.assign(new Error('x'), { name: 'AccessDenied' }));
+    await expect(backend.rewriteRawObjectIfUnchanged('k', () => 'x')).rejects.toMatchObject({ name: 'AccessDenied' });
+    s3Client.send
+      .mockResolvedValueOnce(got('{}'))
+      .mockRejectedValueOnce(Object.assign(new Error('x'), { name: 'SlowDown' }));
+    await expect(backend.rewriteRawObjectIfUnchanged('k', () => 'x')).rejects.toMatchObject({ name: 'SlowDown' });
+  });
+});
+
+describe('S3StateBackend.getState retainBodyText (go-to-k/cdkd#7687)', () => {
+  let s3Client: ReturnType<typeof makeFakeClient>;
+  let backend: S3StateBackend;
+
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    clearBucketRegionCache();
+    const { resolveBucketRegion } = await import('../../../src/utils/aws-region-resolver.js');
+    vi.mocked(resolveBucketRegion).mockResolvedValue('us-east-1');
+    s3Client = makeFakeClient('us-east-1');
+    backend = new S3StateBackend(s3Client as unknown as S3Client, { bucket: 'b', prefix: 'cdkd' }, {
+      region: 'us-east-1',
+    });
+  });
+
+  const record = (extra: Record<string, unknown> = {}) => ({
+    version: 18,
+    stackName: 's',
+    region: 'us-east-1',
+    resources: { Q: { physicalId: 'q', resourceType: 'AWS::SQS::Queue', properties: { N: 'é\n"x"' } } },
+    outputs: {},
+    lastModified: 1,
+    ...extra,
+  });
+  const got = (body: string) => ({ Body: { transformToString: async () => body }, ETag: '"e1"' });
+
+  it('returns the body it parsed, which a record cdkd wrote reproduces byte for byte', async () => {
+    const body = stateBodyText(record());
+    s3Client.send.mockResolvedValueOnce(got(body));
+    const loaded = await backend.getState('s', 'us-east-1', { retainBodyText: true });
+    expect(loaded?.bodyText).toBe(body);
+    expect(stateBodyText(loaded!.state)).toBe(body);
+  });
+
+  it('returns no body unless asked, and none when the record is not the parse itself', async () => {
+    s3Client.send.mockResolvedValueOnce(got(stateBodyText(record())));
+    expect(await backend.getState('s', 'us-east-1')).not.toHaveProperty('bodyText');
+    // A region-less body: `adoptKeyRegion` returns a copy carrying the key's region.
+    const { region: _region, ...regionless } = record();
+    s3Client.send.mockResolvedValueOnce(got(stateBodyText(regionless)));
+    const copy = await backend.getState('s', 'us-east-1', { retainBodyText: true });
+    expect(copy?.state.region).toBe('us-east-1');
+    expect(copy).not.toHaveProperty('bodyText');
+  });
 });
 
 describe('S3StateBackend.ensureClientForBucket — region rebuild', () => {
@@ -1193,6 +1324,138 @@ describe('S3StateBackend region-prefixed key layout (PR 1)', () => {
     });
   });
 
+  describe('readOwnStateWrite (go-to-k/cdkd#7523)', () => {
+    const preconditionFailed = (attempts: number) =>
+      Object.assign(new Error('At least one of the pre-conditions failed'), {
+        name: 'PreconditionFailed',
+        $metadata: { httpStatusCode: 412, attempts },
+      });
+    const record = (body: string, etag = '"stored"') => ({
+      Body: { transformToString: () => Promise.resolve(body) },
+      ETag: etag,
+    });
+    /** The body string `saveState` PUT, from the client call it made. */
+    const putBody = (call: number): string => s3Client.send.mock.calls[call][0].input.Body as string;
+
+    it('finds the body of its own last successful save, under the stored ETag', async () => {
+      s3Client.send.mockResolvedValueOnce({ ETag: '"one"' });
+      await backend.saveState('OwnOk', 'us-west-2', v2State('OwnOk', 'us-west-2'));
+      s3Client.send.mockResolvedValueOnce(record(putBody(0), '"one"'));
+
+      await expect(backend.readOwnStateWrite('OwnOk', 'us-west-2')).resolves.toEqual({
+        kind: 'own',
+        etag: '"one"',
+      });
+      const get = s3Client.send.mock.calls[1][0];
+      expect(get).toBeInstanceOf(GetObjectCommand);
+      expect(get.input.Key).toBe('cdkd/OwnOk/us-west-2/state.json');
+    });
+
+    it('finds a save whose PUT threw (it may have landed with its answer lost)', async () => {
+      s3Client.send.mockResolvedValueOnce({ ETag: '"one"' });
+      await backend.saveState('OwnLost', 'us-west-2', v2State('OwnLost', 'us-west-2'));
+      // The SDK's second attempt answered 412: its first one landed.
+      s3Client.send.mockRejectedValueOnce(preconditionFailed(2));
+      const second = { ...v2State('OwnLost', 'us-west-2'), lastModified: 42 };
+      await expect(
+        backend.saveState('OwnLost', 'us-west-2', second, { expectedEtag: '"one"' })
+      ).rejects.toThrow(StateError);
+      // The lost PUT's body is the one stored.
+      s3Client.send.mockResolvedValueOnce(record(putBody(1), '"two"'));
+
+      await expect(backend.readOwnStateWrite('OwnLost', 'us-west-2')).resolves.toEqual({
+        kind: 'own',
+        etag: '"two"',
+      });
+    });
+
+    it('keeps no body for a 412 on the first attempt, which nothing applied', async () => {
+      s3Client.send.mockResolvedValueOnce({ ETag: '"one"' });
+      await backend.saveState('FirstTry', 'us-west-2', v2State('FirstTry', 'us-west-2'));
+      s3Client.send.mockRejectedValueOnce(preconditionFailed(1));
+      const second = { ...v2State('FirstTry', 'us-west-2'), lastModified: 42 };
+      await expect(
+        backend.saveState('FirstTry', 'us-west-2', second, { expectedEtag: '"one"' })
+      ).rejects.toThrow(StateError);
+      // Only another process could store these exact bytes now.
+      s3Client.send.mockResolvedValueOnce(record(putBody(1), '"two"'));
+      await expect(backend.readOwnStateWrite('FirstTry', 'us-west-2')).resolves.toEqual({
+        kind: 'foreign',
+      });
+    });
+
+    it('keeps at most four bodies of failed PUTs, dropping the oldest', async () => {
+      s3Client.send.mockResolvedValueOnce({ ETag: '"one"' });
+      await backend.saveState('Capped', 'us-west-2', v2State('Capped', 'us-west-2'));
+      for (let i = 1; i <= 5; i++) {
+        s3Client.send.mockRejectedValueOnce(new Error('socket hang up'));
+        await expect(
+          backend.saveState('Capped', 'us-west-2', { ...v2State('Capped', 'us-west-2'), lastModified: i })
+        ).rejects.toThrow();
+      }
+      s3Client.send.mockResolvedValueOnce(record(putBody(1), '"x"'));
+      await expect(backend.readOwnStateWrite('Capped', 'us-west-2')).resolves.toEqual({ kind: 'foreign' });
+      s3Client.send.mockResolvedValueOnce(record(putBody(2), '"y"'));
+      await expect(backend.readOwnStateWrite('Capped', 'us-west-2')).resolves.toEqual({
+        kind: 'own',
+        etag: '"y"',
+      });
+      // The last successful body stays own past the cap.
+      s3Client.send.mockResolvedValueOnce(record(putBody(0), '"z"'));
+      await expect(backend.readOwnStateWrite('Capped', 'us-west-2')).resolves.toEqual({
+        kind: 'own',
+        etag: '"z"',
+      });
+    });
+
+    it('reports a record another process wrote as foreign', async () => {
+      s3Client.send.mockResolvedValueOnce({ ETag: '"one"' });
+      await backend.saveState('Foreign', 'us-west-2', v2State('Foreign', 'us-west-2'));
+      const theirs = JSON.stringify({ ...v2State('Foreign', 'us-west-2'), lastModified: 7 }, null, 2);
+      s3Client.send.mockResolvedValueOnce(record(theirs, '"theirs"'));
+
+      await expect(backend.readOwnStateWrite('Foreign', 'us-west-2')).resolves.toEqual({
+        kind: 'foreign',
+      });
+    });
+
+    it('a later successful save retires the earlier bodies', async () => {
+      s3Client.send.mockResolvedValueOnce({ ETag: '"one"' });
+      await backend.saveState('Retired', 'us-west-2', { ...v2State('Retired', 'us-west-2'), lastModified: 1 });
+      s3Client.send.mockResolvedValueOnce({ ETag: '"two"' });
+      await backend.saveState('Retired', 'us-west-2', { ...v2State('Retired', 'us-west-2'), lastModified: 2 });
+      // Another process restored the FIRST body over the second.
+      s3Client.send.mockResolvedValueOnce(record(putBody(0), '"restored"'));
+
+      await expect(backend.readOwnStateWrite('Retired', 'us-west-2')).resolves.toEqual({
+        kind: 'foreign',
+      });
+    });
+
+    it('reports foreign without reading when this process never saved the key', async () => {
+      await expect(backend.readOwnStateWrite('NeverSaved', 'us-west-2')).resolves.toEqual({
+        kind: 'foreign',
+      });
+      expect(s3Client.send).not.toHaveBeenCalled();
+    });
+
+    it('reports a deleted record as absent and a failed read as unreadable', async () => {
+      s3Client.send.mockResolvedValueOnce({ ETag: '"one"' });
+      await backend.saveState('Gone', 'us-west-2', v2State('Gone', 'us-west-2'));
+      s3Client.send.mockRejectedValueOnce(new NoSuchKey({ message: 'gone', $metadata: {} }));
+      await expect(backend.readOwnStateWrite('Gone', 'us-west-2')).resolves.toEqual({
+        kind: 'absent',
+      });
+
+      const denied = Object.assign(new Error('Access Denied'), { name: 'AccessDenied' });
+      s3Client.send.mockRejectedValueOnce(denied);
+      await expect(backend.readOwnStateWrite('Gone', 'us-west-2')).resolves.toEqual({
+        kind: 'unreadable',
+        error: denied,
+      });
+    });
+  });
+
   describe('saveState', () => {
     it('writes to the new region-scoped key and forces the current schema version on disk', async () => {
       s3Client.send.mockResolvedValueOnce({ ETag: '"new"' });
@@ -1205,9 +1468,11 @@ describe('S3StateBackend region-prefixed key layout (PR 1)', () => {
       expect(put.input.Key).toBe('cdkd/MyStack/us-west-2/state.json');
       const persisted = JSON.parse(put.input.Body) as StackState;
       // Schema version is bumped to current even when the caller passed a
-      // `version: 1` body — the on-disk format is always current. Compare
-      // against the constant so this stays accurate when the schema grows.
-      expect(persisted.version).toBe(STATE_SCHEMA_VERSION_CURRENT);
+      // `version: 1` body — the on-disk format is always current: for a state
+      // with no NoEcho value MAC that is the v16 layout (v17 is written only
+      // with one, go-to-k/cdkd#6146). Compare against the constant so this
+      // stays accurate when the schema grows.
+      expect(persisted.version).toBe(STATE_SCHEMA_VERSION_WITHOUT_NOECHO_MACS);
       expect(persisted.region).toBe('us-west-2');
       expect(persisted.stackName).toBe('MyStack');
     });
@@ -1276,6 +1541,47 @@ describe('S3StateBackend region-prefixed key layout (PR 1)', () => {
   });
 
   describe('listStacks', () => {
+    // go-to-k/cdkd#6396: a destroy lists a parent's `<Parent>~*` children with
+    // ONE prefix-scoped request, never the whole bucket.
+    it('scopes the listing to a stack-name prefix when given one', async () => {
+      s3Client.send.mockResolvedValueOnce({
+        Contents: [{ Key: 'cdkd/Parent~Child/us-east-1/state.json' }],
+        IsTruncated: false,
+      });
+
+      const refs = await backend.listStacks('Parent~');
+
+      expect(refs).toEqual([{ stackName: 'Parent~Child', region: 'us-east-1' }]);
+      const listCall = s3Client.send.mock.calls.find(
+        (call: unknown[]) => call[0] instanceof ListObjectsV2Command
+      );
+      expect((listCall![0] as ListObjectsV2Command).input.Prefix).toBe('cdkd/Parent~');
+    });
+
+    // go-to-k/cdkd#7481: the event history outlives a destroy, so a bucket's
+    // keys are mostly `deployments/` runs; each stack/region's rolls up into
+    // ONE common prefix instead of paging through every run.
+    it('rolls each deployments/ event history up into one common prefix', async () => {
+      s3Client.send.mockResolvedValueOnce({
+        Contents: [{ Key: 'cdkd/Live/us-east-1/state.json' }],
+        CommonPrefixes: [
+          { Prefix: 'cdkd/Gone/us-east-1/deployments/' },
+          { Prefix: 'cdkd/Live/us-east-1/deployments/' },
+        ],
+        IsTruncated: false,
+      });
+
+      const refs = await backend.listStacks();
+
+      expect(refs).toEqual([{ stackName: 'Live', region: 'us-east-1' }]);
+      const listCall = s3Client.send.mock.calls.find(
+        (call: unknown[]) => call[0] instanceof ListObjectsV2Command
+      );
+      const input = (listCall![0] as ListObjectsV2Command).input;
+      expect(input.Delimiter).toBe('/deployments/');
+      expect(input.Prefix).toBe('cdkd/');
+    });
+
     it('parses both new and legacy keys as {stackName, region} refs', async () => {
       s3Client.send.mockResolvedValueOnce({
         Contents: [
@@ -1713,7 +2019,35 @@ describe('S3StateBackend region-prefixed key layout (PR 1)', () => {
         expect(line).toMatch(/Could not read the legacy state record for S /);
         expect(line).toContain('AccessDenied');
         expect(line).toMatch(/left in place/);
+        expect(line).toMatch(/left in place\. Re-run with --verbose for the details\.$/);
       });
+
+      it('drops the --verbose re-run hint on a --verbose run (go-to-k/cdkd#6162)', async () => {
+      registerVerboseRunProbe(() => true);
+      try {
+        s3Client.send.mockResolvedValueOnce({}); // create-token ledger delete (#4438), first
+        s3Client.send.mockResolvedValueOnce({}); // stack-instance sibling delete (#5064), second
+        s3Client.send.mockResolvedValueOnce({}); // delete new key
+        s3Client.send.mockRejectedValueOnce(
+          Object.assign(
+            new Error(
+              'User: arn:aws:sts::123456789012:assumed-role/deployer/session-42 is not authorized'
+            ),
+            { name: 'AccessDenied', $metadata: { httpStatusCode: 403 } }
+          )
+        );
+
+        await backend.deleteState('S', 'us-east-1');
+
+        const line = warnings();
+        expect(line).toMatch(/Could not read the legacy state record for S /);
+        expect(line).toContain('AccessDenied');
+        expect(line).toMatch(/left in place/);
+          expect(line).toMatch(/left in place\. The details are in the debug output\.$/);
+            } finally {
+        registerVerboseRunProbe(() => false);
+      }
+    });
 
       it('keeps AWS\'s own wording out of the warning', async () => {
         // On this warning's headline population S3 words AccessDenied as
@@ -2291,6 +2625,32 @@ describe('S3StateBackend rollback journal (issue #1183)', () => {
     const body = JSON.parse(put.input.Body as string);
     expect(body.segments).toHaveLength(1);
     expect(body.segments[0].reason).toBe('interrupted');
+  });
+
+  // go-to-k/cdkd#7746: the evidence, then the pop, in ONE write.
+  it('popRollbackJournalSegment carries the moves onto the older segment in the same write', async () => {
+    const two = {
+      journalVersion: 1,
+      stackName: 'S',
+      region: 'us-east-1',
+      segments: [
+        { ...segment('interrupted'), restoredMoves: { R1: { 'r1-a': 'r1-x' } } },
+        segment('no-rollback-failure'),
+      ],
+    };
+    s3Client.send.mockResolvedValueOnce({ Body: rawBody(two) }); // load
+    s3Client.send.mockResolvedValueOnce({}); // put
+    await backend.popRollbackJournalSegment('S', 'us-east-1', { R0: { 'r0-b': 'r0-bprime' } });
+    const puts = s3Client.send.mock.calls
+      .map((c: unknown[]) => c[0])
+      .filter((cmd: unknown) => cmd instanceof PutObjectCommand) as PutObjectCommand[];
+    expect(puts).toHaveLength(1);
+    const body = JSON.parse(puts[0]!.input.Body as string);
+    expect(body.segments).toHaveLength(1);
+    expect(body.segments[0].restoredMoves).toEqual({
+      R1: { 'r1-a': 'r1-x' },
+      R0: { 'r0-b': 'r0-bprime' },
+    });
   });
 
   // go-to-k/cdkd#4584: `cdkd destroy` strips the journaled orphans it settled
@@ -2898,6 +3258,46 @@ describe('S3StateBackend rollback journal (issue #1183)', () => {
       .find((cmd: unknown) => cmd instanceof PutObjectCommand) as PutObjectCommand;
     const body = JSON.parse(put.input.Body as string);
     expect(body.segments[0].failedOperations).toEqual([opB]);
+  });
+
+  it('setRollbackJournalFailedOperations with a segmentMatch: sets a matched newest segment, field absent or not (#7528)', async () => {
+    const opA = { logicalId: 'A', changeType: 'CREATE', resourceType: 'T', physicalId: 'p' };
+    const one = {
+      journalVersion: 1,
+      stackName: 'S',
+      region: 'us-east-1',
+      segments: [segment('no-rollback-failure'), segment('interrupted')],
+    };
+    s3Client.send.mockResolvedValueOnce({ Body: rawBody(one) }); // load
+    s3Client.send.mockResolvedValueOnce({}); // put
+    await backend.setRollbackJournalFailedOperations(
+      'S',
+      'us-east-1',
+      [opA] as never,
+      (s) => s.reason === 'interrupted'
+    );
+    const put = s3Client.send.mock.calls
+      .map((c: unknown[]) => c[0])
+      .find((cmd: unknown) => cmd instanceof PutObjectCommand) as PutObjectCommand;
+    const body = JSON.parse(put.input.Body as string);
+    expect(body.segments[1].failedOperations).toEqual([opA]);
+    expect(body.segments[0].failedOperations).toBeUndefined();
+  });
+
+  it('setRollbackJournalFailedOperations with a segmentMatch the newest segment fails: throws, writes nothing (#7528)', async () => {
+    const one = {
+      journalVersion: 1,
+      stackName: 'S',
+      region: 'us-east-1',
+      segments: [segment('interrupted'), segment('no-rollback-failure')],
+    };
+    s3Client.send.mockResolvedValueOnce({ Body: rawBody(one) }); // load
+    await expect(
+      backend.setRollbackJournalFailedOperations('S', 'us-east-1', [], (s) => s.reason === 'interrupted')
+    ).rejects.toThrow(/expected segment/);
+    expect(
+      s3Client.send.mock.calls.some((c: unknown[]) => c[0] instanceof PutObjectCommand)
+    ).toBe(false);
   });
 
   it('setRollbackJournalFailedOperations is a no-op without a journal / field', async () => {

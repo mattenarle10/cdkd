@@ -131,7 +131,7 @@ function resolveWithSecrets(
 }
 
 vi.mock('../../../src/deployment/intrinsic-function-resolver.js', () => ({
-  IntrinsicFunctionResolver: vi.fn().mockImplementation(() => ({
+  IntrinsicFunctionResolver: vi.fn(() => ({
     getPhysicalIdFallbackCount: vi.fn().mockReturnValue(0),
     resetPhysicalIdFallbackCount: vi.fn(),
     resolve: vi
@@ -274,6 +274,7 @@ describe('DeployEngine - redactOutputs takes the TEMPLATE_SOURCED rules (issue #
       validateResourceProperties: vi.fn(),
     };
     mockStateBackend = {
+      listStacks: vi.fn().mockResolvedValue([]),
       // A fresh COPY per test: the engine mutates the record it loads (the
       // auto-refresh writes `observedProperties` onto it), and a second test
       // handed the same object would find the refresh already done and never

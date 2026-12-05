@@ -166,6 +166,10 @@ A **top-level** read takes two further decisions, both per site (issue
 // The real site wraps this call in `narrowIngressIpProtocol` so the DIFF can
 // resolve the protocol the same way — see the `effectiveProperties` section
 // above for why a coerced value has to be recorded as well as sent (#1633).
+// Its default `-1` is ALL traffic, so an absent or malformed value never
+// reaches this read on a write path: `refuseIngressWithoutProtocol` refuses it
+// on every create and update, a state replay included (#7580). A default that
+// relaxes a security guard is never a replay downgrade.
 const ipProtocol = requireConfigString(
   properties['IpProtocol'],
   '-1',
@@ -480,11 +484,14 @@ implementation. Three details are worth copying:
     `vp run audit:provider-secret-mask:check`
     (`scripts/check-provider-secret-mask.ts`, a CI step) fails on any
     `${JSON.stringify(X)}` interpolated into a message under
-    `src/provisioning/providers/**` (plus `composite-id.ts`) where `X` reaches
+    `src/provisioning/providers/**` (plus `composite-id.ts` and the Cloud
+    Control provider, `cloud-control-provider.ts` and `cloud-control/**`, both
+    required;
+    issue [#5880](https://github.com/go-to-k/cdkd/issues/5880)) where `X` reaches
     no masker. It is DATAFLOW-aware, so the mask may sit anywhere upstream —
     through a `const` binding, a `?:` / `??` arm, an array or object literal, a
     `.map()` callback, or a helper — and both real upstream-mask sites
-    (`asg-provider.ts`, `cloudfront-distribution-provider.ts`) pass unchanged.
+    (`asg-provider.ts`, `cloudfront-distribution/core.ts`) pass unchanged.
     It became a check rather than another sentence because the rule above was
     already written and violated anyway: the #2176 sweep found raw sites in
     files already hardened for this exact contract.
@@ -566,10 +573,10 @@ implementation. Three details are worth copying:
     (issue [#2007](https://github.com/go-to-k/cdkd/issues/2007)).
     The reference implementation
     is `buildMfaConfigRequest` in
-    [src/provisioning/providers/cognito-provider.ts](https://github.com/go-to-k/cdkd/blob/main/src/provisioning/providers/cognito-provider.ts),
+    [src/provisioning/providers/cognito/mfa-request.ts](https://github.com/go-to-k/cdkd/blob/main/src/provisioning/providers/cognito/mfa-request.ts),
     which routes every warning through one masked sink rather than masking at
     each call; `create()` in
-    [src/provisioning/providers/ssm-parameter-provider.ts](https://github.com/go-to-k/cdkd/blob/main/src/provisioning/providers/ssm-parameter-provider.ts)
+    [src/provisioning/providers/ssm-parameter/create.ts](https://github.com/go-to-k/cdkd/blob/main/src/provisioning/providers/ssm-parameter/create.ts)
     is the same shape for a whole operation (one `mask`, one `warn`, one
     `debug`, built at the top and used everywhere below).
     **Per-site masking DOES drift, and that is measured rather than
@@ -609,6 +616,65 @@ state records `provisionedBy: 'cc-api'` is sticky-routed to
 `CloudControlProvider` and bypasses it entirely. That is usually acceptable
 (the deploy still fails, just later and less helpfully) — but say so in the
 docs rather than letting a reader assume the refusal is total.
+
+A destroy-then-create replacement (`--recreate-via-sdk-provider`, the
+delete-first arm, the update-not-supported fallback) deletes the old resource BEFORE calling `create()`, so a
+create-side pre-flight refusal there leaves no resource at all. A provider
+whose `create()` refuses without any AWS call also implements the optional
+`refuseCreate`: the call-free head of `create()` moves into one pre-flight
+function that `create()` and `refuseCreate` both call (never a copy of the
+predicate), and every arm calls it before the delete (go-to-k/cdkd#7619,
+`KinesisStreamProvider` is the reference). It throws exactly what `create()`
+would, honours the same exemptions (`replayingState`), makes no AWS call and
+is synchronous. The SDK wire harness enforces it for every cased provider
+(`refuseCreateMismatch` in `tests/unit/provisioning/sdk-wire-harness.ts`,
+go-to-k/cdkd#7627): each create probe that throws before its first call must
+throw the same message from `refuseCreate`, and `refuseCreate` must throw
+nothing else, once with the replacement's context and once with
+`replayingState` (the rollback reversal's), so `refuseCreate` passes its
+`context` on. Every arm calls it through `refuseCreateBeforeDelete`
+(`src/provisioning/refuse-create.ts`), which mutes its log lines (`create()`
+prints them), inside the create's resolved-secret scope
+(`withCurrentResourceSecrets`), so a pre-flight that reads the bag (a custom
+resource's resolved-secret refusal) sees it. Every SDK provider implements it;
+the custom-resource provider, which the harness does not case, has its own
+parity test. The fence sees AWS calls only, and its probes reach a value of
+the right kind outside its range only when a bag carries one, so keep the
+pre-flight free of any other side effect (no cache, token or
+`reportCreatedResource`) and give a range refusal a driver case.
+
+A refusal `create()` makes only after an AWS READ (a command whose name starts
+with `Get`, `List`, `Describe`, `Head` or `BatchGet`, or the client's region)
+and before its first write — another owner holding an inline policy's name or
+a principal's recorded name, a region-decided shape, a key another owner's
+object holds (`foreignHolderRefusal`: an ELBv2 Listener's port, a subnet's
+network ACL association, go-to-k/cdkd#7656) — belongs in the optional
+async `refuseCreateAfterReads` instead (go-to-k/cdkd#7632; `IAMPolicyProvider`
+is the reference). Every arm awaits it right after `refuseCreate`, before the
+delete (and before the fallback's snapshot), through
+`refuseCreateAfterReadsBeforeDelete` in the same file: inside the arm's own
+inner retry around its `create()` (a throttled read retries before the delete;
+one that outlasts the retry fails the replacement with the old copy kept), in
+the same resolved-secret scope (and, on the rollback reversal, the same name
+prefix scope), with its log lines muted for the awaited chain only. The
+contract: reads only, never a write; safe to repeat, since `create()` makes the
+same reads again; the read-and-check is ONE function `create()` and the hook
+both call, masked and worded as `create()` throws it, with the same
+`replayingState` exemptions; synchronous refusals stay in `refuseCreate`. Its
+reads run while the copy the replacement deletes next still exists, so an
+ownership check treats that copy as the stack's own: the context carries
+`replacedPhysicalId`, `replacedResourceType` (the old type across a Type
+change) and `replacedProperties`, which a hook reads by that type (an
+`AWS::IAM::RolePolicy` replaced by an `AWS::IAM::Policy` of the same name still
+holds it on the same role). A recorded value the state redacted (a secret
+principal name) matches nothing, so such a copy reads as a foreign holder and
+the replacement is refused with the old copy kept: the safe side. The wire
+fence also covers it, with the same read verbs (any other command counts as a
+write): a create probe that refuses after reads alone must be refused by the
+hook with the same armed reads, and the hook must throw nothing where the
+create reaches a write; the harness's reads never answer a foreign holder, so
+`sdk-wire-read-refuse-7632.test.ts` and `sdk-wire-read-refuse-7656.test.ts`
+arm those answers per provider.
 
 If a property is merely *unimplemented* rather than undeployable, this is the
 wrong mechanism — move it to `unhandledByDesign`, which converts the silent
@@ -684,7 +750,7 @@ Cloud-Control-routed type, at the top of both `delete()` and `update()` —
 before the `--remove-protection` flips, before the SDK delegations, before the
 `AWS::S3::Bucket` identity probe, and before the `DescribeType` the update
 path's write-only lookup performs. The update side is why `UpdateContext`
-carries an `expectedRegion` of its own (`src/types/resource.ts`), threaded by
+carries an `expectedRegion` of its own (`src/types/resource/contexts.ts`), threaded by
 `deploy-engine.ts`, `rollback-executor.ts` and `drift --revert`. An SDK
 provider MAY read the same field, but nothing requires it to: absent, the
 guard is a no-op, exactly as on the delete side.
@@ -720,6 +786,35 @@ still being created in the same deploy, as CloudFormation accepts both) — and
 refuses otherwise.
 Two records then share one rule, so a delete leaves it in place while a record
 that outlives the operation still holds it, and the last holder revokes it.
+
+The same holds where a create lands on an object another record already
+names: a construct renamed or moved gets a new logical id, created before the
+old one is deleted, and `Subscribe` returns the existing subscription while a
+queue or topic has one policy. An `AWS::SNS::Subscription` delete therefore
+leaves a subscription ARN another surviving record holds, and an
+`AWS::SQS::QueuePolicy` / `AWS::SNS::TopicPolicy` delete leaves a queue or
+topic another surviving record wrote with the same document (or wrote in this
+deploy), as CloudFormation does. A surviving record that wrote a different
+document earlier has that document put back instead of the slot cleared; one
+whose document is redacted in state is reported and left (issue
+[#7371](https://github.com/go-to-k/cdkd/issues/7371)).
+
+Every SDK provider's create is classified by what it does on such a held key
+— refuses, adopts the same physical id, upserts under another id, or always
+makes a new object — in the generated
+[held-key create table](_generated/held-key-creates.md); a new provider fails
+CI until it has a row, and one whose create lands on a held object names the
+guard its delete uses (issue
+[#7372](https://github.com/go-to-k/cdkd/issues/7372)):
+
+| Kind of create | Types | What the delete leaves |
+| --- | --- | --- |
+| Same object, same id | Listener, ECS service (same cluster), VPN gateway attachment | the object a surviving record names |
+| Upsert keyed on the id | Lambda EventInvokeConfig, CloudWatch AnomalyDetector | the slot, or the surviving record's settings put back |
+| Member added | VPN route propagation, listener certificate, IAM group membership | each member a surviving record adds |
+| Subnet association | SubnetNetworkAclAssociation | the subnet on the ACL a surviving record declares; a rollback that moves it points that record at the association id AWS minted ([#7395](https://github.com/go-to-k/cdkd/issues/7395)) |
+| Cloud Control | any type | a resource whose identifier another surviving Cloud Control record carries |
+| Cloud Control | SNS Subscription | a subscription ARN a surviving record of either route carries ([#7394](https://github.com/go-to-k/cdkd/issues/7394)) |
 
 `S3BucketProvider.assertExistingBucketRegion` is the create-side twin of
 `assertRegionMatch`. It reads the bucket's region from the
@@ -846,6 +941,60 @@ up beforehand, so `FSxFileSystemProvider` takes -- records, and so may later
 clean up -- only a file system whose `CreationTime` is no earlier than that
 token's first send in this process, on AWS's clock, and refuses any other
 ([#4428](https://github.com/go-to-k/cdkd/issues/4428)).
+
+## Preparing a delete the way the CloudFormation handler does
+
+CloudFormation's delete handler for some types removes what blocks the delete
+first: an IAM role's policies, a secret's replica regions, an Auto Scaling
+group's instances, an Elastic IP's association. A `delete()` that sends only
+the plain delete call fails there, or leaves the resource, while the AWS CDK
+CLI succeeds ([#6715](https://github.com/go-to-k/cdkd/issues/6715)).
+
+[`src/provisioning/delete-blocker-inventory.ts`](https://github.com/go-to-k/cdkd/blob/main/src/provisioning/delete-blocker-inventory.ts)
+(its rows in the `delete-blocker-rows-*.ts` modules beside it) lists, per
+SDK-provider type, what the handler removes, its source, and how `delete()`
+meets each one:
+
+| Disposition | Meaning | Checked by the unit test |
+| --- | --- | --- |
+| `handled` | `delete()` removes it first | the site holds the named call; the named unit test exists |
+| `refused` | `delete()` refuses, naming the blocker and the next step | the site holds the refusal text |
+| `open` | not met yet | an issue number |
+| no blockers | the handler removes nothing first | a cited source, and the SDK command `delete()` sends ([#7318](https://github.com/go-to-k/cdkd/issues/7318)) |
+
+A row with no blockers names the command its `delete()` sends, and
+`delete-blocker-delete-call-7318.test.ts` runs the registered provider's
+`delete()` against a stubbed SDK to check it is sent. A `delete()` that sends
+nothing is a `noop` row, allowed only where CloudFormation's handler removes
+nothing either; one that delegates (a nested stack destroys its child's
+resources) is a `tested` row naming a unit test. Both lists are shrink-only.
+
+Every registered type is a row or on the shrink-only unaudited list, so a new
+provider fails `delete-blocker-inventory.test.ts` until its type's handler is
+read. Run the preparation only when the blocker is present (one read on the
+delete path, or none until the plain call refuses), and never remove more than
+the handler does; a step that does goes in the row's `beyondCfn`.
+
+## Waiting out a name the delete still holds
+
+Some services accept a delete and keep the resource, and its name, in a
+`DELETING` state for a while. A same-name create in that window is refused
+with the text a live resource gets, so `delete()` waits until the resource is
+gone, as CloudFormation's handler does
+([#7424](https://github.com/go-to-k/cdkd/issues/7424)).
+[`src/provisioning/delete-name-hold-inventory.ts`](https://github.com/go-to-k/cdkd/blob/main/src/provisioning/delete-name-hold-inventory.ts)
+answers this for every type in the delete-blocker inventory:
+
+| Kind | Meaning | Checked by the unit test |
+| --- | --- | --- |
+| `held` | the name is held after the delete returns; `delete()` waits | the site holds the named wait; the named unit test exists |
+| `released` | the name is free when the delete returns | cited evidence |
+| `covered` | a brief hold no reachable path collides with | cited evidence, and the mechanism that absorbs it |
+| `unnamed` | nothing a create could collide on | cited evidence |
+
+A type not yet settled goes on the shrink-only unaudited list, never
+`released`. Wait only in the case that holds the name where one check can tell
+(a Step Functions state machine waits only with a running execution).
 
 ## Reporting a skipped delete
 
@@ -1066,10 +1215,10 @@ arms in `custom-resource-provider.ts` (and, since issue
 [#3938](https://github.com/go-to-k/cdkd/issues/3938) and
 [#3960](https://github.com/go-to-k/cdkd/issues/3960), its masked- and
 secret-reference-`ServiceToken` arms), the empty-policy-name arm in
-`iam-policy-provider.ts`, and both `AWS::IAM::UserToGroupAddition` arms in
-`iam-user-group-provider.ts`. Issue
+`iam-policy/delete.ts`, and both `AWS::IAM::UserToGroupAddition` arms in
+`iam-user-group/user-to-group-addition.ts`. Issue
 [#3878](https://github.com/go-to-k/cdkd/issues/3878) added the
-malformed-target-list arm in `iam-policy-provider.ts`: a recorded `Roles` /
+malformed-target-list arm in `iam-policy/delete.ts`: a recorded `Roles` /
 `Groups` / `Users` that is not a list of IAM names. Issue
 [#3888](https://github.com/go-to-k/cdkd/issues/3888) added the same arm for an
 `AWS::IAM::UserToGroupAddition` record's `Users`. Issue
@@ -1159,7 +1308,8 @@ untouched, as is `CustomResourceProvider`'s backing-Lambda-is-gone pre-check —
 those mean the resource IS gone. The deploy-engine / rollback-executor callers
 consume the return value as of issue
 [#1762](https://github.com/go-to-k/cdkd/issues/1762): the template-removal
-DELETE warns and keeps the record, a replacement delete fails the resource, and
+DELETE warns and keeps the record (as it does when that delete throws,
+[#6969](https://github.com/go-to-k/cdkd/issues/6969)), a replacement delete fails the resource, and
 a rollback delete counts as a per-op failure — except at the arm that deletes
 the NEW resource after the old one was already re-created, where the delete is
 best-effort and a skip only warns.
@@ -1477,6 +1627,38 @@ Measured per type (#5004): ElastiCache `CacheCluster` KEEPS
 (so `update()` sends nothing for a removed one) and RESETS
 `LogDeliveryConfigurations` (delivery disabled).
 
+**Every removal reset cites its measurement, inline ones included (#7506).**
+A reset written inside `update()` (a `?? []`, an empty-string sentinel,
+`false`, a `Delete*` / `Disable*` / `Stop*` call on an absent property) sits
+in no table, so the unit suite finds it from the wire instead: the SDK wire
+harness's `update-remove` probe flags every top-level property whose removal
+makes `update()` send something, and each one needs a row in
+`tests/unit/provisioning/sdk-wire-removal-resets.ts` citing the issue that
+carries its CloudFormation A/B (the #5004 method above). A reset that
+changes the wire with no row fails the wire suite naming the type and
+property; measure it, and where CloudFormation keeps the value, send nothing
+instead. Rows marked `UNMEASURED` predate the check and only shrink. Outside
+it: the rollback revert arms (`replayingState`), nested members (their own
+ledger, `sdk-wire-nested-removals.ts`), a removal that throws, and a default
+an `update()` sending one call every time also fills in when the property
+was never declared (the wire does not change).
+
+A reset must survive a SIBLING's removal in the same update too (#7677: SNS
+skipped the `FilterPolicyScope` reset whenever `FilterPolicy` was removed
+beside it). The harness removes each such property together with every
+other optional, updatable top-level property. It fails when the combined
+removal lacks a request member the solo removal sends, minus the other
+property's own values and what its removal sends anyway. The pairs it
+accepts are rows of `tests/unit/provisioning/sdk-wire-combined-removals.ts`,
+each pinning the members it skips, so a later change skipping another member
+fails. A row that skips the reset cites the issue or PR carrying the
+measurement or decision; an assumption that AWS may refuse the reset is not
+one. A `by design:` row instead explains a pair whose skipped members are not
+the reset at all: the sibling's own call, or an option of a call the
+sibling's removal no longer makes. Out of its sight: a reset whose value
+derives from the sibling's, or one serialized into the same member as the
+sibling (one JSON document carrying both), is taken for the sibling's own.
+
 `drift --revert` injects nothing: its previous side is an AWS readback, not a
 template, so `UpdateContext.removedProperties` is empty there. A local
 `clearOnUpdateRemoval` still reads that readback, which is what reverts a
@@ -1544,9 +1726,25 @@ Checklist when writing or reviewing an `update()`:
   `false` on both types. Every other measured removal (`DeletionProtection`,
   `EnableIAMDatabaseAuthentication`, `MonitoringInterval`, `EngineVersion`,
   `MonitoringRoleArn`, and more) is KEPT, so `update()` forwards it only when
-  present. A removed DBCluster `EnableHttpEndpoint: true` is the exception the
-  handler source shows: CloudFormation turns the Data API off
-  (`DisableHttpEndpoint`), and so does cdkd.
+  present. A removed DBCluster `EnableHttpEndpoint: true` and
+  `EnableLocalWriteForwarding: true` are the exceptions the handler source
+  shows: CloudFormation turns the Data API off (`DisableHttpEndpoint`) and
+  sends `EnableLocalWriteForwarding: false`, and so does cdkd. A removed
+  `AssociatedRoles` on either type detaches every recorded role, as the
+  handlers' `updateAssociatedRoles` removes the previous roles the desired
+  list lacks. A removed DBCluster `GlobalClusterIdentifier` (or `""`)
+  detaches the cluster in place with `RemoveFromGlobalCluster`, as the
+  handler's update does; an added or changed one fails there as immutable,
+  so cdkd refuses it before any write unless the live cluster is already a
+  member of that global cluster. Likewise a removed DBInstance
+  `SourceDBInstanceIdentifier` or `SourceDBClusterIdentifier` (a Multi-AZ DB
+  cluster's replica) promotes the read replica in place
+  (`PromoteReadReplica`, with the declared `BackupRetentionPeriod` and
+  `PreferredBackupWindow`); an added or changed one is refused unless the live
+  instance already replicates that source. An added, changed or removed DBCluster
+  `ReplicationSourceIdentifier`, by contrast, sends nothing and the cluster
+  keeps replicating: `ModifyDBCluster` has no such member, and the handler
+  neither sends it nor promotes the replica. cdkd warns instead.
 - A real CloudFormation A/B can show it KEEPS the live value: for
   `AWS::DLM::LifecyclePolicy`, `CreateInterval`, `RetainInterval`, `CopyTags`,
   `ExtendDeletion`, `CrossRegionCopyTargets` and `Exclusions` get no reset
@@ -1612,7 +1810,7 @@ Checklist when writing or reviewing an `update()`:
   does, so a cdkd-side reset would DIVERGE from template compatibility. The
   correct shape there is pass-through-nothing plus a WARN naming the sub-key
   and the explicit-declaration remedy (`warnOnUnremovablePoliciesSubKeys` in
-  `cognito-provider.ts`): under both A/B answers the only wrong option is
+  `cognito/update.ts`): under both A/B answers the only wrong option is
   silence, because the user who deleted the sub-key believes a change (often
   a TIGHTENING) landed. The same UserPool A/B for its other members (issue
   #1160): removal KEEPS `AccountRecoverySetting`, `SmsConfiguration`,
@@ -1622,6 +1820,9 @@ Checklist when writing or reviewing an `update()`:
   disabled. Measured the same way (issue #2762): removal KEEPS
   `IssuerConfiguration`, which warns too, and RESETS a customer-managed
   `KeyConfiguration` to `AWS_OWNED_KEY`, so omitting it is the removal.
+  Removal of `DcrConfiguration` turns registration OFF in CloudFormation
+  (`EnableStatus: Disabled`) while an omitting `UpdateUserPool` keeps it, so
+  `update()` sends that `Disabled` block itself (PR #6630).
   `AWS::AutoScaling::AutoScalingGroup` is the per-type split (real
   CloudFormation A/B, issue #5004): removal RESETS `InstanceMaintenancePolicy`,
   `MaxInstanceLifetime`, `CapacityReservationSpecification`,
@@ -1679,7 +1880,11 @@ Checklist when writing or reviewing an `update()`:
   `PubliclyAccessible: true` that then failed and rolled back left it true too
   (read after UPDATE_ROLLBACK_COMPLETE and about four minutes later), so a
   rollback sends no reset either. Not measured:
-  `ServerlessScalingConfiguration` and `NetworkType`.
+  `ServerlessScalingConfiguration` and `NetworkType`. An update attaches only
+  the roles the template added, so a declared role detached outside cdkd is
+  not attached again; that follows the RDS handlers' `updateAssociatedRoles`,
+  which the Neptune DBCluster shares through cdkd's role plan, and is not
+  measured on Neptune.
   Real CloudFormation measurement, go-to-k/cdkd#5638 (us-east-1, CloudTrail's
   request parameters of each handler call): a Neptune DBCluster with
   `SourceDBClusterIdentifier` calls `RestoreDBClusterToPointInTime`, winning
@@ -1863,7 +2068,15 @@ Checklist when writing or reviewing an `update()`:
   the shape the way CFn does? For a PRESENT block missing a required member,
   the answer is the pre-flight in `src/provisioning/nested-required.ts`, which
   reads the fixtures' per-PATH `nestedRequired` section (inline nested objects
-  included) and refuses only for its measured `CFN_ENFORCED_TYPES`.
+  included) and refuses only for its measured `CFN_ENFORCED_TYPES`. A
+  MISSING top-level required property is refused the same way by
+  `src/provisioning/top-level-required.ts` (issue #7571), from each fixture's
+  `definitionRequired['#top']` list, for its own measured
+  `CFN_ENFORCED_TOP_LEVEL_TYPES`; a top-level key the type does NOT have, by
+  `src/provisioning/undeclared-properties.ts` (issue #7573), which confirms
+  each hit against the live `DescribeType` schema before refusing. A provider
+  writing a property the schema lacks fails `undeclared-properties.test.ts`
+  until CloudFormation's verdict on it is measured.
   Answering the second question no longer needs a live `describe-type`: since
   issue #1800 each `tests/fixtures/cfn-schemas/*.json` carries a
   `definitionRequired` section (per definition, its `required` list; the
@@ -2241,7 +2454,7 @@ Two placement rules go with it:
 
     **And the corollary's own corollary: keeping the handler armed for longer
     moves the window a signal can arrive in, so re-check anything that READS the
-    interrupt.** `destroy-runner.ts` assigns `result.interrupted` once, inside
+    interrupt.** `destroy-runner/under-lock.ts` assigns `result.interrupted` once, inside
     its `try` — so arming across the teardown made a first Ctrl-C there set
     `lock.interrupted` after the only read, leaving the flag false and letting
     `destroy --all` delete the next stack. It re-syncs with
@@ -2335,10 +2548,12 @@ it substitutes the orphan's **recorded** attribute instead wherever cdkd's own
 `Fn::GetAtt` resolution would serve that value, and keeps the live answer only
 when the record lacks it or holds a value that cannot be spliced (a
 redaction mask, a `{{resolve:...}}` reference, a stale placeholder ARN, a VPC's
-`Ipv6CidrBlocks`, an impossible empty value). A credential-named attribute
+`Ipv6CidrBlocks`, a subnet's `Ipv6CidrBlocks`, `NetworkAclAssociationId` or
+`BlockPublicAccessStates`, an impossible empty value). A credential-named attribute
 (`SecretAccessKey`), a known secret-valued attribute (an AppSync API key's
-`ApiKey`, an IPAM verification token's `TokenValue`, an IVS stream key's
-`Value`), a value holding a
+`ApiKey`, an IVS stream key's `Value`, or any other `Fn::GetAtt` attribute the
+reviewed classification in `scripts/credential-attribute-classification.ts`
+calls a credential), a value holding a
 credential-named key, and any custom-resource attribute are never taken from
 the record, since the value may be a plaintext secret. A live read that fails
 or answers nothing leaves the reference unresolvable without `--force`, as it
@@ -2388,6 +2603,8 @@ the small additional call is reasonable to add.
 
 If the provider omits the key on the empty path (e.g. `if (cfg.Environment?.Variables) result['Environment'] = ...`), then on a resource that was deployed WITHOUT that key in its template, `state.observedProperties` never carries the key — and the comparator's state-keys-only walk skips the field forever. A user adding the property in the AWS console after deploy is **silently invisible** to drift.
 
+The placeholder makes such an add visible only for a scalar placeholder (`''`, `false`, a default), for a key the template declares, or for a key listed in `UNDECLARED_EMPTY_COMPARED_KEYS` (`src/cli/commands/drift/baseline-keys.ts`). An undeclared key captured as an empty container (`[]`, `{}`, `null`) is otherwise skipped (`undeclaredEmptyObservedKeys`, issue [#1498](https://github.com/go-to-k/cdkd/issues/1498)): keys another resource or AWS fills after the deploy would drift forever, and `--revert` would strip that other writer's configuration. A key joins that table only when it is measured that nothing else writes it and that a revert from the empty baseline clears it (issue [#6651](https://github.com/go-to-k/cdkd/issues/6651)).
+
 Use these placeholders consistently:
 
 | Type | Placeholder | Example |
@@ -2435,9 +2652,11 @@ See [tests/unit/provisioning/lambda-function-provider-readcurrentstate.test.ts](
 
 This is the **structural defense** against the "provider author forgets to emit a key" regression class. Without it, the bug only surfaces when a user runs drift on a resource configured exactly the way the test missed (and PR review missed). The test makes silent regression mechanically impossible — a refactor that drops a placeholder fails the key-set assertion immediately.
 
+Across providers, `vp run audit:drift-readback-coverage:check` (CI) fails on a handled, schema-writable top-level property a `readCurrentState` never names, unless `getDriftUnknownPaths` declares it whole or `DRIFT_READBACK_BASELINE` in `scripts/gen-drift-readback-coverage.ts` records why (issue [#6696](https://github.com/go-to-k/cdkd/issues/6696)). Returning a baselined property means deleting its entry.
+
 **The `properties` argument is the DESIRED side, and gating an emission on it is a fix with a TRANSITION COST — do not reach for it alone** (issues [#1742](https://github.com/go-to-k/cdkd/issues/1742) / [#1760](https://github.com/go-to-k/cdkd/issues/1760)). Every caller passes the resource's state-recorded / template-resolved bag (`drift.ts`, the deploy engine's observed capture, `import.ts`, `state.ts`), so a provider CAN ask what the user actually declared, and the temptation is to use that to stop emitting an AWS-COMPUTED value the desired side can never carry.
 
-**The half that is easy to miss:** `observedProperties` bags already in S3 were written by a binary that DID emit the member. The moment the new binary stops, the comparison is `baseline has it` vs `aws side undefined`, and the first `cdkd drift` after the upgrade reports a one-sided phantom on every such resource. It does not self-heal — the observed capture runs only on CREATE / UPDATE, and the auto-refresh skips a record that already has a capture (the one it revisits, a baseline holding a `***` mask, is re-captured only when the readback reproduces that baseline, which a missing member prevents) — so the window is however long until the user's next deploy, which is exactly when they are running `drift` instead. Measured live on `AWS::DynamoDB::Table` (#1760).
+**The half that is easy to miss:** `observedProperties` bags already in S3 were written by a binary that DID emit the member. The moment the new binary stops, the comparison is `baseline has it` vs `aws side undefined`, and the first `cdkd drift` after the upgrade reports a one-sided phantom on every such resource. It does not self-heal — the observed capture runs only on CREATE / UPDATE (and a rollback's in-place restore), and the auto-refresh skips a record that already has a capture (the one it revisits, a baseline holding a `***` mask, is re-captured only when the readback reproduces that baseline, which a missing member prevents) — so the window is however long until the user's next deploy, which is exactly when they are running `drift` instead. Measured live on `AWS::DynamoDB::Table` (#1760).
 
 So the emission gate needs a companion that removes the path from the COMPARISON too:
 
@@ -2513,7 +2732,9 @@ Path matching uses the same shared `matchesPathPrefix` rule as `getDriftUnknownP
 
 **Append `[]` to declare the path ALONE** (issue [#1783](https://github.com/go-to-k/cdkd/issues/1783)). Because this walk descends into array elements (see the divergence note below), a subtree entry for an object list also claims every array nested *inside* its elements — and that is frequently wrong: `AWS::DynamoDB::Table.GlobalSecondaryIndexes` is an unordered set keyed by `IndexName`, but each element carries a `KeySchema` that is order-SIGNIFICANT (HASH before RANGE), so `'GlobalSecondaryIndexes'` would sort the per-index key schema too and **hide a real key change**. `'GlobalSecondaryIndexes[]'` sorts the list and stops there. The marker is understood by `getDriftUnknownPaths()` as well, so the two lists keep one spelling; a bare `'[]'` matches nothing.
 
-Two element shapes are sorted, each only when the array is **homogeneous** in it: every element a plain string (sorted lexically), or every element a plain object (sorted by a key-order-independent canonical JSON — issue [#1620](https://github.com/go-to-k/cdkd/issues/1620)). Key order deliberately does not participate: AWS's readback order for an object's own keys is no more guaranteed than its order for the list, so sorting on a raw `JSON.stringify` would reintroduce the phantom drift the pass exists to remove. A MIXED array, and a nested array inside a declared path, are both left alone — so a mis-declared path can never reorder a heterogeneous or array-valued list.
+Four element shapes are sorted, each only when the array is **homogeneous** in it: every element a plain string (sorted lexically), every element a finite number (sorted numerically, issue [#7271](https://github.com/go-to-k/cdkd/issues/7271)), every element an array (an array of arrays, by canonical JSON, issue [#7279](https://github.com/go-to-k/cdkd/issues/7279)), or every element a plain object (sorted by a key-order-independent canonical JSON — issue [#1620](https://github.com/go-to-k/cdkd/issues/1620)). Key order deliberately does not participate: AWS's readback order for an object's own keys is no more guaranteed than its order for the list, so sorting on a raw `JSON.stringify` would reintroduce the phantom drift the pass exists to remove. A MIXED array is left alone, so a mis-declared path can never reorder a heterogeneous list; an inner list of an array of arrays is reached only by an `<item>` entry.
+
+**A list the registry schema marks `"insertionOrder": false` needs no declaration, on either route** (issues [#7271](https://github.com/go-to-k/cdkd/issues/7271), [#7274](https://github.com/go-to-k/cdkd/issues/7274)): `calculateResourceDrift` adds every such array of the record's type to the provider's own declarations, and `CloudControlProvider.getDriftUnorderedPaths` answers the same list. Each path is leaf-only and comes from a committed snapshot (`src/provisioning/unordered-paths-snapshot.generated.ts`, rendered by `vp run gen:unordered-paths` from `tests/fixtures/cfn-registry-unordered-paths.json`, which the weekly schema refresh re-captures), so drift makes no `DescribeType` call for it. A list the schema marks `insertionOrder: true`, or leaves unmarked (the registry default), stays positional, which is how CloudFormation drift detection reads the keyword, except for an unmarked list measured live to come back in AWS's own order: a `measured-unordered` row in `POSITIONAL_LIST_CLASSIFICATION` (`src/provisioning/positional-list-classification.ts`, issues [#7412](https://github.com/go-to-k/cdkd/issues/7412), [#7414](https://github.com/go-to-k/cdkd/issues/7414)). Add one only with a read showing the reorder, since `uniqueItems: true` is no evidence (a Lambda `ImageConfig.Command` carries it). A type with a row classifies every positional `uniqueItems` list its schema has (`measured-unordered`, `order-significant` or `unmeasured`, the last two staying positional), read from `tests/fixtures/cfn-registry-positional-set-paths.json`, which the weekly schema refresh re-captures; a unit test fails on a list the row leaves out. Two segment tokens name what a dotted path cannot ([#7279](https://github.com/go-to-k/cdkd/issues/7279)). `<key>` matches any map key, as one segment even when the key holds a `.`. `<item>` names the inner lists of an array of arrays. A plain entry never reaches an inner list. To keep a schema-unordered list positional on purpose (AWS acts on its order), add its path to `ORDER_SIGNIFICANT_ID_ARRAY_PATHS` in `src/analyzer/drift-normalize.ts`, which keeps it out of every sort; your provider's `getDriftUnorderedPaths` only adds paths.
 
 `ElasticLoadBalancingV2::TargetGroup.Targets` is the object-array case. It also shows the two things a readback of an unordered set has to get right that no amount of sorting fixes.
 
@@ -2523,9 +2744,9 @@ Two element shapes are sorted, each only when the array is **homogeneous** in it
 
 One semantic divergence from `getDriftUnknownPaths()`, required for this pass to work: the comparator compares arrays wholesale and never descends into elements, so an ignore-path can never cross an array. This normalizer *does* descend into array elements, giving each the parent's path. A path like `'Items.Aliases'` is therefore meaningful for `getDriftUnorderedPaths()` (it reaches an `Aliases` array inside each `Items` element) while being inert as an ignore-path. The divergence is strictly more permissive.
 
-**Only declare a path AWS documents — or you can demonstrate — as order-insensitive.** The failure modes are not symmetric: an undeclared unordered set produces a *visible* false positive the user can see and correct, but declaring an order-*significant* list silently hides real drift, which is the worse failure for a drift tool. FSx's `SelfManagedActiveDirectoryConfiguration.DnsIps` is left undeclared for exactly this reason (DNS resolver lists are conventionally preference-ordered and AWS documents no set semantics), as is ElastiCache's `PreferredAvailabilityZones` (documented as positionally aligned to node index).
+**Only declare a path AWS documents — or you can demonstrate — as order-insensitive.** The failure modes are not symmetric: an undeclared unordered set produces a *visible* false positive the user can see and correct, but declaring an order-*significant* list silently hides real drift, which is the worse failure for a drift tool. FSx's `SelfManagedActiveDirectoryConfiguration.DnsIps` is left undeclared for exactly this reason (DNS resolver lists are conventionally preference-ordered and AWS documents no set semantics), as is ElastiCache's `PreferredAvailabilityZones` (documented as positionally aligned to node index). Its readback instead lists the live nodes' zones in the order the template declares them: a node never moves between zones, so only the multiset of zones (a zone two nodes share counts twice) can change out of band.
 
-**Do NOT sort inside the reverse-mapper instead.** It looks like a one-liner, but it breaks the `properties` fallback baseline: `runDriftForStack` uses `observedProperties` as the baseline only when present and falls back to the template `properties` otherwise, so for a resource deployed before observed-capture the baseline would be the user's TEMPLATE order while the read side is sorted — manufacturing drift instead of removing it. The normalizer runs on both comparison sides, which is exactly the property needed.
+**Do NOT sort inside the reverse-mapper instead.** It looks like a one-liner, but it breaks the `properties` fallback baseline: `runDriftForStack` uses `observedProperties` as the baseline only when present and falls back to the template `properties` otherwise, so for a resource deployed before observed-capture the baseline would be the user's TEMPLATE order while the read side is sorted — manufacturing drift instead of removing it. The normalizer runs on both comparison sides, which is exactly the property needed. Putting the read list in the order the template DECLARES (`inDeclaredOrder` in `src/provisioning/declared-order.ts`) is not such a sort: the `properties` baseline is in that order, and an observed baseline captured through the same readback is too.
 
 ### `canonicalizeDriftProperties()` for a member INSIDE an array element
 
@@ -2570,6 +2791,10 @@ When `readCurrentState` starts emitting something it used to omit, every `observ
 The reverse change, a readback that STOPS emitting something, is the one case where the hook drops from the baseline. `AWS::DynamoDB::Table` reads back only the `WarmThroughput` members cdkd sends (issue [#3777](https://github.com/go-to-k/cdkd/issues/3777)), so a baseline block is trimmed to the members the recorded declaration sends, read from the `properties` argument the hook also receives. Key such a trim on the declaration, never on what the readback omitted alone: a member AWS transiently fails to report must stay reported (the ELBv2 case below reads the readback only for a key the template never declared). That is safe only because a warm-throughput member missing from the desired side is not a removal: every send site coerces the block to its usable members, and AWS cannot lower or unset warm throughput. Before copying it, check that the same holds for your member.
 
 The ELBv2 attribute bags (`LoadBalancerAttributes`, `TargetGroupAttributes`, `ListenerAttributes`) are the one trim that reads the readback too (issue [#4144](https://github.com/go-to-k/cdkd/issues/4144)). A baseline entry is dropped only when its key is undeclared AND missing from the readback. That is safe because no Modify*Attributes call removes a key, and the key set otherwise moves only with configuration that is compared on its own (a listener's protocol), so a key AWS stopped reporting is the service's own change, never drift. An empty readback bag is treated as a failed read and trims nothing. A declared key stays reported, as does a value change on a key both sides hold and a key only the readback holds. The last one cannot be told apart from an operator's value in one read, so it stays reported, but `update()` on `desiredFromAwsReadback` never sends it as a removal (issue [#4147](https://github.com/go-to-k/cdkd/issues/4147)): the removal value would be a guess, and a rejected one fails the whole Modify*Attributes call.
+
+`AWS::EC2::SecurityGroupIngress` drops `SourceSecurityGroupOwnerId` from a baseline when the record does not declare it (issue [#7620](https://github.com/go-to-k/cdkd/issues/7620)): the readback leaves an undeclared peer owner out, and a baseline `drift --accept` recorded earlier can hold it. That is safe because `update()` sends only a declared owner, and a security group id names exactly one owner, so the owner cannot drift on its own.
+
+A key that was SKIPPED (a `getDriftUnknownPaths` entry) and is now read takes the other direction (issue [#6854](https://github.com/go-to-k/cdkd/issues/6854)): completing the legacy baseline from the readback would keep hiding a change made while the key was skipped. `src/provisioning/drift-declared-projection.ts` gives such a baseline the recorded template value, the value the deploy sent, and projects both sides onto the members the template declares, dropping an undeclared member only where it holds a value the service is measured (or documented) to fill, so a member added out of band still reports (DLM `PolicyDetails`, EMR `AutoTerminationPolicy` / `ManagedScalingPolicy`). `--revert` then sends the declared members, as a deploy does. A recorded value holding a `{{resolve:` reference or a mask is not what was sent, so that baseline is completed from the readback instead. Use it only where every send site sends the whole declared value.
 
 It is non-mutating and returns both inputs by identity when nothing applies. It is async only so a provider can resolve the same client region its readback used; it issues no AWS call.
 
@@ -2754,7 +2979,7 @@ A template property in neither `handledProperties` nor the allow set normally
 auto-routes the resource through Cloud Control (issue #614), and so does a key
 the schema snapshot does not know (#3713). If your provider covers a
 `ProvisioningType: NON_PROVISIONABLE` type (e.g. `AWS::FSx::FileSystem`,
-`AWS::CodeBuild::Project`), that route target does not exist — Cloud Control
+`AWS::IAM::Policy`), that route target does not exist — Cloud Control
 has no handlers — and the generated Tier 3 set cannot catch it: it excludes
 SDK-covered types by design, so `isNonProvisionable()` returns false once the
 audit is regenerated after your provider is registered. Add the type to
@@ -2770,6 +2995,15 @@ and it is per TYPE, so a provider class that also serves provisionable types
 (`EC2Provider` for `AWS::EC2::NetworkAclEntry`) needs nothing else.
 `property-coverage-cc-fallback-binding.test.ts` fails while a registered type is
 still in the Tier 3 set and missing from the list.
+
+The list goes stale when AWS gives a type Cloud Control handlers. The daily
+provider-coverage refresh records the registered types AWS still reports
+`NON_PROVISIONABLE` (`tier1NonProvisionable` in
+`docs/_generated/provider-coverage.json`), and
+`sdk-provider-non-provisionable-measured.test.ts` fails when the list and that
+measurement disagree. Then take the type out of the list (and drop a
+`disableCcApiFallback` its provider kept for the same reason), or keep it with
+the reason Cloud Control cannot address cdkd's resource.
 
 `readonly disableCcApiFallback = true;` on a provider class is the other
 opt-out: it covers every type the class serves, for a provider that must not
@@ -2828,7 +3062,9 @@ Newly unaccounted writable properties land in `_todo-backfill.json`; do not file
 
 There is deliberately **no CI staleness check** on `main`. It would go red whenever AWS publishes a property — noise on a schedule nobody controls, the same reasoning `gen:aws-cli-removals` carries in `vite.config.ts`. A scheduled job whose red is confined to its own PR is the shape that argument leaves open.
 
-**What stays on the SDK route.** An unrecognized property does not route in four cases. The first three produce a deploy-time **warning** that names the property, says it will not reach AWS, and gives the reason; the fourth is silent:
+**Refused first, on most types.** Before routing, the deploy pre-flight (`src/provisioning/undeclared-properties.ts`, #7573) refuses an unrecognized property on the types CloudFormation was measured to refuse one on, once the type's live `DescribeType` schema confirms it lacks the property too. So on those types the rows below apply only to a property AWS published after the snapshot, a read-only one, and one `--prefer-sdk-route` names that the provider does not write.
+
+**What stays on the SDK route.** An unrecognized property does not route in five cases. All but the `--prefer-sdk-route` one produce a deploy-time **warning** that names the property, says it will not reach AWS, and gives the reason:
 
 | Case | Why it stays |
 | --- | --- |
@@ -2836,8 +3072,9 @@ There is deliberately **no CI staleness check** on `main`. It would go red whene
 | The type has no usable Cloud Control route | Its provider declares `disableCcApiFallback`, the type is `NON_PROVISIONABLE`, or its Cloud Control handler cannot manage it (a `'cc-broken'` sticky-CC exemption). |
 | The resource was deployed on the SDK route with the property, and its value is unchanged | cdkd keeps an existing resource on its route. Changing the value routes it. |
 | `--prefer-sdk-route <Type>:<Prop>` names it | You chose the drop; the warning is suppressed. |
+| The type is one CloudFormation ignores such a property on (`AWS::Logs::LogGroup`, `AWS::EC2::SecurityGroup`, measured) and its live `DescribeType` schema lacks the property too | Cloud Control would refuse it where CloudFormation deploys (#7587). The deploy pre-flight (`src/provisioning/cfn-ignored-properties.ts`) reads the live schema only for such a type carrying such a key; a property the live schema has still routes, and a failed read keeps today's route. A resource that routes for another reason (another unwired property, a `provisionedBy: cc-api` record) leaves the key out of what it sends Cloud Control, warning the same way, and its state record keeps the key so the next deploy diffs clean (#7594). Standalone `cdkd diff` does not read the live schema, so it shows the Cloud Control route. |
 
-A misspelled property on a new resource, or one newly added, is routed like any other and Cloud Control rejects it with `Unsupported property`, as CloudFormation does.
+A misspelled property is refused by that pre-flight. On a type it does not check, a misspelled property on a new resource, or one newly added, is routed like any other and Cloud Control rejects it with `extraneous key [...] is not permitted`, as CloudFormation does on most types (on `AWS::Logs::LogGroup` / `AWS::EC2::SecurityGroup` it stays on the SDK route, row above, #7587).
 
 ### "Bogus" entries and the tolerance list
 
@@ -2854,7 +3091,7 @@ resources ALREADY deployed. A resource recorded `provisionedBy: 'cc-api'`
 stays on Cloud Control by default, so the backfill you just landed speeds up
 new resources only — every existing one keeps paying Cloud Control latency
 until the type is admitted to `STICKY_CC_MIGRATION_EXEMPT`
-([`src/provisioning/provider-registry.ts`](https://github.com/go-to-k/cdkd/blob/main/src/provisioning/provider-registry.ts),
+([`src/provisioning/provider-registry/sticky-exempt.ts`](https://github.com/go-to-k/cdkd/blob/main/src/provisioning/provider-registry/sticky-exempt.ts),
 issue [#2719](https://github.com/go-to-k/cdkd/issues/2719)).
 
 Consider admitting a type in the same PR that empties its `sdkUnwired` map, or
@@ -2887,7 +3124,12 @@ To admit a type:
    a STRICT `normalizeCcPhysicalId` (it throws on anything but the measured
    Cloud Control form) and the fixture must observe its output equal to the
    live SDK id (`AWS::ECS::Service`, issue
-   [#5654](https://github.com/go-to-k/cdkd/issues/5654)).
+   [#5654](https://github.com/go-to-k/cdkd/issues/5654)). A normalizer may
+   also read the record's properties and its region, account and partition,
+   when the SDK id is not inside the Cloud Control id (a web ACL ARN, a
+   repository name). It still validates the Cloud Control id's measured shape,
+   and where the id and the properties name the same value it refuses a
+   mismatch (issue [#6490](https://github.com/go-to-k/cdkd/issues/6490)).
 3. Write or extend an integ fixture that OBSERVES the flip on a live resource:
    deploy, force the resource onto Cloud Control with `--recreate-via-cc-api`,
    redeploy with a real property change, then assert the physical id is

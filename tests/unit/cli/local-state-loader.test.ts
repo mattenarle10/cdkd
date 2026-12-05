@@ -14,7 +14,7 @@ const mocks = vi.hoisted(() => ({
    *
    * This — NOT the `S3StateBackend` constructor's third argument — is where
    * `--region` actually decides an ENDPOINT: `S3StateBackend` reads only
-   * `profile` / `credentials` out of that bag (`src/state/s3-state-backend.ts`),
+   * `profile` / `credentials` out of that bag (`src/state/s3-state-backend/client.ts`),
    * while the client the backend is handed comes from `new AwsClients({ region
    * })`. Asserting only the backend's bag left the fix unfenced — reverting the
    * `AwsClients` line alone kept the whole suite green.
@@ -27,7 +27,7 @@ vi.mock('../../../src/cli/config-loader.js', () => ({
 }));
 
 vi.mock('../../../src/state/s3-state-backend.js', () => ({
-  S3StateBackend: vi.fn().mockImplementation((...args: unknown[]) => {
+  S3StateBackend: vi.fn((...args: unknown[]) => {
     mocks.backendCtorMock(...args);
     return {
       verifyBucketExists: mocks.verifyBucketExistsMock,
@@ -59,6 +59,7 @@ vi.mock('../../../src/utils/aws-clients.js', async (importOriginal) => {
 });
 
 import { loadStateForStack } from '../../../src/cli/commands/local-state-loader.js';
+import { recordEmulatorDefaultRegion } from '../../../src/utils/emulator-default-region.js';
 import { getAwsClients, resetAwsClients } from '../../../src/utils/aws-clients.js';
 import { getLogger } from '../../../src/utils/logger.js';
 import {
@@ -145,6 +146,42 @@ describe('loadStateForStack — globalClients lifecycle', () => {
     expect(() => fresh.s3).not.toThrow();
   });
 
+  it('scopedClients: the read publishes nothing global and leaves an existing global intact (mixed mode, #6150)', async () => {
+    mocks.resolveStateBucketWithDefaultMock.mockResolvedValue('test-bucket');
+    mocks.verifyBucketExistsMock.mockImplementation(async () => {
+      // DURING the read, the global is still the caller's.
+      expect(getAwsClients()).toBe(before);
+    });
+    mocks.listStacksMock.mockResolvedValue([{ stackName: 'MyStack', region: 'us-east-1' }]);
+    mocks.getStateMock.mockResolvedValue({ state: { stackName: 'MyStack', resources: {} }, etag: 'e' });
+    const before = getAwsClients();
+    const result = await loadStateForStack('MyStack', 'us-east-1', {
+      statePrefix: 'cdkd',
+      region: 'us-east-1',
+      scopedClients: true,
+    });
+    expect(result?.region).toBe('us-east-1');
+    expect(mocks.verifyBucketExistsMock).toHaveBeenCalledTimes(1);
+    // ...and after it: not replaced, not reset.
+    expect(getAwsClients()).toBe(before);
+  });
+
+  it("warn: the read's warnings go to the given sink instead of the logger", async () => {
+    mocks.resolveStateBucketWithDefaultMock.mockResolvedValue('test-bucket');
+    mocks.verifyBucketExistsMock.mockResolvedValue(undefined);
+    mocks.listStacksMock.mockResolvedValue([]);
+    const sink = vi.fn();
+    const result = await loadStateForStack('MyStack', 'us-east-1', {
+      statePrefix: 'cdkd',
+      region: 'us-east-1',
+      warn: sink,
+    });
+    expect(result).toBeUndefined();
+    expect(sink).toHaveBeenCalledTimes(1);
+    expect(String(sink.mock.calls[0]![0])).toContain('no cdkd state found');
+    expect(warnSpy).not.toHaveBeenCalled();
+  });
+
   it('resets globalClients after a bucket-resolution failure (warn-and-fall-back path)', async () => {
     mocks.resolveStateBucketWithDefaultMock.mockRejectedValue(new Error('bucket lookup failed'));
 
@@ -212,7 +249,7 @@ describe('loadStateForStack — globalClients lifecycle', () => {
       // The regression this pins: the raw `===` returned `undefined` here and
       // never issued a getState at all (silent fall-back, exit 0).
       expect(result?.region).toBe('us-east-1');
-      expect(mocks.getStateMock).toHaveBeenCalledWith('MyStack', 'us-east-1');
+      expect(mocks.getStateMock).toHaveBeenCalledWith('MyStack', 'us-east-1', { readOnly: true });
     });
 
     it('leaves an already-canonical --stack-region byte-identical', async () => {
@@ -224,7 +261,7 @@ describe('loadStateForStack — globalClients lifecycle', () => {
       });
 
       expect(result?.region).toBe('us-east-1');
-      expect(mocks.getStateMock).toHaveBeenCalledWith('MyStack', 'us-east-1');
+      expect(mocks.getStateMock).toHaveBeenCalledWith('MyStack', 'us-east-1', { readOnly: true });
     });
 
     it('keys getState with the RECORD spelling when the record is the upper-cased side', async () => {
@@ -239,7 +276,7 @@ describe('loadStateForStack — globalClients lifecycle', () => {
       });
 
       expect(result?.region).toBe('US-EAST-1');
-      expect(mocks.getStateMock).toHaveBeenCalledWith('MyStack', 'US-EAST-1');
+      expect(mocks.getStateMock).toHaveBeenCalledWith('MyStack', 'US-EAST-1', { readOnly: true });
       // The feared shape of an over-eager fix: keying the read off the folded
       // FLAG, which names an object that does not exist.
       expect(mocks.getStateMock).not.toHaveBeenCalledWith('MyStack', 'us-east-1');
@@ -271,7 +308,7 @@ describe('loadStateForStack — globalClients lifecycle', () => {
       });
 
       expect(result?.region).toBe('US-EAST-1');
-      expect(mocks.getStateMock).toHaveBeenCalledWith('MyStack', 'US-EAST-1');
+      expect(mocks.getStateMock).toHaveBeenCalledWith('MyStack', 'US-EAST-1', { readOnly: true });
     });
 
     it('quotes the --stack-region hole when the stack spans regions with no synth match (go-to-k/cdkd#4295)', async () => {
@@ -334,7 +371,7 @@ describe('loadStateForStack — globalClients lifecycle', () => {
       });
 
       expect(result?.region).toBe('us-east-1');
-      expect(mocks.getStateMock).toHaveBeenCalledWith('MyStack', 'us-east-1');
+      expect(mocks.getStateMock).toHaveBeenCalledWith('MyStack', 'us-east-1', { readOnly: true });
     });
 
     /**
@@ -365,7 +402,7 @@ describe('loadStateForStack — globalClients lifecycle', () => {
         });
 
         expect(result?.region).toBe('us-east-1');
-        expect(mocks.getStateMock).toHaveBeenCalledWith('MyStack', 'us-east-1');
+        expect(mocks.getStateMock).toHaveBeenCalledWith('MyStack', 'us-east-1', { readOnly: true });
         // The shape a fold-only `find` emits: the FIRST canonical-equal ref,
         // i.e. a record the user did not name.
         expect(mocks.getStateMock).not.toHaveBeenCalledWith('MyStack', 'US-EAST-1');
@@ -380,7 +417,7 @@ describe('loadStateForStack — globalClients lifecycle', () => {
         });
 
         expect(result?.region).toBe('US-EAST-1');
-        expect(mocks.getStateMock).toHaveBeenCalledWith('MyStack', 'US-EAST-1');
+        expect(mocks.getStateMock).toHaveBeenCalledWith('MyStack', 'US-EAST-1', { readOnly: true });
         expect(mocks.getStateMock).not.toHaveBeenCalledWith('MyStack', 'us-east-1');
       });
 
@@ -436,7 +473,7 @@ describe('loadStateForStack — globalClients lifecycle', () => {
         });
 
         expect(result?.region).toBe('us-east-1');
-        expect(mocks.getStateMock).toHaveBeenCalledWith('MyStack', 'us-east-1');
+        expect(mocks.getStateMock).toHaveBeenCalledWith('MyStack', 'us-east-1', { readOnly: true });
         expect(mocks.getStateMock).not.toHaveBeenCalledWith('MyStack', 'US-EAST-1');
       });
 
@@ -502,6 +539,24 @@ describe('loadStateForStack — globalClients lifecycle', () => {
        */
       const awsClientsConfig = (): Record<string, unknown> =>
         (mocks.awsClientsCtorMock.mock.calls[0]?.[0] ?? {}) as Record<string, unknown>;
+
+      it('ranks an --aws-emulator run default below the synth region (go-to-k/cdkd#6270)', async () => {
+        primeState([{ stackName: 'MyStack', region: 'us-west-2' }]);
+        await withEnvRegion({ AWS_REGION: 'eu-south-1' }, async () => {
+          recordEmulatorDefaultRegion('eu-south-1');
+          await loadStateForStack('MyStack', 'us-west-2', { statePrefix: 'cdkd' });
+          expect(mocks.resolveStateBucketWithDefaultMock).toHaveBeenLastCalledWith(
+            undefined,
+            'us-west-2'
+          );
+          // No synth region: the run default, not the `us-east-1` literal.
+          await loadStateForStack('MyStack', undefined, { statePrefix: 'cdkd' });
+          expect(mocks.resolveStateBucketWithDefaultMock).toHaveBeenLastCalledWith(
+            undefined,
+            'eu-south-1'
+          );
+        });
+      });
 
       it('hands resolveStateBucketWithDefault the FOLDED region from AWS_REGION', async () => {
         primeState([{ stackName: 'MyStack', region: 'cn-north-1' }]);

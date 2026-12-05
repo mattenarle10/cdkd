@@ -1,5 +1,12 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vite-plus/test';
 
+// go-to-k/cdkd#7025 step 6: this file's fake AWS keeps answering the drifted
+// read after an update, so the post-revert re-read is stubbed out here; it is
+// covered by `tests/unit/cli/drift-revert-verify-7025.test.ts`.
+vi.mock('../../../src/cli/commands/drift/revert-verify.js', () => ({
+  verifyRevertedStack: vi.fn(async () => ({ notApplied: 0, unverified: 0 })),
+}));
+
 /**
  * `cdkd drift` must not re-resolve a state-recorded secret reference against
  * the CONSUMER's region when the expression belongs to a PRODUCER's (issue
@@ -169,7 +176,7 @@ const mockListStacks = vi.fn<() => Promise<Array<{ stackName: string; region?: s
 const mockVerifyBucketExists = vi.fn<() => Promise<void>>();
 const mockSaveState = vi.fn<() => Promise<string>>();
 vi.mock('../../../src/state/s3-state-backend.js', () => ({
-  S3StateBackend: vi.fn().mockImplementation(() => ({
+  S3StateBackend: vi.fn(() => ({
     destroyClient: vi.fn(),
     getState: mockGetState,
     listStacks: mockListStacks,
@@ -181,22 +188,20 @@ vi.mock('../../../src/state/s3-state-backend.js', () => ({
 const mockAcquireLock = vi.fn<() => Promise<boolean>>();
 const mockReleaseLock = vi.fn<() => Promise<void>>();
 vi.mock('../../../src/state/lock-manager.js', () => ({
-  LockManager: vi.fn().mockImplementation(() => ({
+  LockManager: vi.fn(() => ({
     acquireLock: mockAcquireLock,
     releaseLock: mockReleaseLock,
   })),
 }));
 
 const mockRegistryGetProvider = vi.fn<(resourceType: string) => unknown>();
-const mockRegistryShouldSkip = vi.fn<(resourceType: string) => boolean>().mockReturnValue(false);
-const mockRegistryGetProviderFor = vi
-  .fn<(input: { resourceType: string }) => unknown>()
-  .mockImplementation((input) => ({
+const mockRegistryShouldSkip = vi.fn<(resourceType: string) => boolean>(() => false);
+const mockRegistryGetProviderFor = vi.fn<(input: { resourceType: string }) => unknown>((input) => ({
     provider: mockRegistryGetProvider(input.resourceType),
     provisionedBy: 'sdk',
   }));
 vi.mock('../../../src/provisioning/provider-registry.js', () => ({
-  ProviderRegistry: vi.fn().mockImplementation(() => ({
+  ProviderRegistry: vi.fn(() => ({
     getProvider: mockRegistryGetProvider,
     getProviderFor: mockRegistryGetProviderFor,
     shouldSkipResource: mockRegistryShouldSkip,
@@ -210,7 +215,7 @@ vi.mock('../../../src/provisioning/register-providers.js', () => ({
 }));
 
 vi.mock('../../../src/provisioning/cloud-control-provider.js', () => ({
-  CloudControlProvider: vi.fn().mockImplementation(() => ({
+  CloudControlProvider: vi.fn(() => ({
     readCurrentState: vi.fn(async () => undefined),
   })),
 }));
@@ -677,7 +682,7 @@ describe('cdkd drift --revert refuses a region-ambiguous secret reference (issue
     mockListStacks.mockResolvedValue([{ stackName: 'Consumer', region: CONSUMER_REGION }]);
     const recorded = { Arn: 'arn:recorded-4051', FunctionId: 'id-4051' };
     mockGetState.mockResolvedValue(
-      makeState({ Fn: { ...lambdaResource(NAME_EXPR), attributes: recorded } }, [CONSUMER_REGION])
+      makeState({ Fn: { ...lambdaResource(NAME_EXPR), attributes: recorded, acceptedCreateOnlyDrops: ['SnapshotIdentifier'] } }, [CONSUMER_REGION])
     );
     mockRegistryGetProvider.mockReturnValue({
       readCurrentState: async () => awsEnv(TOKYO_PASSWORD, 'tampered'),
@@ -689,6 +694,7 @@ describe('cdkd drift --revert refuses a region-ambiguous secret reference (issue
     expect(update).toHaveBeenCalledTimes(1);
     const context = update.mock.calls[0]![5] as { recordedAttributes?: unknown };
     expect(context.recordedAttributes).toEqual(recorded);
+    expect(update.mock.calls[0]![5]).toHaveProperty('recordedCreateOnlyDrops', ['SnapshotIdentifier']);
     // go-to-k/cdkd#4156: `--revert` builds its context without the deploy's
     // inline-policy claim predicate, for every type.
     expect(Object.keys(context)).not.toContain('inlinePolicyClaimed');

@@ -5,15 +5,18 @@ import { orphanRecordsPrintingBag } from '../../deployment/secret-name-needles.j
 import {
   appOptions,
   commonOptions,
-  deprecatedRegionOption,
+  regionOption,
   stateOptions,
   stackOptions,
   contextOptions,
   parseContextOptions,
   useCdkBootstrapAssetsOption,
   noCfnFallbackOption,
-  warnIfDeprecatedRegion,
+  diffUpdatePolicyOptions,
+  diffReplaceResourceOption,
+  diffPrefixUserSuppliedNamesOption,
 } from '../options.js';
+import { resolveStackTagsOverride, stackTagsOption } from '../options/stack-tags.js';
 import { getLogger } from '../../utils/logger.js';
 import { withErrorHandling, CdkdError } from '../../utils/error-handler.js';
 import { nullPrototypeRecord } from '../../utils/own-keys.js';
@@ -23,13 +26,16 @@ import {
   synthesisStatusMessage,
   type SynthesisOptions,
 } from '../../synthesis/synthesizer.js';
+import { refuseFailedLookups } from '../../synthesis/failed-lookups.js';
 import { S3StateBackend } from '../../state/s3-state-backend.js';
 import type { LockRecoveryContext } from '../../state/lock-contention-message.js';
 import { DiffCalculator } from '../../analyzer/diff-calculator.js';
 import {
   createAssetRedirectResolver,
+  createLazyAssetModeContext,
   rewriteTemplateAssetReferences,
 } from '../../assets/asset-redirect.js';
+import { createLegacyAssetParameterBinder } from '../../assets/legacy-synthesizer-assets.js';
 import { setAwsClients, AwsClients, runWithStackAwsClients } from '../../utils/aws-clients.js';
 import { applyRoleArnIfSet } from '../../utils/role-arn.js';
 import {
@@ -41,7 +47,9 @@ import {
 } from '../region-options.js';
 import {
   resolveApp,
+  resolveSkipPrefix,
   resolveStateBucketWithDefault,
+  resolveUpdatePolicy,
   resolveUseCdkBootstrapAssets,
 } from '../config-loader.js';
 import {
@@ -51,7 +59,12 @@ import {
   renderAllLeftOutStageStacks,
   renderAllNoTopLevelStacks,
   renderNoStackMatch,
+  stacksForDependency,
 } from '../stack-matcher.js';
+import { CrossStackPreview, orderProducersFirst } from '../../analyzer/cross-stack-preview.js';
+import { markAppProducerTaint } from './diff-recursive/cross-stack-taint.js';
+import { withReadOnceStateReads } from './diff-recursive/read-once-backend.js';
+import { inferCrossStackDepsByStack } from '../../analyzer/cross-stack-deps.js';
 import {
   loadProviderClasses,
   registerAllProviders,
@@ -59,8 +72,9 @@ import {
 import { ProviderRegistry } from '../../provisioning/provider-registry.js';
 import { makeCanonicalizePropertiesFn } from '../../provisioning/canonicalize-properties.js';
 import { planOrphanAdoption, makeSiblingClaimReader } from '../../deployment/orphan-adoption.js';
-import { explicitNamePropertyFor } from '../../provisioning/resource-name.js';
+import { explicitNamePropertyFor, withSkipPrefix } from '../../provisioning/resource-name.js';
 import { createReadOnlyAttributeHealerFactory } from '../../deployment/read-only-attribute-healer.js';
+import { readDbInstanceAvailabilityZone } from '../../provisioning/providers/rds/live-zone.js';
 import type { ResourceState, StackState } from '../../types/state.js';
 import type { SecurityDiff } from '../../analyzer/security-diff.js';
 import type { CloudFormationTemplate } from '../../types/resource.js';
@@ -75,6 +89,11 @@ import {
   type DiffTreeNode,
 } from './diff-recursive.js';
 import { formatDestructiveChange } from '../../analyzer/destructive-changes.js';
+import {
+  checkReplaceResourceOptions,
+  replaceResourcesForStack,
+} from './deploy/replace-resource-checks.js';
+import { withDependencyStacks } from './deploy/dependency-closure.js';
 import { producerLookupOver } from '../../deployment/intrinsic-resolver/cdk-cross-account-ref.js';
 
 /** This node and every descendant, DFS order. */
@@ -203,7 +222,25 @@ class DeployRefusalPreviewError extends CdkdError {
 /**
  * Diff command implementation
  */
+/**
+ * go-to-k/cdkd#7316: the diff runs in the naming scope `cdkd deploy` sets
+ * (`withSkipPrefix`, resolved from the same flag / env / cdk.json chain), so
+ * each record the deploy renames shows as its replacement
+ * (`prefixRenameIdsForPlan`). Quiet: the deprecated spellings' nag is the
+ * deploy's.
+ */
 async function diffCommand(
+  stacks: string[],
+  options: Parameters<typeof runDiff>[1] & { prefixUserSuppliedNames?: boolean }
+): Promise<void> {
+  const skipPrefix = resolveSkipPrefix({
+    prefixUserSuppliedNames: options.prefixUserSuppliedNames === true,
+    quiet: true,
+  });
+  return withSkipPrefix(skipPrefix, () => runDiff(stacks, options));
+}
+
+async function runDiff(
   stacks: string[],
   options: {
     app?: string;
@@ -222,8 +259,14 @@ async function diffCommand(
     roleArn?: string;
     verbose: boolean;
     context?: string[];
+    /** `--tags KEY=VALUE` (go-to-k/cdkd#6886). */
+    tags?: string[];
+    lookups?: boolean;
     useCdkBootstrapAssets?: boolean;
     cfnFallback?: boolean;
+    updatePolicy?: boolean;
+    /** `--replace-resource <logicalId>` (go-to-k/cdkd#7089). */
+    replaceResource?: string[];
   }
 ): Promise<void> {
   // Awaited first, so provider construction below stays synchronous once the
@@ -239,6 +282,9 @@ async function diffCommand(
   }
   const providerClasses = await loadProviderClasses();
   const logger = getLogger();
+  // go-to-k/cdkd#6886: the tags `cdkd deploy --tags` would apply, so the
+  // preview matches that deploy; resolved before synth so a bad value fails fast.
+  const stackTagsOverride = resolveStackTagsOverride(options.tags, (line) => logger.warn(line));
 
   if (options.json) {
     // Keep stdout clean for machine consumers: suppress info/debug progress
@@ -253,10 +299,6 @@ async function diffCommand(
   } else if (options.verbose) {
     logger.setLevel('debug');
   }
-
-  // PR 5: --region is deprecated on non-bootstrap commands. Warn but keep
-  // the rest of the pipeline working as before.
-  warnIfDeprecatedRegion(options);
 
   // Resolve --role-arn / CDKD_ROLE_ARN before any AWS call.
   // Issue #2065 - fold `--region` ONCE, at the boundary, so no raw spelling
@@ -313,6 +355,7 @@ async function diffCommand(
       ...(options.region && { region: options.region }),
       ...(options.profile && { profile: options.profile }),
       ...(Object.keys(context).length > 0 && { context }),
+      ...(options.lookups !== undefined && { lookups: options.lookups }),
       // Threaded so the macro-expander has a real state bucket for
       // the > 51,200-byte template upload path (Issue #463).
       stateBucket,
@@ -321,6 +364,7 @@ async function diffCommand(
       // macro-carrying stack outside the diff set can never block or
       // slow this diff with a CFn round-trip.
       deferMacroExpansion: true,
+      failedLookupsCheckedByCaller: true,
     };
     const result = await synthesizer.synthesize(synthOptions);
 
@@ -329,7 +373,7 @@ async function diffCommand(
 
     // Determine target stacks: positional args > --stack > --all > auto (single stack)
     const stackPatterns = stacks.length > 0 ? stacks : options.stack ? [options.stack] : [];
-    let targetStacks;
+    let targetStacks: typeof allStacks;
 
     if (allStacks.length === 0) {
       // Reached before the branch chain below: with zero stacks and no
@@ -362,11 +406,43 @@ async function diffCommand(
     if (targetStacks.length === 0) {
       throw new Error(renderNoStackMatch(stackPatterns, allStacks));
     }
+    // A failed context lookup blocks the diff only for a stack it diffs (go-to-k/cdkd#5807).
+    refuseFailedLookups(targetStacks, allStacks, result.failedLookups);
 
     // Issue #1150: macro expansion was deferred at synthesize() time —
     // expand now for exactly the stacks being diffed, mutating each
     // template in place before the diff calculator consumes it.
+    // go-to-k/cdkd#7089: the stacks `cdkd deploy --replace-resource` runs (the
+    // selection plus its dependencies, as without -e), found as the deploy
+    // finds them, before macro expansion.
+    const replaceTargetIds = [...new Set(options.replaceResource ?? [])];
+    const deployStacks =
+      replaceTargetIds.length > 0 ? withDependencyStacks(targetStacks, allStacks) : targetStacks;
     await synthesizer.expandMacrosForStacks(targetStacks, synthOptions);
+    // go-to-k/cdkd#7089: the deploy's run-level `--replace-resource` checks,
+    // over the stacks that deploy runs (the selection plus its dependencies,
+    // as without -e) with their expanded templates, so a target the deploy
+    // refuses is refused here. A target only an undiffed dependency declares
+    // is replaced by that deploy but not previewed here, which is said.
+    if (replaceTargetIds.length > 0) {
+      const dependencies = deployStacks.filter((stack) => !targetStacks.includes(stack));
+      if (dependencies.length > 0) {
+        await synthesizer.expandMacrosForStacks(dependencies, synthOptions);
+      }
+      checkReplaceResourceOptions(options, deployStacks);
+      for (const id of replaceTargetIds) {
+        if (targetStacks.some((stack) => Object.hasOwn(stack.template.Resources ?? {}, id)))
+          continue;
+        const owner = deployStacks.find((stack) =>
+          Object.hasOwn(stack.template.Resources ?? {}, id)
+        );
+        if (owner !== undefined) {
+          logger.warn(
+            safeMsg`--replace-resource ${id}: declared by ${owner.stackName}, a dependency stack the deploy includes unless -e is passed; diff that stack to preview its replacement.`
+          );
+        }
+      }
+    }
 
     // 3. Initialize components
     const stateConfig = {
@@ -386,6 +462,8 @@ async function diffCommand(
       siblings: allStacks.filter((s) => !s.region).map((s) => s.stackName),
     });
     const diffCalculator = new DiffCalculator();
+    // go-to-k/cdkd#7409: one GET per record for the whole run's diff walk.
+    const diffTreeBackend = withReadOnceStateReads(stateBackend);
     // The account flags each malformed-record warning prints on its
     // `cdkd state show` pointer, so a pasted command reads the bucket this
     // preview read (go-to-k/cdkd#4159).
@@ -512,6 +590,12 @@ async function diffCommand(
       inRegion: (healRegion, fn) =>
         runWithStackAwsClients(stackRegionScope(healRegion).clients, fn),
     });
+    // go-to-k/cdkd#7057: the deploy's zone read, in the stack's region and
+    // under its clients, like the heal above.
+    const liveDbInstanceZoneReaderFor = (zoneRegion: string) => (identifier: string) =>
+      runWithStackAwsClients(stackRegionScope(zoneRegion).clients, () =>
+        readDbInstanceAvailabilityZone(identifier, zoneRegion)
+      );
     // `--fail-on=destructive` / `broadening` walk nested stacks whether or not
     // `--recursive` was given: each is a gate, and `cdk diff` checks nested
     // stacks for both, so such a change inside a child must not pass.
@@ -526,19 +610,35 @@ async function diffCommand(
     // so the shown plan matches what deploy will do (incl. the one-time
     // migration diff after `cdkd bootstrap`). Lazy: no extra AWS calls for
     // asset-less apps / legacy regions beyond the marker read.
-    const resolveAssetRedirect = createAssetRedirectResolver({
+    const assetModeOptions = {
       stateBackend,
       stsRegion: region,
       ...(options.profile && { profile: options.profile }),
       useCdkBootstrapAssets: resolveUseCdkBootstrapAssets(options.useCdkBootstrapAssets),
       suppressLegacyNotice: true,
-    });
+    };
+    const assetModeContext = createLazyAssetModeContext(assetModeOptions);
+    const resolveAssetRedirect = createAssetRedirectResolver(assetModeOptions, assetModeContext);
+    // Issue #6421: a LegacyStackSynthesizer stack's asset parameters, bound
+    // as deploy binds them, so their values diff as literals.
+    const bindLegacyAssets = createLegacyAssetParameterBinder(assetModeContext);
 
     // 4. Build a diff tree per target stack (nested children only when --recursive).
     const trees: DiffTreeNode[] = [];
     // The environment of each tree, for the refactor hints below.
     const treeEnvs: string[] = [];
     const producerLookup = producerLookupOver(allStacks);
+    // go-to-k/cdkd#6796: a producer is diffed before its consumers, as the
+    // deploy orders them, and what its deploy publishes reaches theirs.
+    const crossStackPreview = new CrossStackPreview();
+    // go-to-k/cdkd#7090: which outputs of the app derive from a secret, so a
+    // consumer masks them even when its producer is not diffed here.
+    markAppProducerTaint(crossStackPreview, allStacks);
+    const inferredProducers = inferCrossStackDepsByStack(targetStacks);
+    targetStacks = orderProducersFirst(targetStacks, (stack) => [
+      ...stack.dependencyNames.flatMap((name) => stacksForDependency(name, stack, targetStacks)),
+      ...(inferredProducers.get(stack) ?? []),
+    ]);
     // A name two selected stacks share is shown with its CDK path (#5176).
     const sharedNames = new Set(
       targetStacks.map((s) => s.stackName).filter((name, i, names) => names.indexOf(name) !== i)
@@ -553,6 +653,15 @@ async function diffCommand(
       // then to state the old us-east-1 default wrote (go-to-k/cdkd#2100).
       const stackRegion = await regionForStack(stackInfo.stackName, stackInfo.region);
       const assetRedirect = await resolveAssetRedirect(stackInfo.assetManifestPath, stackRegion);
+      try {
+        await bindLegacyAssets(stackInfo, stackRegion);
+      } catch (error) {
+        // A diff reads; it shows the parameters unresolved rather than fail.
+        logger.warn(
+          safeMsg`Could not bind the LegacyStackSynthesizer asset parameters of stack ${stackInfo.stackName}, ` +
+            safeMsg`so values built from them show as unresolved: ${error instanceof Error ? error.message : String(error)}`
+        );
+      }
       if (assetRedirect) {
         const rewritten = rewriteTemplateAssetReferences(stackInfo.template, assetRedirect);
         logger.debug(
@@ -560,19 +669,28 @@ async function diffCommand(
             `stack ${stackInfo.stackName}`
         );
       }
+      const stackTags = stackTagsOverride ?? stackInfo.tags;
+      const replaceResources = replaceResourcesForStack(
+        options.replaceResource,
+        stackInfo.stackName,
+        stackInfo.template
+      );
       trees.push(
         await buildDiffTree({
           stackName: stackInfo.stackName,
           displayName: shownName,
           region: stackRegion,
           template: stackInfo.template,
+          // go-to-k/cdkd#6871: merged into each taggable resource, as deploy
+          // does; `--tags` replaces the stack's own (go-to-k/cdkd#6886).
+          ...(stackTags !== undefined && { stackTags }),
           // Null-prototype on the ABSENT arm too (issue go-to-k/cdkd#3480): the
           // index is omitted when no row carried a usable asset path, and on a
           // `{}` fallback the `if (!nestedTemplates[id])` readers answer an
           // inherited member for a row named `toString` / `valueOf`.
           nestedTemplates: stackInfo.nestedTemplates ?? nullPrototypeRecord<string>(),
           recursive,
-          stateBackend,
+          stateBackend: diffTreeBackend,
           diffCalculator,
           // Issue #1591: the preview must narrow exactly like the apply, or
           // `cdkd diff` forecasts a change `cdkd deploy` will never make.
@@ -580,16 +698,25 @@ async function diffCommand(
           // Issue #5600: the predicate the deploy's pre-flight refusal reads.
           ccRouteUnavailableReason: (resourceType) =>
             diffProviderRegistry.ccRouteUnavailableReason(resourceType),
+          // go-to-k/cdkd#6437: a replacement's create route, as the deploy decides it.
+          createRouteOf: (input) => diffProviderRegistry.getProviderFor(input),
           ...(assetRedirect && { assetRedirect }),
           // Issue #1697: the diff's best-effort resolvers honor the same
           // CloudFormation fallback opt-out as deploy, so preview and apply
           // resolve cross-stack references identically.
           ...(options.cfnFallback === false && { cfnFallback: false }),
+          // go-to-k/cdkd#6437: preview the replacement `cdkd deploy --update-policy`
+          // makes, with the deploy's precedence (CLI > cdk.json).
+          ...(resolveUpdatePolicy(options.updatePolicy) === true && { updatePolicy: true }),
+          // go-to-k/cdkd#7089: the replacement `cdkd deploy --replace-resource` plans.
+          ...(replaceResources && { replaceResources: replaceResources.logicalIds }),
           // Consulted lazily, by a `Fn::GetStackOutput` carrying a `RoleArn` only.
           producerLookup,
+          crossStackPreview,
           ...(stackInfo.account && { consumerAccount: stackInfo.account }),
           previewOrphanAdoption,
           attributeHealerFor,
+          liveDbInstanceZoneReaderFor,
           // This IS the stack the user named, so it is the one node that
           // carries the repaired-container refusals (go-to-k/cdkd#3335).
           isNestedChild: false,
@@ -783,6 +910,10 @@ export function createDiffCommand(): Command {
     )
     .addOption(useCdkBootstrapAssetsOption)
     .addOption(noCfnFallbackOption)
+    .addOption(diffUpdatePolicyOptions[0]!)
+    .addOption(diffUpdatePolicyOptions[1]!)
+    .addOption(diffReplaceResourceOption)
+    .addOption(diffPrefixUserSuppliedNamesOption)
     .action(withErrorHandling(diffCommand));
 
   // Add options
@@ -790,9 +921,8 @@ export function createDiffCommand(): Command {
     (opt) => cmd.addOption(opt)
   );
 
-  // --region is deprecated for diff (PR 5). Accepted for backward
-  // compatibility; warning emitted at runtime via warnIfDeprecatedRegion.
-  cmd.addOption(deprecatedRegionOption);
+  cmd.addOption(stackTagsOption);
+  cmd.addOption(regionOption);
 
   return cmd;
 }

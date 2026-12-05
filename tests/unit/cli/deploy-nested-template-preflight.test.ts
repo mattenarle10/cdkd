@@ -2,7 +2,10 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vite-plus/test';
-import { refuseMalformedNestedTemplateTrees } from '../../../src/cli/commands/nested-template-preflight.js';
+import {
+  refuseMalformedNestedTemplateTrees,
+  refuseRemoteNestedStackRows,
+} from '../../../src/cli/commands/nested-template-preflight.js';
 import { isMarkedNonRetryable } from '../../../src/deployment/retryable-errors.js';
 import { SynthesisError } from '../../../src/utils/error-handler.js';
 
@@ -123,7 +126,218 @@ describe('refuseMalformedNestedTemplateTrees', () => {
   });
 });
 
+/** The row the `AWS::SecretsManager-2024-09-16` transform expands a HostedRotation into. */
+function hostedRotationTemplate(): Record<string, unknown> {
+  return {
+    Resources: {
+      S509448A1: { Type: 'AWS::SecretsManager::Secret', Properties: {} },
+      SRotF0CA8387: {
+        Type: 'AWS::SecretsManager::RotationSchedule',
+        Properties: {
+          SecretId: { Ref: 'S509448A1' },
+          RotationLambdaARN: {
+            'Fn::GetAtt': ['SRotF0CA8387HostedRotationLambda', 'Outputs.RotationLambdaARN'],
+          },
+        },
+      },
+      SRotF0CA8387HostedRotationLambda: {
+        Type: 'AWS::CloudFormation::Stack',
+        Properties: { TemplateURL: 'https://example.s3.amazonaws.com/sam_template_v2.yml' },
+        Metadata: { 'aws:cdk:path': 'Root/S/Rot/Resource' },
+      },
+    },
+  };
+}
+
+function remoteRow(extra: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    Type: 'AWS::CloudFormation::Stack',
+    Properties: { TemplateURL: 'https://example.com/t.yml' },
+    ...extra,
+  };
+}
+
+function caughtFrom(fn: () => void): Error {
+  try {
+    fn();
+  } catch (err) {
+    return err as Error;
+  }
+  throw new Error('expected a refusal');
+}
+
+describe('refuseRemoteNestedStackRows (issue #6385)', () => {
+  it('refuses the hosted-rotation row with a non-retryable SynthesisError naming the alternative', () => {
+    const err = caughtFrom(() =>
+      refuseRemoteNestedStackRows([{ stackName: 'Root', template: hostedRotationTemplate() }])
+    );
+    expect(err).toBeInstanceOf(SynthesisError);
+    expect(isMarkedNonRetryable(err)).toBe(true);
+    expect(err.message).toContain(
+      'AWS::CloudFormation::Stack SRotF0CA8387HostedRotationLambda in stack Root has no template'
+    );
+    expect(err.message).toContain('A nested stack with a remote TemplateURL is not supported.');
+    expect(err.message).toContain('AWS::SecretsManager::RotationSchedule SRotF0CA8387');
+    expect(err.message).toContain("addRotationSchedule's rotationLambda");
+    expect(err.message).toContain(
+      'Refusing to start the deploy; nothing has been published or provisioned.'
+    );
+  });
+
+  it('refuses a plain remote-URL row without the hosted-rotation remedy', () => {
+    const err = caughtFrom(() =>
+      refuseRemoteNestedStackRows([
+        // The suffix alone is not the shape: no rotation schedule of that id.
+        { stackName: 'Root', template: { Resources: { XHostedRotationLambda: remoteRow() } } },
+      ])
+    );
+    expect(err.message).toContain(
+      "XHostedRotationLambda in stack Root has no template in the cloud assembly (no Metadata['aws:asset:path'])"
+    );
+    expect(err.message).not.toContain('rotationLambda');
+    // Judged by the missing metadata only, so it names BOTH causes and both remedies.
+    expect(err.message).toContain(
+      'If it is a cdk.NestedStack synthesized with asset metadata disabled (the context ' +
+        'aws:cdk:enable-asset-metadata set to false, or an assembly from cdk synth ' +
+        '--no-asset-metadata), re-enable asset metadata and deploy again.'
+    );
+    expect(err.message).toContain(
+      'If its TemplateURL is a remote template, that is not supported: deploy this stack with the AWS CDK CLI.'
+    );
+    expect(err.message).not.toContain('its TemplateURL points at');
+  });
+
+  it('passes a row that has a local template, and a stack with no nested rows', () => {
+    const child = writeTemplate('child.json', {});
+    expect(() =>
+      refuseRemoteNestedStackRows([
+        {
+          stackName: 'Root',
+          template: { Resources: { Child: { Type: 'AWS::CloudFormation::Stack' } } },
+          nestedTemplates: { Child: child },
+        },
+        { stackName: 'Plain', template: { Resources: { P: { Type: 'AWS::SNS::Topic' } } } },
+      ])
+    ).not.toThrow();
+  });
+
+  it('leaves a conditional row to the provider: a false condition never creates it', () => {
+    const notes: string[] = [];
+    expect(() =>
+      refuseRemoteNestedStackRows(
+        [{ stackName: 'Root', template: { Resources: { R: remoteRow({ Condition: 'IsProd' }) } } }],
+        (m) => notes.push(m)
+      )
+    ).not.toThrow();
+    expect(notes).toEqual([
+      'AWS::CloudFormation::Stack R in stack Root has no local template and a Condition; ' +
+        'left to the deploy; a real deploy refuses it if the condition is true.',
+    ]);
+  });
+
+  it('says nothing about a conditional row that has a local template', () => {
+    const child = writeTemplate('child.json', {});
+    const notes: string[] = [];
+    refuseRemoteNestedStackRows(
+      [
+        {
+          stackName: 'Root',
+          template: {
+            Resources: { C: { Type: 'AWS::CloudFormation::Stack', Condition: 'IsProd' } },
+          },
+          nestedTemplates: { C: child },
+        },
+      ],
+      (m) => notes.push(m)
+    );
+    expect(notes).toEqual([]);
+  });
+
+  it('does not descend below a conditional local row: a false condition creates nothing under it', () => {
+    const childFile = path.join(dir, 'child.json');
+    fs.writeFileSync(childFile, JSON.stringify({ Resources: { Remote: remoteRow() } }));
+    expect(() =>
+      refuseRemoteNestedStackRows([
+        {
+          stackName: 'Root',
+          template: {
+            Resources: { Child: { Type: 'AWS::CloudFormation::Stack', Condition: 'No' } },
+          },
+          nestedTemplates: { Child: childFile },
+        },
+      ])
+    ).not.toThrow();
+  });
+
+  it('still walks a child reached first through a conditional row, then an unconditional one', () => {
+    const childFile = path.join(dir, 'child.json');
+    fs.writeFileSync(childFile, JSON.stringify({ Resources: { Remote: remoteRow() } }));
+    const err = caughtFrom(() =>
+      refuseRemoteNestedStackRows([
+        {
+          stackName: 'Root',
+          template: {
+            Resources: {
+              A: { Type: 'AWS::CloudFormation::Stack', Condition: 'No' },
+              B: { Type: 'AWS::CloudFormation::Stack' },
+            },
+          },
+          nestedTemplates: { A: childFile, B: childFile },
+        },
+      ])
+    );
+    expect(err.message).toContain('Remote in nested stack Root~B');
+  });
+
+  it('refuses a remote-URL row inside a nested child, naming the owning nested stack', () => {
+    const childFile = path.join(dir, 'child.json');
+    fs.writeFileSync(childFile, JSON.stringify({ Resources: { Remote: remoteRow() } }));
+    const err = caughtFrom(() =>
+      refuseRemoteNestedStackRows([
+        {
+          stackName: 'Root',
+          template: { Resources: { Child: { Type: 'AWS::CloudFormation::Stack' } } },
+          nestedTemplates: { Child: childFile },
+        },
+      ])
+    );
+    expect(err.message).toContain(
+      'AWS::CloudFormation::Stack Remote in nested stack Root~Child (under stack Root)'
+    );
+  });
+
+  it('follows a child row by its aws:asset:path, two levels down', () => {
+    fs.writeFileSync(
+      path.join(dir, 'leaf.json'),
+      JSON.stringify({ Resources: { Deep: remoteRow() } })
+    );
+    const mid = writeTemplate('mid.json', { Leaf: 'leaf.json' });
+    const err = caughtFrom(() =>
+      refuseRemoteNestedStackRows([
+        {
+          stackName: 'Root',
+          template: { Resources: { Mid: { Type: 'AWS::CloudFormation::Stack' } } },
+          nestedTemplates: { Mid: mid },
+        },
+      ])
+    );
+    expect(err.message).toContain('Deep in nested stack Root~Mid~Leaf');
+  });
+
+  it('renders a template-controlled logical id display-safely', () => {
+    const err = caughtFrom(() =>
+      refuseRemoteNestedStackRows([
+        { stackName: 'Root', template: { Resources: { 'Evil\u001b[31m\nId': remoteRow() } } },
+      ])
+    );
+    expect(err.message).not.toContain('\u001b');
+    expect(err.message).not.toContain('\n');
+    expect(isMarkedNonRetryable(err)).toBe(true);
+  });
+});
+
 const errorSpy = vi.hoisted(() => vi.fn());
+const infoSpy = vi.hoisted(() => vi.fn());
 const stsCtorSpy = vi.hoisted(() => vi.fn());
 const assetPublisherCtorSpy = vi.hoisted(() => vi.fn());
 const lockManagerCtorSpy = vi.hoisted(() => vi.fn());
@@ -136,7 +350,7 @@ vi.mock('../../../src/utils/logger.js', () => ({
   getLogger: () => ({
     setLevel: vi.fn(),
     debug: vi.fn(),
-    info: vi.fn(),
+    info: infoSpy,
     warn: vi.fn(),
     error: errorSpy,
     child: () => ({ debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() }),
@@ -147,7 +361,7 @@ vi.mock('@aws-sdk/client-sts', () => ({
   // Counted on `send` (the account lookup), not on construction: since
   // go-to-k/cdkd#2100 the region resolution builds a throwaway STS client
   // that only reads `config.region` and never sends, before any pre-flight.
-  STSClient: vi.fn().mockImplementation(() => ({
+  STSClient: vi.fn(() => ({
     send: vi.fn(async () => {
       stsCtorSpy();
       return { Account: '111122223333' };
@@ -161,6 +375,7 @@ vi.mock('../../../src/cli/config-loader.js', () => ({
   loadCdkJson: vi.fn(() => null),
   resolveApp: vi.fn(() => 'fake-app-cmd'),
   resolveCaptureObservedState: vi.fn(() => false),
+  resolveUpdatePolicy: vi.fn(() => undefined),
   resolveAutoAssetStorage: vi.fn(() => false),
   resolveSkipPrefix: vi.fn(() => false),
   resolveStateBucketWithDefaultAndSource: vi.fn(async () => ({
@@ -173,7 +388,7 @@ vi.mock('../../../src/cli/config-loader.js', () => ({
 }));
 
 vi.mock('../../../src/utils/aws-clients.js', () => ({
-  AwsClients: vi.fn().mockImplementation(() => ({
+  AwsClients: vi.fn(() => ({
     get s3() {
       return {};
     },
@@ -190,7 +405,7 @@ vi.mock('../../../src/utils/role-arn.js', () => ({
 }));
 
 vi.mock('../../../src/state/s3-state-backend.js', () => ({
-  S3StateBackend: vi.fn().mockImplementation(() => ({
+  S3StateBackend: vi.fn(() => ({
     destroyClient: vi.fn(),
     verifyBucketExists: vi.fn(async () => undefined),
     listStacks: vi.fn(async () => []),
@@ -199,11 +414,11 @@ vi.mock('../../../src/state/s3-state-backend.js', () => ({
 }));
 
 vi.mock('../../../src/state/export-index-store.js', () => ({
-  ExportIndexStore: vi.fn().mockImplementation(() => ({})),
+  ExportIndexStore: vi.fn(() => ({})),
 }));
 
 vi.mock('../../../src/state/lock-manager.js', () => ({
-  LockManager: vi.fn().mockImplementation(() => {
+  LockManager: vi.fn(() => {
     lockManagerCtorSpy();
     return {
       acquireLock: vi.fn().mockResolvedValue(true),
@@ -214,7 +429,7 @@ vi.mock('../../../src/state/lock-manager.js', () => ({
 }));
 
 vi.mock('../../../src/provisioning/provider-registry.js', () => ({
-  ProviderRegistry: vi.fn().mockImplementation(() => ({
+  ProviderRegistry: vi.fn(() => ({
     setCustomResourceResponseBucket: vi.fn(),
     getProvider: vi.fn(),
   })),
@@ -234,22 +449,22 @@ vi.mock('../../../src/provisioning/nested-stack-context.js', () => ({
 }));
 
 vi.mock('../../../src/analyzer/dag-builder.js', () => ({
-  DagBuilder: vi.fn().mockImplementation(() => ({})),
+  DagBuilder: vi.fn(() => ({})),
 }));
 
 vi.mock('../../../src/analyzer/diff-calculator.js', () => ({
-  DiffCalculator: vi.fn().mockImplementation(() => ({})),
+  DiffCalculator: vi.fn(() => ({})),
 }));
 
 vi.mock('../../../src/assets/asset-publisher.js', () => ({
-  AssetPublisher: vi.fn().mockImplementation(() => {
+  AssetPublisher: vi.fn(() => {
     assetPublisherCtorSpy();
     return { addAssetsToGraph: vi.fn(() => []), executeNode: vi.fn(async () => undefined) };
   }),
 }));
 
 vi.mock('../../../src/assets/asset-storage.js', () => ({
-  AssetModeResolver: vi.fn().mockImplementation(() => ({
+  AssetModeResolver: vi.fn(() => ({
     resolve: vi.fn(async () => ({ mode: 'legacy' })),
   })),
 }));
@@ -265,7 +480,7 @@ vi.mock('../../../src/cli/commands/deployment-events-run.js', () => ({
 }));
 
 vi.mock('../../../src/deployment/deploy-engine.js', () => ({
-  DeployEngine: vi.fn().mockImplementation(() => {
+  DeployEngine: vi.fn(() => {
     engineCtorSpy();
     return {
       deploy: engineDeploySpy.mockImplementation(async (stackName: string) => ({
@@ -287,7 +502,7 @@ vi.mock('../../../src/deployment/deploy-engine.js', () => ({
 const synthStacks = vi.hoisted(() => ({ value: [] as unknown[] }));
 
 vi.mock('../../../src/synthesis/synthesizer.js', () => ({
-  Synthesizer: vi.fn().mockImplementation(() => ({
+  Synthesizer: vi.fn(() => ({
     synthesize: vi.fn(async () => ({ stacks: synthStacks.value })),
     expandMacrosForStacks: expandMacrosSpy,
   })),
@@ -417,6 +632,71 @@ describe('cdkd deploy refuses a malformed nested-template tree pre-flight (issue
     expectNothingStarted();
   });
 
+  it('tells the synthesizer it checks annotations itself (go-to-k/cdkd#5805)', async () => {
+    // A failed context lookup reaches deploy as the app's error annotation,
+    // which `--ignore-errors` may waive; without the flag the synthesizer
+    // would refuse it first.
+    synthStacks.value = [makeStack('Root')];
+    const { Synthesizer } = await import('../../../src/synthesis/synthesizer.js');
+    const synthesize = vi.fn(async (_options: unknown) => ({ stacks: synthStacks.value }));
+    vi.mocked(Synthesizer).mockImplementationOnce(
+      () => ({ synthesize, expandMacrosForStacks: expandMacrosSpy }) as never
+    );
+
+    await runDeploy(['--yes', '--dry-run']);
+
+    expect(synthesize).toHaveBeenCalledTimes(1);
+    expect(synthesize.mock.calls[0]![0]).toMatchObject({ failedLookupsCheckedByCaller: true });
+  });
+
+  it('forwards --no-lookups to the synthesizer (go-to-k/cdkd#6883)', async () => {
+    synthStacks.value = [makeStack('Root')];
+    const { Synthesizer } = await import('../../../src/synthesis/synthesizer.js');
+    const synthesize = vi.fn(async (_options: unknown) => ({ stacks: synthStacks.value }));
+    vi.mocked(Synthesizer).mockImplementationOnce(
+      () => ({ synthesize, expandMacrosForStacks: expandMacrosSpy }) as never
+    );
+
+    await runDeploy(['--yes', '--dry-run', '--no-lookups']);
+
+    expect(synthesize.mock.calls[0]![0]).toMatchObject({ lookups: false });
+  });
+
+  async function runWithLookups(stacks: unknown[], argv: string[]): Promise<number | undefined> {
+    const { Synthesizer } = await import('../../../src/synthesis/synthesizer.js');
+    const synthesize = vi.fn(async () => ({
+      stacks,
+      failedLookups: [{ key: 'ssm:k', error: 'AccessDenied' }],
+    }));
+    vi.mocked(Synthesizer).mockImplementationOnce(
+      () => ({ synthesize, expandMacrosForStacks: expandMacrosSpy }) as never
+    );
+    return runDeploy(argv);
+  }
+
+  it('refuses a failed lookup no stack carries, before any deploy side effect (go-to-k/cdkd#5807)', async () => {
+    const code = await runWithLookups([makeStack('Root')], ['--yes']);
+
+    expect(code).toBe(1);
+    expect(errorSpy.mock.calls.map((c) => String(c[0])).join('\n')).toContain(
+      'Context lookup failed: ssm:k: AccessDenied'
+    );
+    expectNothingStarted();
+  });
+
+  it('does not refuse a failed lookup an unselected stack carries (go-to-k/cdkd#5807)', async () => {
+    const asking = makeStack('Asking', {
+      messages: [{ level: 'error', path: '/Asking', message: 'AccessDenied' }],
+    });
+    const code = await runWithLookups([makeStack('Root'), asking], ['Root', '--yes', '--dry-run']);
+
+    expect(code).toBeUndefined();
+    expect(errorSpy.mock.calls.map((c) => String(c[0])).join('\n')).not.toContain(
+      'Context lookup failed'
+    );
+    expect(expandMacrosSpy).toHaveBeenCalled();
+  });
+
   it('asks for the account id while synthesis runs, not after it (#5200)', async () => {
     synthStacks.value = [makeStack('Root')];
     const { Synthesizer } = await import('../../../src/synthesis/synthesizer.js');
@@ -485,6 +765,45 @@ describe('cdkd deploy refuses a malformed nested-template tree pre-flight (issue
       restoreSts();
       process.off('unhandledRejection', onUnhandled);
     }
+  });
+
+  it('refuses a HostedRotation row the macro expansion creates, before assets, the lock and the engine (#6385)', async () => {
+    // The row exists only AFTER expansion, as with the real transform: a check
+    // placed before `expandMacrosForStacks` sees a template without it.
+    synthStacks.value = [makeStack('Root', { template: { Resources: {} } })];
+    expandMacrosSpy.mockImplementationOnce((async (stacks: Array<{ template: unknown }>) => {
+      for (const s of stacks) s.template = hostedRotationTemplate();
+    }) as never);
+
+    const code = await runDeploy(['--yes']);
+
+    expect(code).toBe(1);
+    const message = errorSpy.mock.calls.map((c) => String(c[0])).join('\n');
+    expect(message).toContain('SRotF0CA8387HostedRotationLambda in stack Root has no template');
+    expect(message).toContain('nothing has been published or provisioned');
+    expect(expandMacrosSpy).toHaveBeenCalledTimes(1);
+    expect(assetPublisherCtorSpy).not.toHaveBeenCalled();
+    expect(lockManagerCtorSpy).not.toHaveBeenCalled();
+    expect(runRecorderSpy).not.toHaveBeenCalled();
+    expect(engineCtorSpy).not.toHaveBeenCalled();
+    expect(engineDeploySpy).not.toHaveBeenCalled();
+  });
+
+  it('logs a conditional row with no local template and lets the deploy run (#6385)', async () => {
+    synthStacks.value = [
+      makeStack('Root', {
+        template: { Resources: { R: remoteRow({ Condition: 'IsProd' }) } },
+      }),
+    ];
+
+    const code = await runDeploy(['--yes']);
+
+    expect(code).toBeUndefined();
+    expect(infoSpy.mock.calls.map((c) => String(c[0]))).toContain(
+      'AWS::CloudFormation::Stack R in stack Root has no local template and a Condition; ' +
+        'left to the deploy; a real deploy refuses it if the condition is true.'
+    );
+    expect(engineDeploySpy).toHaveBeenCalledTimes(1);
   });
 
   it('lets a well-formed nested tree through to the engine', async () => {

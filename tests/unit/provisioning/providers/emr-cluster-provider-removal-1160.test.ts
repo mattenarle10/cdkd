@@ -6,7 +6,7 @@ vi.mock('@aws-sdk/client-emr', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@aws-sdk/client-emr')>();
   return {
     ...actual,
-    EMRClient: vi.fn().mockImplementation(() => ({
+    EMRClient: vi.fn(() => ({
       send: mockSend,
       config: { region: () => Promise.resolve('us-east-1') },
     })),
@@ -19,7 +19,7 @@ vi.mock('../../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -226,16 +226,13 @@ describe('EMRClusterProvider update: StepConcurrencyLevel removal (#1160)', () =
     expect(warnings()[0]).not.toContain('CloudFormation');
   });
 
-  it('sends a removed VisibleToAllUsers as false, CloudFormation\'s documented default, without warning', async () => {
+  it('keeps a removed VisibleToAllUsers, as CloudFormation does, and leaves it out of the shared warning (#7506)', async () => {
     const prev = { ...BASE_PROPS, VisibleToAllUsers: true };
     await newProvider().update('MyCluster', CLUSTER_ID, RESOURCE_TYPE, { ...BASE_PROPS }, prev);
 
-    expect(callsOf(SetVisibleToAllUsersCommand)).toEqual([
-      expect.objectContaining({
-        input: { JobFlowIds: [CLUSTER_ID], VisibleToAllUsers: false },
-      }),
-    ]);
-    expect(warnings()).toHaveLength(0);
+    expect(callsOf(SetVisibleToAllUsersCommand)).toEqual([]);
+    expect(warnings()).toHaveLength(1);
+    expect(warnings()[0]).toContain('property VisibleToAllUsers was removed from the template');
     const prepared = prepareRemovalForUpdate(newProvider(), RESOURCE_TYPE, { ...BASE_PROPS }, prev);
     expect(prepared.context.removedProperties).toEqual(new Set(['VisibleToAllUsers']));
     expect(prepared.unhandled).toEqual([]);

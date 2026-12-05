@@ -94,6 +94,7 @@ Docker is required. See [Local Execution](local-emulation.md#requirements).
 | `--debug-port-base <port>` | — | Give each Lambda a Node debugger port. See [`--debug-port-base`](local-start-api-containers.md#debug-port-base). |
 | `--assume-role <arn-or-pair>` | — | Run handlers under an execution role. See [`--assume-role` and `--assume-role-auto`](#assume-role-and-assume-role-auto). |
 | `--assume-role-auto` | off | Run each Lambda under its own execution role. |
+| `--emulate-role-via <arn>` | — | Role to emulate an execution role through when its assume is refused. See [When the role does not trust you](local-emulation.md#when-the-role-does-not-trust-you). |
 | `--layer-role-arn <arn>` | — | Role to assume before downloading a layer named by ARN. |
 | `--mtls-truststore <path>` | — | PEM CA bundle. Turns on HTTPS with client-certificate checks. See [Mutual TLS](local-start-api-mtls.md). |
 | `--mtls-cert <path>` | — | PEM server certificate. Required with the other two `--mtls-*` flags. |
@@ -106,7 +107,8 @@ Two of them need a word here:
 
 - `--container-host` is the IP that the Lambda containers' ports bind to. It
   is separate from `--host`, which is the address the API servers bind to.
-- `--no-pull` skips pulling the Lambda base image.
+- `--no-pull` skips pulling the Lambda base image, and the image cdkd copies
+  the Runtime Interface Emulator out of for container-image Lambdas.
 
 ## Target resolution
 
@@ -370,9 +372,9 @@ exits immediately and can leave containers behind; see
 
 | Code | Meaning |
 | --- | --- |
-| `0` | Shut down cleanly on `SIGTERM`. |
 | `1` | Startup failed (Docker missing or too old, port in use, a template the server cannot route), or an uncaught error during the run. |
-| `130` | Stopped with {kbd:ctrl+c}, including the immediate second one. |
+| `130` | Stopped with {kbd:ctrl+c}, including the immediate second signal of either kind. |
+| `143` | Stopped with `SIGTERM`, after the same cleanup. Before this was `0`; a script that treated `0` as success after a `SIGTERM` stop must now accept `143`. |
 
 The full cross-command table is in [Exit codes](cli-reference-exit-codes.md).
 

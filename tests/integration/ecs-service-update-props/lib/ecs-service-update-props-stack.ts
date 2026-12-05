@@ -3,6 +3,8 @@ import { Construct } from 'constructs';
 import * as ec2 from 'aws-cdk-lib/aws-ec2';
 import * as ecs from 'aws-cdk-lib/aws-ecs';
 import * as logs from 'aws-cdk-lib/aws-logs';
+import * as cloudwatch from 'aws-cdk-lib/aws-cloudwatch';
+import * as sqs from 'aws-cdk-lib/aws-sqs';
 
 /**
  * ECS Fargate Service create/UPDATE-props example stack (issues #975 / #5004 /
@@ -172,6 +174,19 @@ export class EcsServiceUpdatePropsStack extends cdk.Stack {
 
     const cfnService = service.node.defaultChild as ecs.CfnService;
 
+    // go-to-k/cdkd#7685: a deployment alarm declared in phase 1 and dropped in
+    // phase 2 (the block stays). Declared in EVERY phase, so only the service's
+    // reference to it changes. Its metric is never emitted, and it does not
+    // read the service's own metrics, which would make a dependency cycle.
+    const deploymentAlarm = new cloudwatch.Alarm(this, 'DeploymentAlarm', {
+      metric: new cloudwatch.Metric({
+        namespace: 'CdkdInteg/EcsSvcUpdateProps',
+        metricName: 'NeverEmitted',
+      }),
+      threshold: 1,
+      evaluationPeriods: 1,
+    });
+
     // issue #609 backfill. DeploymentController / ForceNewDeployment are
     // present in EVERY phase (unchanged across the update deploys, so the
     // change-gated update path must NOT re-send them; only the
@@ -225,6 +240,9 @@ export class EcsServiceUpdatePropsStack extends cdk.Stack {
           ResetOnHealthyTask: false,
           ThresholdConfiguration: { Type: 'COUNT', Value: 7 },
         },
+        // go-to-k/cdkd#7685: attached and enabled here; phase 2 drops it, and
+        // CloudFormation leaves `{alarmNames: [], enable: false, rollback: false}`.
+        Alarms: { AlarmNames: [deploymentAlarm.alarmName], Enable: true, Rollback: false },
       });
     } else {
       // Phase 2: genuinely REMOVE the fields so cdkd's UpdateService sees an
@@ -258,6 +276,10 @@ export class EcsServiceUpdatePropsStack extends cdk.Stack {
           Rollback: isCircuitBreakerRollbackFlip,
         },
       });
+      // go-to-k/cdkd#7685: the overrides deep-merge into what the L2 renders,
+      // so delete `Alarms` explicitly: an L2-emitted default would otherwise
+      // be sent verbatim and the removal never reach update().
+      cfnService.addPropertyDeletionOverride('DeploymentConfiguration.Alarms');
     }
 
     // go-to-k/cdkd#5571: the default deploy waits for ECS steady state, and a
@@ -311,6 +333,76 @@ export class EcsServiceUpdatePropsStack extends cdk.Stack {
       });
     }
 
+    // go-to-k/cdkd#7711 (phases 2f-2j): ECS refuses a changed capacity
+    // provider strategy, and a switch from a launch type to one, unless the
+    // same UpdateService forces a new deployment. `cps` adds StrategySvc on
+    // the FARGATE launch type, `cps-switch` moves it to a strategy, and
+    // `cps-change` changes a Weight, drops a Base and drops a Weight in one
+    // deploy. `cps-rollback` changes the Weight again beside a queue SQS
+    // refuses (created after the service), so the automatic rollback has to
+    // revert the strategy. 2k and 2l follow (see `dropped` below). Every
+    // token contains `cps`, so the service stays
+    // declared (the #1543 monotonic-token rule). Added after phase 2e, so no
+    // earlier phase's by-type state lookup sees a second service.
+    if (updateMode.includes('cps')) {
+      cluster.enableFargateCapacityProviders();
+      const strategyTaskDef = new ecs.FargateTaskDefinition(this, 'StrategyTaskDef', {
+        memoryLimitMiB: 512,
+        cpu: 256,
+      });
+      strategyTaskDef.addContainer('StrategyContainer', {
+        image: ecs.ContainerImage.fromRegistry('public.ecr.aws/amazonlinux/amazonlinux:latest'),
+        memoryLimitMiB: 512,
+        command: ['echo', 'hello'],
+      });
+      // `cps-drop` (2k) declares neither a strategy nor a launch type, so the
+      // record holds neither while the strategy stays live (#5004), and
+      // `cps-readd` (2l) declares a different one: cdkd cannot tell what is
+      // live, sends it unforced, and must resend it forced on ECS's refusal.
+      const dropped = updateMode.includes('cps-drop') && !updateMode.includes('cps-readd');
+      const strategies: ecs.CapacityProviderStrategy[] | undefined = updateMode.includes(
+        'cps-readd'
+      )
+        ? [{ capacityProvider: 'FARGATE', weight: 6 }, { capacityProvider: 'FARGATE_SPOT' }]
+        : dropped
+          ? undefined
+          : updateMode.includes('cps-rollback')
+        ? [{ capacityProvider: 'FARGATE', weight: 4 }, { capacityProvider: 'FARGATE_SPOT' }]
+        : updateMode.includes('cps-change')
+          ? [{ capacityProvider: 'FARGATE', weight: 3 }, { capacityProvider: 'FARGATE_SPOT' }]
+          : updateMode.includes('cps-switch')
+            ? [
+                { capacityProvider: 'FARGATE', weight: 2, base: 1 },
+                { capacityProvider: 'FARGATE_SPOT', weight: 1 },
+              ]
+            : undefined;
+      const strategyService = new ecs.FargateService(this, 'StrategySvc', {
+        cluster,
+        taskDefinition: strategyTaskDef,
+        desiredCount: 0,
+        assignPublicIp: true,
+        vpcSubnets: { subnetType: ec2.SubnetType.PUBLIC },
+        ...(strategies && { capacityProviderStrategies: strategies }),
+      });
+      if (dropped) {
+        // The L2 emits LaunchType FARGATE whenever no strategy is given.
+        (strategyService.node.defaultChild as ecs.CfnService).addPropertyDeletionOverride(
+          'LaunchType'
+        );
+      }
+      // allow-mode-gated-drop: the queue only exists to fail the 2j deploy; it is never created, and the later phases must not declare it.
+      if (updateMode.includes('cps-rollback')) {
+        // SQS refuses a retention under 60 s; the dependency makes the
+        // strategy update land first.
+        const doomed = new sqs.CfnQueue(this, 'DoomedQueue', { messageRetentionPeriod: 10 });
+        doomed.addDependency(strategyService.node.defaultChild as cdk.CfnResource);
+      }
+      new cdk.CfnOutput(this, 'StrategyServiceName', {
+        value: strategyService.serviceName,
+        description: 'ECS Fargate Service whose capacity provider strategy changes (#7711)',
+      });
+    }
+
     new cdk.CfnOutput(this, 'ClusterName', {
       value: cluster.clusterName,
       description: 'ECS Cluster name',
@@ -321,6 +413,11 @@ export class EcsServiceUpdatePropsStack extends cdk.Stack {
       // round-trip AND gives verify.sh the real (cdkd-generated) service name.
       value: service.serviceName,
       description: 'ECS Fargate Service name',
+    });
+
+    new cdk.CfnOutput(this, 'DeploymentAlarmName', {
+      value: deploymentAlarm.alarmName,
+      description: 'CloudWatch alarm attached to Svc in phase 1 only (#7685)',
     });
 
     new cdk.CfnOutput(this, 'VpcId', {

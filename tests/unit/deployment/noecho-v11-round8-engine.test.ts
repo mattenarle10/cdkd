@@ -279,14 +279,32 @@ describe('DeployEngine - NoEcho round 8', () => {
     },
   } as CloudFormationTemplate;
 
-  it('reports a create-first replacement whose old-resource delete was skipped as a PARTIAL update, line and summary alike (CODE m1)', async () => {
-    stateBackend.getState!.mockResolvedValue({ state: replacementState(), etag: 'etag-old' });
+  it('reports a create-first replacement whose old-resource delete was skipped as a PARTIAL update (CODE m1)', async () => {
+    // Another record holds the old physical id. Its delete waits for the
+    // cleanup phase in memory only (go-to-k/cdkd#6712), whose skip turns the
+    // row into a partial update in the summary and names the survivor.
+    const state = replacementState();
+    state.resources['Topic']!.noEchoLeaves = [['DisplayName']];
+    const alias = { Name: '/app/alias', Type: 'String', Value: 'v' };
+    state.resources['Alias'] = {
+      physicalId: state.resources['Topic']!.physicalId,
+      resourceType: 'AWS::SSM::Parameter',
+      properties: alias,
+      attributes: {},
+      dependencies: [],
+    };
+    stateBackend.getState!.mockResolvedValue({ state, etag: 'etag-old' });
     provider.create!.mockResolvedValue({
       physicalId: 'arn:aws:sns:us-east-1:123456789012:new-name',
       attributes: {},
     });
     provider.delete!.mockResolvedValue({ outcome: 'skipped', reason: 'the delete address is redacted' });
-    const result = await makeEngine({ captureObservedState: false }).deploy(STACK, renamed);
+    const result = await makeEngine({ captureObservedState: false }).deploy(STACK, {
+      Resources: {
+        ...renamed.Resources,
+        Alias: { Type: 'AWS::SSM::Parameter', Properties: alias },
+      },
+    } as CloudFormationTemplate);
     // The deploy command adds `updatePartial` to the unaddressed total that
     // exits 2 unless --allow-unaddressed.
     expect(result.updatePartial).toBe(1);
@@ -295,11 +313,7 @@ describe('DeployEngine - NoEcho round 8', () => {
       events.some((e) => e['eventType'] === 'RESOURCE_SKIPPED' && e['logicalId'] === 'Topic')
     ).toBe(true);
     const warned = lines(logger.warn!).join('\n');
-    expect(warned).toContain('replaced');
-    expect(warned).toContain('partial (');
-    expect(lines(logger.info!).some((l) => l.includes('replaced') && l.includes('Topic'))).toBe(
-      false
-    );
+    expect(warned).toContain('cdkd did not confirm Topic');
   });
 
   it("threads the replaced record's noEchoLeaves into the old resource's delete context (go-to-k/cdkd#4043)", async () => {

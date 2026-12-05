@@ -51,6 +51,8 @@ vi.mock('../../../src/utils/logger.js', () => ({
 }));
 
 vi.mock('../../../src/cli/config-loader.js', () => ({
+  // No cdk.json "tags" (go-to-k/cdkd#6909).
+  loadCdkJson: vi.fn(() => null),
   resolveStateBucketWithDefault: vi.fn(async () => 'test-bucket'),
   resolveApp: vi.fn(() => undefined),
   resolveUseCdkBootstrapAssets: vi.fn(() => false),
@@ -73,7 +75,7 @@ const cfnSend = vi.hoisted(() =>
   })
 );
 vi.mock('../../../src/utils/aws-clients.ts', () => ({
-  AwsClients: vi.fn().mockImplementation(() => ({
+  AwsClients: vi.fn(() => ({
     get s3() {
       return {};
     },
@@ -96,7 +98,7 @@ const mockLoadRollbackJournal = vi.hoisted(() => vi.fn<() => Promise<unknown>>()
 const mockDeleteState = vi.hoisted(() => vi.fn<() => Promise<void>>());
 const mockSaveState = vi.hoisted(() => vi.fn<() => Promise<string>>());
 vi.mock('../../../src/state/s3-state-backend.js', () => ({
-  S3StateBackend: vi.fn().mockImplementation(() => ({
+  S3StateBackend: vi.fn(() => ({
     destroyClient: vi.fn(),
     verifyBucketExists: mockVerifyBucketExists,
     listStacks: mockListStacks,
@@ -111,7 +113,7 @@ const mockAcquireLock = vi.hoisted(() => vi.fn<() => Promise<boolean>>());
 const mockGetLockInfo = vi.hoisted(() => vi.fn<() => Promise<unknown>>());
 const mockReleaseLock = vi.hoisted(() => vi.fn<() => Promise<void>>());
 vi.mock('../../../src/state/lock-manager.js', () => ({
-  LockManager: vi.fn().mockImplementation(() => ({
+  LockManager: vi.fn(() => ({
     acquireLock: mockAcquireLock,
     getLockInfo: mockGetLockInfo,
     releaseLock: mockReleaseLock,

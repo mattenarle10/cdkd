@@ -138,18 +138,25 @@ login for the role's account in your Docker config.
 - **Role hops are signed by you.** The `--assume-role`, `--ecr-role-arn` and
   `--layer-role-arn` hops are signed by your own identity, so the target role's
   trust policy must trust you, not only the `--role-arn` role. The credentials
-  a hop returns still do the image pull or layer fetch.
+  a hop returns still do the image pull or layer fetch. On `local invoke`,
+  `local start-api`, `local run-task` and `local invoke-agentcore`, a refused
+  `--assume-role` (`--assume-task-role`) is
+  [emulated with session policies](local-emulation.md#when-the-role-does-not-trust-you),
+  also signed by you.
 - **Deployed S3 origins and KeyValueStores.** On `local start-cloudfront
   --from-state`, the deployed S3-origin and KeyValueStore reads run as you. A
   cross-account deploy may need your access to those.
 - **Credentials that are not an access key.** When your credentials come from
   IAM Identity Center, an EC2 instance role or an ECS container role, cdkd has
-  no access key to capture, so the container receives no credentials, and
-  `local start-alb`, `local start-cloudfront` and `local start-agentcore` warn
-  once at startup. The handler's first AWS call then fails with
-  `Could not load credentials from any providers`. Pass `--profile <name>` to
-  give the function an identity, or `--assume-role <arn>` to run it as its
-  deployed execution role.
+  no access key to capture. The container then gets what your credential chain
+  resolves without the `AWS_*` variables, which hold the role: your profile
+  (`AWS_PROFILE`, else `default`), then the instance or container role. When
+  that finds nothing, the handler's first AWS call fails with
+  `Could not load credentials from any providers`. `local start-alb`,
+  `local start-cloudfront` and `local start-agentcore` print a startup warning
+  saying the container gets what that chain resolves, or none.
+  Pass `--profile <name>` to choose the identity, or `--assume-role <arn>` to
+  run the function as its deployed execution role.
 
 ## Related
 

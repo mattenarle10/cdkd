@@ -35,7 +35,7 @@ vi.mock('../../../src/utils/logger.js', () => ({
 }));
 
 vi.mock('@aws-sdk/client-sts', () => ({
-  STSClient: vi.fn().mockImplementation(() => ({
+  STSClient: vi.fn(() => ({
     send: vi.fn(async () => ({ Account: '111122223333' })),
     destroy: vi.fn(),
   })),
@@ -46,6 +46,7 @@ vi.mock('../../../src/cli/config-loader.js', () => ({
   loadCdkJson: vi.fn(() => null),
   resolveApp: vi.fn(() => 'fake-app-cmd'),
   resolveCaptureObservedState: vi.fn(() => false),
+  resolveUpdatePolicy: vi.fn(() => undefined),
   resolveAutoAssetStorage: vi.fn(() => false),
   resolveSkipPrefix: vi.fn(() => false),
   resolveStateBucketWithDefaultAndSource: vi.fn(async () => ({
@@ -62,7 +63,7 @@ vi.mock('../../../src/utils/role-arn.js', () => ({
 }));
 
 vi.mock('../../../src/state/s3-state-backend.js', () => ({
-  S3StateBackend: vi.fn().mockImplementation(() => ({
+  S3StateBackend: vi.fn(() => ({
     destroyClient: vi.fn(),
     verifyBucketExists: vi.fn(async () => undefined),
     listStacks: vi.fn(async () => []),
@@ -71,11 +72,11 @@ vi.mock('../../../src/state/s3-state-backend.js', () => ({
 }));
 
 vi.mock('../../../src/state/export-index-store.js', () => ({
-  ExportIndexStore: vi.fn().mockImplementation(() => ({})),
+  ExportIndexStore: vi.fn(() => ({})),
 }));
 
 vi.mock('../../../src/state/lock-manager.js', () => ({
-  LockManager: vi.fn().mockImplementation(() => ({
+  LockManager: vi.fn(() => ({
     acquireLock: vi.fn().mockResolvedValue(true),
     releaseLock: vi.fn(),
     settleDeferredPurges: vi.fn().mockResolvedValue(undefined),
@@ -83,7 +84,7 @@ vi.mock('../../../src/state/lock-manager.js', () => ({
 }));
 
 vi.mock('../../../src/provisioning/provider-registry.js', () => ({
-  ProviderRegistry: vi.fn().mockImplementation(() => ({
+  ProviderRegistry: vi.fn(() => ({
     setCustomResourceResponseBucket: vi.fn(),
     getProvider: vi.fn(),
   })),
@@ -117,23 +118,25 @@ vi.mock('../../../src/provisioning/nested-stack-context.js', () => ({
 }));
 
 vi.mock('../../../src/analyzer/dag-builder.js', () => ({
-  DagBuilder: vi.fn().mockImplementation(() => ({})),
+  DagBuilder: vi.fn(() => ({})),
 }));
 
 vi.mock('../../../src/analyzer/diff-calculator.js', () => ({
-  DiffCalculator: vi.fn().mockImplementation(() => ({})),
+  DiffCalculator: vi.fn(() => ({})),
 }));
 
 vi.mock('../../../src/assets/asset-publisher.js', () => ({
-  AssetPublisher: vi.fn().mockImplementation(() => ({
+  AssetPublisher: vi.fn(() => ({
     addAssetsToGraph: vi.fn(() => [] as string[]),
     executeNode: vi.fn(async () => undefined),
   })),
 }));
 
 vi.mock('../../../src/assets/asset-storage.js', () => ({
-  AssetModeResolver: vi.fn().mockImplementation(() => ({
+  AssetModeResolver: vi.fn(() => ({
     resolve: vi.fn(async () => ({ mode: 'legacy' })),
+    // go-to-k/cdkd#7270: nothing was resolved (no stack here publishes assets).
+    resolved: vi.fn(() => undefined),
   })),
 }));
 
@@ -168,7 +171,7 @@ const barrier = vi.hoisted(() => ({
 }));
 
 vi.mock('../../../src/deployment/deploy-engine.js', () => ({
-  DeployEngine: vi.fn().mockImplementation(() => ({
+  DeployEngine: vi.fn(() => ({
     deploy: vi.fn(async (stackName: string) => {
       barrier.arrived++;
       if (barrier.arrived === barrier.expected) barrier.release?.();
@@ -208,7 +211,7 @@ vi.mock('../../../src/deployment/deploy-engine.js', () => ({
 const synthStacks = vi.hoisted(() => ({ value: [] as unknown[] }));
 
 vi.mock('../../../src/synthesis/synthesizer.js', () => ({
-  Synthesizer: vi.fn().mockImplementation(() => ({
+  Synthesizer: vi.fn(() => ({
     synthesize: vi.fn(async () => ({ stacks: synthStacks.value })),
     expandMacrosForStacks: vi.fn(async () => undefined),
   })),
@@ -219,8 +222,9 @@ vi.mock('../../../src/synthesis/stack-messages.js', () => ({
   processStackMessages: vi.fn(),
 }));
 
-function makeStack(stackName: string, region: string) {
+function makeStack(stackName: string, region: string, account?: string) {
   return {
+    ...(account !== undefined && { account }),
     stackName,
     displayName: stackName,
     artifactId: stackName,
@@ -321,5 +325,35 @@ describe('cross-region stacks deployed concurrently keep their own region (#1981
       expect(observations.get(stackName)!.envRegion, stackName).toBe(BASE_REGION);
     }
     expect(process.env['AWS_REGION']).toBe(BASE_REGION);
+  });
+
+  describe('go-to-k/cdkd#7270: the unused NoEcho value MAC key notice', () => {
+    const notices = async () =>
+      vi.mocked(
+        (await import('../../../src/cli/commands/deploy/noecho-mac-key-notice.js')).printNoEchoMacKeyNotices
+      );
+
+    it('runs once after the deploy, for the regions of the caller account\'s stacks', async () => {
+      synthStacks.value = [
+        makeStack('EastStack', 'us-east-1'),
+        makeStack('WestStack', 'eu-west-1', '111122223333'),
+        makeStack('OtherAccount', 'ap-southeast-2', '999988887777'),
+      ];
+      barrier.expected = 3;
+      expect(await runDeploy(['--all', '--yes'])).toBeUndefined();
+      const print = await notices();
+      expect(print).toHaveBeenCalledTimes(1);
+      expect([...print.mock.calls[0]![0].regions].sort()).toEqual(['eu-west-1', 'us-east-1']);
+      // The deploy's own resolutions only: these stacks published no assets,
+      // so no region was resolved and nothing would be read or created.
+      expect(print.mock.calls[0]![0].assetMode('us-east-1')).toBeUndefined();
+    });
+
+    it('a --dry-run prints none', async () => {
+      synthStacks.value = [makeStack('EastStack', 'us-east-1')];
+      barrier.expected = 1;
+      await runDeploy(['--all', '--yes', '--dry-run']);
+      expect(await notices()).not.toHaveBeenCalled();
+    });
   });
 });

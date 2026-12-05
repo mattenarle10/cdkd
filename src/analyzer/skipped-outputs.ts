@@ -3,7 +3,7 @@
  * and SKIPPED, and the digest `cdkd diff` compares it against (issue
  * [#2740](https://github.com/go-to-k/cdkd/issues/2740)).
  *
- * The deploy side (`handleOutputResolutionFailure` (`deploy-engine/outputs.ts`), default arm)
+ * The deploy side (`handleOutputResolutionFailure` (`deploy-engine/outputs/failure.ts`), default arm)
  * warns, stores `undefined` for the key and moves on, so a re-resolved
  * `state.outputs` lacks it (the no-change path keeps a failed key's STORED
  * value, go-to-k/cdkd#2771, so a key that resolved on an EARLIER deploy can
@@ -103,8 +103,9 @@
  * every writer that rebuilds state outside a deploy DROPS the record rather
  * than carry it (one enumerated exception, the partial-destroy snapshot, is
  * explained with the field) — `cdkd import` refreshes `attributes` for the
- * resources it imports, `cdkd drift --accept` rewrites the properties an
- * attribute may be built from, `cdkd rollback`'s replacement arm rebuilds a
+ * resources it imports, `cdkd drift --accept` rewrites the record's
+ * observed baseline (and, before go-to-k/cdkd#6125, the properties an
+ * attribute may be built from), `cdkd rollback`'s replacement arm rebuilds a
  * record with the attributes a FRESH create returned, and the rest are listed
  * with the field.
  * Dropping returns those keys to pre-#2740 behaviour until the next deploy

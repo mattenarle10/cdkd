@@ -9,7 +9,7 @@ unlisted: true
 
 Run `vp run scenario-coverage` to regenerate.
 
-**95 / 95 canonical scenarios** have at least one integ fixture exercising them. **223 / 422 integ fixtures** carry a `.scenarios.json` sidecar (with 0+ tags); the rest are un-annotated and contributor-reviewed below.
+**99 / 100 canonical scenarios** have at least one integ fixture exercising them. **238 / 623 integ fixtures** carry a `.scenarios.json` sidecar (with 0+ tags); the rest are un-annotated and contributor-reviewed below.
 
 ## How this is computed
 
@@ -27,11 +27,15 @@ Empty `[]` means "intentionally no canonical scenario applies to this fixture" (
 
 This report is a visibility tool, not a commit-time gate. Many cdkd fixtures legitimately exercise no canonical scenario, and forcing per-commit annotation would add friction without proportional value. Contrast with the provider-coverage matrix ([docs/integ-coverage.md](integ-coverage.md)) which IS gated because the "is every registered SDK Provider exercised?" question has a structural answer.
 
-## Orphan scenarios
+## Orphan scenarios (1)
 
-_None._ Every canonical scenario has at least one integ fixture tagged with it.
+These canonical scenarios have NO integ fixture tagged with them. Each is a real-AWS verification gap — a regression against the named pattern would only surface in production. Either tag an existing fixture (when it already exercises the pattern) or write a new fixture.
 
-## Per-scenario coverage (95 scenarios)
+| Scenario | Description |
+|---|---|
+| `deploy-force-quit-rollback` | Force-quit (two SIGINTs) and a closed terminal (a killed pseudo-terminal: SIGHUP, then EIO on every write) mid-deploy (#6894) — while a custom resource's 90 s update is in flight, the deploy exits after writing an `interrupted` rollback-journal segment (the completed updates, plus the in-flight custom resource as a failed operation); `cdkd force-unlock` + `cdkd rollback --force` put the SSM parameter, the SQS queue's visibility timeout and the Lambda environment back to v1. |
+
+## Per-scenario coverage (100 scenarios)
 
 | Scenario | Description | Integ Fixture(s) |
 |---|---|---|
@@ -57,16 +61,19 @@ _None._ Every canonical scenario has at least one integ fixture tagged with it.
 | `deletion-policy-retain` | DeletionPolicy: Retain skip on destroy (schema v5 recorded value wins over template). | [`apigw-cloudwatch-role-redeploy`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/apigw-cloudwatch-role-redeploy/)<br>[`deletion-policy-retain`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/deletion-policy-retain/)<br>[`generated-name-lifecycle`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/generated-name-lifecycle/) |
 | `deletion-policy-snapshot` | DeletionPolicy / UpdateReplacePolicy: Snapshot honored on delete (issues #1352 / #1354 / #1357): final EBS snapshot created + waited to completed on the deploy engine template-removal DELETE path, on the REPLACEMENT delete site (an immutable AvailabilityZone change under --force-stateful-recreation, unblocked by the #1356 EC2 Volume classification), and on the destroy-runner path; --skip-final-snapshot opt-out. | [`deletion-policy-snapshot`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/deletion-policy-snapshot/) |
 | `deletion-policy-snapshot-heavy` | DeletionPolicy: Snapshot pre-delete machinery for the CC-routed name-keyed snapshot APIs (issue #1353): Redshift Cluster CreateClusterSnapshot + ElastiCache ReplicationGroup CreateSnapshot, both waited to available before the delete. | [`deletion-policy-snapshot-heavy`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/deletion-policy-snapshot-heavy/) |
+| `deploy-force-quit-rollback` | Force-quit (two SIGINTs) and a closed terminal (a killed pseudo-terminal: SIGHUP, then EIO on every write) mid-deploy (#6894) — while a custom resource's 90 s update is in flight, the deploy exits after writing an `interrupted` rollback-journal segment (the completed updates, plus the in-flight custom resource as a failed operation); `cdkd force-unlock` + `cdkd rollback --force` put the SSM parameter, the SQS queue's visibility timeout and the Lambda environment back to v1. | _(orphan)_ |
 | `deployment-events` | Structured deployment events to S3 + `cdkd events` command (issue #808): per-run `deployments/{runId}.jsonl` + `index.json` (separate key family from state.json, no schema bump), events survive `cdkd destroy`, and carry error + metadata ONLY (no resource properties / secrets). | [`deployment-events`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/deployment-events/) |
 | `destroy-data-guard` | CloudFormation-parity refusal to force-clean contained data on destroy (issue #1340): a non-empty S3 bucket WITHOUT the auto-delete opt-in and an image-carrying ECR repository WITHOUT EmptyOnDelete both FAIL the destroy with the data intact, while the opted-in siblings (aws-cdk:auto-delete-objects tag / EmptyOnDelete: true) are force-cleaned in the same run; after AWS-native data cleanup a second destroy completes with zero orphans. | [`destroy-data-guard`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/destroy-data-guard/)<br>[`s3-directory-bucket`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/s3-directory-bucket/) |
 | `destroy-interrupt` | Graceful SIGINT on destroy (#816 — first Ctrl-C drains in-flight deletes, flushes trimmed state, releases the lock, exits non-zero; no 30m stranded lock) + Custom Resource replay fail-fast on re-run (#804 — the CR delete does NOT stall ~10 minutes invoking GetFunction against the already-deleted backing Lambda; the re-run resumes cleanly and quickly). | [`destroy-interrupt`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/destroy-interrupt/) |
+| `destroy-manifest-dependents` | Destroy along the cloud assembly's stack dependencies (issue #6115): a dependency that is NOT an `Fn::ImportValue` -- a `crossRegionReferences` strong reference (CDK's `Custom::CrossRegionExportWriter` / `Reader`) or an explicit `addDependency()` -- widens `cdkd destroy <producer>` to the deployed dependents and destroys them first; `-e` / `--exclusively` keeps to the named stacks, and two named stacks are destroyed dependent first. | [`destroy-manifest-deps`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/destroy-manifest-deps/) |
+| `destroy-targeted-region` | Destroy acts only in the region it targets (issue #7430): a stack pinned to `env.region`, or an env-agnostic stack with a named `--region`, whose name has state only in ANOTHER region is skipped with a warning and that deployment is left untouched, as `cdk destroy` finds no stack there; destroying from the deployed region still removes it. | [`destroy-targeted-region`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/destroy-targeted-region/) |
 | `docker-image-asset-ecr-publish` | cdkd's deploy-time Docker ASSET pipeline (`DockerAssetPublisher`): `docker build` of a local Dockerfile -> ECR auth -> `docker push` to the CDK-managed container-assets repo, then an `AWS::Lambda::Function` with `PackageType=Image` pointing at the pushed image. Distinct from the local-emulation container scenarios (which never touch AWS) — this verifies the real build+push happens during `cdkd deploy`, the image runs (Lambda invoke), and the pushed image is gone after destroy. | [`docker-image-asset`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/docker-image-asset/) |
 | `drift-revert-array-canonicalization` | cdkd drift no-false-positive on tag-list / resource-id / ARN array REORDER (issue #802 `drift-normalize.ts` canonicalization) and on an unordered OBJECT array at a provider-declared path (issue #1620 — ELBv2 `TargetGroup.Targets`, asserted by TWO consecutive clean drift runs, since one run cannot detect a reorder disagreement), while still detecting real value / Action / SG-rule / added-target drift. | [`drift-revert-arrays`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/drift-revert-arrays/) |
 | `drift-revert-roundtrip` | cdkd drift detection + `--revert` round-trip via each provider.update(). | [`drift-revert`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/drift-revert/)<br>[`drift-revert-arrays`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/drift-revert-arrays/)<br>[`drift-revert-vpc`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/drift-revert-vpc/)<br>[`secrets-array-nested`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/secrets-array-nested/) |
 | `dynamic-reference-resolution` | CloudFormation dynamic references (`{{resolve:secretsmanager:...}}` / `{{resolve:ssm:...}}` / `{{resolve:ssm-secure:...}}`) resolved by cdkd itself (`resolveDynamicReferences`) BEFORE the property reaches the provider — JSON-key (`:SecretString:<key>`), whole-secret, and version-stage forms + plaintext SSM param; the deployed resource carries the RESOLVED value, never the literal token. Secret-bearing references are additionally REDACTED back to their expression in persisted state, decided by the parameter TYPE rather than the spelling: an `ssm:` reference to a SecureString parameter is redacted (issue #1901) while a String parameter beside it stays resolved. `ssm-secure:` is secret by SPELLING (issue #2482): its whole, embedded and `<name>:<version>` forms decrypt to the SecureString value and persist as the expression, with the parameter seeded out of band because CloudFormation cannot create a SecureString. | [`cross-stack-secret-import`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/cross-stack-secret-import/)<br>[`custom-resource-resolved-secret`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/custom-resource-resolved-secret/)<br>[`dynamic-ref-cross-region`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/dynamic-ref-cross-region/)<br>[`nested-stack-secret`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/nested-stack-secret/)<br>[`rollback-cross-region-secret`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/rollback-cross-region-secret/)<br>[`rollback-nested-cross-region-secret`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/rollback-nested-cross-region-secret/)<br>[`scrub-nested-child`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/scrub-nested-child/)<br>[`secrets-array-nested`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/secrets-array-nested/)<br>[`secrets-dynamic-ref`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/secrets-dynamic-ref/)<br>[`ssm-secure-dynamic-ref`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/ssm-secure-dynamic-ref/) |
 | `elbv2-listener-tg-lb-deletion-order` | ELBv2 destroy ordering web: Listener/ListenerRule before TargetGroup (ResourceInUse), TG + Listener before the LoadBalancer, and the LB hyperplane ENI + registered-target ENI release before Subnet/SecurityGroup delete (DependencyViolation). | [`deletion-ordering-complex`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/deletion-ordering-complex/)<br>[`generated-name-lifecycle`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/generated-name-lifecycle/) |
 | `eventsourcemapping-fresh-source-race` | `AWS::Lambda::EventSourceMapping` created against a FRESH source (SQS/Kinesis/DynamoDB-stream) + a FRESH execution role in the SAME deploy: the ESM create races source-readiness + role/policy propagation (cdkd dispatches with no level barrier), AND the orphan-ESM-on-redeploy collision class (a killed mid-deploy leaves an out-of-state ESM that collides on the next CREATE). The fixture pre-flight-scans for orphan ESMs by stack name, asserts the ESM reaches Enabled + actually delivers a probe message to the Lambda, and asserts no orphan ESM survives destroy. | [`eventsourcemapping-race`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/eventsourcemapping-race/) |
-| `export-to-cfn-handover` | cdkd → CloudFormation migration via 2-phase IMPORT changeset + phase-2 UPDATE. | [`export`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/export/) |
+| `export-to-cfn-handover` | cdkd → CloudFormation migration via 2-phase IMPORT changeset + phase-2 UPDATE. | [`export`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/export/)<br>[`export-common-shapes`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/export-common-shapes/)<br>[`export-imported-bucket-notification`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/export-imported-bucket-notification/) |
 | `exports-index-region-resolve` | Exports index store (`Fn::ImportValue` tracking, `_index/{region}/exports.json`) auto-detects the bucket region via `GetBucketLocation` before its write/remove, so a cross-region state bucket no longer hits S3 301 PermanentRedirect (issue #819). | [`cross-region-state-bucket`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/cross-region-state-bucket/) |
 | `failed-only-journal-retention-cycle` | Failed-only rollback-journal retention after a CLEAN automatic rollback (issue #1208): the journal survives as a SINGLE popped-and-re-recorded segment (reason=auto-rollback-clean / operations=[] / failedOperations=[<bad resource>], raw S3 read), the next deploy prints the --revert-failed note and its own clean auto-rollback PRESERVES the older failed-only segment (PR #1216, exactly 2 segments), `cdkd rollback --force --revert-failed` consumes it via the #1198 skip-with-warning for a physical-id-less failed CREATE (exit 2 accepted), and a NO-CHANGE fix-forward deploy (bad resource removed) clears the journal + note (the PR #1212 no-change gap). | [`rollback-sqs-cooldown`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/rollback-sqs-cooldown/) |
 | `fresh-principal-consumer-race` | A consumer resource created moments after the fresh principal/resource it references in the SAME deploy: IAM InstanceProfile -> EC2 Instance (RunInstances validates the profile), Lambda::Permission granting a fresh S3 source (AddPermission validates SourceArn + function), S3 BucketPolicy referencing a fresh role principal ("Invalid principal in policy"), KMS key policy referencing a fresh role (CreateKey validates principals). Each is a distinct propagation-race edge from the original IAM-propagation-stress integ (Lambda exec role / SFN role / EventBridge target / SQS+SNS policy, #839). Pass condition = deploy SUCCEEDS, so the fixture is a race detector for missing transient-retry coverage in src/deployment/retryable-errors.ts. | [`propagation-races-2`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/propagation-races-2/) |
@@ -88,12 +95,12 @@ _None._ Every canonical scenario has at least one integ fixture tagged with it.
 | `local-ecs-service-connect` | `cdkd local start-service` Service Connect + Cloud Map peer discovery: ServiceConnectConfiguration + ServiceRegistries parsing, in-process Cloud Map registry, docker `--add-host` DNS overlay (Issue #460). | [`local-ecs-service-connect`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/local-ecs-service-connect/) |
 | `local-ecs-task` | `cdkd local run-task` ECS TaskDefinition with docker network + AWS-published metadata sidecar. | [`local-run-task`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/local-run-task/)<br>[`local-run-task-from-state`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/local-run-task-from-state/)<br>[`local-run-task-multi-container`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/local-run-task-multi-container/) |
 | `local-from-cfn-stack-substitution` | `cdkd local invoke\|start-api\|run-task\|start-service --from-cfn-stack` substitutes intrinsic-valued env/secret/image references against a deployed CloudFormation stack via ListStackResources + DescribeStacks + ListExports — for CDK apps deployed via the upstream CDK CLI (`cdk deploy`). | [`local-invoke-from-cfn-stack`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/local-invoke-from-cfn-stack/)<br>[`local-invoke-from-cfn-stack-multi-stack`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/local-invoke-from-cfn-stack-multi-stack/) |
-| `local-from-state-substitution` | `cdkd local invoke\|run-task --from-state` substitutes intrinsic-valued env/secret/role references against deployed cdkd state + AWS pseudo parameters. | [`local-invoke-from-state`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/local-invoke-from-state/)<br>[`local-run-task-from-state`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/local-run-task-from-state/) |
+| `local-from-state-substitution` | `cdkd local invoke\|run-task --from-state` substitutes intrinsic-valued env/secret/role references against deployed cdkd state + AWS pseudo parameters. | [`local-invoke-from-state`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/local-invoke-from-state/)<br>[`local-invoke-nested-stack-from-state`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/local-invoke-nested-stack-from-state/)<br>[`local-run-task-from-state`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/local-run-task-from-state/) |
 | `local-lambda-rie-container` | `cdkd local invoke` container-Lambda (Code.ImageUri) against RIE — local-build OR ECR-pull asset resolution. | [`local-invoke-buildkit`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/local-invoke-buildkit/)<br>[`local-invoke-container`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/local-invoke-container/)<br>[`local-start-api-container`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/local-start-api-container/) |
 | `local-lambda-rie-zip` | `cdkd local invoke` ZIP-runtime Lambda against the AWS Lambda Runtime Interface Emulator (RIE) container. | [`local-invoke`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/local-invoke/)<br>[`local-invoke-dotnet`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/local-invoke-dotnet/)<br>[`local-invoke-from-cfn-stack`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/local-invoke-from-cfn-stack/)<br>[`local-invoke-from-cfn-stack-multi-stack`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/local-invoke-from-cfn-stack-multi-stack/)<br>[`local-invoke-from-state`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/local-invoke-from-state/)<br>[`local-invoke-java`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/local-invoke-java/)<br>[`local-invoke-layers`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/local-invoke-layers/)<br>[`local-invoke-provided`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/local-invoke-provided/)<br>[`local-invoke-python`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/local-invoke-python/)<br>[`local-invoke-ruby`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/local-invoke-ruby/)<br>[`local-invoke-stage`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/local-invoke-stage/) |
 | `local-region-case-fold` | Region CASE folding on the `cdkd local` path (issues #1795 / #1814 / #1836): an upper-cased region is structurally valid and nothing rejects it, while AWS SDK endpoint resolution, the partition table and cdkd's own state-record / marker-key comparisons are all case-SENSITIVE. Covers the two ends a Docker / real-AWS run can observe — the CONTAINER's own `AWS_REGION` (every SDK client the handler builds) must arrive canonical from an upper-cased shell, and an upper-cased `--stack-region` must still read the canonically-keyed `cdkd/{stack}/{region}/state.json` record instead of silently falling back to no state at all. | [`local-invoke`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/local-invoke/)<br>[`local-invoke-from-state`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/local-invoke-from-state/) |
 | `local-websocket-api` | `cdkd local start-api` WebSocket API support: ws upgrade + $connect/$disconnect/$default/custom route dispatch + @connections data plane. | [`local-start-api-websocket`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/local-start-api-websocket/) |
-| `migrate-from-cfn-handover` | CloudFormation → cdkd migration via `--migrate-from-cloudformation` (UpdateStack with Retain + DeleteStack). | [`import-attribute-readback`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/import-attribute-readback/)<br>[`import-attribute-readback-final`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/import-attribute-readback-final/)<br>[`import-attribute-readback-misc`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/import-attribute-readback-misc/)<br>[`import-attribute-readback-network`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/import-attribute-readback-network/)<br>[`import-heal-prefix-record`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/import-heal-prefix-record/)<br>[`import-lambda-url-attributes`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/import-lambda-url-attributes/)<br>[`import-migrate-appsync`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/import-migrate-appsync/)<br>[`import-migrate-vpc`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/import-migrate-vpc/)<br>[`import-retain-destroy`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/import-retain-destroy/)<br>[`migrate-from-cfn`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/migrate-from-cfn/) |
+| `migrate-from-cfn-handover` | CloudFormation → cdkd migration via `--migrate-from-cloudformation` (UpdateStack with Retain + DeleteStack). | [`import-attribute-readback`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/import-attribute-readback/)<br>[`import-attribute-readback-final`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/import-attribute-readback-final/)<br>[`import-attribute-readback-misc`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/import-attribute-readback-misc/)<br>[`import-attribute-readback-network`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/import-attribute-readback-network/)<br>[`import-heal-prefix-record`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/import-heal-prefix-record/)<br>[`import-lambda-url-attributes`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/import-lambda-url-attributes/)<br>[`import-migrate-appsync`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/import-migrate-appsync/)<br>[`import-migrate-custom-resource-stackid`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/import-migrate-custom-resource-stackid/)<br>[`import-migrate-pending-change`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/import-migrate-pending-change/)<br>[`import-migrate-removed-resource`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/import-migrate-removed-resource/)<br>[`import-migrate-vpc`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/import-migrate-vpc/)<br>[`import-retain-destroy`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/import-retain-destroy/)<br>[`migrate-from-cfn`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/migrate-from-cfn/) |
 | `multi-asset` | Asset-publishing layer under concurrency: MANY assets of TWO kinds publish in ONE `cdkd deploy` — 1 Docker image asset (`DockerAssetPublisher` -> ECR build+push, ARM_64-pinned) + 3 distinct multi-file directory assets (three distinct `FileAssetPublisher` S3 uploads, one per zip Lambda) + 1 generic `s3_assets.Asset` (a 4th S3 upload read back at runtime via cdkd-resolved bucket/key env). Exercises FileAssetPublisher + DockerAssetPublisher concurrency, ECR + S3 in one run, and asset-ref intrinsics. Each Lambda returns a DISTINCT marker so a cross-wired asset (wrong Code ref) fails the test — proving each distinct asset uploaded AND was wired to the correct Lambda. Clean destroy: all 4 Lambdas + OUR pushed ECR image (by tag) gone; the shared bootstrap container-assets repo + asset bucket objects persist by design. | [`multi-asset`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/multi-asset/) |
 | `multi-region-state-key` | Same stackName + different regions = independent state files (`version: 2` region-prefixed key layout). | [`multi-region-same-stack`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/multi-region-same-stack/) |
 | `multi-stack-getstackoutput` | Cross-stack `Fn::GetStackOutput` weak reference resolution (cdkd-specific, no CFn Export). | [`composite-stack`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/composite-stack/)<br>[`cross-stack-references`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/cross-stack-references/)<br>[`getstackoutput-crossregion`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/getstackoutput-crossregion/)<br>[`multi-stack-deps`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/multi-stack-deps/) |
@@ -111,9 +118,11 @@ _None._ Every canonical scenario has at least one integ fixture tagged with it.
 | `resource-type-change-replacement` | A resource `Type` change on an EXISTING logical id is a replacement whose two halves route on two types: the old resource is deleted through the STATE record's type and the new one created through the template's (issues #2668, #3036). Covers a stateful old type refused without --force-stateful-recreation, two types sharing one bare-name physical id, two types declaring an identical property bag (which a properties-only no-op check swallows), and both rollbacks (automatic, and `cdkd rollback` from a --no-rollback journal) re-creating each old type through its own provider. Pass condition = every old physical name confirmed gone and every new one read back from AWS, in both directions. | [`type-change-replacement`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/type-change-replacement/) |
 | `rollback-create-deletion-policy-snapshot` | DeletionPolicy: Snapshot on a ROLLED-BACK CREATE (issue #1358): a deploy whose second resource fails must snapshot the first one and DELETE it, not orphan it. verify.sh asserts the deploy fails, the old orphan log line is absent, a completed cdkd:final-snapshot-of EBS snapshot of the rolled-back volume exists, the volume is gone from AWS, and state.json is gone. | [`rollback-deletion-policy-snapshot`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/rollback-deletion-policy-snapshot/) |
 | `rollback-failure-injection` | deploy-engine ROLLBACK path on a RICH multi-resource stack (VPC+SG+IAM Role+Lambda-in-VPC+SSM Parameter): a self-contained env-gated (`ROLLBACK_INTEG_FAIL`) failing SQS Queue (out-of-range messageRetentionPeriod) wired to depend on the fast siblings forces a deploy failure AFTER siblings complete; verify.sh asserts the completed siblings are rolled back (no orphan VPC/SG/ENI/Role/Lambda/SSM, state empty) and the #808 events captured RESOURCE_FAILED + ROLLBACK_* + RUN_FINISHED=FAILED. | [`generated-name-lifecycle`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/generated-name-lifecycle/)<br>[`rollback-failure-injection`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/rollback-failure-injection/) |
+| `rollback-recreate-drift-baseline` | A rollback that RE-CREATES a resource records the re-created copy's drift baseline (issue #7129). A Route 53 CNAME renamed in a failing deploy is replaced delete-first inside the provider's update, so both the automatic rollback and `cdkd rollback` (from a --no-rollback journal) re-create the old record from its recorded properties, whose `TTL` CDK spells as the string "300". verify.sh asserts the reverse replacement ran (the premise), the live zone holds the old name only, the re-created record's `observedProperties.TTL` is the number 300, and `cdkd drift` is clean after each rollback. | [`rollback-observed-baseline-refresh`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/rollback-observed-baseline-refresh/) |
 | `rollback-replacement-updatereplacepolicy-retain` | Replacement rollback under `UpdateReplacePolicy: Retain` keeps the replacement's NEW physical copy (issue #2598). A live CloudFormation A/B (us-east-1, 2026-09-05) settled which attribute governs that delete: `UpdateReplacePolicy` does (DELETE_SKIPPED, new copy orphaned OUT of the stack) and `DeletionPolicy` does not (DELETE_COMPLETE) — so the fixture carries THREE `AWS::SSM::Parameter` subjects, one per row: RetainParam (UpdateReplacePolicy Retain, no DeletionPolicy — new copy must SURVIVE), ControlParam (no policies — new copy must be DELETED), DeletionPolicyParam (DeletionPolicy Retain only — new copy must be DELETED too, the row that refutes 'DeletionPolicy governs it'). All three rename their create-only `Name` in one deploy whose failing SQS queue DependsOn all of them, so every replacement COMPLETES and the rollback classifies each as a replacement; `--force-stateful-recreation` is required because AWS::SSM::Parameter is in STATEFUL_TYPES (the Retain arm is exempt from that guard and unaffected by the flag). verify.sh asserts the deploy engine ORPHANED the old retain copy, the rollback took reverse-replacement-readopt, the new retain copy is ALIVE in SSM while both control copies are GONE, and state names every OLD copy and the survivor NOWHERE. The load-bearing assertion is on the DURABLE channel rather than the log: a rollback runs during an already-failing deploy, usually non-TTY with the log discarded, so `cdkd events --run <failed> --format json` must show the retained subject's ROLLBACK_RESOURCE_SUCCEEDED carrying the survivor's `physicalId`, a `reason` naming both ids, and `provisionedBy` — while BOTH control rows carry neither field (an unconditional physicalId would point a cleanup pass at the resource the rollback just deleted). The warn grep is kept as the interactive-user channel, with a sentinel so a reworded message fails loudly instead of going blind. Finally, `cdkd destroy` must remove the tracked copies while leaving the untracked survivor standing — which the fixture then deletes itself, since Retain means cdkd will not clean up after it. Distinct from `rollback-replay-effective-properties`, which reaches the same reverse-replacement branch but only ever in its DELETE polarity: no other rollback fixture declares UpdateReplacePolicy: Retain on a replaced resource. | [`rollback-replacement-retain`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/rollback-replacement-retain/) |
 | `rollback-replay-effective-properties` | Reverse-replacement rollback records the replay-CREATE's `effectiveProperties` (issue #1682). Distinct from `rollback-failure-injection`, which rolls back CREATEs (a delete): here the resource is REPLACED before the failure, so rollback re-creates the OLD one from `previousState.properties` — a cdkd STATE record, which can carry a malformed block an older binary wrote and which the provider WARNS about and SUBSTITUTES (the #1544 replayWarn downgrade) rather than refusing. Pre-fix the engine typed that call's result as `{physicalId, attributes?}` and rebuilt the record from `prev.properties`, discarding the substitution. The vehicle is `AWS::EC2::Route` rather than the `AWS::S3::Bucket` #1682 names, because a bucket's reverse-replacement re-create must re-acquire a just-deleted GLOBALLY unique name whose release is not immediate (flaky for an unrelated reason), while a route's `<RouteTableId>\|<Destination>` identity is stack-scoped and deterministic; `createRoute`'s multi-destination warn arm is gated on the same `CreateContext.replayingState` flag, so the engine path is identical. verify.sh deploys v1, injects a second destination key into the state record, flips the create-only destination with a failure wired AFTER the route (so rollback classifies reverse-replacement, asserted via the substitution warning), then asserts the post-rollback record restored the v1 destination and DROPPED the injected key, that two consecutive `cdkd drift` runs converge, and that destroy leaves 0 orphans. | [`rollback-replay-effective-props`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/rollback-replay-effective-props/) |
-| `rollback-reverse-replacement-explicit-name-rewrite` | `cdkd rollback` reverse-replacement of an EXPLICITLY named resource whose provider rewrites even a user-supplied name (IAM Role via `generateResourceNameWithFallback`), under the user-supplied-name prefix flag the failed deploy recorded in its journal segment (issue #4018). The re-create must ask AWS for exactly the name the deploy sent (the bare name by default, `<stack>-<name>` for a deploy with --prefix-user-supplied-names, whatever the rollback's own environment says), and a squatter already holding that name must be REFUSED by the rewritten-name holder proof with nothing deleted (issue #4010), then succeed once the squatter is gone; an in-place UPDATE revert of the same role must stay in place (same RoleId, no prefixed role). Pass condition = the journal segment's recorded flag read raw from S3, the refusal naming the sent name, and every restored/deleted role name read back from IAM. | [`rollback-explicit-name-rewrite`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/rollback-explicit-name-rewrite/) |
+| `rollback-restore-drift-baseline` | An automatic rollback that restores an UPDATED resource in place re-reads its drift baseline (issue #6526). An S3 bucket's lifecycle rule declared without an `Id` gets a fresh S3-generated id on the restore's re-PUT; verify.sh asserts the id changed (the premise), the restored record's `observedProperties` holds the new id, and `cdkd drift` after the rollback is clean. | [`rollback-observed-baseline-refresh`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/rollback-observed-baseline-refresh/) |
+| `rollback-reverse-replacement-explicit-name-rewrite` | `cdkd rollback` reverse-replacement of an EXPLICITLY named resource whose provider rewrites even a user-supplied name (IAM Role via `generateResourceNameWithFallback`), under the user-supplied-name prefix flag the failed deploy recorded in its journal segment (issue #4018). The re-create must ask AWS for exactly the name the deploy sent (the bare name by default, `<stack>-<name>` for a deploy with --prefix-user-supplied-names, whatever the rollback's own environment says); the old role, kept by the failed deploy until its cleanup phase (issue #6374), is deleted out of band first so the replay reaches the re-create; an automatic rollback re-adopts the kept role (same RoleId); an in-place UPDATE revert of the same role must stay in place (same RoleId, no prefixed role). Pass condition = the journal segment's recorded flag read raw from S3, the old role kept and recorded as superseded after the failed deploy, and every restored/deleted role name read back from IAM. A squatter role created out of band under the deleted old role's name (issue #4010) must be REFUSED, not re-adopted (issue #6393): the rollback compares the RoleId the stack recorded with the live one, exits non-zero naming the old role and saying its RoleId differs, and leaves the squatter (same RoleId), the new role, state and the journal untouched. | [`rollback-explicit-name-rewrite`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/rollback-explicit-name-rewrite/) |
 | `rollback-reverse-replacement-name-cooldown` | `cdkd rollback` reverse-replacement re-create through the SQS same-name ~60s deletion cooldown (issue #1206): a custom-named queue rename-replacement (create-only QueueName, --force-stateful-recreation) plus an injected failing resource under --no-rollback is reverted immediately — the reverse-replacement's initial re-create must hit `QueueDeletedRecently`, retry through the window (asserted via the --verbose retry lines), restore the old-named queue, delete the new one, and exit 0. | [`rollback-sqs-cooldown`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/rollback-sqs-cooldown/) |
 | `rollback-reverse-replacement-same-physical-id` | `cdkd rollback` of a replacement that deleted the old resource first and re-created it under the SAME physical id (a fixed-name resource under `cdkd deploy --replace`), issue #5096. The id cannot tell old from new, so the op used to be reverted in place, which cannot change a create-only property: the rollback printed success and wrote the old record while AWS kept the new resource. verify.sh changes a fixed-name DynamoDB table's key under --replace --force-stateful-recreation --no-rollback with a failing sibling, then asserts `cdkd rollback --force` restores the old key on the LIVE table (describe-table) and in state; and changes a fixed-name log group's class the same way, asserting the rollback REFUSES it before deleting anything (reversing it would delete the log stream stored inside it), keeps the journal, and that the named remedy (`cdkd deploy --replace` of the previous template) completes. | [`rollback-same-id-recreate`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/rollback-same-id-recreate/) |
 | `s3-asset-deploy` | File/ZIP asset publishing during `cdkd deploy`: a multi-file local directory is zipped + uploaded to the CDK bootstrap asset bucket by `FileAssetPublisher` (content-addressed, skip-if-exists), the Lambda `Code.S3Bucket`/`Code.S3Key` ref is wired to the uploaded object (CodeSize proves it is NOT inline), AND a generic `s3_assets.Asset` upload is read back at runtime via cdkd-resolved bucket/key env vars. Bootstrap-bucket asset objects persist by design across destroy. | [`s3-asset-deploy`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/s3-asset-deploy/) |
@@ -122,7 +131,7 @@ _None._ Every canonical scenario has at least one integ fixture tagged with it.
 | `sg-circular-dependency` | Circular Security Group reference (SG-A ingress from SG-B AND SG-B ingress from SG-A) modeled via standalone AWS::EC2::SecurityGroupIngress resources. DAG builder must not raise a false cycle; destroy must revoke both ingress rules BEFORE deleting either SG (SecurityGroup-after-SecurityGroupIngress implicit-delete-dep) or AWS rejects DeleteSecurityGroup with DependencyViolation. | [`sg-circular-dependency`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/sg-circular-dependency/) |
 | `stack-level-tag-propagation-multitype` | STACK-LEVEL tags (`cdk.Tags.of(app/stack).add(k, v)`) propagate to ALL taggable resources across MANY types on BOTH the SDK-provider path (S3 / SNS / SQS / SSM Parameter / IAM Role / Logs LogGroup / Lambda / DynamoDB) AND the Cloud Control API path (Athena WorkGroup, no SDK provider). Each AWS type accepts tags in a DIFFERENT wire shape ({Key,Value}[] list vs { k: v } map vs the CC-API forwarder) — notably `AWS::SSM::Parameter.Tags` is a CFn MAP (the historical `Tags.map()` deploy-crash type per feedback_ssm_parameter_tags_is_a_map). verify.sh reads live AWS tags per type via that type-specific list/describe API and asserts ALL stack-level tags landed with the right value; a dropped tag FAILs naming the type. Also asserts post-deploy `cdkd drift` is clean (no #802 tag-list-reorder false positive). | [`tags-propagation`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/tags-propagation/) |
 | `state-bucket-region-resolve` | State-bucket S3 clients (state backend + lock manager) auto-detect bucket region via `GetBucketLocation` regardless of caller-profile region. | [`cross-region-state-bucket`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/cross-region-state-bucket/) |
-| `state-schema-migration` | Legacy v1 / v2 state schema auto-migrates on next write; old binary fails clearly on a newer schema. | [`generated-name-lifecycle`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/generated-name-lifecycle/)<br>[`legacy-state-migration`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/legacy-state-migration/)<br>[`schema-v10-to-v11-migration`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/schema-v10-to-v11-migration/)<br>[`schema-v11-to-v12-migration`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/schema-v11-to-v12-migration/)<br>[`schema-v12-to-v13-migration`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/schema-v12-to-v13-migration/)<br>[`schema-v14-to-v15-migration`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/schema-v14-to-v15-migration/)<br>[`schema-v5-to-v6-migration`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/schema-v5-to-v6-migration/)<br>[`schema-v8-to-v9-migration`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/schema-v8-to-v9-migration/)<br>[`schema-v9-to-v10-migration`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/schema-v9-to-v10-migration/) |
+| `state-schema-migration` | Legacy v1 / v2 state schema auto-migrates on next write; old binary fails clearly on a newer schema. | [`generated-name-lifecycle`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/generated-name-lifecycle/)<br>[`legacy-state-migration`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/legacy-state-migration/)<br>[`schema-v10-to-v11-migration`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/schema-v10-to-v11-migration/)<br>[`schema-v11-to-v12-migration`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/schema-v11-to-v12-migration/)<br>[`schema-v12-to-v13-migration`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/schema-v12-to-v13-migration/)<br>[`schema-v14-to-v15-migration`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/schema-v14-to-v15-migration/)<br>[`schema-v15-to-v16-migration`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/schema-v15-to-v16-migration/)<br>[`schema-v16-to-v17-migration`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/schema-v16-to-v17-migration/)<br>[`schema-v17-to-v18-migration`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/schema-v17-to-v18-migration/)<br>[`schema-v5-to-v6-migration`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/schema-v5-to-v6-migration/)<br>[`schema-v8-to-v9-migration`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/schema-v8-to-v9-migration/)<br>[`schema-v9-to-v10-migration`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/schema-v9-to-v10-migration/) |
 | `undeletable-pending-resource-skip` | Destroy of a resource AWS itself refuses to delete until it expires server-side — the canonical case is an SNS subscription in PendingConfirmation, which rejects Unsubscribe from EVERY caller and only disappears via ~3-day auto-expiry or topic deletion. The provider must treat the rejection as delete-success (CloudFormation parity: the resource is removed from the stack without unsubscribing) instead of failing the resource and wedging destroy/state-destroy permanently (issue #1301). | [`sns-pending-subscription`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/sns-pending-subscription/) |
 | `update-policy-mutations` | Second-deploy mutation of CloudFormation template-level ATTRIBUTES (not properties) across a CDK context flip (`-c phase=a\|b`): (1) `UpdateReplacePolicy: Retain` orphan-on-replace — an S3 `BucketName` change forces replacement, the OLD physical bucket must be RETAINED on AWS (not deleted) while the new one is created; (2) `DeletionPolicy` flip DESTROY->RETAIN on an SSM Parameter — the final destroy must honor the CURRENT (Retain) policy and leave it on AWS; (3) `DependsOn` add/remove between SNS topics — a metadata-only change that must update successfully without replacing either topic; (4) metadata-only / no-op identical redeploy reporting `No changes detected`. Intentional orphans (Retain bucket + Retain param) are cleaned by captured physical id in the verify.sh trap. Regression net for `diff-calculator.ts` attribute diff + `deploy-engine.ts` Retain-on-replace / DeletionPolicy destroy-skip paths. | [`update-policy-mutations`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/update-policy-mutations/) |
 | `update-replace-breadth` | Second-deploy property mutation exercising BOTH cdkd update paths in one stack: in-place provider.update() (S3 versioning toggle / Lambda env+memory / IAM inline-policy edit / SecurityGroup ingress add — physical id unchanged) AND replacement (S3 BucketName change per the replacement-rules registry — new physical id, old resource cleaned up). Regression net for provider update() paths + #807 replacement propagation + #809 Cloud Control write-only-property UPDATE on non-ECS types. | [`generated-name-lifecycle`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/generated-name-lifecycle/)<br>[`update-replace`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/update-replace/) |
@@ -131,76 +140,153 @@ _None._ Every canonical scenario has at least one integ fixture tagged with it.
 | `warn-arm-effective-properties` | A provider warn arm that SKIPS or SUBSTITUTES a malformed DECLARED value must record what it actually SENT (`effectiveProperties`), not the declared value. The deploy SUCCEEDS, so recording the declared bag makes state describe something AWS does not hold: `readCurrentState` can never match it, every later `cdkd drift` re-reports the same difference, and `drift --revert` re-issues the same skipped call (issues #1591 / #1612 / #1653 / #1654). Only a real deploy can produce the record and only a real read-side run can prove it converges, so a mocked client agrees with whatever wire assumption the author had. Covered arms: the DynamoDB GlobalTable `StreamSpecification` warn-and-SKIP (retains the PREVIOUS value; drops it when the previous side is malformed too) and the Lambda URL `AuthType` warn-and-SUBSTITUTE (records the previous value on the substituted arm, drops the key on the OMITTED arm) — each asserting the recorded value, the untouched LIVE resource, and that the corrected template then diffs clean against that record (a `cdkd drift` assertion would be vacuous here: drift prefers the `observedProperties` baseline, which is a live read and therefore matches AWS either way). The Lambda arm additionally asserts the security consequence directly (the URL is still IAM-guarded) and that a reverse-replacement replay of a record with no `AuthType` ANNOUNCES the PUBLIC default it falls back to. | [`dynamodb-globaltable`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/dynamodb-globaltable/)<br>[`lambda-url-authtype-replay`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/lambda-url-authtype-replay/) |
 | `wide-dag-throttle-retry` | Wide (~100-resource: 80 SSM Parameters + 10 IAM Roles + 10 SNS Topics, 10-deep SSM Fn::Sub chain) single-stack burst deployed under a HIGH `--concurrency` to stress the concurrency limiter + event-driven DAG executor + throttle/retry classifier: a `TooManyRequests` / `Rate exceeded` / HTTP 429 during the burst must be RETRIED (deploy still succeeds) not fatal, the chained subset proves strict DAG ordering, and the destroy burst absorbs ~100 deletes with 0 orphans. | [`throttle-wide-dag`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/throttle-wide-dag/) |
 
-## Un-annotated fixtures (199)
+## Un-annotated fixtures (385)
 
 These integ fixtures have no `.scenarios.json` sidecar. They may or may not exercise a canonical scenario — contributor review needed. To opt out (per-service smoke tests with no canonical pattern), add a sidecar with `{ "scenarios": [] }`.
 
 - [`access-key-cloudmap-fix-forward-orphan`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/access-key-cloudmap-fix-forward-orphan/)
 - [`acm-certificate`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/acm-certificate/)
+- [`alb-listener-rule-update`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/alb-listener-rule-update/)
 - [`apigatewayv2-update-removal`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/apigatewayv2-update-removal/)
+- [`apigw-restapi-spec`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/apigw-restapi-spec/)
+- [`apigw-stage-api-replacement`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/apigw-stage-api-replacement/)
 - [`apigw-stage-props`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/apigw-stage-props/)
 - [`apigw-stage-throttling`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/apigw-stage-throttling/)
 - [`apigw-usage-plan-key`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/apigw-usage-plan-key/)
 - [`apigw-vpclink-integration-target`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/apigw-vpclink-integration-target/)
 - [`app-autoscaling-recreate`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/app-autoscaling-recreate/)
 - [`appconfig`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/appconfig/)
+- [`appconfig-environment-delete-protection`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/appconfig-environment-delete-protection/)
+- [`appsync-schema-update-drift`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/appsync-schema-update-drift/)
+- [`asg-destroy-running-instances`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/asg-destroy-running-instances/)
+- [`asg-rolling-signals`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/asg-rolling-signals/)
+- [`asg-update-policy`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/asg-update-policy/)
+- [`athena-workgroup-recursive-delete`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/athena-workgroup-recursive-delete/)
+- [`athena-workgroup-update`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/athena-workgroup-update/)
 - [`aws-custom-resource`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/aws-custom-resource/)
 - [`backup`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/backup/)
+- [`batch-jobdefinition-ref`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/batch-jobdefinition-ref/)
 - [`bootstrap-free-region`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/bootstrap-free-region/)
 - [`bucket-deployment`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/bucket-deployment/)
 - [`cc-abandoned-create-resume`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/cc-abandoned-create-resume/)
 - [`cc-api-fallback`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/cc-api-fallback/)
 - [`cc-api-fallback-transitions`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/cc-api-fallback-transitions/)
+- [`cc-api-lookup`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/cc-api-lookup/)
+- [`cc-ec2-volume-iops`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/cc-ec2-volume-iops/)
 - [`cc-final-snapshot-handlers`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/cc-final-snapshot-handlers/)
+- [`cc-glue-catalog-encryption`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/cc-glue-catalog-encryption/)
+- [`cc-nested-create-only-update`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/cc-nested-create-only-update/)
+- [`cc-patch-absent-key`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/cc-patch-absent-key/)
 - [`cc-required-name-generation`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/cc-required-name-generation/)
+- [`cc-scheduled-action-rhp-revert`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/cc-scheduled-action-rhp-revert/)
 - [`cc-to-sdk-reroute`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/cc-to-sdk-reroute/)
+- [`cc-to-sdk-reroute-cloudfront-distribution`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/cc-to-sdk-reroute-cloudfront-distribution/)
+- [`cc-to-sdk-reroute-common-types`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/cc-to-sdk-reroute-common-types/)
+- [`cc-to-sdk-reroute-common-types-10`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/cc-to-sdk-reroute-common-types-10/)
+- [`cc-to-sdk-reroute-common-types-11`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/cc-to-sdk-reroute-common-types-11/)
+- [`cc-to-sdk-reroute-common-types-12`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/cc-to-sdk-reroute-common-types-12/)
+- [`cc-to-sdk-reroute-common-types-2`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/cc-to-sdk-reroute-common-types-2/)
+- [`cc-to-sdk-reroute-common-types-3`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/cc-to-sdk-reroute-common-types-3/)
+- [`cc-to-sdk-reroute-common-types-4`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/cc-to-sdk-reroute-common-types-4/)
+- [`cc-to-sdk-reroute-common-types-5`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/cc-to-sdk-reroute-common-types-5/)
+- [`cc-to-sdk-reroute-common-types-6`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/cc-to-sdk-reroute-common-types-6/)
+- [`cc-to-sdk-reroute-common-types-7`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/cc-to-sdk-reroute-common-types-7/)
+- [`cc-to-sdk-reroute-common-types-8`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/cc-to-sdk-reroute-common-types-8/)
 - [`cc-to-sdk-reroute-ecs-service`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/cc-to-sdk-reroute-ecs-service/)
 - [`cc-to-sdk-reroute-hosted-zone`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/cc-to-sdk-reroute-hosted-zone/)
 - [`cc-to-sdk-reroute-mount-target`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/cc-to-sdk-reroute-mount-target/)
+- [`cc-to-sdk-reroute-rest-api`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/cc-to-sdk-reroute-rest-api/)
+- [`cc-to-sdk-reroute-vpc-endpoint`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/cc-to-sdk-reroute-vpc-endpoint/)
 - [`cc-write-only-create-only`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/cc-write-only-create-only/)
+- [`cc-write-only-secret-version`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/cc-write-only-secret-version/)
 - [`cdk-cross-account-lookup-role`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/cdk-cross-account-lookup-role/)
 - [`cloudtrail-trail`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/cloudtrail-trail/)
+- [`cloudwatch-metric-stream-default-name`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/cloudwatch-metric-stream-default-name/)
 - [`codebuild-project`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/codebuild-project/)
 - [`codebuild-webhook`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/codebuild-webhook/)
 - [`codedeploy-lambda-deployment-group`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/codedeploy-lambda-deployment-group/)
 - [`cognito-custom-attribute-add`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/cognito-custom-attribute-add/)
 - [`cognito-identity-pool`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/cognito-identity-pool/)
 - [`cognito-lambda-triggers`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/cognito-lambda-triggers/)
+- [`cognito-remove-protection-temp-password`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/cognito-remove-protection-temp-password/)
+- [`cognito-schema-rollback`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/cognito-schema-rollback/)
 - [`cognito-userpool-user-ref`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/cognito-userpool-user-ref/)
+- [`connect-instance`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/connect-instance/)
 - [`created-before-failure-revert`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/created-before-failure-revert/)
+- [`creation-policy-cfn-init`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/creation-policy-cfn-init/)
 - [`cross-backend-same-stack`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/cross-backend-same-stack/)
 - [`cross-backend-same-stack-migration`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/cross-backend-same-stack-migration/)
 - [`cross-region-concurrent-stacks`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/cross-region-concurrent-stacks/)
+- [`cross-stack-early-delete-consumer`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/cross-stack-early-delete-consumer/)
+- [`cross-stack-export-in-use`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/cross-stack-export-in-use/)
+- [`cross-stack-replace-consumer-rollback`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/cross-stack-replace-consumer-rollback/)
 - [`custom-resource-noecho-nested`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/custom-resource-noecho-nested/)
+- [`custom-resource-payload-types`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/custom-resource-payload-types/)
+- [`custom-resource-physid-replace`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/custom-resource-physid-replace/)
 - [`custom-resource-service-token-change`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/custom-resource-service-token-change/)
+- [`datasync-location-role`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/datasync-location-role/)
+- [`depends-on-flip`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/depends-on-flip/)
+- [`deploy-first-force-quit`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/deploy-first-force-quit/)
+- [`deploy-force-quit-rollback`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/deploy-force-quit-rollback/)
+- [`destroy-cr-provider-log-group`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/destroy-cr-provider-log-group/)
 - [`destroy-failed-delete-keeps-dependencies`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/destroy-failed-delete-keeps-dependencies/)
 - [`destroy-nested-cross-region`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/destroy-nested-cross-region/)
+- [`destroy-network-gaps`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/destroy-network-gaps/)
 - [`diff-fail-on-destructive`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/diff-fail-on-destructive/)
+- [`diff-orphan-retained-removal`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/diff-orphan-retained-removal/)
+- [`diff-prefix-migration`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/diff-prefix-migration/)
+- [`diff-superseded-old-copy`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/diff-superseded-old-copy/)
 - [`docdb-fix-forward-orphan`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/docdb-fix-forward-orphan/)
 - [`docdb-global-cluster`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/docdb-global-cluster/)
 - [`docdb-restore`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/docdb-restore/)
+- [`drift-cc-read-only-props`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/drift-cc-read-only-props/)
+- [`drift-ecs-capacity-association`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/drift-ecs-capacity-association/)
+- [`drift-json-string-content`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/drift-json-string-content/)
+- [`drift-revert-autoscaling`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/drift-revert-autoscaling/)
+- [`drift-revert-batch-fargate`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/drift-revert-batch-fargate/)
+- [`drift-revert-cloudfront-dependents`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/drift-revert-cloudfront-dependents/)
+- [`drift-revert-events-connection-basic`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/drift-revert-events-connection-basic/)
+- [`drift-revert-firehose`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/drift-revert-firehose/)
+- [`drift-revert-nested-write-only`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/drift-revert-nested-write-only/)
+- [`drift-revert-readback-placeholders`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/drift-revert-readback-placeholders/)
+- [`drift-rotation-schedule-revert`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/drift-rotation-schedule-revert/)
+- [`drift-sg-sibling-rules`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/drift-sg-sibling-rules/)
+- [`drift-sns-sibling-subscription`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/drift-sns-sibling-subscription/)
+- [`drift-verbatim-readback`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/drift-verbatim-readback/)
 - [`dynamodb-autoscaling`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/dynamodb-autoscaling/)
 - [`dynamodb-fix-forward-orphan`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/dynamodb-fix-forward-orphan/)
 - [`dynamodb-globaltable-implied-stream`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/dynamodb-globaltable-implied-stream/)
 - [`dynamodb-globaltable-replica-settings`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/dynamodb-globaltable-replica-settings/)
+- [`dynamodb-globaltable-unsettled-index-insights`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/dynamodb-globaltable-unsettled-index-insights/)
+- [`dynamodb-globaltable-unsettled-replica-capacity`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/dynamodb-globaltable-unsettled-replica-capacity/)
 - [`dynamodb-gsi-update`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/dynamodb-gsi-update/)
 - [`dynamodb-ondemand`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/dynamodb-ondemand/)
 - [`dynamodb-sse`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/dynamodb-sse/)
 - [`dynamodb-stream-filter`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/dynamodb-stream-filter/)
+- [`dynamodb-table-policy-baseline`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/dynamodb-table-policy-baseline/)
 - [`dynamodb-tableclass-switch`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/dynamodb-tableclass-switch/)
 - [`dynamodb-ttl-attr-change`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/dynamodb-ttl-attr-change/)
+- [`ec2-association-replace`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/ec2-association-replace/)
+- [`ec2-eip-instance-association`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/ec2-eip-instance-association/)
 - [`ec2-instance-fanout`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/ec2-instance-fanout/)
+- [`ec2-instance-volume-attachment-drift`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/ec2-instance-volume-attachment-drift/)
 - [`ec2-route-targets`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/ec2-route-targets/)
 - [`ec2-sg-source-group-name`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/ec2-sg-source-group-name/)
+- [`ec2-subnet-dns64`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/ec2-subnet-dns64/)
+- [`ec2-vpc-endpoint`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/ec2-vpc-endpoint/)
 - [`ec2-vpc-ipam`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/ec2-vpc-ipam/)
 - [`ecr-scanning`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/ecr-scanning/)
+- [`ecs-cluster-capacity-settings`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/ecs-cluster-capacity-settings/)
 - [`ecs-gateway-role-propagation`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/ecs-gateway-role-propagation/)
 - [`ecs-schedule-targets`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/ecs-schedule-targets/)
+- [`ecs-service-circuit-breaker-rollback`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/ecs-service-circuit-breaker-rollback/)
+- [`ecs-service-default-desired-count`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/ecs-service-default-desired-count/)
 - [`ecs-service-gateway-connectors`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/ecs-service-gateway-connectors/)
 - [`ecs-taskdef-tags-launch-type`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/ecs-taskdef-tags-launch-type/)
 - [`efs-immutable-replacement`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/efs-immutable-replacement/)
 - [`elasticache-snapshot-arns`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/elasticache-snapshot-arns/)
 - [`elbv2-same-name-replacement`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/elbv2-same-name-replacement/)
+- [`esm-replacement-rollback`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/esm-replacement-rollback/)
 - [`eventbridge-api-destination`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/eventbridge-api-destination/)
 - [`eventbridge-input-transformer`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/eventbridge-input-transformer/)
 - [`eventbridge-pipes`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/eventbridge-pipes/)
@@ -209,28 +295,52 @@ These integ fixtures have no `.scenarios.json` sidecar. They may or may not exer
 - [`export-nested-stack`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/export-nested-stack/)
 - [`fallback-recreate-children`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/fallback-recreate-children/)
 - [`fifo-sqs-event-source`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/fifo-sqs-event-source/)
+- [`final-snapshot-delete-parameters`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/final-snapshot-delete-parameters/)
 - [`firehose-iceberg-destination`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/firehose-iceberg-destination/)
 - [`firehose-msk-source`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/firehose-msk-source/)
+- [`force-delete-options`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/force-delete-options/)
+- [`foreign-holder-creates`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/foreign-holder-creates/)
+- [`gamelift-game-server-group`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/gamelift-game-server-group/)
 - [`generated-name-security-group`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/generated-name-security-group/)
+- [`getatt-appsync-s3express-s3tables`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/getatt-appsync-s3express-s3tables/)
+- [`getatt-asg-arn-rule-name`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/getatt-asg-arn-rule-name/)
+- [`getatt-cache-kinesis-lambda-ec2`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/getatt-cache-kinesis-lambda-ec2/)
+- [`getatt-cloudtrail-appsync`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/getatt-cloudtrail-appsync/)
 - [`getatt-fallback-guard`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/getatt-fallback-guard/)
+- [`getatt-iam-waf-s3vectors-evaluator`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/getatt-iam-waf-s3vectors-evaluator/)
+- [`getatt-rds-docdb-attributes`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/getatt-rds-docdb-attributes/)
+- [`getatt-vpc-managed-policy`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/getatt-vpc-managed-policy/)
+- [`global-cluster-and-force-options`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/global-cluster-and-force-options/)
+- [`globaltable-delete-protection-preflight`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/globaltable-delete-protection-preflight/)
 - [`globaltable-fix-forward-orphan`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/globaltable-fix-forward-orphan/)
+- [`globaltable-keyschema-replace`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/globaltable-keyschema-replace/)
+- [`globaltable-stream-view-type`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/globaltable-stream-view-type/)
+- [`globaltable-template-baseline-drift`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/globaltable-template-baseline-drift/)
 - [`glue-securityconfig-replace`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/glue-securityconfig-replace/)
 - [`guardduty-detector-update`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/guardduty-detector-update/)
 - [`healthimaging-stateful-update-fallback`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/healthimaging-stateful-update-fallback/)
+- [`held-key-rename`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/held-key-rename/)
 - [`iam-managed-policy`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/iam-managed-policy/)
+- [`iam-managed-policy-outside-principal`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/iam-managed-policy-outside-principal/)
+- [`iam-policy-foreign-holder`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/iam-policy-foreign-holder/)
 - [`iam-profile-policy-fix-forward-orphan`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/iam-profile-policy-fix-forward-orphan/)
 - [`iam-recreate-reattach`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/iam-recreate-reattach/)
 - [`iam-role-fix-forward-orphan`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/iam-role-fix-forward-orphan/)
 - [`iam-role-policies-drift-clean`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/iam-role-policies-drift-clean/)
 - [`iam-role-prefixed-name-update`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/iam-role-prefixed-name-update/)
 - [`iam-secret-derived-principals`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/iam-secret-derived-principals/)
+- [`iam-sibling-managed-policy-drift`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/iam-sibling-managed-policy-drift/)
 - [`iam-user-group-fix-forward-orphan`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/iam-user-group-fix-forward-orphan/)
+- [`imagebuilder-infra-update`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/imagebuilder-infra-update/)
 - [`import-noecho-parameter`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/import-noecho-parameter/)
 - [`import-reimport-masked-attrs`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/import-reimport-masked-attrs/)
 - [`import-secret-observed`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/import-secret-observed/)
 - [`inplace-attr-propagation`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/inplace-attr-propagation/)
+- [`iot-topic-rule-role`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/iot-topic-rule-role/)
 - [`kinesis-esm-filter`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/kinesis-esm-filter/)
 - [`kinesis-stream-mode-switch`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/kinesis-stream-mode-switch/)
+- [`lakeformation-role-switch`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/lakeformation-role-switch/)
+- [`lambda-accelerator-config`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/lambda-accelerator-config/)
 - [`lambda-alias-provisioned-concurrency`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/lambda-alias-provisioned-concurrency/)
 - [`lambda-arch-switch`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/lambda-arch-switch/)
 - [`lambda-capacity-provider-default-name`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/lambda-capacity-provider-default-name/)
@@ -246,13 +356,22 @@ These integ fixtures have no `.scenarios.json` sidecar. They may or may not exer
 - [`lambda-microvm-image`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/lambda-microvm-image/)
 - [`lambda-network-connector`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/lambda-network-connector/)
 - [`lambda-reserved-concurrency`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/lambda-reserved-concurrency/)
+- [`lambda-runtime-config`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/lambda-runtime-config/)
+- [`lambda-vpc-pending-consumers`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/lambda-vpc-pending-consumers/)
+- [`lambda-vpc-update-while-pending`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/lambda-vpc-update-while-pending/)
 - [`lambda-web-function-revision-replace`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/lambda-web-function-revision-replace/)
 - [`launchtemplate-asg-inplace`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/launchtemplate-asg-inplace/)
+- [`legacy-synthesizer-assets`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/legacy-synthesizer-assets/)
+- [`lightsail-alarm-throttle`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/lightsail-alarm-throttle/)
 - [`list-parameters`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/list-parameters/)
+- [`listener-cert-vgw-propagation`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/listener-cert-vgw-propagation/)
+- [`local-aws-emulator`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/local-aws-emulator/)
 - [`local-engine-role-identity`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/local-engine-role-identity/)
 - [`local-start-agentcore`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/local-start-agentcore/)
 - [`local-start-alb`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/local-start-alb/)
+- [`local-start-alb-cognito-from-state`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/local-start-alb-cognito-from-state/)
 - [`local-start-alb-from-state`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/local-start-alb-from-state/)
+- [`local-start-api-user-pool-authorizer`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/local-start-api-user-pool-authorizer/)
 - [`local-start-cloudfront`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/local-start-cloudfront/)
 - [`local-start-cloudfront-from-state`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/local-start-cloudfront-from-state/)
 - [`local-start-microvm`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/local-start-microvm/)
@@ -263,74 +382,150 @@ These integ fixtures have no `.scenarios.json` sidecar. They may or may not exer
 - [`loggroup-class-guard`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/loggroup-class-guard/)
 - [`loggroup-kms-associate`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/loggroup-kms-associate/)
 - [`loggroup-never-expire-guard`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/loggroup-never-expire-guard/)
+- [`logs-delivery`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/logs-delivery/)
 - [`logs-loggroup-fix-forward-orphan`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/logs-loggroup-fix-forward-orphan/)
+- [`logs-resource-policy-drift-order`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/logs-resource-policy-drift-order/)
 - [`lost-child-after-failed-deploy`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/lost-child-after-failed-deploy/)
+- [`neptune-cluster-port`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/neptune-cluster-port/)
 - [`neptune-fix-forward-orphan`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/neptune-fix-forward-orphan/)
 - [`neptune-restore`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/neptune-restore/)
+- [`nested-approval-order`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/nested-approval-order/)
+- [`nested-child-first-deploy-failure`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/nested-child-first-deploy-failure/)
+- [`nested-cleanup-at-root`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/nested-cleanup-at-root/)
+- [`nested-old-copy-retry`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/nested-old-copy-retry/)
 - [`nested-required-preflight`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/nested-required-preflight/)
 - [`nested-stack`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/nested-stack/)
 - [`nested-stack-deep`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/nested-stack-deep/)
 - [`nested-stack-replace-guard`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/nested-stack-replace-guard/)
 - [`nested-stack-rollback`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/nested-stack-rollback/)
+- [`nested-stack-transform`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/nested-stack-transform/)
+- [`network-firewall-keep-nat-gateways`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/network-firewall-keep-nat-gateways/)
 - [`nlb-quic-server-id`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/nlb-quic-server-id/)
+- [`no-wait-agentcore-runtime-endpoint`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/no-wait-agentcore-runtime-endpoint/)
+- [`no-wait-cr-nat-egress`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/no-wait-cr-nat-egress/)
+- [`no-wait-getatt-rds-endpoint`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/no-wait-getatt-rds-endpoint/)
 - [`nodejs-function`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/nodejs-function/)
 - [`noecho-named-producer`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/noecho-named-producer/)
 - [`noecho-parameter-masking`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/noecho-parameter-masking/)
+- [`noecho-restapi-body-mac`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/noecho-restapi-body-mac/)
 - [`orphan-getatt-takeover`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/orphan-getatt-takeover/)
 - [`partial-create-handback`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/partial-create-handback/)
 - [`perf-cross-backend-check`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/perf-cross-backend-check/)
 - [`pipes-fix-forward-orphan`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/pipes-fix-forward-orphan/)
+- [`pipes-input-template-removal`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/pipes-input-template-removal/)
 - [`profile-region-default`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/profile-region-default/)
+- [`rds-dbcluster-pitr-restore`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/rds-dbcluster-pitr-restore/)
+- [`rds-dbinstance-additional-storage-volumes`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/rds-dbinstance-additional-storage-volumes/)
 - [`rds-dbinstance-backfill`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/rds-dbinstance-backfill/)
+- [`rds-dbinstance-backup-replication`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/rds-dbinstance-backup-replication/)
+- [`rds-dbinstance-charset-timezone`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/rds-dbinstance-charset-timezone/)
+- [`rds-dbinstance-getatt-attributes`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/rds-dbinstance-getatt-attributes/)
+- [`rds-dbinstance-param-group-storage-optimization`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/rds-dbinstance-param-group-storage-optimization/)
+- [`rds-dbinstance-processor-features`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/rds-dbinstance-processor-features/)
+- [`rds-dbinstance-snapshot-restore`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/rds-dbinstance-snapshot-restore/)
+- [`rds-express-cluster`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/rds-express-cluster/)
 - [`rds-fix-forward-orphan`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/rds-fix-forward-orphan/)
+- [`rds-multiaz-cluster`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/rds-multiaz-cluster/)
+- [`rds-option-group-revert`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/rds-option-group-revert/)
 - [`recreate-mixed-direction`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/recreate-mixed-direction/)
 - [`recreate-nested-logical-id-collision`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/recreate-nested-logical-id-collision/)
 - [`recreate-parent-child-permission`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/recreate-parent-child-permission/)
+- [`recreate-renamed-logs-delivery`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/recreate-renamed-logs-delivery/)
 - [`recreate-target-readers`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/recreate-target-readers/)
 - [`recreate-via-cc-api`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/recreate-via-cc-api/)
 - [`recreate-via-sdk-provider`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/recreate-via-sdk-provider/)
+- [`ref-shape-compound-cc-ids`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/ref-shape-compound-cc-ids/)
+- [`ref-shape-vector-namespace-attachment`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/ref-shape-vector-namespace-attachment/)
 - [`refactor-command`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/refactor-command/)
+- [`refactor-lambda-version`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/refactor-lambda-version/)
 - [`refactor-move`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/refactor-move/)
+- [`remote-nested-stack-refusal`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/remote-nested-stack-refusal/)
+- [`removal-delete-failure-kept`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/removal-delete-failure-kept/)
 - [`remove-protection-compensation`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/remove-protection-compensation/)
 - [`remove-protection-journaled-orphan`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/remove-protection-journaled-orphan/)
 - [`rename-refactor`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/rename-refactor/)
+- [`renamed-named-table-create-advice`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/renamed-named-table-create-advice/)
+- [`replace-delete-first-failed-rollback`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/replace-delete-first-failed-rollback/)
+- [`replace-predelete-snapshot-failed-rollback`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/replace-predelete-snapshot-failed-rollback/)
+- [`replace-resource-flag`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/replace-resource-flag/)
+- [`replace-snapshot-failed-rollback`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/replace-snapshot-failed-rollback/)
 - [`replace-squatter-refusal`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/replace-squatter-refusal/)
 - [`replaced-delete-failed-rollback`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/replaced-delete-failed-rollback/)
+- [`replaced-queue-topic-failed-rollback`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/replaced-queue-topic-failed-rollback/)
+- [`replaced-user-of-removed-resource`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/replaced-user-of-removed-resource/)
 - [`replacement-immutable-name`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/replacement-immutable-name/)
 - [`replacement-rename-onto-holder`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/replacement-rename-onto-holder/)
 - [`require-approval-broadening`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/require-approval-broadening/)
+- [`resource-policy-fresh-principal`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/resource-policy-fresh-principal/)
 - [`retain-orphan-redeploy`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/retain-orphan-redeploy/)
 - [`retain-orphan-secret`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/retain-orphan-secret/)
+- [`role-arn-default-region`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/role-arn-default-region/)
+- [`rollback-attribute-only-revert`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/rollback-attribute-only-revert/)
 - [`rollback-command`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/rollback-command/)
+- [`rollback-inplace-revert-order`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/rollback-inplace-revert-order/)
+- [`rollback-lost-copy-settle`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/rollback-lost-copy-settle/)
+- [`rollback-minted-id-survivor`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/rollback-minted-id-survivor/)
+- [`rollback-regenerated-secret`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/rollback-regenerated-secret/)
 - [`rollback-replay-cc-generated-name`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/rollback-replay-cc-generated-name/)
+- [`rollback-skip-delete-first`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/rollback-skip-delete-first/)
+- [`route53resolver-rule`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/route53resolver-rule/)
 - [`s3-analytics-inventory`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/s3-analytics-inventory/)
+- [`s3-bucket-policy-existing`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/s3-bucket-policy-existing/)
 - [`s3-event-notification`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/s3-event-notification/)
 - [`s3-fix-forward-orphan`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/s3-fix-forward-orphan/)
 - [`s3-lifecycle`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/s3-lifecycle/)
 - [`s3-object-lock`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/s3-object-lock/)
 - [`s3-replication-and-filter`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/s3-replication-and-filter/)
 - [`s3-retry-own-bucket`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/s3-retry-own-bucket/)
+- [`sagemaker-domain-vpc`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/sagemaker-domain-vpc/)
+- [`schedule-group-rename-rollback`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/schedule-group-rename-rollback/)
 - [`scheduler-custom-group`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/scheduler-custom-group/)
 - [`schema-v6-to-v7-migration`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/schema-v6-to-v7-migration/)
 - [`schema-v7-to-v8-migration`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/schema-v7-to-v8-migration/)
 - [`sdk-to-cc-autoroute`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/sdk-to-cc-autoroute/)
+- [`sdk-to-cc-identifier`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/sdk-to-cc-identifier/)
+- [`sdk-unmodelled-nested-route`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/sdk-unmodelled-nested-route/)
 - [`secret-derived-immutable-names`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/secret-derived-immutable-names/)
+- [`secret-substring-literal`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/secret-substring-literal/)
 - [`secrets-rotation-schedule`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/secrets-rotation-schedule/)
 - [`secretsmanager-replica-rekey`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/secretsmanager-replica-rekey/)
 - [`secretsmanager-update-value-source`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/secretsmanager-update-value-source/)
+- [`select-out-of-bounds`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/select-out-of-bounds/)
 - [`servicediscovery`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/servicediscovery/)
+- [`servicediscovery-http-namespace-update`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/servicediscovery-http-namespace-update/)
+- [`sg-ingress-secret-source`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/sg-ingress-secret-source/)
+- [`sg-ingress-source-replacement`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/sg-ingress-source-replacement/)
+- [`sg-rule-description-update`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/sg-rule-description-update/)
 - [`shared-stackname-multi-region`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/shared-stackname-multi-region/)
 - [`sns-event-source`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/sns-event-source/)
 - [`sns-inline-subscription`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/sns-inline-subscription/)
+- [`sns-sqs-policy-rename`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/sns-sqs-policy-rename/)
 - [`sns-subscription-filter`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/sns-subscription-filter/)
+- [`sns-subscription-replay-policy`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/sns-subscription-replay-policy/)
 - [`sns-subscription-update`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/sns-subscription-update/)
+- [`sns-topic-attr-removal`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/sns-topic-attr-removal/)
 - [`sqs-esm-max-concurrency`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/sqs-esm-max-concurrency/)
+- [`sqs-fifo-unnamed`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/sqs-fifo-unnamed/)
+- [`ssm-document-replace`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/ssm-document-replace/)
+- [`ssm-generated-name-grant`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/ssm-generated-name-grant/)
+- [`ssm-typed-parameter-not-found`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/ssm-typed-parameter-not-found/)
+- [`stack-id-uuid`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/stack-id-uuid/)
 - [`stack-lock-renewal`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/stack-lock-renewal/)
 - [`stage-assets`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/stage-assets/)
+- [`stepfunctions-removal-keep`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/stepfunctions-removal-keep/)
 - [`stepfunctions-s3-definition`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/stepfunctions-s3-definition/)
+- [`stepfunctions-sync-managed-rule`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/stepfunctions-sync-managed-rule/)
 - [`stream-delete-redeploy`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/stream-delete-redeploy/)
+- [`subnet-mappublicip-removal`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/subnet-mappublicip-removal/)
+- [`superseded-sg-destroy-order`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/superseded-sg-destroy-order/)
+- [`superseded-stage-equal-id`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/superseded-stage-equal-id/)
 - [`synthetics-canary`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/synthetics-canary/)
+- [`template-rules`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/template-rules/)
 - [`termination-protection`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/termination-protection/)
 - [`unrecognized-key-autoroute`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/unrecognized-key-autoroute/)
+- [`update-deleted-outside`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/update-deleted-outside/)
+- [`wafv2-sets-update`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/wafv2-sets-update/)
+- [`wait-condition-ec2-signal`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/wait-condition-ec2-signal/)
 - [`wide-independent`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/wide-independent/)
 - [`wide-web-functions`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/wide-web-functions/)
+- [`xray-unapplied-nested`](https://github.com/go-to-k/cdkd/tree/main/tests/integration/xray-unapplied-nested/)

@@ -55,6 +55,21 @@ export class InvalidResourceDeadlineError extends Error {
   }
 }
 
+/**
+ * Label the elapsed time a `--resource-warn-after` warning reports: seconds
+ * below a minute (`10s`), minutes from there, with any remaining seconds
+ * (`1m`, `1m30s`, `12m`), never rounded up past the time actually spent. Rounding a
+ * sub-minute warn-after up to `1m` printed "updating for 1m" ahead of a
+ * "timed out after 20s" line (go-to-k/cdkd#7197).
+ */
+export function formatWarnElapsed(elapsedMs: number): string {
+  const seconds = Math.max(1, Math.round(elapsedMs / 1000));
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  const rest = seconds % 60;
+  return rest === 0 ? `${minutes}m` : `${minutes}m${rest}s`;
+}
+
 function validateOptions(opts: ResourceDeadlineOptions): void {
   const { warnAfterMs, timeoutMs } = opts;
   if (
@@ -205,6 +220,16 @@ interface DeadlineControl {
 }
 
 const deadlineScope = new AsyncLocalStorage<DeadlineControl>();
+
+/**
+ * Run `fn` outside every deadline enclosing the caller, so a deadline `fn`
+ * opens is its own: a readiness wait `--no-wait` deferred (go-to-k/cdkd#6940)
+ * runs in the async context of the operation that deferred it, whose deadline
+ * settled long ago and must not bound the wait.
+ */
+export function outsideEnclosingDeadlines<T>(fn: () => T): T {
+  return deadlineScope.exit(fn);
+}
 
 /**
  * Stop the clock of every deadline enclosing the caller while `fn` runs — an

@@ -217,6 +217,7 @@ describe('provider UpdateContext fence — the real tree', () => {
       'AgentCoreRuntimeProvider',
       'ApiGatewayProvider',
       'ApiGatewayV2Provider',
+      'AppConfigEnvironmentProvider',
       'AppSyncProvider',
       'BudgetsBudgetProvider',
       'CloudFrontDistributionProvider',
@@ -228,6 +229,7 @@ describe('provider UpdateContext fence — the real tree', () => {
       'CodeBuildProvider',
       'CodeCommitRepositoryProvider',
       'CognitoUserPoolProvider',
+      'ConnectInstanceProvider',
       'CustomResourceProvider',
       'DLMLifecyclePolicyProvider',
       'DocDBProvider',
@@ -235,18 +237,23 @@ describe('provider UpdateContext fence — the real tree', () => {
       'DynamoDBGlobalTableProvider',
       'DynamoDBTableProvider',
       'EC2Provider',
+      'EC2VPCEndpointProvider',
+      'EC2VPNGatewayRoutePropagationProvider',
       'ECRProvider',
       'ECSProvider',
       'EFSProvider',
+      'ELBv2ListenerCertificateProvider',
       'ELBv2Provider',
       'EMRClusterProvider',
       'EMRInstanceFleetConfigProvider',
       'EMRInstanceGroupConfigProvider',
       'ElastiCacheProvider',
+      'EventBridgeArchiveProvider',
       'EventBridgeBusProvider',
       'EventBridgeRuleProvider',
       'FSxFileSystemProvider',
       'FirehoseProvider',
+      'GameLiftGameServerGroupProvider',
       'GlueConnectionProvider',
       'GlueCrawlerProvider',
       'GlueJobProvider',
@@ -273,6 +280,10 @@ describe('provider UpdateContext fence — the real tree', () => {
       'LambdaUrlProvider',
       'LambdaWebFunctionEndpointProvider',
       'LambdaWebFunctionRevisionProvider',
+      'LightsailAlarmProvider',
+      'LogsDeliveryDestinationProvider',
+      'LogsDeliveryProvider',
+      'LogsDeliverySourceProvider',
       'LogsLogGroupProvider',
       'NeptuneProvider',
       'NestedStackProvider',
@@ -299,6 +310,7 @@ describe('provider UpdateContext fence — the real tree', () => {
       'StepFunctionsProvider',
       'WAFv2WebACLProvider',
       'WaitConditionHandleProvider',
+      'WaitConditionProvider',
     ]);
   });
 
@@ -545,7 +557,9 @@ describe('provider UpdateContext fence — the checker still discriminates', () 
 
   it('a DECLARING provider that loses the parameter fails, naming it', () => {
     const dir = copyProvidersTree();
-    mutate(dir, 's3-bucket-provider.ts', SIX_PARAM_UPDATE, FIVE_PARAM_UPDATE);
+    // Its `update()` is a delegator into its companion files: not `async`.
+    const sync = (text: string): string => text.replace('async update(', 'update(');
+    mutate(dir, 's3-bucket-provider.ts', sync(SIX_PARAM_UPDATE), sync(FIVE_PARAM_UPDATE));
     const result = runCheck(dir);
     expect(result.status).toBe(1);
     expect(result.stderr).toContain('[new-omitting]');
@@ -669,6 +683,31 @@ describe('provider UpdateContext fence — the checker still discriminates', () 
     expect(result.stderr).toContain('[refusal]');
     expect(result.stderr).toContain('nested/');
     expect(result.stderr).toContain('not recursive');
+  }, SPAWN_TIMEOUT_MS);
+
+  it('a provider in a MODULE split sibling directory is scanned, not skipped (#5835)', () => {
+    // `deletion-protection-compensation.ts` + `deletion-protection-compensation/`
+    // is walked rather than refused; a provider written there must still be seen.
+    const dir = copyProvidersTree();
+    writeFileSync(
+      join(dir, 'deletion-protection-compensation', 'nested-hidden-provider.ts'),
+      `export class ModuleSiblingHiddenProvider {
+  async create(a: string): Promise<void> {}
+  async update(
+    logicalId: string,
+    physicalId: string,
+    resourceType: string,
+    properties: Record<string, unknown>,
+    previousProperties: Record<string, unknown>
+  ): Promise<void> {}
+  async delete(a: string): Promise<void> {}
+}
+`
+    );
+    const result = runCheck(dir);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('[new-omitting]');
+    expect(result.stderr).toContain('ModuleSiblingHiddenProvider');
   }, SPAWN_TIMEOUT_MS);
 
   it('two provider classes sharing a name fail — the list cannot address either', () => {

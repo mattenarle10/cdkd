@@ -46,12 +46,17 @@ const SRC_WALK_TIMEOUT_MS = 60_000;
  * caught value whole. Blocks that never ran docker are outside the rules by
  * construction rather than by exemption — no list to go stale.
  *
- * `src/utils/docker-cmd.ts` is deliberately unfenced: it DEFINES the
+ * `src/utils/docker-cmd.ts` and its `src/utils/docker-cmd/` companion
+ * directory (go-to-k/cdkd#5835) are deliberately unfenced: they DEFINE the
  * redaction, so requiring its composers to redact before touching the value
  * they redact is circular. Their behaviour is pinned by
  * `tests/unit/utils/docker-cmd.test.ts`.
  */
 const REPO_ROOT = join(import.meta.dirname, '..', '..', '..');
+
+/** A top-level DECLARATION of a shared docker spawn helper (the definer's shape). */
+const SPAWN_HELPER_DECLARATION =
+  /^export (async )?function (runDockerStreaming|runDockerForeground|spawnStreaming)\(/m;
 
 /** Calls that produce an already-redacted failure text. */
 const COMPOSERS = [
@@ -100,10 +105,16 @@ const SWEPT_DIRS = ['src/local', 'src/assets'];
  *
  * An early version hand-listed paths while claiming there was no allowlist —
  * a hand-list is how a further module joins silently.
+ *
+ * The walk is RECURSIVE: a split module's sibling directory
+ * (`src/local/ecs-task-runner/`, go-to-k/cdkd#5835) holds the moved docker
+ * calls, and a top-level-only read would drop them from the population while
+ * the "outside SWEPT_DIRS" sweep below still counts them as inside.
  */
 function deriveDockerExecModules(): string[] {
   return SWEPT_DIRS.flatMap((relDir) =>
-    readdirSync(join(REPO_ROOT, relDir))
+    readdirSync(join(REPO_ROOT, relDir), { recursive: true, encoding: 'utf-8' })
+      .map((f) => f.split('\\').join('/'))
       .filter((f) => f.endsWith('.ts'))
       .map((f) => `${relDir}/${f}`)
       .filter((rel) => {
@@ -127,8 +138,15 @@ const MIN_REDACTION_SITES: Record<string, number> = {
   'src/local/docker-runner.ts': 7,
   'src/local/ecr-puller.ts': 2,
   'src/local/ecs-network.ts': 3,
-  'src/local/ecs-task-runner.ts': 9,
+  // Split across the entry and its sibling directory (go-to-k/cdkd#5835);
+  // the four sum to the single file's former 9.
+  'src/local/ecs-task-runner.ts': 1,
+  'src/local/ecs-task-runner/cleanup.ts': 3,
+  'src/local/ecs-task-runner/containers.ts': 2,
+  'src/local/ecs-task-runner/images.ts': 3,
+  'src/local/ecs-task-runner/loopback-forwarder.ts': 1,
   'src/local/invoke-agentcore-watch-loop.ts': 3,
+  'src/local/rie-mount.ts': 4,
 };
 
 function read(relPath: string): string {
@@ -394,8 +412,15 @@ const MIN_DOCKER_EXEC_CATCHES: Record<string, number> = {
   'src/local/docker-runner.ts': 5,
   'src/local/ecr-puller.ts': 2,
   'src/local/ecs-network.ts': 3,
-  'src/local/ecs-task-runner.ts': 6,
+  // Split across the entry and its sibling directory (go-to-k/cdkd#5835);
+  // the four sum to the single file's former 6.
+  'src/local/ecs-task-runner.ts': 1,
+  'src/local/ecs-task-runner/cleanup.ts': 1,
+  'src/local/ecs-task-runner/containers.ts': 2,
+  'src/local/ecs-task-runner/images.ts': 2,
+  'src/local/ecs-task-runner/loopback-forwarder.ts': 1,
   'src/local/invoke-agentcore-watch-loop.ts': 3,
+  'src/local/rie-mount.ts': 4,
 };
 
 describe('docker argv redaction fence (issue #2440)', () => {
@@ -406,10 +431,15 @@ describe('docker argv redaction fence (issue #2440)', () => {
     // ALL of `src/` and requires every caller of a shared spawn helper to live
     // somewhere the derivation can reach.
     //
-    // `src/utils/docker-cmd.ts` is the one exemption and it is structural, not
-    // a list entry: it DEFINES those helpers, so it names them by declaring
-    // them.
+    // The module that DEFINES those helpers is the one exemption, and it is
+    // structural, not a list entry: it names them by declaring them. Since the
+    // go-to-k/cdkd#5835 split that is a file under `src/utils/docker-cmd/`
+    // DECLARING one of them (today `spawn.ts`); the directory alone exempts
+    // nothing, so a new companion that CALLS a helper is still an offender.
+    // The entry `src/utils/docker-cmd.ts` only re-exports, so it needs no
+    // exemption.
     const offenders: string[] = [];
+    const definers: string[] = [];
     const walk = (relDir: string): void => {
       for (const entry of readdirSync(join(REPO_ROOT, relDir), { withFileTypes: true })) {
         const rel = `${relDir}/${entry.name}`;
@@ -418,17 +448,23 @@ describe('docker argv redaction fence (issue #2440)', () => {
           continue;
         }
         if (!entry.name.endsWith('.ts')) continue;
-        if (rel === 'src/utils/docker-cmd.ts') continue;
         if (SWEPT_DIRS.some((dir) => rel.startsWith(`${dir}/`))) continue;
         // Comments and string contents are blanked first, so a module merely
         // MENTIONING a helper in prose is not an offender.
         const src = neutralize(readFileSync(join(REPO_ROOT, rel), 'utf-8'));
+        if (rel.startsWith('src/utils/docker-cmd/') && SPAWN_HELPER_DECLARATION.test(src)) {
+          definers.push(rel);
+          continue;
+        }
         if (/\b(runDockerStreaming|runDockerForeground|spawnStreaming)\(/.test(src)) {
           offenders.push(rel);
         }
       }
     };
     walk('src');
+    // The exemption must match the real definer and nothing else; an empty
+    // list would mean the declaration predicate stopped matching.
+    expect(definers).toEqual(['src/utils/docker-cmd/spawn.ts']);
     expect(
       offenders,
       'This module spawns docker but sits outside SWEPT_DIRS, so the fence below cannot see it. Add its directory to SWEPT_DIRS (and the module to both floor tables).'
@@ -445,7 +481,12 @@ describe('docker argv redaction fence (issue #2440)', () => {
       'src/local/ecr-puller.ts',
       'src/local/ecs-network.ts',
       'src/local/ecs-task-runner.ts',
+      'src/local/ecs-task-runner/cleanup.ts',
+      'src/local/ecs-task-runner/containers.ts',
+      'src/local/ecs-task-runner/images.ts',
+      'src/local/ecs-task-runner/loopback-forwarder.ts',
       'src/local/invoke-agentcore-watch-loop.ts',
+      'src/local/rie-mount.ts',
     ]);
     // Both directories are actually represented. Asserting only the sorted
     // list would stay green if `SWEPT_DIRS` lost `src/assets` and the literal
@@ -501,7 +542,7 @@ describe('docker argv redaction fence (issue #2440)', () => {
     // after it: adding one makes the rule observable AND makes this red, at
     // which point the missing case is `['-lKEY=va=e=b']`, where first-hit-wins
     // slices at the stray `e` and prints the head of the value.
-    const src = read('src/utils/docker-cmd.ts');
+    const src = read('src/utils/docker-cmd/argv-redaction.ts');
     const decl = /const ARGV_VALUE_BEARING_FLAGS: ReadonlySet<string> = new Set\(\[([\s\S]*?)\]\)/.exec(
       src
     );
@@ -514,11 +555,17 @@ describe('docker argv redaction fence (issue #2440)', () => {
   });
 
   it('every composer keeps its argv REQUIRED — that is the guarantee, not this file', () => {
-    const src = read('src/utils/docker-cmd.ts');
+    // The composers are DECLARED in the companion `failure.ts` and re-exported
+    // by the public entry `docker-cmd.ts`, which every call site imports.
+    const src = read('src/utils/docker-cmd/failure.ts');
+    const entry = read('src/utils/docker-cmd.ts');
+    const reExported = /export \{([^}]*)\} from '\.\/docker-cmd\/failure\.js';/.exec(entry);
+    expect(reExported, 'docker-cmd.ts does not re-export from ./docker-cmd/failure.js').not.toBeNull();
     for (const fn of COMPOSERS.map((c) => c.slice(0, -1))) {
+      expect(reExported![1]!.split(',').map((s) => s.trim())).toContain(fn);
       const decl = new RegExp(`export function ${fn}\\(([\\s\\S]{0,200}?)\\)\\s*:\\s*string`);
       const match = decl.exec(src);
-      expect(match, `${fn} is not exported from docker-cmd.ts`).not.toBeNull();
+      expect(match, `${fn} is not exported from docker-cmd/failure.ts`).not.toBeNull();
       expect(match![1]).toContain('args: readonly string[]');
       expect(match![1]).not.toContain('args?:');
     }

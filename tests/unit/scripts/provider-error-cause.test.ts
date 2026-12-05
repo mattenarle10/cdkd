@@ -149,7 +149,7 @@ describe('provider error-cause critic — the real tree', () => {
     // One real consumer per composer, so no registration is dead weight.
     for (const file of [
       'assets/docker-asset-publisher.ts', // redactedDockerCause
-      'state/s3-state-backend.ts', // normalizeAwsError
+      'state/s3-state-backend/listing.ts', // normalizeAwsError
       'deployment/deploy-engine/provision.ts', // maskSecretsInError
       'local/ecr-puller.ts', // redactedAwsCause
     ]) {
@@ -164,6 +164,30 @@ describe('provider error-cause critic — the real tree', () => {
     );
     expect(reference.length).toBeGreaterThan(0);
     expect(reference.some((s) => s.viaComposer)).toBe(false);
+  });
+
+  it('follows a caught value into a helper in ANOTHER file of a split provider', () => {
+    // `refuseForeignRegionAdopt` (s3-bucket/adopt.ts) is handed its caught
+    // value from catches in s3-bucket/create.ts: only the split provider's
+    // family analysis (provider-companion-files.ts) sees that site as a helper.
+    const site = report.sites.find(
+      (s) =>
+        s.file.endsWith('providers/s3-bucket/adopt.ts') && s.within === 'refuseForeignRegionAdopt'
+    );
+    expect(site?.context).toBe('helper');
+    expect(site?.verdict).toBe('threaded');
+  });
+
+  it('sees the CC provider error classes its companion files construct', () => {
+    // Declared in cloud-control/shared.ts, constructed in cloud-control/wait.ts.
+    const wait = report.sites.filter((s) => s.file.endsWith('provisioning/cloud-control/wait.ts'));
+    expect(
+      wait.filter((s) => s.errorClass === 'CloudControlOperationFailedError').map((s) => s.within)
+    ).toEqual(['waitForOperation']);
+    const abandoned = wait.filter((s) => s.errorClass === 'CloudControlWaitAbandonedError');
+    expect(abandoned.map((s) => [s.within, s.context, s.verdict])).toEqual([
+      ['abandonWait', 'helper', 'threaded'],
+    ]);
   });
 
   it('classifies the reference site (sqs-queue-policy-provider) as threaded', () => {
@@ -187,7 +211,7 @@ describe('provider error-cause critic — the DERIVED error-class table', () => 
   });
 
   it('picks up a provider-LOCAL subclass, which an allowlist silently misses', () => {
-    // `HostedZoneNameNotFoundError` is declared inside route53-provider.ts and
+    // `HostedZoneNameNotFoundError` is declared inside route53/shared.ts and
     // extends ProvisioningError. A hardcoded class list never sees it, and — the
     // dangerous part — reports nothing about the omission.
     const sites = analyzeFile(
@@ -205,6 +229,27 @@ describe('provider error-cause critic — the DERIVED error-class table', () => 
     );
     expect(sites.map((s) => s.verdict)).toEqual(['dropped']);
     expect(sites[0]?.errorClass).toBe('HostedZoneNameNotFoundError');
+  });
+
+  it('picks up a subclass declared in ANOTHER file of a split provider', () => {
+    // `CloudControlOperationFailedError` is declared in cloud-control/shared.ts
+    // and constructed in cloud-control/wait.ts. A per-file class table never
+    // sees it there, and a dropped cause would pass with no site at all.
+    const declaringFile = `export class LocalError extends ProvisioningError {
+         constructor(m: string, r: string, l: string, p?: string, cause?: Error) {
+           super(m, r, l, p, cause);
+         }
+       }`;
+    const constructingFile = `function f() {
+         try { go(); } catch (error) {
+           throw new LocalError('m', 'r', 'l', 'p');
+         }
+       }`;
+    const sites = analyzeFile('wait.ts', constructingFile, undefined, 'wait.ts', [declaringFile]);
+    expect(sites.map((s) => s.verdict)).toEqual(['dropped']);
+    expect(sites[0]?.errorClass).toBe('LocalError');
+    // Without the family, the class is unknown and the site is not seen.
+    expect(analyzeFile('wait.ts', constructingFile)).toEqual([]);
   });
 
   it('inherits the cause position when a subclass declares no constructor', () => {
@@ -642,6 +687,27 @@ describe('provider error-cause critic — helper (non-lexical) indirection', () 
     expect(sites.map((s) => s.verdict)).toEqual(['threaded']);
   });
 
+  it.each([
+    ['call', 'return fooImpl.call(this, err);'],
+    ['apply', 'return fooImpl.apply(this, [err]);'],
+  ])(
+    'follows a %s delegator into a target of ANOTHER name (a split provider)',
+    (_label, delegation) => {
+      const sites = analyzeFile(
+        'p.ts',
+        `class P {
+           run() { try { go(); } catch (error) { throw this.foo(error); } }
+           foo(err: unknown): ProvisioningError { ${delegation} }
+         }
+         function fooImpl(this: P, e: unknown): ProvisioningError {
+           return new ProvisioningError('m', 't', 'l', 'p');
+         }`
+      );
+      expect(sites.map((s) => s.verdict)).toEqual(['dropped']);
+      expect(sites[0]?.caughtBinding).toBe('e');
+    }
+  );
+
   it('follows a helper calling a helper (fixpoint)', () => {
     const sites = analyzeFile(
       'p.ts',
@@ -713,13 +779,13 @@ describe('provider error-cause critic — probes against the REAL src/ tree', ()
     const dir = copySrcTree();
     mutate(
       dir,
-      `${PROVIDERS}/iam-role-provider.ts`,
-      '          roleName,\n          cause\n        )',
-      '          roleName\n        )'
+      `${PROVIDERS}/iam-role/create.ts`,
+      '        roleName,\n        cause\n      )',
+      '        roleName\n      )'
     );
     const { status, stderr } = runCheck(dir);
     expect(status).toBe(1);
-    expect(stderr).toContain('iam-role-provider.ts');
+    expect(stderr).toContain('iam-role/create.ts');
     expect(stderr).toContain('NOT threaded as `cause`');
   }, SPAWN_TIMEOUT_MS);
 
@@ -727,9 +793,9 @@ describe('provider error-cause critic — probes against the REAL src/ tree', ()
     const dir = copySrcTree();
     mutate(
       dir,
-      `${PROVIDERS}/iam-role-provider.ts`,
-      '          roleName,\n          cause\n        )',
-      '          roleName,\n          undefined\n        )'
+      `${PROVIDERS}/iam-role/create.ts`,
+      '        roleName,\n        cause\n      )',
+      '        roleName,\n        undefined\n      )'
     );
     expect(runCheck(dir).status).toBe(1);
   }, SPAWN_TIMEOUT_MS);
@@ -783,7 +849,7 @@ describe('provider error-cause critic — probes against the REAL src/ tree', ()
     const dir = copySrcTree();
     append(
       dir,
-      `${PROVIDERS}/route53-provider.ts`,
+      `${PROVIDERS}/route53/shared.ts`,
       `export function probeLocalSubclass(resourceType: string, logicalId: string): void {
          try { throw new Error('boom'); } catch (error) {
            throw new HostedZoneNameNotFoundError('probe', resourceType, logicalId, 'zid');
@@ -868,13 +934,14 @@ describe('provider error-cause critic — probes against the REAL src/ tree', ()
     const dir = copySrcTree();
     mutate(
       dir,
-      'state/s3-state-backend.ts',
-      "      const normalized = normalizeAwsError(error, {\n        bucket: this.config.bucket,\n        operation: 'ListObjectsV2',",
-      "      const normalized = normalizeAwsError(undefined, {\n        bucket: this.config.bucket,\n        operation: 'ListObjectsV2',"
+      // `listStacks`, moved out of `s3-state-backend.ts` (go-to-k/cdkd#5835).
+      'state/s3-state-backend/listing.ts',
+      "    const normalized = normalizeAwsError(error, {\n      bucket: this.config.bucket,\n      operation: 'ListObjectsV2',",
+      "    const normalized = normalizeAwsError(undefined, {\n      bucket: this.config.bucket,\n      operation: 'ListObjectsV2',"
     );
     const { status, stderr } = runCheck(dir);
     expect(status).toBe(1);
-    expect(stderr).toContain('src/state/s3-state-backend.ts');
+    expect(stderr).toContain('src/state/s3-state-backend/listing.ts');
     expect(stderr).toContain('StateError');
   }, SPAWN_TIMEOUT_MS);
 

@@ -1,0 +1,183 @@
+{
+  "resourceType": "AWS::Route53::RecordSetGroup",
+  "generatedAt": "2026-11-18",
+  "properties": [
+    "Comment",
+    "HostedZoneId",
+    "HostedZoneName",
+    "Id",
+    "RecordSets"
+  ],
+  "readOnlyProperties": [
+    "Id"
+  ],
+  "createOnlyProperties": [
+    "HostedZoneId",
+    "HostedZoneName"
+  ],
+  "createOnlyPropertyPaths": [
+    [
+      "HostedZoneId"
+    ],
+    [
+      "HostedZoneName"
+    ]
+  ],
+  "primaryIdentifier": [
+    "Id"
+  ],
+  "nestedProperties": {
+    "RecordSets": [
+      "AWSRegion",
+      "AliasTarget",
+      "Bias",
+      "CidrRoutingConfig",
+      "CollectionId",
+      "ContinentCode",
+      "Coordinates",
+      "CountryCode",
+      "DNSName",
+      "EvaluateTargetHealth",
+      "Failover",
+      "GeoLocation",
+      "GeoProximityLocation",
+      "HealthCheckId",
+      "HostedZoneId",
+      "HostedZoneName",
+      "Latitude",
+      "LocalZoneGroup",
+      "LocationName",
+      "Longitude",
+      "MultiValueAnswer",
+      "Name",
+      "Region",
+      "ResourceRecords",
+      "SetIdentifier",
+      "SubdivisionCode",
+      "TTL",
+      "Type",
+      "Weight"
+    ]
+  },
+  "nestedPropertyPaths": {
+    "RecordSets": [
+      "AliasTarget",
+      "AliasTarget.DNSName",
+      "AliasTarget.EvaluateTargetHealth",
+      "AliasTarget.HostedZoneId",
+      "CidrRoutingConfig",
+      "CidrRoutingConfig.CollectionId",
+      "CidrRoutingConfig.LocationName",
+      "Failover",
+      "GeoLocation",
+      "GeoLocation.ContinentCode",
+      "GeoLocation.CountryCode",
+      "GeoLocation.SubdivisionCode",
+      "GeoProximityLocation",
+      "GeoProximityLocation.AWSRegion",
+      "GeoProximityLocation.Bias",
+      "GeoProximityLocation.Coordinates",
+      "GeoProximityLocation.Coordinates.Latitude",
+      "GeoProximityLocation.Coordinates.Longitude",
+      "GeoProximityLocation.LocalZoneGroup",
+      "HealthCheckId",
+      "HostedZoneId",
+      "HostedZoneName",
+      "MultiValueAnswer",
+      "Name",
+      "Region",
+      "ResourceRecords",
+      "SetIdentifier",
+      "TTL",
+      "Type",
+      "Weight"
+    ]
+  },
+  "definitionShapes": {
+    "#top": {
+      "Comment": "scalar",
+      "Id": "scalar",
+      "HostedZoneName": "scalar",
+      "RecordSets": "array",
+      "HostedZoneId": "scalar"
+    },
+    "AliasTarget": {
+      "DNSName": "scalar",
+      "HostedZoneId": "scalar",
+      "EvaluateTargetHealth": "scalar"
+    },
+    "CidrRoutingConfig": {
+      "CollectionId": "scalar",
+      "LocationName": "scalar"
+    },
+    "GeoProximityLocation": {
+      "AWSRegion": "scalar",
+      "LocalZoneGroup": "scalar",
+      "Bias": "scalar",
+      "Coordinates": "object"
+    },
+    "Coordinates": {
+      "Longitude": "scalar",
+      "Latitude": "scalar"
+    },
+    "RecordSet": {
+      "HealthCheckId": "scalar",
+      "AliasTarget": "object",
+      "HostedZoneName": "scalar",
+      "ResourceRecords": "array",
+      "HostedZoneId": "scalar",
+      "SetIdentifier": "scalar",
+      "TTL": "scalar",
+      "Weight": "scalar",
+      "Name": "scalar",
+      "Type": "scalar",
+      "CidrRoutingConfig": "object",
+      "Failover": "scalar",
+      "GeoProximityLocation": "object",
+      "Region": "scalar",
+      "GeoLocation": "object",
+      "MultiValueAnswer": "scalar"
+    },
+    "GeoLocation": {
+      "ContinentCode": "scalar",
+      "CountryCode": "scalar",
+      "SubdivisionCode": "scalar"
+    }
+  },
+  "definitionRequired": {
+    "AliasTarget": [
+      "DNSName",
+      "HostedZoneId"
+    ],
+    "CidrRoutingConfig": [
+      "CollectionId",
+      "LocationName"
+    ],
+    "Coordinates": [
+      "Latitude",
+      "Longitude"
+    ],
+    "RecordSet": [
+      "Name",
+      "Type"
+    ]
+  },
+  "nestedRequired": {
+    "RecordSets": [
+      "Name",
+      "Type"
+    ],
+    "RecordSets.AliasTarget": [
+      "DNSName",
+      "HostedZoneId"
+    ],
+    "RecordSets.CidrRoutingConfig": [
+      "CollectionId",
+      "LocationName"
+    ],
+    "RecordSets.GeoProximityLocation.Coordinates": [
+      "Latitude",
+      "Longitude"
+    ]
+  }
+}

@@ -6,7 +6,7 @@
  * a CI gate observes. Harness: `diff-deploy-refusal-exit.test.ts`.
  */
 
-import { describe, it, expect, vi, beforeEach } from 'vite-plus/test';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vite-plus/test';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -36,7 +36,7 @@ vi.mock('../../../src/utils/logger.js', () => ({
 
 const mockSynthesize = vi.hoisted(() => vi.fn());
 vi.mock('../../../src/synthesis/synthesizer.js', () => ({
-  Synthesizer: vi.fn().mockImplementation(() => ({
+  Synthesizer: vi.fn(() => ({
     synthesize: mockSynthesize,
     expandMacrosForStacks: vi.fn(async () => undefined),
   })),
@@ -44,13 +44,18 @@ vi.mock('../../../src/synthesis/synthesizer.js', () => ({
 }));
 
 vi.mock('../../../src/cli/config-loader.js', () => ({
+  // No cdk.json "tags" (go-to-k/cdkd#6886).
+  loadCdkJson: vi.fn(() => null),
   resolveApp: vi.fn(() => 'node app.ts'),
   resolveStateBucketWithDefault: vi.fn(async () => 'test-bucket'),
+  resolveUpdatePolicy: vi.fn(() => undefined),
+  // The default naming (go-to-k/cdkd#7316).
+  resolveSkipPrefix: vi.fn(() => true),
   resolveUseCdkBootstrapAssets: vi.fn(() => false),
 }));
 
 vi.mock('../../../src/utils/aws-clients.js', () => ({
-  AwsClients: vi.fn().mockImplementation(() => ({ s3: {}, destroy: vi.fn() })),
+  AwsClients: vi.fn(() => ({ s3: {}, destroy: vi.fn() })),
   setAwsClients: vi.fn(),
   getAwsClients: vi.fn(() => ({ destroy: vi.fn() })),
   runWithStackAwsClients: vi.fn((_clients: unknown, fn: () => unknown) => fn()),
@@ -61,7 +66,7 @@ vi.mock('../../../src/utils/role-arn.js', () => ({
 }));
 
 vi.mock('../../../src/state/s3-state-backend.js', () => ({
-  S3StateBackend: vi.fn().mockImplementation(() => ({
+  S3StateBackend: vi.fn(() => ({
     destroyClient: vi.fn(),
     getState: vi.fn(async (stackName: string) => {
       stateForDiff.reads.push(stackName);
@@ -77,9 +82,11 @@ vi.mock('../../../src/provisioning/register-providers.js', () => ({
   registerAllProviders: vi.fn(),
 }));
 
+const mockGetProviderFor = vi.hoisted(() => vi.fn((): { provisionedBy: string } => ({ provisionedBy: 'sdk' })));
 vi.mock('../../../src/provisioning/provider-registry.js', () => ({
-  ProviderRegistry: vi.fn().mockImplementation(() => ({
+  ProviderRegistry: vi.fn(() => ({
     getProvider: vi.fn(),
+    getProviderFor: mockGetProviderFor,
     ccRouteUnavailableReason: mockCcRouteUnavailableReason,
   })),
 }));
@@ -89,6 +96,7 @@ import {
   parseFailOn,
   resolveFailOn,
 } from '../../../src/cli/commands/diff.js';
+import { resolveUpdatePolicy } from '../../../src/cli/config-loader.js';
 
 async function runDiff(argv: string[]): Promise<{ code: number | undefined; said: string }> {
   let code: number | undefined;
@@ -440,6 +448,77 @@ describe('cdkd diff --fail-on', () => {
       mockCcRouteUnavailableReason.mockReset();
     }
   }, 30_000);
+
+  describe('an AutoScalingReplacingUpdate (go-to-k/cdkd#6437, #6472)', () => {
+    // A stack with replacement names: a legacy one blocks instead (exit 3).
+    const withInstanceId = (state: StackState): StackState => ({
+      ...state,
+      stackInstanceId: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
+    });
+    beforeEach(() => {
+      vi.mocked(resolveUpdatePolicy).mockImplementation((value) => value);
+      stateForDiff.value = withInstanceId(stateWith({
+        Group: {
+          physicalId: 'S-Group-abc',
+          resourceType: 'AWS::AutoScaling::AutoScalingGroup',
+          properties: {
+            MinSize: '1',
+            MaxSize: '2',
+            LaunchTemplate: { LaunchTemplateId: 'lt-0abc', Version: '1' },
+          },
+        },
+      }));
+      synthTemplate({
+        Group: {
+          Type: 'AWS::AutoScaling::AutoScalingGroup',
+          Metadata: { 'aws:cdk:path': 'S/Group/ASG' },
+          Properties: {
+            MinSize: '1',
+            MaxSize: '2',
+            LaunchTemplate: { LaunchTemplateId: 'lt-0abc', Version: '2' },
+          },
+          UpdatePolicy: { AutoScalingReplacingUpdate: { WillReplace: true } },
+        },
+      });
+    });
+    afterEach(() => {
+      vi.mocked(resolveUpdatePolicy).mockReset();
+    });
+
+    it('--update-policy previews the replacement, which --fail-on=destructive fails', async () => {
+      const { code, said } = await runDiff(['S', '--update-policy', '--fail-on=destructive']);
+      expect(code).toBe(1);
+      expect(said).toContain('AWS::AutoScaling::AutoScalingGroup Group/ASG Group will be replaced');
+    }, 30_000);
+
+    it('exits 3 when the deploy would create the new group through Cloud Control', async () => {
+      mockGetProviderFor.mockReturnValueOnce({ provisionedBy: 'cc-api' });
+      const { code } = await runDiff(['S', '--update-policy']);
+      expect(code).toBe(3);
+      expect(mockGetProviderFor).toHaveBeenCalledWith(
+        expect.objectContaining({ resourceType: 'AWS::AutoScaling::AutoScalingGroup' })
+      );
+    }, 30_000);
+
+    it('exits 3 when the deploy would refuse the replacement (a legacy stack)', async () => {
+      const { ['stackInstanceId']: _id, ...legacy } = stateForDiff.value as StackState & {
+        stackInstanceId?: string;
+      };
+      stateForDiff.value = legacy as StackState;
+      const { code } = await runDiff(['S', '--update-policy']);
+      expect(code).toBe(3);
+    }, 30_000);
+
+    it.each([[[]], [['--no-update-policy']]])(
+      '%j previews an in-place update, which --fail-on=destructive passes',
+      async (flags) => {
+        const { code, said } = await runDiff(['S', ...flags, '--fail-on=destructive']);
+        expect(code).toBeUndefined();
+        expect(said).not.toContain('will be replaced');
+      },
+      30_000
+    );
+  });
 
   describe('refusals', () => {
     beforeEach(() => {

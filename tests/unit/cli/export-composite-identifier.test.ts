@@ -8,6 +8,7 @@ import {
   splitCompositePhysicalId,
   groupBlockedReasons,
 } from '../../../src/cli/commands/export.js';
+import { UNBUILDABLE_IDENTIFIER_REMEDY } from '../../../src/cli/commands/export/type-schema.js';
 import type { StackState } from '../../../src/types/state.js';
 import type { AwsClients } from '../../../src/utils/aws-clients.js';
 import { PASTE_PAYLOADS, spansThatRun, withPasteDir } from '../utils/paste-harness.js';
@@ -522,6 +523,7 @@ function stateWith(
       physicalId: string;
       properties?: Record<string, unknown>;
       attributes?: Record<string, unknown>;
+      noEchoAttributeNames?: string[];
     }
   >
 ): StackState {
@@ -533,6 +535,7 @@ function stateWith(
       properties: r.properties ?? {},
       attributes: r.attributes ?? {},
       dependencies: [],
+      ...(r.noEchoAttributeNames && { noEchoAttributeNames: r.noEchoAttributeNames }),
     };
   }
   return {
@@ -1252,6 +1255,51 @@ describe('buildImportPlan — a redaction mask never reaches the import identifi
     expect(reason).not.toContain('is not a plain identifier');
   });
 
+  it('BLOCKS as masked an identifier attribute its provider declared NoEcho, whatever text it holds (go-to-k/cdkd#7061)', async () => {
+    // The record's provenance decides, not the value's text: a declared
+    // `NoEcho` attribute holding an unusable value is refused with the mask's
+    // remedy, never the state-only one.
+    const state = stateWith({
+      Table: {
+        resourceType: 'AWS::S3Tables::Table',
+        physicalId: TABLE_COMPOSITE,
+        properties: { Namespace: 'analytics', TableName: 'events' },
+        attributes: { TableARN: 'not-an-arn-7061' },
+        noEchoAttributeNames: ['TableARN'],
+      },
+    });
+    const template = {
+      Resources: {
+        Table: { Type: 'AWS::S3Tables::Table', Properties: { Namespace: 'analytics', TableName: 'events' } },
+      },
+    };
+    const plan = await buildImportPlan(state, template, cfnClientFor(), 'MyStack');
+    expect(plan.phase1Imports).toEqual([]);
+    const reason = groupBlockedReasons(plan.blocked).join('\n');
+    expect(reason).toMatch(/redaction mask/);
+    expect(reason).toMatch(/attributes\.TableARN/);
+    expect(reason).not.toContain('not-an-arn-7061');
+  });
+
+  it('BLOCKS as masked an identifier whose attributes bag cannot be read (unknown is masked; go-to-k/cdkd#7061)', async () => {
+    const state = stateWith({
+      Table: {
+        resourceType: 'AWS::S3Tables::Table',
+        physicalId: TABLE_COMPOSITE,
+        properties: { Namespace: 'analytics', TableName: 'events' },
+        attributes: 'not-a-bag' as never,
+      },
+    });
+    const template = {
+      Resources: {
+        Table: { Type: 'AWS::S3Tables::Table', Properties: { Namespace: 'analytics', TableName: 'events' } },
+      },
+    };
+    const plan = await buildImportPlan(state, template, cfnClientFor(), 'MyStack');
+    expect(plan.phase1Imports).toEqual([]);
+    expect(groupBlockedReasons(plan.blocked).join('\n')).toMatch(/redaction mask/);
+  });
+
   it('WITHHOLDS a hostile logical id from the repair command, and never renders it through displayIdent there', async () => {
     // The P1 this lane shipped and review probed. The remedy line is a
     // `cdkd import` an operator PASTES, and the first cut rendered the logical
@@ -1898,5 +1946,64 @@ describe('buildImportPlan — AWS::AppSync::GraphQLApi / ::ApiKey (issue #3414)'
     expect(plan.phase1Imports).toEqual([]);
     expect(plan.blocked).toHaveLength(1);
     expect(plan.blocked[0]!.reason).toMatch(/not supported for Import/);
+  });
+});
+
+describe('the splitter refusals name a user action, not a cdkd source file (go-to-k/cdkd#7437)', () => {
+  // The user runs an installed binary: a refusal telling them to edit cdkd's
+  // source names nothing they can do.
+  const pathsIn = (reason: string): string[] =>
+    [...reason.matchAll(/src\/[\w/.-]+\.ts|COMPOSITE_ID_SPLITTERS|COMPOSITE_PHYSICAL_ID/g)].map(
+      (m) => m[0]
+    );
+
+  it('the registry-drift refusal names the remedy and no source file', async () => {
+    const state = stateWith({
+      Table: {
+        resourceType: 'AWS::S3Tables::Table',
+        physicalId: TABLE_COMPOSITE,
+        attributes: { TableARN: TABLE_ARN },
+      },
+    });
+    const template = { Resources: { Table: { Type: 'AWS::S3Tables::Table', Properties: {} } } };
+    const plan = await buildImportPlan(
+      state,
+      template,
+      cfnClientFor({
+        'AWS::S3Tables::Table': {
+          primaryIdentifier: ['/properties/TableBucketARN', '/properties/Namespace'],
+          handlers: { read: {} },
+        },
+      }),
+      'MyStack'
+    );
+    const reason = plan.blocked[0]!.reason;
+    expect(reason).toMatch(/now reports primaryIdentifier \[TableBucketARN, Namespace\]/);
+    expect(pathsIn(reason)).toEqual([]);
+    expect(reason).toContain(UNBUILDABLE_IDENTIFIER_REMEDY);
+  });
+
+  it('the missing-splitter refusal names the remedy and no source file', async () => {
+    const state = stateWith({
+      Thing: { resourceType: 'AWS::Fake::Composite', physicalId: 'a|b', attributes: {} },
+    });
+    const template = { Resources: { Thing: { Type: 'AWS::Fake::Composite', Properties: {} } } };
+    const plan = await buildImportPlan(
+      state,
+      template,
+      cfnClientFor({
+        'AWS::Fake::Composite': {
+          primaryIdentifier: ['/properties/First', '/properties/Second'],
+          handlers: { read: {} },
+        },
+      }),
+      'MyStack'
+    );
+    expect(plan.phase1Imports).toEqual([]);
+    const reason = plan.blocked[0]!.reason;
+    expect(reason).toMatch(/composite primary identifier \(2 fields: First, Second\)/);
+    expect(pathsIn(reason)).toEqual([]);
+    expect(reason).toContain(UNBUILDABLE_IDENTIFIER_REMEDY);
+    expect(reason).toMatch(/detach it from cdkd with cdkd state orphan and --resource/);
   });
 });

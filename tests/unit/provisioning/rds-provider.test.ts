@@ -6,7 +6,7 @@ vi.mock('@aws-sdk/client-rds', async () => {
   const actual = await vi.importActual('@aws-sdk/client-rds');
   return {
     ...actual,
-    RDSClient: vi.fn().mockImplementation(() => ({ send: mockSend, config: { region: () => Promise.resolve('us-east-1') } })),
+    RDSClient: vi.fn(() => ({ send: mockSend, config: { region: () => Promise.resolve('us-east-1') } })),
   };
 });
 
@@ -16,7 +16,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -444,6 +444,11 @@ describe('RDSProvider', () => {
           'Endpoint.Address': 'my-instance.xxx.us-east-1.rds.amazonaws.com',
           'Endpoint.Port': '5432',
           Arn: 'arn:aws:rds:us-east-1:123456789012:db:my-instance',
+          ReadReplicaDBInstanceIdentifiers: [],
+          ReadReplicaDBClusterIdentifiers: [],
+          StatusInfos: [],
+          // The create waited for `available` (go-to-k/cdkd#6242).
+          DBInstanceStatus: 'available',
         });
 
         const createCall = mockSend.mock.calls[0][0];
@@ -612,10 +617,12 @@ describe('RDSProvider', () => {
 
     describe('update', () => {
       it('forwards 5 mutable #609 props to ModifyDBInstance (with CFn Port → SDK DBPortNumber flip)', async () => {
-        // updateDBInstance does 2 sends: ModifyDBInstance + final describe.
-        // (No waitForInstanceAvailable polling on the update path.)
+        // updateDBInstance does 3 sends: ModifyDBInstance, the changed
+        // port's wait (go-to-k/cdkd#7006), here reading it applied, and the
+        // final describe.
         mockSend.mockResolvedValueOnce({});
-        mockSend.mockResolvedValueOnce({ DBInstances: [{}] });
+        mockSend.mockResolvedValueOnce({ DBInstances: [{ Endpoint: { Port: 5433 } }] });
+        mockSend.mockResolvedValueOnce({ DBInstances: [{ Endpoint: { Port: 5433 } }] });
 
         await provider.update(
           'MyInstance',
@@ -1032,8 +1039,13 @@ describe('RDSProvider unassigned attributes are omitted, never recorded as an em
     });
 
     expect(mockSend).toHaveBeenCalledTimes(2);
+    // go-to-k/cdkd#6242: the lists are `[]`, as CloudFormation serves them;
+    // the `creating` status is not recorded.
     expect(result.attributes).toStrictEqual({
       Arn: 'arn:aws:rds:us-east-1:123456789012:db:my-instance',
+      ReadReplicaDBInstanceIdentifiers: [],
+      ReadReplicaDBClusterIdentifiers: [],
+      StatusInfos: [],
     });
   });
 
@@ -1060,6 +1072,9 @@ describe('RDSProvider unassigned attributes are omitted, never recorded as an em
 
     expect(result.attributes).toStrictEqual({
       Arn: 'arn:aws:rds:us-east-1:123456789012:db:my-instance',
+      ReadReplicaDBInstanceIdentifiers: [],
+      ReadReplicaDBClusterIdentifiers: [],
+      StatusInfos: [],
     });
   });
 
@@ -1086,6 +1101,10 @@ describe('RDSProvider unassigned attributes are omitted, never recorded as an em
       'Endpoint.Address': 'my-instance.xxx.us-east-1.rds.amazonaws.com',
       'Endpoint.Port': '5432',
       Arn: 'arn:aws:rds:us-east-1:123456789012:db:my-instance',
+      ReadReplicaDBInstanceIdentifiers: [],
+      ReadReplicaDBClusterIdentifiers: [],
+      StatusInfos: [],
+      // `available`, but the create did not wait (go-to-k/cdkd#6242).
     });
   });
 

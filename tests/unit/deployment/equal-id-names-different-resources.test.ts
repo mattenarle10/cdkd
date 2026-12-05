@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vite-plus/test';
 import {
   equalIdNamesDifferentResources,
   equalIdNamesSameResource,
+  recordedIdsNameDifferentResources,
 } from '../../../src/deployment/type-change-guard.js';
 import { SECRET_MASK } from '../../../src/deployment/secret-redaction.js';
 
@@ -153,5 +154,202 @@ describe('equalIdNamesDifferentResources: AWS::Lambda::Permission (go-to-k/cdkd#
         physicalId: 'ApiPermission',
       })
     ).toBe(false);
+  });
+});
+
+/**
+ * go-to-k/cdkd#7071: a standalone ingress rule's id is
+ * `<GroupId>|<IpProtocol>|<FromPort>|<ToPort>`, with no source, so a source
+ * change creates a new rule under the old id. Two readable sources that differ
+ * (after EC2's own CIDR canonicalization) are two rules; every doubt keeps the
+ * same-resource reading.
+ */
+describe('equalIdNamesDifferentResources: AWS::EC2::SecurityGroupIngress (go-to-k/cdkd#7071)', () => {
+  const ID = 'sg-0dst|tcp|443|443';
+  const check = (oldSource: Record<string, unknown>, newSource: Record<string, unknown>): boolean =>
+    equalIdNamesDifferentResources({
+      resourceType: 'AWS::EC2::SecurityGroupIngress',
+      physicalId: ID,
+      oldProperties: { GroupId: 'sg-0dst', IpProtocol: 'tcp', FromPort: 443, ToPort: 443, ...oldSource },
+      newProperties: { GroupId: 'sg-0dst', IpProtocol: 'tcp', FromPort: 443, ToPort: 443, ...newSource },
+    });
+
+  it.each([
+    ['two CIDRs', { CidrIp: '10.0.0.0/16' }, { CidrIp: '0.0.0.0/0' }],
+    ['two IPv6 CIDRs', { CidrIpv6: '2001:db8::/32' }, { CidrIpv6: '::/0' }],
+    ['two source groups', { SourceSecurityGroupId: 'sg-0old' }, { SourceSecurityGroupId: 'sg-0new' }],
+    ['two prefix lists', { SourcePrefixListId: 'pl-0a' }, { SourcePrefixListId: 'pl-0b' }],
+    ['a CIDR moved to a source group', { CidrIp: '10.0.0.0/16' }, { SourceSecurityGroupId: 'sg-0new' }],
+    ['an IPv4 CIDR moved to IPv6', { CidrIp: '0.0.0.0/0' }, { CidrIpv6: '::/0' }],
+  ])('is true for %s', (_n, oldSource, newSource) => {
+    expect(check(oldSource, newSource)).toBe(true);
+    expect(check(newSource, oldSource)).toBe(true);
+  });
+
+  it.each([
+    ['the same CIDR', { CidrIp: '10.0.0.0/16' }, { CidrIp: '10.0.0.0/16' }],
+    // EC2 stores 10.0.0.5/16 as 10.0.0.0/16 and refuses the second as a duplicate.
+    ['two spellings of one network', { CidrIp: '10.0.0.5/16' }, { CidrIp: '10.0.0.0/16' }],
+    ['two spellings of one IPv6 network', { CidrIpv6: '2001:DB8:0:0:0:0:0:0/32' }, { CidrIpv6: '2001:db8::/32' }],
+    ['the same source group', { SourceSecurityGroupId: 'sg-0a' }, { SourceSecurityGroupId: 'sg-0a' }],
+    // The owner only qualifies a group id AWS mints unique.
+    [
+      'one group with and without its owner',
+      { SourceSecurityGroupId: 'sg-0a' },
+      { SourceSecurityGroupId: 'sg-0a', SourceSecurityGroupOwnerId: '123456789012' },
+    ],
+    // A name can denote the group another rule names by id.
+    ['a group named by SourceSecurityGroupName', { SourceSecurityGroupName: 'web' }, { SourceSecurityGroupId: 'sg-0a' }],
+    // The name beside an id still keeps it: the two can denote one group.
+    [
+      'a SourceSecurityGroupName beside a source key',
+      { SourceSecurityGroupName: 'web', SourceSecurityGroupId: 'sg-0a' },
+      { SourceSecurityGroupId: 'sg-0b' },
+    ],
+    ['an unresolved intrinsic', { SourceSecurityGroupId: { 'Fn::GetAtt': ['Sg', 'GroupId'] } }, { SourceSecurityGroupId: 'sg-0a' }],
+    ['a redaction mask', { CidrIp: SECRET_MASK }, { CidrIp: '0.0.0.0/0' }],
+    ['a value that holds a mask', { SourceSecurityGroupId: `sg-${SECRET_MASK}` }, { SourceSecurityGroupId: 'sg-0a' }],
+    ['no source at all', {}, { CidrIp: '0.0.0.0/0' }],
+    ['two sources in one bag', { CidrIp: '10.0.0.0/16', SourcePrefixListId: 'pl-0a' }, { CidrIp: '0.0.0.0/0' }],
+    ['an empty source', { CidrIp: '' }, { CidrIp: '0.0.0.0/0' }],
+  ])('is false for %s', (_n, oldSource, newSource) => {
+    expect(check(oldSource, newSource)).toBe(false);
+    expect(check(newSource, oldSource)).toBe(false);
+  });
+
+  it('is false for an absent bag', () => {
+    expect(
+      equalIdNamesDifferentResources({
+        resourceType: 'AWS::EC2::SecurityGroupIngress',
+        physicalId: ID,
+        oldProperties: undefined,
+        newProperties: { CidrIp: '0.0.0.0/0' },
+      })
+    ).toBe(false);
+  });
+
+  it('makes equalIdNamesSameResource read the equal id as two rules', () => {
+    expect(
+      equalIdNamesSameResource({
+        oldType: 'AWS::EC2::SecurityGroupIngress',
+        newType: 'AWS::EC2::SecurityGroupIngress',
+        createLayer: 'sdk',
+        oldProperties: { CidrIp: '10.0.0.0/16' },
+        newProperties: { CidrIp: '0.0.0.0/0' },
+        physicalId: ID,
+      })
+    ).toBe(false);
+  });
+});
+
+/**
+ * go-to-k/cdkd#7072: a stage's id is its bare name, scoped by an API the id
+ * does not carry, so a stage moved to a replaced API is a new stage under the
+ * old id. Only two readable API ids that differ prove it.
+ */
+describe.each([
+  ['AWS::ApiGatewayV2::Stage', 'ApiId', '$default'],
+  ['AWS::ApiGateway::Stage', 'RestApiId', 'prod'],
+])('equalIdNamesDifferentResources: %s (go-to-k/cdkd#7072)', (resourceType, key, id) => {
+  const check = (oldApi: unknown, newApi: unknown): boolean =>
+    equalIdNamesDifferentResources({
+      resourceType,
+      physicalId: id,
+      oldProperties: { StageName: id, [key]: oldApi },
+      newProperties: { StageName: id, [key]: newApi },
+    });
+
+  it('is true for two different API ids', () => {
+    expect(check('abc123def0', 'xyz789ghi1')).toBe(true);
+  });
+
+  it.each([
+    ['the same API', 'abc123def0', 'abc123def0'],
+    ['a redaction mask', SECRET_MASK, 'xyz789ghi1'],
+    ['a secret reference', '{{resolve:ssm:/app/api}}', 'xyz789ghi1'],
+    ['an unresolved intrinsic', { Ref: 'Api' }, 'xyz789ghi1'],
+    ['an absent API id', undefined, 'xyz789ghi1'],
+    ['an empty API id', '', 'xyz789ghi1'],
+  ])('is false for %s', (_n, oldApi, newApi) => {
+    expect(check(oldApi, newApi)).toBe(false);
+    expect(check(newApi, oldApi)).toBe(false);
+  });
+});
+
+/**
+ * go-to-k/cdkd#7233: a schedule's id is its bare Name, scoped by a group the id
+ * does not carry, so a schedule moved to another group is a new schedule under
+ * the old id. An absent GroupName is the `default` group.
+ */
+describe('equalIdNamesDifferentResources: AWS::Scheduler::Schedule (go-to-k/cdkd#7233)', () => {
+  const check = (oldGroup: unknown, newGroup: unknown): boolean =>
+    equalIdNamesDifferentResources({
+      resourceType: 'AWS::Scheduler::Schedule',
+      physicalId: 'nightly',
+      oldProperties: { Name: 'nightly', ...(oldGroup !== undefined && { GroupName: oldGroup }) },
+      newProperties: { Name: 'nightly', ...(newGroup !== undefined && { GroupName: newGroup }) },
+    });
+
+  it.each([
+    ['two different groups', 'group-one', 'group-two'],
+    ['the default group and a named one', undefined, 'group-two'],
+    ['an explicit default group and a named one', 'default', 'group-two'],
+    // Group names are case-sensitive (measured with GetScheduleGroup).
+    ['two spellings differing only in case', 'Group-One', 'group-one'],
+  ])('is true for %s', (_n, oldGroup, newGroup) => {
+    expect(check(oldGroup, newGroup)).toBe(true);
+    expect(check(newGroup, oldGroup)).toBe(true);
+  });
+
+  it.each([
+    ['the same group', 'group-one', 'group-one'],
+    ['two absent groups', undefined, undefined],
+    ['an absent group and an explicit default', undefined, 'default'],
+    ['a redaction mask', SECRET_MASK, 'group-two'],
+    ['a secret reference', '{{resolve:ssm:/app/group}}', 'group-two'],
+    ['an unresolved intrinsic', { Ref: 'Group' }, 'group-two'],
+    ['an empty group', '', 'group-two'],
+  ])('is false for %s', (_n, oldGroup, newGroup) => {
+    expect(check(oldGroup, newGroup)).toBe(false);
+    expect(check(newGroup, oldGroup)).toBe(false);
+  });
+
+  it('is false for an absent property bag', () => {
+    const one = { Name: 'nightly', GroupName: 'group-one' };
+    for (const [oldProperties, newProperties] of [
+      [undefined, one],
+      [one, undefined],
+    ] as const) {
+      expect(
+        equalIdNamesDifferentResources({
+          resourceType: 'AWS::Scheduler::Schedule',
+          physicalId: 'nightly',
+          oldProperties,
+          newProperties,
+        })
+      ).toBe(false);
+    }
+  });
+});
+
+/**
+ * go-to-k/cdkd#7084: two different recorded sgr- rule ids are two rules,
+ * whatever the properties say; any record without one keeps the property reading.
+ */
+describe('recordedIdsNameDifferentResources (go-to-k/cdkd#7084)', () => {
+  const T = 'AWS::EC2::SecurityGroupIngress';
+  it('is true for two different sgr- ids on an ingress rule', () => {
+    expect(recordedIdsNameDifferentResources(T, { Id: 'sgr-0a1' }, { Id: 'sgr-0b2' })).toBe(true);
+  });
+  it.each([
+    ['the same sgr- id', T, { Id: 'sgr-0a1' }, { Id: 'sgr-0a1' }],
+    ['a record without an id', T, {}, { Id: 'sgr-0b2' }],
+    ['absent attributes', T, undefined, { Id: 'sgr-0b2' }],
+    ['a composite wearing the prefix', T, { Id: 'sgr-0a1|tcp|1|1' }, { Id: 'sgr-0b2' }],
+    ['a mask', T, { Id: SECRET_MASK }, { Id: 'sgr-0b2' }],
+    ['another type', 'AWS::SQS::Queue', { Id: 'sgr-0a1' }, { Id: 'sgr-0b2' }],
+  ])('is false for %s', (_n, type, a, b) => {
+    expect(recordedIdsNameDifferentResources(type, a, b)).toBe(false);
+    expect(recordedIdsNameDifferentResources(type, b, a)).toBe(false);
   });
 });

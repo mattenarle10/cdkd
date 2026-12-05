@@ -43,22 +43,23 @@ vi.mock('../../../src/utils/aws-clients.js', async (importOriginal) => {
 // directly (not via aws-clients), so without this a template carrying an
 // Fn::ImportValue miss would attempt a live ListExports from a unit test.
 // Default: one known export + a does-not-exist DescribeStacks.
-const cfnMockSend = vi.hoisted(() => vi.fn());
+const cfnMockSend = vi.hoisted(() =>
+  vi.fn(async (cmd: { constructor: { name: string } }) => {
+    if (cmd.constructor.name === 'ListExportsCommand') {
+      return { Exports: [{ Name: 'CfnSideExport', Value: 'from-cfn' }] };
+    }
+    if (cmd.constructor.name === 'DescribeStacksCommand') {
+      throw Object.assign(new Error('Stack does not exist'), { name: 'ValidationError' });
+    }
+    throw new Error(`unexpected CloudFormation command: ${cmd.constructor.name}`);
+  })
+);
 vi.mock('@aws-sdk/client-cloudformation', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@aws-sdk/client-cloudformation')>();
   return {
     ...actual,
-    CloudFormationClient: vi.fn().mockImplementation(() => ({ send: cfnMockSend })),
+    CloudFormationClient: vi.fn(() => ({ send: cfnMockSend })),
   };
-});
-cfnMockSend.mockImplementation(async (cmd: { constructor: { name: string } }) => {
-  if (cmd.constructor.name === 'ListExportsCommand') {
-    return { Exports: [{ Name: 'CfnSideExport', Value: 'from-cfn' }] };
-  }
-  if (cmd.constructor.name === 'DescribeStacksCommand') {
-    throw Object.assign(new Error('Stack does not exist'), { name: 'ValidationError' });
-  }
-  throw new Error(`unexpected CloudFormation command: ${cmd.constructor.name}`);
 });
 
 import { getLogger } from '../../../src/utils/logger.js';
@@ -78,6 +79,7 @@ import {
   type DiffTreeNode,
 } from '../../../src/cli/commands/diff-recursive.js';
 import { DiffCalculator } from '../../../src/analyzer/diff-calculator.js';
+import { STICKY_CC_MIGRATION_EXEMPT } from '../../../src/provisioning/provider-registry.js';
 import type { CloudFormationTemplate } from '../../../src/types/resource.js';
 import type { ResourceChange, ResourceState, StackState } from '../../../src/types/state.js';
 import type { S3StateBackend } from '../../../src/state/s3-state-backend.js';
@@ -598,6 +600,66 @@ describe('renderDiffTree', () => {
     expect(text).toContain('"changed"');
     expect(text).not.toContain('"keep"');
     expect(text).not.toContain('"ref"');
+  });
+
+  it('prints the template value for an own change resolved against a changing resource (go-to-k/cdkd#6078)', () => {
+    const template = { 'Fn::Join': ['|', [{ Ref: 'Topic' }, '2']] };
+    const root = leaf('P', 'P', [
+      {
+        logicalId: 'Param',
+        changeType: 'UPDATE',
+        resourceType: 'AWS::SSM::Parameter',
+        propertyChanges: [
+          {
+            path: 'Value',
+            oldValue: 'arn:aws:sns:us-east-1:123:Topic1|1',
+            newValue: 'arn:aws:sns:us-east-1:123:Topic1|2',
+            requiresReplacement: false,
+            newValueKnownAfterDeploy: true,
+            newValueTemplate: template,
+          },
+        ],
+      },
+    ]);
+    const lines: string[] = [];
+    renderDiffTree(root, true, (m) => lines.push(m));
+
+    expect(lines).toContain('      - Value: [reads a resource this deploy changes]');
+    expect(lines).toContain(`          new: ${JSON.stringify(template)} (known after deploy)`);
+    // The stale resolved value is never printed as the new side.
+    expect(lines.join('\n')).not.toContain('Topic1|2');
+  });
+
+  it('keeps the keys reading a changing resource on the old side of a known-after-deploy row (go-to-k/cdkd#7403)', () => {
+    const url = 'https://sqs.us-east-1.amazonaws.com/123/q1';
+    const template = { Variables: { QUEUE: { Ref: 'Q' }, MODE: 'b' } };
+    const root = leaf('P', 'P', [
+      {
+        logicalId: 'Fn',
+        changeType: 'UPDATE',
+        resourceType: 'AWS::Lambda::Function',
+        propertyChanges: [
+          {
+            path: 'Environment',
+            oldValue: { Variables: { QUEUE: url, MODE: 'a' } },
+            // Resolved against the queue before its replacement: QUEUE is
+            // unchanged here, which pruned it from the old side.
+            newValue: { Variables: { QUEUE: url, MODE: 'b' } },
+            requiresReplacement: false,
+            newValueKnownAfterDeploy: true,
+            newValueTemplate: template,
+          },
+        ],
+      },
+    ]);
+    const lines: string[] = [];
+    renderDiffTree(root, true, (m) => lines.push(m));
+    const text = lines.join('\n');
+
+    expect(text).toContain('      - Environment: [reads a resource this deploy changes]');
+    expect(text).toContain(`"QUEUE": "${url}"`);
+    expect(text).toContain('"MODE": "a"');
+    expect(lines).toContain(`          new: ${JSON.stringify(template)} (known after deploy)`);
   });
 
   it('annotates an in-place-propagated change as [attribute propagated] (go-to-k/cdkd#3662)', () => {
@@ -1365,7 +1427,7 @@ describe('computeStackDiff', () => {
 
     it('skips the SSM lookup for an unreferenced SSM-typed parameter (BootstrapVersion diff pin, #1035)', async () => {
       // The CDK default synthesizer's BootstrapVersion parameter is SSM-typed
-      // and referenced only by Rules cdkd never evaluates. The diff path must
+      // and referenced only by the CheckBootstrapVersion rule cdkd skips (#7438). The diff path must
       // inherit resolveParameters' unreferenced-skip (#1002) so diffing does
       // not suddenly require `cdk bootstrap` in the target region.
       ssmSend.mockClear();
@@ -5154,14 +5216,19 @@ describe('buildDiffTree replacement routing and the nested-stack Type-change ref
     expect(node.ccApiRoutes.has('R')).toBe(false);
   });
 
+  // The two `sticky` cases need a type with no sticky-escape exemption.
   it('keeps `sticky` on an IN-PLACE update through the real calculator', async () => {
+    expect(STICKY_CC_MIGRATION_EXEMPT.has('AWS::CloudWatch::Alarm')).toBe(false);
     const node = await tree(
       {
         Resources: {
-          R: { Type: 'AWS::SQS::Queue', Properties: { QueueName: 'q', VisibilityTimeout: 60 } },
+          R: {
+            Type: 'AWS::CloudWatch::Alarm',
+            Properties: { AlarmName: 'r', Threshold: 60 },
+          },
         },
       },
-      { R: ccApi(res('AWS::SQS::Queue', { QueueName: 'q', VisibilityTimeout: 30 })) }
+      { R: ccApi(res('AWS::CloudWatch::Alarm', { AlarmName: 'r', Threshold: 30 })) }
     );
     expect(node.changes.get('R')?.changeType).toBe('UPDATE');
     expect(node.changes.get('R')?.propertyChanges?.[0]?.requiresReplacement).toBe(false);
@@ -5170,8 +5237,8 @@ describe('buildDiffTree replacement routing and the nested-stack Type-change ref
 
   it('keeps `sticky` on an unchanged cc-api row (the control)', async () => {
     const node = await tree(
-      { Resources: { R: { Type: 'AWS::SQS::Queue', Properties: { QueueName: 'q' } } } },
-      { R: ccApi(res('AWS::SQS::Queue', { QueueName: 'q' })) }
+      { Resources: { R: { Type: 'AWS::CloudWatch::Alarm', Properties: { AlarmName: 'r' } } } },
+      { R: ccApi(res('AWS::CloudWatch::Alarm', { AlarmName: 'r' })) }
     );
     expect(node.ccApiRoutes.get('R')).toEqual(['sticky']);
   });

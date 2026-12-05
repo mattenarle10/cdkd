@@ -21,9 +21,8 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn(),
+    child: vi.fn((): unknown => logger),
   };
-  logger.child.mockReturnValue(logger);
   return { getLogger: () => logger };
 });
 
@@ -105,9 +104,10 @@ function stubKinesis(opts: {
       if (name === 'IncreaseStreamRetentionPeriodCommand' && tags++ < opts.tagThrottles) {
         throw awsSdkError(THROTTLE, 'LimitExceededException');
       }
-      if (name === 'DescribeStreamCommand') {
+      // The ACTIVE wait polls DescribeStreamSummary (go-to-k/cdkd#6242).
+      if (name === 'DescribeStreamSummaryCommand') {
         return {
-          StreamDescription: {
+          StreamDescriptionSummary: {
             StreamStatus: 'ACTIVE',
             StreamARN: 'arn:aws:kinesis:us-east-1:123456789012:stream/stream',
           },

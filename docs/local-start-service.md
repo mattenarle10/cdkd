@@ -89,12 +89,13 @@ requirements.
 | `[targets...]` | picker | The `AWS::ECS::Service` resources to run. |
 | `--max-tasks <n>` | `3` | Most replicas per service. Between `1` and `83`. |
 | `--restart-policy <policy>` | `on-failure` | `on-failure`, `always` or `none`. |
-| `--host-port <containerPort=hostPort...>` | same port | Publish a container port on another host port. Repeatable. |
+| `--host-port <containerPort=hostPort>` | same port | Publish a container port on another host port. Repeatable. |
 | `--watch` | off | Reload replicas when the source changes. |
 | `--shadow-ready-timeout <ms>` | `60000` | How long a `--watch` rebuild waits for the new replica. |
 | `--no-logs` | off | Do not stream container output. |
 | `--cluster <name>` | `cdkd-local` | Cluster name the replicas report, and the prefix of Docker names. |
 | `--assume-role [arn]` | off | Give the containers the task role's credentials, or those of the ARN you pass. |
+| `--emulate-role-via <arn>` | — | Role to emulate the task role through when its assume is refused. See [When the role does not trust you](local-emulation.md#when-the-role-does-not-trust-you). |
 | `--platform <platform>` | from the task definition | Force `linux/amd64` or `linux/arm64`. |
 
 `--shadow-ready-timeout` can also be set with the
@@ -110,10 +111,11 @@ comes from the task definition's `RuntimePlatform.CpuArchitecture`.
 | `--no-pull` | off | Skip `docker pull` for every image. |
 | `--no-build` | off | Reuse the image built last time for a CDK asset. |
 | `--ecr-role-arn <arn>` | — | Role to assume before authenticating to ECR. |
-| `--image-override <service=dockerfile or dockerfile...>` | — | Build a service's image from a local Dockerfile. |
-| `--image-build-arg <KEY=VAL...>` | — | `docker build --build-arg` for override builds. |
-| `--image-build-secret <id=src...>` | — | `docker build --secret` for override builds. |
-| `--image-target <stage or svc=stage...>` | — | `docker build --target` for override builds. |
+| `--image-override <service=dockerfile or dockerfile>` | — | Build a service's image from a local Dockerfile. |
+| `--image-build-arg <KEY=VAL>` | — | `docker build --build-arg` for override builds. |
+| `--image-build-secret <id=src>` | — | `docker build --secret` for override builds. |
+| `--image-target <stage or svc=stage>` | — | `docker build --target` for override builds. |
+| `--image-context <dir or svc=dir>` | the Dockerfile's directory | `docker build` context for override builds. |
 | `--no-interactive-overrides` | off | Do not prompt for Dockerfiles at startup. |
 | `--strict-overrides` | off | Refuse to start while a service still runs a deployed image. |
 
@@ -232,9 +234,21 @@ through an Envoy proxy that retries and load-balances; see
 ### The network and its helper container
 
 The network is named `<cluster>-svc-<random>` and uses the subnet
-`169.254.171.0/24`. One extra container, the metadata sidecar, runs at
-`169.254.171.2`. It serves the ECS task metadata endpoint, which is how code
-in a container asks ECS about its own task.
+`169.254.171.0/24`, or the next free `169.254.<N>.0/24` when another run holds
+it, so several runs can be active at once. One extra container, the metadata
+sidecar, runs at `.2` of that subnet. It serves the ECS task metadata
+endpoint, which is how code in a container asks ECS about its own task.
+
+With `--assume-role`, the network uses `169.254.170.0/24` instead, with the
+sidecar at `169.254.170.2`: AWS SDKs read task-role credentials only from that
+address. The sidecar serves the assumed role's credentials at `/creds`, and
+every container gets `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI=/creds`. One
+sidecar holds one set of credentials, so every service in the run must
+resolve to the same task role; when they do not, the run fails and names both
+roles. Pass one role with `--assume-role <arn>`. Only one run with a task role
+can be active at a time, and it cannot run beside a `cdkd local run-task`,
+which also uses `169.254.170.0/24`. The role is assumed once at startup, so
+its credentials expire after one hour; restart the run to refresh them.
 
 Each replica reports the cluster name
 `<cluster>-svc-<service-logical-id>-r<index>`. The same name identifies the
@@ -347,8 +361,8 @@ restart the command.
 {kbd:ctrl+c} or `SIGTERM` removes every replica, then the temporary credential
 files, and finally the shared network and the sidecar.
 
-A second {kbd:ctrl+c} exits at once with code `130` and skips the cleanup, so
-containers can be left behind. [Local Execution](local-emulation.md) shows how
+A second signal prints that cdkd is still shutting down. A third exits at
+once and skips the cleanup, so containers can be left behind. [Local Execution](local-emulation.md) shows how
 to find and remove them.
 
 ## Limitations
@@ -371,7 +385,9 @@ In the last case cdkd drops the variable and prints a warning.
 
 Each replica is run the way [`cdkd local run-task`](local-run-task.md) runs a
 task. That page's rules for images, secrets, secret names, volumes and the
-order containers start in apply here too.
+order containers start in apply here too, including the check of
+[values another stack exports](local-run-task.md#values-another-stack-exports)
+for the producer stack's secrets.
 
 With finch on macOS or Windows, cdkd refuses to start a task that has a
 `Secrets` entry, because finch would expose the secret's value. cdkd makes
@@ -384,7 +400,8 @@ around it.
 | Code | Meaning |
 | --- | --- |
 | `1` | An error, or a cancelled picker. |
-| `130` | Stopped by {kbd:ctrl+c} or `SIGTERM`. |
+| `130` | Stopped by {kbd:ctrl+c}. |
+| `143` | Stopped by `SIGTERM`. |
 
 There is no exit `0`. Once the services are up, the command runs until it
 receives a signal. These are the causes of exit `1`:

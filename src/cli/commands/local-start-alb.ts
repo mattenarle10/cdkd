@@ -9,7 +9,7 @@ import {
   type EcsServiceEmulatorOptions,
 } from './ecs-service-emulator.js';
 import { cdkdExtraStateProviders } from './local-state-source.js';
-import { adoptDeprecatedRegionFlag } from '../region-options.js';
+import { adoptRegionFlag } from '../region-options.js';
 
 /**
  * Cdkd-specific extension of cdk-local's `EcsServiceEmulatorOptions` carrying
@@ -19,7 +19,7 @@ import { adoptDeprecatedRegionFlag } from '../region-options.js';
  * cdkd's `fromStateFactory` (registered via `cdkdExtraStateProviders`) when
  * the engine calls `createLocalStateProvider` internally. `--from-cfn-stack`
  * + `--stack-region` are inherited from `addCommonEcsServiceOptions`; the
- * ALB-specific flags (`--lb-port` / `--tls` / `--tls-cert` / `--tls-key` /
+ * ALB-specific flags (`--lb-port` / `--assume-host` / `--tls` / `--tls-cert` / `--tls-key` /
  * `--no-verify-auth` / `--bearer-token`) ride through via
  * `EcsServiceEmulatorOptions`'s upstream declarations + `addAlbSpecificOptions`.
  */
@@ -114,5 +114,5 @@ export function createLocalStartAlbCommand(): Command {
   addAlbSpecificOptions(cmd);
   // Last, so cdk-local's own `--region` has already been added and can be
   // replaced by cdkd's deprecated twin + the entry fold (issue #2522).
-  return adoptDeprecatedRegionFlag(addCommonEcsServiceOptions(cmd));
+  return adoptRegionFlag(addCommonEcsServiceOptions(cmd));
 }

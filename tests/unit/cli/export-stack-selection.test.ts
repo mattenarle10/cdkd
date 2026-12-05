@@ -29,6 +29,8 @@ vi.mock('../../../src/utils/logger.js', () => ({
 }));
 
 vi.mock('../../../src/cli/config-loader.js', () => ({
+  // No cdk.json "tags" (go-to-k/cdkd#6909).
+  loadCdkJson: vi.fn(() => null),
   resolveStateBucketWithDefault: vi.fn(async () => 'test-bucket'),
   resolveApp: vi.fn(() => 'node app.js'),
   resolveUseCdkBootstrapAssets: vi.fn(() => false),
@@ -36,14 +38,14 @@ vi.mock('../../../src/cli/config-loader.js', () => ({
 
 const mockSynthesize = vi.hoisted(() => vi.fn());
 vi.mock('../../../src/synthesis/synthesizer.js', () => ({
-  Synthesizer: vi.fn().mockImplementation(() => ({ synthesize: mockSynthesize })),
+  Synthesizer: vi.fn(() => ({ synthesize: mockSynthesize })),
   synthesisStatusMessage: (_app: unknown, msg: string) => msg,
 }));
 
 // Every CloudFormation call answers "does not exist": nothing past selection
 // is under test, and the control case only needs the run to get there.
 vi.mock('../../../src/utils/aws-clients.ts', () => ({
-  AwsClients: vi.fn().mockImplementation(() => ({
+  AwsClients: vi.fn(() => ({
     get s3() {
       return {};
     },
@@ -67,7 +69,7 @@ const mockGetState = vi.hoisted(() => vi.fn<() => Promise<unknown>>());
 const mockSaveState = vi.hoisted(() => vi.fn<() => Promise<string>>());
 const mockDeleteState = vi.hoisted(() => vi.fn<() => Promise<void>>());
 vi.mock('../../../src/state/s3-state-backend.js', () => ({
-  S3StateBackend: vi.fn().mockImplementation(() => ({
+  S3StateBackend: vi.fn(() => ({
     destroyClient: vi.fn(),
     verifyBucketExists: vi.fn(async () => undefined),
     listStacks: vi.fn(async () => [{ stackName: 'Other', region: 'us-east-1' }]),
@@ -80,7 +82,7 @@ vi.mock('../../../src/state/s3-state-backend.js', () => ({
 
 const mockAcquireLock = vi.hoisted(() => vi.fn<() => Promise<boolean>>());
 vi.mock('../../../src/state/lock-manager.js', () => ({
-  LockManager: vi.fn().mockImplementation(() => ({
+  LockManager: vi.fn(() => ({
     acquireLock: mockAcquireLock,
     getLockInfo: vi.fn(async () => null),
     releaseLock: vi.fn(async () => undefined),
@@ -258,5 +260,40 @@ describe('cdkd export: stack selection (go-to-k/cdkd#3507)', () => {
     expect(infoSpy.mock.calls.map((c) => String(c[0]))).toContainEqual(
       expect.stringContaining("Migrating cdkd stack 'Other'")
     );
+  });
+
+  // go-to-k/cdkd#5807: a failed context lookup blocks only the stack it exports.
+  it('refuses the stack that asked for a failed lookup, before any state read', async () => {
+    const asking = {
+      ...other(),
+      messages: [{ level: 'error', path: '/Other', message: 'AccessDenied' }],
+    };
+    mockSynthesize.mockResolvedValue({
+      stacks: [asking],
+      failedLookups: [{ key: 'ssm:k', error: 'AccessDenied' }],
+    });
+
+    await runExport(['Other', '--yes']);
+
+    expect(mockSynthesize.mock.calls[0]![0]).toMatchObject({ failedLookupsCheckedByCaller: true });
+    expect(errorText()).toContain('Context lookup failed: ssm:k: AccessDenied');
+    expect(mockGetState).not.toHaveBeenCalled();
+    expect(infoSpy.mock.calls.map((c) => String(c[0])).join('\n')).not.toContain('Migrating cdkd stack');
+  });
+
+  it('exports a stack that did not ask for the failed lookup', async () => {
+    const asking = {
+      ...stack('Asking'),
+      messages: [{ level: 'error', path: '/Asking', message: 'AccessDenied' }],
+    };
+    mockSynthesize.mockResolvedValue({
+      stacks: [other(), asking],
+      failedLookups: [{ key: 'ssm:k', error: 'AccessDenied' }],
+    });
+
+    await runExport(['Other', '--yes']);
+
+    expect(errorText()).not.toContain('Context lookup failed');
+    expect(mockGetState).toHaveBeenCalled();
   });
 });

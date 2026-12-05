@@ -6,7 +6,7 @@ vi.mock('@aws-sdk/client-emr', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@aws-sdk/client-emr')>();
   return {
     ...actual,
-    EMRClient: vi.fn().mockImplementation(() => ({
+    EMRClient: vi.fn(() => ({
       send: mockSend,
       config: { region: () => Promise.resolve('us-east-1') },
     })),
@@ -19,7 +19,7 @@ vi.mock('../../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -316,7 +316,13 @@ describe('EMRInstanceGroupConfigProvider update', () => {
   });
 
   it('applies an added AutoScalingPolicy via PutAutoScalingPolicy', async () => {
-    routeSend({ PutAutoScalingPolicyCommand: {} });
+    routeSend({
+      PutAutoScalingPolicyCommand: {},
+      // go-to-k/cdkd#7132: the wait after the Put reads the policy ATTACHED.
+      ListInstanceGroupsCommand: {
+        InstanceGroups: [{ Id: GROUP_ID, AutoScalingPolicy: { Status: { State: 'ATTACHED' } } }],
+      },
+    });
     const policy = { Constraints: { MinCapacity: 1, MaxCapacity: 4 }, Rules: [] };
     const next = { ...BASE_PROPS, AutoScalingPolicy: policy };
     await newProvider().update('Grp', GROUP_ID, RESOURCE_TYPE, next, BASE_PROPS);

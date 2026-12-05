@@ -1,5 +1,5 @@
 import readline from 'node:readline/promises';
-import { pasteableCommand } from '../../utils/pasteable-command.js';
+import { cdkdRemedy, pasteableCommand, proseQuoted } from '../../utils/pasteable-command.js';
 import {
   S3Client,
   HeadBucketCommand,
@@ -45,6 +45,7 @@ import { displayIdent } from '../../utils/display-safe.js';
 import { describeAwsFailure } from '../../utils/aws-failure-text.js';
 import { awsClientDefaults } from '../../utils/aws-client-defaults.js';
 import { LISTING_ENCODING_TYPE, decodeListingKey } from '../../utils/s3-listing-keys.js';
+import { s3ClientDefaults } from '../../utils/s3-client-defaults.js';
 
 /**
  * `cdkd bootstrap --destroy` — teardown of cdkd-created account resources
@@ -454,6 +455,7 @@ export async function bootstrapDestroyCommand(options: BootstrapDestroyOptions):
     const probeBackend = new S3StateBackend(
       new S3Client({
         ...awsClientDefaults({ profile: options.profile }),
+        ...s3ClientDefaults(),
         region: effective.region,
         ...(options.profile && { profile: options.profile }),
       }),
@@ -483,6 +485,7 @@ export async function bootstrapDestroyCommand(options: BootstrapDestroyOptions):
 
   const markerS3Client = new S3Client({
     ...awsClientDefaults({ profile: options.profile }),
+    ...s3ClientDefaults(),
     region,
     ...(options.profile && { profile: options.profile }),
   });
@@ -700,7 +703,7 @@ export async function bootstrapDestroyCommand(options: BootstrapDestroyOptions):
         throw new CdkdError(
           `Refusing to delete state bucket '${bucketName}': ${stateKeys.length} stack(s) ` +
             `still have state in it:\n${listing}\n` +
-            `Destroy every stack ('cdkd destroy' / 'cdkd state destroy') before ` +
+            `Destroy every stack (${proseQuoted(cdkdRemedy('cdkd destroy'))} / ${proseQuoted(cdkdRemedy('cdkd state destroy'))}) before ` +
             `deleting the state bucket.`,
           'STATE_BUCKET_NOT_EMPTY'
         );
@@ -710,7 +713,7 @@ export async function bootstrapDestroyCommand(options: BootstrapDestroyOptions):
           `Refusing to delete state bucket '${bucketName}': region(s) ` +
             `${markerSiblings.otherRegions.map((r) => displayIdent(r)).join(', ')} are still opted in to cdkd asset ` +
             `storage (their bootstrap markers live in this bucket). Run ` +
-            `'cdkd bootstrap --destroy --region <r>' for each first.`,
+            `${pasteableCommand('cdkd bootstrap', [{ literal: '--destroy' }, { flag: '--region', hole: 'r' }]).command} for each first.`,
           'STATE_BUCKET_HOLDS_MARKERS'
         );
       }

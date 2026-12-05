@@ -105,8 +105,7 @@
  * pass over 1371 types could not have.
  *
  * Neither fence can see a provider whose delete destroys data with NO opt-in
- * at all — an unconditional empty (`S3TablesProvider.deleteTableBucket`,
- * `S3VectorsProvider.deleteVectorBucket`) or a plainly destructive API call
+ * at all — a plainly destructive API call
  * (`KMSProvider`'s `ScheduleKeyDeletion`,
  * `CodeCommitRepositoryProvider`'s `DeleteRepository`). Those types are
  * hand-added with the reason at the entry, and a provider added that way
@@ -170,10 +169,10 @@ export const STATEFUL_TYPES: ReadonlySet<string> = new Set([
   // emptiness must not read as empty, which is stricter than its
   // general-purpose sibling gets there and deliberately so.
   'AWS::S3Express::DirectoryBucket',
-  // S3 Tables. `S3TablesProvider.deleteTableBucket` calls `emptyTableBucket`
-  // UNCONDITIONALLY — no `forceDataDelete`, no tag opt-in — which walks every
-  // namespace and `DeleteTable`s every table in it. So a replacement of the
-  // BUCKET destroys every Iceberg table it holds with no flag at all, and a
+  // S3 Tables. `S3TablesProvider.deleteTableBucket` empties the bucket (every
+  // table in every namespace) under `forceDataDelete` and refuses a non-empty
+  // bucket otherwise (go-to-k/cdkd#6749). So a replacement of the BUCKET
+  // destroys every Iceberg table it holds once consented to, and a
   // replacement of a TABLE starts an empty one (an S3 Tables table holds the
   // rows themselves, unlike the `AWS::Glue::Table` catalog entry already on
   // this list).
@@ -198,8 +197,8 @@ export const STATEFUL_TYPES: ReadonlySet<string> = new Set([
   // region or partition whose `DeleteNamespace` cascaded would be the
   // residual. The type was guarded until then on the fail-safe side of that
   // open question.
-  // S3 Vectors. Same shape as the table bucket: `deleteVectorBucket` calls
-  // `emptyVectorBucket` unconditionally, deleting every vector index in it.
+  // S3 Vectors. Same shape as the table bucket: `deleteVectorBucket` deletes
+  // every vector index in it under `forceDataDelete`, and refuses otherwise.
   'AWS::S3Vectors::VectorBucket',
   'AWS::ECR::Repository',
   // An EBS volume carries a filesystem; DELETE+CREATE loses every byte and
@@ -360,6 +359,9 @@ export const STATEFUL_TYPES: ReadonlySet<string> = new Set([
   // (possibly different) volume as it is NOW, so the point in time the old
   // one held is gone.
   'AWS::EC2::Snapshot',
+  // Same argument (go-to-k/cdkd#6578's coverage refresh): an application
+  // snapshot IS the saved state of a Managed Flink application.
+  'AWS::KinesisAnalyticsV2::Snapshot',
   // Storage that holds the user's blocks or files: a Storage Gateway volume is
   // the volume's data; an FSx file cache holds writes not yet exported to its
   // data repository.
@@ -387,6 +389,8 @@ export const STATEFUL_TYPES: ReadonlySet<string> = new Set([
   'AWS::HealthAgent::Domain',
   'AWS::SMSVOICE::NotifyConfiguration',
   'AWS::WellArchitected::AgentProfile',
+  // go-to-k/cdkd#6578's coverage refresh, on the same fail-safe.
+  'AWS::WellArchitected::AgentOrganizationalProfile',
 
   // In-memory / streaming stores that persist their dataset.
   'AWS::MemoryDB::Cluster',
@@ -443,6 +447,10 @@ export const STATEFUL_TYPES: ReadonlySet<string> = new Set([
   // A data-automation library carries encryption at rest over the entity
   // definitions and extractions it accumulates.
   'AWS::Bedrock::DataAutomationLibrary',
+  // An OpenSearch memory space stores the agent events and the memories
+  // extracted from them (`EventExpiryDays`, `MemoryExpiryDays`), written at
+  // runtime and never re-derivable from the template.
+  'AWS::OpenSearchMemory::Space',
 
   // Object / file / image stores with no SDK provider.
   'AWS::Lightsail::Bucket',
@@ -474,8 +482,10 @@ export const STATEFUL_TYPES: ReadonlySet<string> = new Set([
   'AWS::CodeArtifact::Domain',
   'AWS::CodeArtifact::Repository',
   // Public ECR repositories hold images exactly as the already-guarded
-  // private `AWS::ECR::Repository` does.
+  // private `AWS::ECR::Repository` does; the premium variant is the same
+  // store with a different tier.
   'AWS::ECR::PublicRepository',
+  'AWS::ECR::PublicPremiumRepository',
 
   // Backup vaults hold the recovery points — the data whose whole purpose is
   // to survive the loss of the resource it was taken from. Note that NO
@@ -494,7 +504,9 @@ export const STATEFUL_TYPES: ReadonlySet<string> = new Set([
   // (`TieredStorageConfig`) holding training checkpoints.
   'AWS::SageMaker::Cluster',
   // A SageMaker Studio domain OWNS the EFS file system holding every user
-  // profile's home directory (`HomeEfsFileSystemId`).
+  // profile's home directory (`HomeEfsFileSystemId`). A replacement's domain
+  // gets a new, empty one. The old one is not deleted with the domain (see
+  // STATEFUL_REPLACE_LEFTOVERS).
   'AWS::SageMaker::Domain',
 
   // Service-owned "domains" that hold the records themselves rather than DNS
@@ -503,6 +515,10 @@ export const STATEFUL_TYPES: ReadonlySet<string> = new Set([
   'AWS::Cases::Domain',
   'AWS::CustomerProfiles::Domain',
   'AWS::DataZone::Domain',
+  // A Connect instance holds what the template does not declare: users,
+  // queues, routing profiles, console-made contact flows, claimed phone
+  // numbers and contact history (go-to-k/cdkd#6917).
+  'AWS::Connect::Instance',
 
   // Clean Rooms tables hold populated mapping and intermediate-result data,
   // not just a reference to a configured table.
@@ -563,6 +579,25 @@ export const STATEFUL_TYPES: ReadonlySet<string> = new Set([
   // ships `DeletionProtectionEnabled` on both, which is the same judgement.
   'AWS::SMSVOICE::PhoneNumber',
   'AWS::SMSVOICE::SenderId',
+  // A claimed Connect number is released on delete in the same way. Unlike
+  // the two SMS Voice types, AWS ships no deletion protection for it: the
+  // release alone puts it here.
+  'AWS::Connect::PhoneNumber',
+]);
+
+/**
+ * What AWS keeps after a stateful type's delete, stated in its replacement
+ * refusal (go-to-k/cdkd#7126). Values only: no ids. Keyed by resource type.
+ *
+ * `AWS::SageMaker::Domain`: measured on #7126. After the Cloud Control delete,
+ * the home EFS and the two NFS security groups SageMaker made for it remain
+ * (`DeleteDomain`'s `RetentionPolicy` defaults to `Retain`).
+ */
+export const STATEFUL_REPLACE_LEFTOVERS: ReadonlyMap<string, string> = new Map([
+  [
+    'AWS::SageMaker::Domain',
+    "the old domain's home EFS file system and its security groups are retained by AWS and keep billing",
+  ],
 ]);
 
 /**

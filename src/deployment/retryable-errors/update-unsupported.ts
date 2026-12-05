@@ -129,7 +129,7 @@ export function isUpdateUnsupportedError(error: unknown, logicalId: string): boo
     // NO operation anchor on this arm, unlike the `ccErrorCode` one below, and
     // that asymmetry is deliberate rather than an oversight. AUDITED
     // 2026-09-05 for what a non-UPDATE Cloud Control call could put here.
-    // THREE Cloud Control calls are reachable from
+    // THREE Cloud Control calls (five for one type, below) are reachable from
     // `CloudControlProvider.update()`, derived by grepping every
     // `new *ResourceCommand(` in that file and resolving each to its enclosing
     // method rather than from memory (an earlier revision of this comment
@@ -146,6 +146,11 @@ export function isUpdateUnsupportedError(error: unknown, logicalId: string): boo
     //     `enrichResourceAttributes`. It NEVER throws: its own body is one
     //     try/catch that logs at debug and returns `undefined`.
     //
+    //   - `DeleteResource` / `CreateResource` / `GetResource` — only for an
+    //     `AWS::LakeFormation::Resource` moving off the service-linked role
+    //     (`lakeformation-role-switch.ts`, go-to-k/cdkd#7121). That type has
+    //     create and delete handlers, so neither raises this exception there.
+    //
     // The remaining `GetResource` sites in that file (`getResourceState`,
     // `readCurrentState`, `import`) are entry points for drift / import and
     // are not called from `update()` — grep for `this.getResourceState(` /
@@ -153,13 +158,14 @@ export function isUpdateUnsupportedError(error: unknown, logicalId: string): boo
     //
     // Everything else awaited inside `update()`'s try is non-Cloud-Control and
     // cannot raise this exception at all: `getTopLevelWriteOnlyProperties` is
-    // a CloudFormation `DescribeType` that swallows its own failures, and
+    // a CloudFormation `DescribeType` whose only rejection is cdkd's own
+    // refusal of a type its snapshot lacks (go-to-k/cdkd#7253), and
     // `enrichResourceAttributes` has 21 awaits under 15 try/catch pairs — 15
     // of them RDS x2 / DynamoDB / API Gateway / CloudFront / Lambda /
     // EventBridge x2 / ElastiCache / Redshift / OpenSearch and four
     // account-info lookups, the other six the `readCcResourceModel` calls
     // above. No SDK provider makes a Cloud Control call either (the one
-    // `GetResourceCommand` in `apigateway-provider.ts` is API Gateway's, not
+    // `GetResourceCommand` in `apigateway/read-state.ts` is API Gateway's, not
     // Cloud Control's). So a non-UPDATE `UnsupportedActionException` cannot
     // reach this walk today.
     //

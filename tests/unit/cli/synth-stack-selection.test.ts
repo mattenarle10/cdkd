@@ -29,7 +29,7 @@ vi.mock('../../../src/synthesis/synthesizer.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../../src/synthesis/synthesizer.js')>();
   return {
     ...actual,
-    Synthesizer: vi.fn().mockImplementation(() => ({ synthesize: mockSynthesize })),
+    Synthesizer: vi.fn(() => ({ synthesize: mockSynthesize })),
   };
 });
 
@@ -247,6 +247,58 @@ describe('synth stack selection (issue #3550)', () => {
     // The negative matters: a matcher that fell through to "everything" would
     // satisfy the positive alone, and the selection would be two.
     expect(stdout).not.toContain('ROther');
+  });
+
+  it('tells the synthesizer it checks annotations itself (go-to-k/cdkd#5805)', async () => {
+    // A failed context lookup reaches `synth` as the app's error annotation,
+    // which `--ignore-errors` may waive; without the flag the synthesizer
+    // would refuse it first.
+    await runSynth(['DataStack']);
+    const passed = mockSynthesize.mock.calls[0]![0] as Record<string, unknown>;
+    expect(passed['failedLookupsCheckedByCaller']).toBe(true);
+  });
+
+  it('forwards --no-lookups / --lookups, and nothing when neither is given (go-to-k/cdkd#6883)', async () => {
+    const passed = (i: number) => mockSynthesize.mock.calls[i]![0] as Record<string, unknown>;
+    await runSynth(['--no-lookups', 'DataStack']);
+    await runSynth(['--lookups', 'DataStack']);
+    await runSynth(['DataStack']);
+    expect(passed(0)['lookups']).toBe(false);
+    expect(passed(1)['lookups']).toBe(true);
+    // Unset leaves the default to the synthesizer.
+    expect(passed(2)).not.toHaveProperty('lookups');
+  });
+
+  // go-to-k/cdkd#5807: `synth` waives annotations with --ignore-errors, but a
+  // lookup failure no stack carries has no annotation to waive.
+  it('refuses a failed lookup no stack carries, whatever the selection', async () => {
+    mockSynthesize.mockResolvedValue({
+      stacks: THREE.map((n) => makeStack(n)),
+      assemblyDir: '/tmp/cdk.out',
+      failedLookups: [{ key: 'ssm:k', error: 'AccessDenied' }],
+    });
+    const { stdout, stderr } = await runSynth(['DataStack', '--ignore-errors']);
+
+    expect(stderr).toContain('Context lookup failed: ssm:k: AccessDenied');
+    expect(stdout).not.toContain('Resources:');
+  });
+
+  it('does not refuse a failed lookup an unselected stack carries', async () => {
+    mockSynthesize.mockResolvedValue({
+      stacks: [
+        makeStack('DataStack'),
+        {
+          ...makeStack('AppStack'),
+          messages: [{ level: 'error', path: '/AppStack', message: 'AccessDenied' }],
+        },
+      ],
+      assemblyDir: '/tmp/cdk.out',
+      failedLookups: [{ key: 'ssm:k', error: 'AccessDenied' }],
+    });
+    const { stdout, stderr } = await runSynth(['DataStack']);
+
+    expect(stderr).not.toContain('Context lookup failed');
+    expect(stdout).toContain('RDataStack');
   });
 
   it('SYNTHESIZES THE WHOLE APP regardless of the selection', async () => {

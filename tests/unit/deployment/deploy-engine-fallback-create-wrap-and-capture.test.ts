@@ -86,7 +86,7 @@ vi.mock('p-limit', () => ({
 let secretsToRecord: Array<[string, string]> = [];
 
 vi.mock('../../../src/deployment/intrinsic-function-resolver.js', () => ({
-  IntrinsicFunctionResolver: vi.fn().mockImplementation(() => ({
+  IntrinsicFunctionResolver: vi.fn(() => ({
     getPhysicalIdFallbackCount: vi.fn().mockReturnValue(0),
     resetPhysicalIdFallbackCount: vi.fn(),
     resolve: vi
@@ -264,6 +264,25 @@ describe('the UPDATE-not-supported replacement fallback: create-failure wrap + o
     );
   }
 
+  it("runs the replacement provider's refuseCreate before the delete: a refusal keeps the old resource (go-to-k/cdkd#7619)", async () => {
+    const refusal = new Error('the template declares a shape the create refuses');
+    replProvider.refuseCreate = vi.fn(() => {
+      throw refusal;
+    });
+
+    const err = await invokeExpectingFailure(makeEngine());
+
+    expect(err).toBe(refusal);
+    expect(deleteCalls).toEqual([]);
+    expect(replProvider.create).not.toHaveBeenCalled();
+    expect(replProvider.refuseCreate).toHaveBeenCalledWith(
+      'MyResource',
+      TYPE,
+      { Mode: 'b' },
+      expect.objectContaining({ maskSecrets: expect.any(Function) })
+    );
+  });
+
   describe('the create failure names the already-deleted old resource (issue #2616)', () => {
     it('wraps the DELETE-first arm: logical id, deleted physical id, cause text, re-run instruction', async () => {
       // Deliberately NOT an "is not authorized to perform" message: that
@@ -423,8 +442,8 @@ describe('the UPDATE-not-supported replacement fallback: create-failure wrap + o
     // catch in provision.ts, which also calls `printingSecretsFor`): if the
     // stub answered the needle bag unconditionally, the boundary would mask
     // the needle too and hide a deleted printing-bag argument at THIS wrap
-    // site. The bag is handed back only to a caller inside update-in-place.ts
-    // (the wrap site itself) — by CALLER, not by call order/count, since a
+    // site. The bag is handed back only to a caller inside replace-fallback.ts
+    // (the wrap site itself, split out of update-in-place.ts by #5835) — by CALLER, not by call order/count, since a
     // call-count stub would still answer the boundary's lone remaining call
     // if this site's own call were deleted, defeating the discrimination.
     it('masks a multi-line needle only the printing bag holds (#2676)', async () => {
@@ -432,7 +451,7 @@ describe('the UPDATE-not-supported replacement fallback: create-failure wrap + o
       createRejection = () => new Error(`Handler failed: '${multiLine}' is still referenced`);
       const engine = makeEngine();
       vi.mocked(printingSecretsFor).mockImplementation(() =>
-        (new Error().stack ?? '').includes('update-in-place.ts')
+        (new Error().stack ?? '').includes('replace-fallback.ts')
           ? new Map([[multiLine, '{{resolve:secretsmanager:prev:SecretString:pw}}']])
           : undefined
       );

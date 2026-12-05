@@ -15,6 +15,7 @@ import * as finalSnapshot from '../../../src/provisioning/final-snapshot.js';
 import { readdirSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
+import { companionFiles } from '../../../scripts/provider-companion-files.js';
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 
@@ -103,6 +104,13 @@ describe('STATEFUL_TYPES (#615)', () => {
     expect(STATEFUL_TYPES.has('AWS::Glue::Database')).toBe(true);
     expect(STATEFUL_TYPES.has('AWS::Logs::LogGroup')).toBe(true);
     expect(STATEFUL_TYPES.has('AWS::CloudFront::Distribution')).toBe(true);
+  });
+
+  it('guards a Connect instance and a claimed Connect phone number (#6917)', () => {
+    for (const resourceType of ['AWS::Connect::Instance', 'AWS::Connect::PhoneNumber']) {
+      expect(isStatefulRecreateTargetSync(resourceType, {}, undefined)).toBe('always');
+      expect(isStatefulRecreateTargetForReplace(resourceType, {}, undefined)).toBe('always');
+    }
   });
 
   it('excludes ephemeral types where destroy+recreate loses no user data', () => {
@@ -340,9 +348,21 @@ describe('STATEFUL_TYPES (#615)', () => {
         return entry.name.endsWith('.ts') ? [rel] : [];
       });
     }
-    const consumingFiles = tsFilesUnder(providersDir).filter((f) =>
-      readFileSync(join(providersDir, f), 'utf8').includes('forceDataDelete')
-    );
+    // A split provider's companion file (`<stem>/...`) stands for its provider
+    // file, which declares the class.
+    const owningFile = (f: string): string => {
+      const owner = `${f.split('/')[0]}-provider.ts`;
+      return f.includes('/') && companionFiles(join(providersDir, owner)).includes(join(providersDir, f))
+        ? owner
+        : f;
+    };
+    const consumingFiles = [
+      ...new Set(
+        tsFilesUnder(providersDir)
+          .filter((f) => readFileSync(join(providersDir, f), 'utf8').includes('forceDataDelete'))
+          .map(owningFile)
+      ),
+    ];
 
     /**
      * Exported class names declared in one module. `export default class` and
@@ -426,9 +446,39 @@ describe('STATEFUL_TYPES (#615)', () => {
       expect(typesRegisteredTo('S3TablesProvider')).toContain('AWS::S3Tables::Table');
     });
 
+    /**
+     * Types registered to a consuming class whose OWN delete reads no consent.
+     * The fence is class-granular; each entry names why its type is still not
+     * data-bearing.
+     */
+    const NOT_CONSUMING_SIBLINGS: Readonly<
+      Record<string, { className: string; deleteModule: string }>
+    > = {
+      // Shares `S3TablesProvider` with the table bucket (#6749). Its delete is
+      // a bare `DeleteNamespace`, which AWS refuses on a namespace holding a
+      // table (#2539), and `STATEFUL_TYPES` documents why it is off the list.
+      'AWS::S3Tables::Namespace': {
+        className: 'S3TablesProvider',
+        deleteModule: 's3-tables/namespace.ts',
+      },
+    };
+
     it('every one of them is in STATEFUL_TYPES', () => {
-      const missing = guardedTypes.filter((t) => !STATEFUL_TYPES.has(t));
+      const missing = guardedTypes.filter(
+        (t) => !STATEFUL_TYPES.has(t) && NOT_CONSUMING_SIBLINGS[t] === undefined
+      );
       expect(missing).toEqual([]);
+    });
+
+    it('every exempt sibling is still registered to a consuming class, still off the list, and its own delete still reads no consent', () => {
+      for (const [type, { className, deleteModule }] of Object.entries(NOT_CONSUMING_SIBLINGS)) {
+        expect(consumingClasses).toContain(className);
+        expect(typesRegisteredTo(className)).toContain(type);
+        expect(STATEFUL_TYPES.has(type)).toBe(false);
+        expect(readFileSync(join(providersDir, deleteModule), 'utf8')).not.toContain(
+          'forceDataDelete'
+        );
+      }
     });
   });
 

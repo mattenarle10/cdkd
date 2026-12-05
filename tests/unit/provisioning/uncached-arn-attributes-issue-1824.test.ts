@@ -47,7 +47,7 @@ vi.mock('@aws-sdk/client-rds', async () => {
   const actual = await vi.importActual('@aws-sdk/client-rds');
   return {
     ...actual,
-    RDSClient: vi.fn().mockImplementation(() => ({
+    RDSClient: vi.fn(() => ({
       send: mockRdsSend,
       config: { region: () => Promise.resolve('us-east-1') },
     })),
@@ -71,7 +71,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -119,7 +119,8 @@ describe('issue #1824 — uncached ARN attributes resolve through Fn::GetAtt', (
 
   beforeEach(() => {
     vi.clearAllMocks();
-    // Drain any `*Once` queue so a primer can never leak into a later test.
+    // Explicit resets, redundant with `mockReset: true` in vite.config.ts,
+    // which resets every mock before each test.
     mockRdsSend.mockReset();
     mockSsmSend.mockReset();
     mockStsSend.mockReset();
@@ -220,7 +221,7 @@ describe('issue #1824 — uncached ARN attributes resolve through Fn::GetAtt', (
 
     // The "omit the key, never write `undefined`" arm was covered for CREATE
     // only, and a probe showed why that is not enough: making the write
-    // UNCONDITIONAL at the update site (`rds-provider.ts`'s
+    // UNCONDITIONAL at the update site (`rds/subnet-group.ts`'s
     // `DBSubnetGroupArn: arn`) left every test in this file passing. The two
     // shapes below are the two ways `DescribeDBSubnetGroups` can fail to report
     // an ARN, and each asserts the REGRESSION shape (a present key holding
@@ -673,7 +674,7 @@ describe('issue #1824 — uncached ARN attributes resolve through Fn::GetAtt', (
     it('DEGRADES an update by dropping Arn while KEEPING the freshly-sent Type / Value', async () => {
       // The deliberate half of the trade-off `buildParameterArn`'s note records.
       // An update result's `attributes` REPLACE the state record's
-      // (`deploy-engine.ts`: `result.attributes ?? (wasReplaced ? undefined :
+      // (`deploy-engine/update-in-place.ts`: `result.attributes ?? (wasReplaced ? undefined :
       // currentResource.attributes)`), so a degraded update has exactly two
       // options and BOTH cost something:
       //

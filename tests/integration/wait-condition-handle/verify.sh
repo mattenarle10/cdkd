@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# verify.sh — cdkd WaitConditionHandle no-op provider integ (issue #1020).
+# verify.sh — cdkd WaitConditionHandle integ (issues #1020, #6694).
 # A stack carrying a bare AWS::CloudFormation::WaitConditionHandle failed
 # cdkd's pre-flight ("not supported by Cloud Control API and no SDK provider
 # is registered") — the type is emitted by cdk-multi-region-stack as an
 # empty-template placeholder. Phases: deploy (pre-flight must pass, handle
-# gets a placeholder physical id, Ref resolves into the output) -> UPDATE
-# (sibling SSM param changes; handle physical id must be stable) -> destroy.
+# gets a pre-signed signal URL that accepts a PUT, Ref resolves into the output) -> UPDATE
+# (sibling SSM param changes; handle physical id must be stable) -> destroy
+# (the signal object is removed with the handle).
 
 set -euo pipefail
 
@@ -90,10 +91,28 @@ HANDLE_ID=$(printf '%s' "${STATE_JSON}" | node -e '
     );
     process.stdout.write(r ? r.physicalId : "");
   });')
+# Issue #6694: the handle is a pre-signed PUT URL into the state bucket.
 case "${HANDLE_ID}" in
-  cdkd-wait-condition-handle-*) echo "    OK: handle in state with placeholder id (${HANDLE_ID})" ;;
-  *) echo "FAIL: handle physical id is '${HANDLE_ID}'" >&2; exit 1 ;;
+  https://*X-Amz-Signature=*) echo "    OK: handle in state with a pre-signed signal URL" ;;
+  *) echo "FAIL: handle physical id is not a pre-signed URL" >&2; exit 1 ;;
 esac
+SIGNAL_KEY=$(printf '%s' "${HANDLE_ID}" | node -e '
+  let d = ""; process.stdin.on("data", (c) => (d += c));
+  process.stdin.on("end", () => {
+    const p = decodeURIComponent(new URL(d).pathname);
+    const at = p.indexOf("/wait-condition-signals/");
+    process.stdout.write(at < 0 ? "" : p.slice(at + 1));
+  });')
+case "${SIGNAL_KEY}" in
+  wait-condition-signals/Placeholder-*.json) echo "    OK: signal key ${SIGNAL_KEY}" ;;
+  *) echo "FAIL: unexpected signal key '${SIGNAL_KEY}'" >&2; exit 1 ;;
+esac
+# Anything holding the URL can signal it, as under CloudFormation.
+curl -sSf -X PUT -H 'Content-Type:' \
+  --data-binary '{"Status":"SUCCESS","UniqueId":"host","Data":"d","Reason":"r"}' "${HANDLE_ID}" >/dev/null \
+  || { echo "FAIL: PUT to the handle URL was refused" >&2; exit 1; }
+aws s3api head-object --bucket "${STATE_BUCKET}" --key "${SIGNAL_KEY}" --region "${REGION}" >/dev/null
+echo "    OK: a signal PUT to the handle URL landed at the signal key"
 OUTPUT_REF=$(printf '%s' "${STATE_JSON}" | node -e '
   let d = ""; process.stdin.on("data", (c) => (d += c));
   process.stdin.on("end", () => {
@@ -126,12 +145,80 @@ HANDLE_ID2=$(aws s3 cp "s3://${STATE_BUCKET}/${STATE_KEY}" - 2>/dev/null | node 
   || { echo "FAIL: handle physical id changed on update (${HANDLE_ID} -> ${HANDLE_ID2})" >&2; exit 1; }
 echo "    OK: handle physical id stable across update"
 
-echo "==> Phase 3: Destroy"
+echo "==> Phase 3: a placeholder handle no wait condition waits on is left alone (#6704)"
+# A pre-#6694 handle had no signal object: remove phase 1's versions first.
+VERS_JSON=$(aws s3api list-object-versions --bucket "${STATE_BUCKET}" --prefix "${SIGNAL_KEY}" \
+  --region "${REGION}" --output json)
+VERSION_IDS=$(printf '%s' "${VERS_JSON}" | KEY="${SIGNAL_KEY}" node -e '
+  let d = ""; process.stdin.on("data", (c) => (d += c));
+  process.stdin.on("end", () => {
+    const r = d.trim() === "" ? {} : JSON.parse(d);
+    const all = (r.Versions ?? []).concat(r.DeleteMarkers ?? []);
+    for (const v of all) if (v.Key === process.env.KEY) process.stdout.write(v.VersionId + "\n");
+  });')
+for VID in ${VERSION_IDS}; do
+  aws s3api delete-object --bucket "${STATE_BUCKET}" --key "${SIGNAL_KEY}" --version-id "${VID}" \
+    --region "${REGION}" >/dev/null
+done
+LEGACY_ID="cdkd-wait-condition-handle-Placeholder-00000000-0000-4000-8000-000000000000"
+STATE_TMP=$(mktemp)
+aws s3 cp "s3://${STATE_BUCKET}/${STATE_KEY}" - | LEGACY_ID="${LEGACY_ID}" node -e '
+  let d = ""; process.stdin.on("data", (c) => (d += c));
+  process.stdin.on("end", () => {
+    const s = JSON.parse(d);
+    const id = Object.keys(s.resources).find(
+      (k) => s.resources[k].resourceType === "AWS::CloudFormation::WaitConditionHandle"
+    );
+    s.resources[id].physicalId = process.env.LEGACY_ID;
+    s.outputs.HandleRef = process.env.LEGACY_ID;
+    process.stdout.write(JSON.stringify(s));
+  });' > "${STATE_TMP}"
+aws s3 cp "${STATE_TMP}" "s3://${STATE_BUCKET}/${STATE_KEY}" --region "${REGION}" >/dev/null
+rm -f "${STATE_TMP}"
+echo "    seeded the record with a placeholder id"
+
+CDKD_TEST_UPDATE=true \
+  node "${LOCAL_DIST}" deploy "${STACK}" --state-bucket "${STATE_BUCKET}" --region "${REGION}" --yes
+
+STATE_JSON=$(aws s3 cp "s3://${STATE_BUCKET}/${STATE_KEY}" - 2>/dev/null)
+HANDLE_ID3=$(printf '%s' "${STATE_JSON}" | node -e '
+  let d = ""; process.stdin.on("data", (c) => (d += c));
+  process.stdin.on("end", () => {
+    const s = JSON.parse(d);
+    const r = Object.values(s.resources).find(
+      (x) => x.resourceType === "AWS::CloudFormation::WaitConditionHandle"
+    );
+    process.stdout.write(r ? r.physicalId : "");
+  });')
+# Only a wait condition re-issues a placeholder (the re-issue updates every
+# reader); this stack has none, so the record must keep it, as
+# cdk-multi-region-stack's bare handle does.
+[ "${HANDLE_ID3}" = "${LEGACY_ID}" ] \
+  || { echo "FAIL: a placeholder handle no wait condition waits on was re-issued" >&2; exit 1; }
+echo "    OK: the placeholder handle is left as it was"
+OUTPUT_REF3=$(printf '%s' "${STATE_JSON}" | node -e '
+  let d = ""; process.stdin.on("data", (c) => (d += c));
+  process.stdin.on("end", () => process.stdout.write(JSON.parse(d).outputs?.HandleRef ?? ""));')
+[ "${OUTPUT_REF3}" = "${LEGACY_ID}" ] \
+  || { echo "FAIL: HandleRef output moved off the placeholder" >&2; exit 1; }
+
+echo "==> Phase 4: Destroy"
 node "${LOCAL_DIST}" destroy "${STACK}" --state-bucket "${STATE_BUCKET}" --region "${REGION}" --force
 
 assert_gone "SSM param still exists after destroy" aws ssm get-parameter --name "${PARAM}" --region "${REGION}"
 echo "    OK: SSM param gone"
 assert_gone "state remains" aws s3api head-object --bucket "${STATE_BUCKET}" --key "${STATE_KEY}"
 echo "    OK: state gone"
+assert_gone "signal object remains" aws s3api head-object --bucket "${STATE_BUCKET}" --key "${SIGNAL_KEY}" --region "${REGION}"
+VERSIONS_JSON=$(aws s3api list-object-versions --bucket "${STATE_BUCKET}" --prefix "${SIGNAL_KEY}" \
+  --region "${REGION}" --output json)
+LEFT=$(printf '%s' "${VERSIONS_JSON}" | node -e '
+  let d = ""; process.stdin.on("data", (c) => (d += c));
+  process.stdin.on("end", () => {
+    const r = d.trim() === "" ? {} : JSON.parse(d);
+    process.stdout.write(String((r.Versions ?? []).concat(r.DeleteMarkers ?? []).length));
+  });')
+[ "${LEFT}" = "0" ] || { echo "FAIL: ${LEFT} signal version(s) or marker(s) left after destroy" >&2; exit 1; }
+echo "    OK: signal versions and the delete marker removed with the handle"
 echo ""
 echo "==> wait-condition-handle test passed"

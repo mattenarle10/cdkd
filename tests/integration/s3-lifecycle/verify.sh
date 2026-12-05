@@ -55,13 +55,22 @@
 #      bucket's EventBridgeEnabled becomes the MALFORMED string 'yes' here
 #      (issue #1759): cdkd must warn and SKIP, leaving delivery OFF, where the
 #      pre-fix gate turned it ON.
-#   2d. go-to-k/cdkd#4684: rename an explicitly named bucket, fail the deploy
-#      after the replacement (`--no-rollback`), plant a bucket under the OLD
-#      name, and `cdkd rollback`. The reverse replacement's re-create must
-#      REFUSE that bucket (it did not make it): the revert fails with nothing
-#      deleted, the planted bucket keeps its marker tag, and the record still
-#      names the new bucket. Pre-fix it was adopted, retagged and recorded.
+#   2d. go-to-k/cdkd#4684 / #6621: rename an explicitly named bucket, fail the
+#      deploy after the replacement (`--no-rollback`; the old bucket survives,
+#      its delete journaled as deferred), delete the old bucket out of band,
+#      plant a bucket under the OLD name, and `cdkd rollback`. The re-adopt
+#      must REFUSE that bucket (it did not make it): the revert fails with
+#      nothing deleted, the planted bucket keeps its marker tag, and the record
+#      still names the new bucket. Pre-fix it was re-adopted as the stack's and
+#      the new bucket deleted.
+#   2e. go-to-k/cdkd#6621, the negative control: the same failed rename with
+#      nothing touched afterwards; `cdkd rollback` must re-adopt the old
+#      bucket (state names it, its marker tag kept) and delete the new one.
 #   3. Destroy; assert every bucket is gone and the state file is removed.
+#
+# Region-portable (go-to-k/cdkd#6621): every check runs in any region. A
+# CreationDate comparison runs only in us-east-1, where only a re-create moves
+# it; elsewhere a marker object proves the bucket's identity.
 #
 # Required env vars:
 #   STATE_BUCKET — cdkd state bucket (e.g. cdkd-state-{accountId})
@@ -155,6 +164,9 @@ assert_gone_eventually() { # usage: assert_gone_eventually "<desc>" aws s3api he
 }
 
 cd "$(dirname "$0")"
+# revert_identity_* : prove a drift --revert kept every resource it touched (#6639).
+. ../revert-identity.sh
+REVERT_DIR=""
 
 STACK="CdkdS3LifecycleExample"
 REGION="${AWS_REGION:-us-east-1}"
@@ -202,8 +214,18 @@ LOCAL_DIST="${PWD}/../../../dist/cli.js"
 cleanup() {
   echo "==> Cleanup: dropping any leftover state + AWS resources"
   set +eu
+  if [ -n "${REVERT_DIR:-}" ]; then
+    rm -f "${REVERT_DIR}"/revert-ids-2r-before "${REVERT_DIR}"/revert-ids-2r-after "${REVERT_DIR}"/revert-2r.log
+    rmdir "${REVERT_DIR}" 2>/dev/null
+  fi
   if [ -x "${LOCAL_DIST}" ]; then
     node "${LOCAL_DIST}" state destroy "${STACK}" --state-bucket "${STATE_BUCKET:-}" --region "${REGION}" --yes >/dev/null 2>&1
+  fi
+  # go-to-k/cdkd#6621: phase 1's identity marker outside us-east-1, if a run
+  # stopped before phase 2 removed it (the bucket delete below needs it empty).
+  if [ -n "${IDENTITY_MARKER_VERSION:-}" ]; then
+    aws s3api delete-object --bucket "${BUCKET_NAME}" --region "${REGION}" \
+      --key "${IDENTITY_MARKER_KEY:-}" --version-id "${IDENTITY_MARKER_VERSION}" >/dev/null 2>&1 || true
   fi
   aws s3api delete-bucket --bucket "${BUCKET_NAME}" --region "${REGION}" >/dev/null 2>&1 || true
   aws s3api delete-bucket --bucket "${LEGACY_BUCKET}" --region "${REGION}" >/dev/null 2>&1 || true
@@ -285,6 +307,13 @@ cleanup() {
   fi
   if [ -n "${RN_NEW_BUCKET:-}" ]; then
     aws s3api delete-bucket --bucket "${RN_NEW_BUCKET}" --region "${REGION}" >/dev/null 2>&1 || true
+  fi
+  # go-to-k/cdkd#6621 phase 2e: per-run names too.
+  if [ -n "${RL_OLD_BUCKET:-}" ]; then
+    aws s3api delete-bucket --bucket "${RL_OLD_BUCKET}" --region "${REGION}" >/dev/null 2>&1 || true
+  fi
+  if [ -n "${RL_NEW_BUCKET:-}" ]; then
+    aws s3api delete-bucket --bucket "${RL_NEW_BUCKET}" --region "${REGION}" >/dev/null 2>&1 || true
   fi
   if [ -n "${STATE_BUCKET:-}" ]; then
     aws s3 rm "s3://${STATE_BUCKET}/${STATE_KEY}" >/dev/null 2>&1 || true
@@ -570,8 +599,8 @@ assert_gone_eventually "phase 0 teardown: ${XR_ARM_BUCKET} survived cleanup in $
 # one. That is the defect's actual premise: a record written by a cdkd build
 # from before the guards existed, whose `physicalId` names a bucket that is ours
 # but lives elsewhere (a cdkd-GENERATED name carries no region or account --
-# `src/provisioning/resource-name.ts:240` builds `{stackName}-{name}`, and the
-# prefix is dropped only when BOTH halves of `:239` hold, a user-supplied name
+# `src/provisioning/resource-name/generate.ts:249` builds `{stackName}-{name}`, and the
+# prefix is dropped only when BOTH halves of `:248` hold, a user-supplied name
 # AND an active `getCurrentSkipPrefix()` -- so the same stack deployed to two
 # regions produces the same bucket name). It also leaves the CDK app completely untouched, so every
 # other phase synthesizes exactly the stack it always did.
@@ -1268,6 +1297,57 @@ assert_no_drift() { # $1 = phase label
   echo "    [${phase}] no drift on a clean stack (#1430 read side)"
 }
 
+# --- go-to-k/cdkd#6609 B1: the lifecycle baseline captured after the write --
+# `GetBucketLifecycleConfiguration` answered the PREVIOUS rules, or none, on
+# about 28% of reads for 4 s after a Put (us-east-1, 2026-11-19), and the
+# deploy's capture took the first answer, so the baseline could hold the old
+# rules and `drift --revert` re-apply them. Phase 1 (create: the stale answer
+# is "none") and phase 2 (the rules CHANGE: the stale answer is the phase-1
+# rules) each pin the RECORDED rules to the declared values, then require the
+# bucket itself to be compared and clean in `cdkd drift --json`.
+assert_lifecycle_baseline() { # $1 = phase label, $2 = rule count, $3 = archive expiration, $4 = GLACIER days
+  local phase="$1" want_count="$2" want_exp="$3" want_glacier="$4" state recorded got logical report
+  state="$(state_json)" || { echo "FAIL [${phase}]: could not read s3://${STATE_BUCKET}/${STATE_KEY}" >&2; exit 1; }
+  recorded="$(printf '%s' "${state}" | jq -c --arg b "${BUCKET_NAME}" \
+    '[.resources[] | select(.physicalId == $b)][0].observedProperties.LifecycleConfiguration')" || exit 1
+  got="$(printf '%s' "${recorded}" | jq -r '[
+      (.Rules | length),
+      (.Rules[] | select(.Id == "archive") | .ExpirationInDays),
+      (.Rules[] | select(.Id == "archive") | .Transitions[] | select(.StorageClass == "GLACIER") | .TransitionInDays),
+      ([.Rules[] | select(.Id == "big-objects")] | length)
+    ] | map(tostring) | join("/")')" || {
+    echo "FAIL [${phase}]: the observed baseline holds no readable LifecycleConfiguration: ${recorded}" >&2
+    exit 1
+  }
+  local want_big=0
+  [ "${want_count}" = 4 ] && want_big=1
+  if [ "${got}" != "${want_count}/${want_exp}/${want_glacier}/${want_big}" ]; then
+    echo "FAIL [${phase}]: the observed LifecycleConfiguration baseline is not the declared one (#6609)" >&2
+    echo "      rules/archive-expiration/glacier-days/big-objects: got ${got}, want ${want_count}/${want_exp}/${want_glacier}/${want_big}" >&2
+    echo "      recorded: ${recorded}" >&2
+    exit 1
+  fi
+  logical="$(printf '%s' "${state}" | jq -r --arg b "${BUCKET_NAME}" \
+    '[.resources | to_entries[] | select(.value.physicalId == $b) | .key][0]')" || exit 1
+  report="$(node "${LOCAL_DIST}" drift "${STACK}" --state-bucket "${STATE_BUCKET}" --region "${REGION}" --json)" || {
+    echo "FAIL [${phase}]: cdkd drift failed or reported drift (#6609)" >&2
+    printf '%s\n' "${report}" >&2
+    exit 1
+  }
+  if ! jq -e --arg stack "${STACK}" --arg id "${logical}" '
+    [.[] | select(.stack == $stack)] as $reports |
+    ($reports | length) == 1 and
+    ([$reports[0].clean[] | select(.logicalId == $id)] | length) == 1 and
+    ([$reports[0].drifted[] | select(.logicalId == $id)] | length) == 0 and
+    ([$reports[0].notCompared[] | select(.logicalId == $id)] | length) == 0
+  ' <<<"${report}" >/dev/null; then
+    echo "FAIL [${phase}]: ${logical} was not compared and drift-clean (#6609)" >&2
+    printf '%s\n' "${report}" >&2
+    exit 1
+  fi
+  echo "    [${phase}] the lifecycle baseline is the declared rules (${got}), and ${logical} is compared and clean (#6609)"
+}
+
 # --- issue #1748: the never-emitted key spellings ---------------------------
 # cdkd accepts more than one spelling on the DESIRED side while
 # `readCurrentState` emits only ONE, so a record written in the tolerated
@@ -1384,6 +1464,7 @@ assert_alias_spellings() { # $1 = phase label, $2 = expected transition Days
 assert_eventbridge_pair "phase 1" "${EB_TRUE_BUCKET}" "${LEGACY_BUCKET}"
 assert_eventbridge_absent "phase 1"
 assert_alias_spellings "phase 1" "90"
+assert_lifecycle_baseline "phase 1" 3 730 90
 assert_no_drift "phase 1"
 
 # --- Phase 1b: the `canonicalizeDesiredProperties` TWIN ---------------------
@@ -1405,9 +1486,38 @@ if ! printf '%s' "${REDEPLOY_OUT}" | sed 's/\x1b\[[0-9;]*m//g' | grep -q 'No cha
 fi
 echo "    identical re-deploy is a no-op — the fold and its twin agree"
 
+# "Not replaced" across phase 2 (go-to-k/cdkd#6621: region-portable). In
+# us-east-1 a bucket's ListBuckets CreationDate changes only on a re-create,
+# so it is compared as-is. Elsewhere every versioning, tagging, encryption or
+# policy write moves it (measured for #6621), so the proof is an object put
+# once here: a replacement must empty and delete the bucket, so the object
+# under the same name after the update is this bucket. An object, not a tag:
+# the template declares no tags, and an out-of-band tag would read as drift.
+if [ "${REGION}" = "us-east-1" ]; then
 CREATION_P1="$(aws s3api list-buckets \
   --query "Buckets[?Name=='${BUCKET_NAME}'].CreationDate | [0]" --output text)"
 echo "    baseline bucket CreationDate=${CREATION_P1}"
+else
+  IDENTITY_MARKER_KEY="cdkd-integ-identity-marker"
+  IDENTITY_MARKER_VERSION="$(aws s3api put-object --bucket "${BUCKET_NAME}" --region "${REGION}" \
+    --key "${IDENTITY_MARKER_KEY}" --query VersionId --output text)"
+  if [ -z "${IDENTITY_MARKER_VERSION}" ] || [ "${IDENTITY_MARKER_VERSION}" = "None" ]; then
+    echo "FAIL: could not put the identity marker object into ${BUCKET_NAME} (VersionId '${IDENTITY_MARKER_VERSION}')" >&2
+    exit 1
+  fi
+  # The logical id holding this bucket (an L2 Bucket's is hashed), read by
+  # physical id; a baseline naming none, or several, never compares.
+  identity_record_of() {
+    aws s3 cp "s3://${STATE_BUCKET}/${STATE_KEY}" - | jq -r --arg n "${BUCKET_NAME}" \
+      '[.resources | to_entries[] | select(.value.physicalId == $n and .value.resourceType == "AWS::S3::Bucket") | .key] | join(",")'
+  }
+  IDENTITY_RECORD_P1="$(identity_record_of)"
+  if [ -z "${IDENTITY_RECORD_P1}" ] || [[ "${IDENTITY_RECORD_P1}" == *,* ]]; then
+    echo "FAIL: expected exactly one AWS::S3::Bucket state record holding ${BUCKET_NAME}, got '${IDENTITY_RECORD_P1}'" >&2
+    exit 1
+  fi
+  echo "    baseline identity marker ${IDENTITY_MARKER_KEY} (version ${IDENTITY_MARKER_VERSION}), record ${IDENTITY_RECORD_P1}"
+fi
 
 # --- Phase 1c: a suppressed guard on the DEPLOY path is persisted (issue #2422)
 # Phase 0c-ID pins the destroy verb. This arm drives the same Cloud Control
@@ -1658,6 +1768,7 @@ if [ "${RULE_COUNT_P2}" != "4" ] || [ "${EXP_P2}" != "365" ] || [ "${BIG_SIZE_P2
 fi
 echo "    4 rules, archive expiration=365, big-objects ObjectSizeGreaterThan=1048576"
 
+if [ "${REGION}" = "us-east-1" ]; then
 CREATION_P2="$(aws s3api list-buckets \
   --query "Buckets[?Name=='${BUCKET_NAME}'].CreationDate | [0]" --output text)"
 if [ "${CREATION_P1}" != "${CREATION_P2}" ]; then
@@ -1665,6 +1776,26 @@ if [ "${CREATION_P1}" != "${CREATION_P2}" ]; then
   exit 1
 fi
 echo "    bucket identity preserved (CreationDate unchanged) — no replacement"
+else
+  # The exact version put above, so a re-created bucket holding a re-put
+  # object of that key does not pass.
+  aws s3api head-object --bucket "${BUCKET_NAME}" --region "${REGION}" \
+    --key "${IDENTITY_MARKER_KEY}" --version-id "${IDENTITY_MARKER_VERSION}" >/dev/null || {
+    echo "FAIL: bucket was REPLACED (identity marker ${IDENTITY_MARKER_KEY} version ${IDENTITY_MARKER_VERSION} is gone from ${BUCKET_NAME})" >&2
+    exit 1
+  }
+  IDENTITY_RECORD_P2="$(identity_record_of)"
+  if [ "${IDENTITY_RECORD_P2}" != "${IDENTITY_RECORD_P1}" ]; then
+    echo "FAIL: the state record holding ${BUCKET_NAME} is '${IDENTITY_RECORD_P2}' after the update, was '${IDENTITY_RECORD_P1}'" >&2
+    exit 1
+  fi
+  # Removed by version, so no delete marker is left: the bucket must be empty
+  # for every later phase and for destroy.
+  aws s3api delete-object --bucket "${BUCKET_NAME}" --region "${REGION}" \
+    --key "${IDENTITY_MARKER_KEY}" --version-id "${IDENTITY_MARKER_VERSION}" >/dev/null
+  IDENTITY_MARKER_VERSION=""
+  echo "    bucket identity preserved (marker object kept, record unchanged) — no replacement"
+fi
 
 # Phase 2 SWAPS the expectation: the fixture inverts both booleans under
 # CDKD_TEST_UPDATE, so this really drives diffSubConfig ->
@@ -1675,7 +1806,112 @@ assert_eventbridge_absent "phase 2"
 # The alias transition day count CHANGES in UPDATE mode (90 -> 60), so this
 # really drives the update-path fold rather than re-reading the phase-1 record.
 assert_alias_spellings "phase 2" "60"
+assert_lifecycle_baseline "phase 2" 4 365 60
 assert_no_drift "phase 2"
+
+# --- Phase 2r: an out-of-band lifecycle change, `drift --revert` (go-to-k/cdkd#6609) ---
+# The #6609 heal changes which keys `drift --revert` compares on this bucket,
+# so the revert itself runs here: replace the rules OUT OF BAND, require drift
+# to report LifecycleConfiguration, revert, then require the template's rules
+# live again on the SAME bucket, and a clean follow-up drift. "Same bucket"
+# is phase 1's go-to-k/cdkd#6621 identity check: the state record by physical
+# id, plus the ListBuckets CreationDate in us-east-1 or, elsewhere, a marker
+# object's version (`IDENTITY_MARKER_*`, which the cleanup trap removes).
+echo "==> Phase 2r: an out-of-band lifecycle change is reported and drift --revert restores it in place (#6609)"
+p2r_fail() { # $@ = message lines
+  local line
+  for line in "$@"; do echo "${line}" >&2; done
+  exit 1
+}
+# Waits until 3 reads in a row answer $1 (the read flaps for seconds after a
+# write, measured): `rules` = the 4 template rules, `oob` = the out-of-band one.
+p2r_await_live() { # $1 = rules|oob, $2 = label
+  local want="$1" label="$2" seen=0 i got
+  for i in $(seq 1 30); do
+    # A failed read (the flap can answer "none") counts as not settled.
+    if ! got="$(aws s3api get-bucket-lifecycle-configuration --bucket "${BUCKET_NAME}" --region "${REGION}" \
+      --query "join(',', sort(Rules[].ID))" --output text 2>/dev/null)"; then
+      got="read-failed"
+    fi
+    case "${want}:${got}" in
+      'rules:abort-mpu,archive,big-objects,tag-scoped' | 'oob:oob-6609') seen=$((seen + 1)) ;;
+      *) seen=0 ;;
+    esac
+    [ "${seen}" -ge 3 ] && return 0
+    sleep 2
+  done
+  p2r_fail "FAIL phase 2r: ${label}: the live rules never settled on ${want} (last: ${got})"
+}
+# The AWS::S3::Bucket record(s) holding the bucket, by physical id.
+p2r_record_of() {
+  state_json | jq -r --arg n "${BUCKET_NAME}" \
+    '[.resources | to_entries[] | select(.value.physicalId == $n and .value.resourceType == "AWS::S3::Bucket") | .key] | join(",")'
+}
+P2R_LOGICAL="$(p2r_record_of)" || p2r_fail "FAIL phase 2r premise: could not read state"
+if [ -z "${P2R_LOGICAL}" ] || [[ "${P2R_LOGICAL}" == *,* ]]; then
+  p2r_fail "FAIL phase 2r premise: expected exactly one AWS::S3::Bucket record holding ${BUCKET_NAME}, got '${P2R_LOGICAL}'"
+fi
+if [ "${REGION}" != "us-east-1" ]; then
+  # Phase 2 removed phase 1's marker; a fresh one, under the same names.
+  IDENTITY_MARKER_KEY="cdkd-integ-identity-marker"
+  IDENTITY_MARKER_VERSION="$(aws s3api put-object --bucket "${BUCKET_NAME}" --region "${REGION}" \
+    --key "${IDENTITY_MARKER_KEY}" --query VersionId --output text)"
+  if [ -z "${IDENTITY_MARKER_VERSION}" ] || [ "${IDENTITY_MARKER_VERSION}" = "None" ]; then
+    p2r_fail "FAIL phase 2r premise: could not put the identity marker into ${BUCKET_NAME} (VersionId '${IDENTITY_MARKER_VERSION}')"
+  fi
+fi
+
+aws s3api put-bucket-lifecycle-configuration --bucket "${BUCKET_NAME}" --region "${REGION}" \
+  --lifecycle-configuration '{"Rules":[{"ID":"oob-6609","Status":"Enabled","Filter":{"Prefix":"oob/"},"Expiration":{"Days":1}}]}' \
+  >/dev/null || p2r_fail "FAIL phase 2r: the out-of-band put-bucket-lifecycle-configuration failed"
+p2r_await_live oob "after the out-of-band put"
+
+set +e
+P2R_DRIFT="$(node "${LOCAL_DIST}" drift "${STACK}" --state-bucket "${STATE_BUCKET}" --region "${REGION}" --json)"
+set -e
+P2R_PATHS="$(jq -c --arg id "${P2R_LOGICAL}" \
+  '[.[].drifted[] | select(.logicalId == $id) | .changes[].path]' <<<"${P2R_DRIFT}")" \
+  || p2r_fail "FAIL phase 2r: could not parse cdkd drift --json" "${P2R_DRIFT}"
+case "${P2R_PATHS}" in
+  *LifecycleConfiguration*) ;;
+  *) p2r_fail "FAIL phase 2r: drift did not report LifecycleConfiguration on ${P2R_LOGICAL} (paths: ${P2R_PATHS})" "${P2R_DRIFT}" ;;
+esac
+echo "    drift reports the out-of-band lifecycle (${P2R_PATHS})"
+
+# The bucket is a no-id row (its CreationDate can move on a policy edit); the
+# CreationDate / marker-version check below is this phase's identity proof.
+REVERT_DIR="$(mktemp -d)"
+revert_identity_snapshot "${REVERT_DIR}/revert-ids-2r-before" "${STACK}" "${P2R_LOGICAL}" || exit 1
+P2R_REVERT_RC=0
+node "${LOCAL_DIST}" drift "${STACK}" --state-bucket "${STATE_BUCKET}" --region "${REGION}" \
+  --revert --yes >"${REVERT_DIR}/revert-2r.log" 2>&1 || P2R_REVERT_RC=$?
+cat "${REVERT_DIR}/revert-2r.log"
+# DepArmReplaceBucket: a logical id of this stack that carries the needle.
+revert_identity_verify "${REVERT_DIR}/revert-ids-2r-before" "${REVERT_DIR}/revert-ids-2r-after" 1 "${REVERT_DIR}/revert-2r.log" ignore=DepArmReplaceBucket || exit 1
+[ "${P2R_REVERT_RC}" -eq 0 ] || p2r_fail "FAIL phase 2r: cdkd drift --revert failed (rc=${P2R_REVERT_RC})"
+p2r_await_live rules "after drift --revert"
+P2R_EXP="$(aws s3api get-bucket-lifecycle-configuration --bucket "${BUCKET_NAME}" --region "${REGION}" \
+  --query "Rules[?ID=='archive'].Expiration.Days | [0]" --output text)"
+[ "${P2R_EXP}" = 365 ] || p2r_fail "FAIL phase 2r: after --revert the archive expiration is ${P2R_EXP}, want 365"
+
+P2R_LOGICAL_AFTER="$(p2r_record_of)" || p2r_fail "FAIL phase 2r: could not read state"
+[ "${P2R_LOGICAL_AFTER}" = "${P2R_LOGICAL}" ] \
+  || p2r_fail "FAIL phase 2r: the record holding ${BUCKET_NAME} is '${P2R_LOGICAL_AFTER}' after --revert, was '${P2R_LOGICAL}'"
+if [ "${REGION}" = "us-east-1" ]; then
+  P2R_CREATION="$(aws s3api list-buckets --query "Buckets[?Name=='${BUCKET_NAME}'].CreationDate | [0]" --output text)"
+  [ "${P2R_CREATION}" = "${CREATION_P1}" ] \
+    || p2r_fail "FAIL phase 2r: CreationDate ${CREATION_P1} -> ${P2R_CREATION}: --revert replaced the bucket"
+else
+  aws s3api head-object --bucket "${BUCKET_NAME}" --region "${REGION}" \
+    --key "${IDENTITY_MARKER_KEY}" --version-id "${IDENTITY_MARKER_VERSION}" >/dev/null \
+    || p2r_fail "FAIL phase 2r: the identity marker version is gone from ${BUCKET_NAME}: --revert replaced the bucket"
+  # Removed by version, so the bucket is empty again for the later phases.
+  aws s3api delete-object --bucket "${BUCKET_NAME}" --region "${REGION}" \
+    --key "${IDENTITY_MARKER_KEY}" --version-id "${IDENTITY_MARKER_VERSION}" >/dev/null
+  IDENTITY_MARKER_VERSION=""
+fi
+echo "    --revert restored the template's rules on the same bucket (record ${P2R_LOGICAL}, identity kept)"
+assert_lifecycle_baseline "phase 2r" 4 365 60
 
 # --- Phase 2b: a MALFORMED EventBridgeEnabled on the template path (#1759, #3740)
 # The same bucket's EventBridgeEnabled becomes the string 'yes' on top of the
@@ -1875,21 +2111,19 @@ esac
 rm -rf "${DEP_ARM_ID_WORKDIR}"
 echo "    [phase 2c] the rollback's delete of ${DEP_ARM_RB_BUCKET} persisted one RESOURCE_GUARD_INDETERMINATE (operation DELETE) in ${DEP_RB_JSONL_KEY}"
 
-# --- Phase 2d: a rollback's re-create must not adopt a bucket it did not make (go-to-k/cdkd#4684)
-# The deploy engine looks an explicit name up before a plain create and a
-# renamed replacement, but nothing looks before the rollback's REVERSE
-# replacement re-creates the old bucket. Rename `RenameArmBucket` (old -> new:
-# the new bucket is created, the old one deleted), fail the deploy on a queue
-# that depends on it (`--no-rollback`), plant a bucket under the OLD name with
-# a marker tag (one made outside the stack), and `cdkd rollback`. The re-create
-# must REFUSE that bucket (in us-east-1 before CreateBucket, whose legacy 200
-# would reset its ACLs), and the executor, whose records prove the live new
-# bucket does not hold the old name, must refuse the revert with nothing
-# deleted. Pre-fix the provider adopted it: overwrote its tags with the
-# template's, recorded it as the stack's, and deleted the new bucket.
+# --- Phase 2d: a rollback must not re-adopt a bucket it did not make (go-to-k/cdkd#4684, #6621)
+# A renamed bucket replacement creates the new bucket and DEFERS the old one's
+# delete to the deploy's success (#6397), so a failed deploy leaves the old
+# bucket whole and `cdkd rollback` re-adopts it. Rename `RenameArmBucket`
+# (old -> new), fail the deploy on a queue that depends on it
+# (`--no-rollback`), delete the old bucket out of band, plant a bucket under
+# the OLD name with a marker tag (one made outside the stack), and
+# `cdkd rollback`. The survivor probe must judge that bucket 'foreign' and
+# refuse the revert with nothing sent. Pre-fix it re-adopted it: recorded it
+# as the stack's and deleted the stack's live new bucket.
 RN_OLD_BUCKET="cdkd-lifecycle-rnold-${ACCOUNT_ID}-${CC_ARM_STAMP}"
 RN_NEW_BUCKET="cdkd-lifecycle-rnnew-${ACCOUNT_ID}-${CC_ARM_STAMP}"
-echo "==> Phase 2d: a rollback re-creating a replaced bucket must REFUSE ${RN_OLD_BUCKET}, made outside the stack"
+echo "==> Phase 2d: a rollback re-adopting a replaced bucket must REFUSE ${RN_OLD_BUCKET}, made outside the stack"
 CDKD_TEST_UPDATE=true CDKD_RENAME_ARM_BUCKET="${RN_OLD_BUCKET}" \
   node "${LOCAL_DIST}" deploy "${STACK}" \
   --state-bucket "${STATE_BUCKET}" --region "${REGION}" --yes
@@ -1904,9 +2138,12 @@ if [ "${RN_FAIL_RC}" -eq 0 ]; then
   echo "FAIL [phase 2d]: the inject-fail deploy SUCCEEDED, so there is no replacement to roll back" >&2
   exit 1
 fi
-# Premise: the replacement ran to completion before the queue failed.
-assert_gone_eventually "[phase 2d] premise: the replacement did not delete ${RN_OLD_BUCKET}" \
-  aws s3api head-bucket --bucket "${RN_OLD_BUCKET}" --region "${REGION}"
+# Premise: the replacement ran before the queue failed, and its delete of the
+# old bucket was deferred, never sent.
+aws s3api head-bucket --bucket "${RN_OLD_BUCKET}" --region "${REGION}" >/dev/null || {
+  echo "FAIL [phase 2d] premise: ${RN_OLD_BUCKET} did not survive the failed deploy (its delete should wait for a success)" >&2
+  exit 1
+}
 aws s3api head-bucket --bucket "${RN_NEW_BUCKET}" --region "${REGION}" >/dev/null || {
   echo "FAIL [phase 2d] premise: the replacement did not create ${RN_NEW_BUCKET}" >&2
   exit 1
@@ -1916,14 +2153,28 @@ if [ "${RN_RECORD}" != "${RN_NEW_BUCKET}" ]; then
   echo "FAIL [phase 2d] premise: state records RenameArmBucket as ${RN_RECORD}, expected ${RN_NEW_BUCKET}" >&2
   exit 1
 fi
-RN_OPS="$(aws s3 cp "s3://${STATE_BUCKET}/${JOURNAL_KEY}" - | jq --arg b "${RN_NEW_BUCKET}" \
-  '[.segments[].operations[] | select(.logicalId == "RenameArmBucket" and .changeType == "UPDATE" and .physicalId == $b)] | length')"
+# Exactly one journaled UPDATE of RenameArmBucket, new -> old, its old bucket
+# marked deferred (`oldResourceMaySurvive`) with the generation read at the
+# deferral (`oldResourceIdentity`, `<region>|<CreationDate>`; both in
+# src/deployment/rollback-executor/types.ts).
+rn_deferred_ops() {
+  aws s3 cp "s3://${STATE_BUCKET}/${JOURNAL_KEY}" - | jq --arg b "${RN_NEW_BUCKET}" --arg o "${RN_OLD_BUCKET}" --arg r "${REGION}" \
+    '[.segments[].operations[] | select(.logicalId == "RenameArmBucket" and .changeType == "UPDATE"
+      and .physicalId == $b and .previousState.physicalId == $o
+      and .oldResourceMaySurvive == "deferred"
+      and ((.oldResourceIdentity // "") | startswith($r + "|")))] | length'
+}
+RN_OPS="$(rn_deferred_ops)"
 if [ "${RN_OPS}" != "1" ]; then
-  echo "FAIL [phase 2d] premise: expected exactly one journaled UPDATE of RenameArmBucket naming ${RN_NEW_BUCKET}, got ${RN_OPS}" >&2
+  echo "FAIL [phase 2d] premise: expected exactly one journaled UPDATE of RenameArmBucket ${RN_OLD_BUCKET} -> ${RN_NEW_BUCKET} with oldResourceMaySurvive 'deferred' and an oldResourceIdentity in ${REGION}, got ${RN_OPS}" >&2
   exit 1
 fi
 
-# The bucket made outside the stack, under the name the revert will ask for.
+# The old bucket goes out of band (it is empty: the stack writes no objects),
+# then a bucket made outside the stack takes its name.
+aws s3api delete-bucket --bucket "${RN_OLD_BUCKET}" --region "${REGION}"
+assert_gone_eventually "[phase 2d] premise: the out-of-band delete of ${RN_OLD_BUCKET} did not take" \
+  aws s3api head-bucket --bucket "${RN_OLD_BUCKET}" --region "${REGION}"
 plant_bucket "${RN_OLD_BUCKET}" "${REGION}"
 RN_MARKER="phase2d-$(date -u +%s)"
 aws s3api put-bucket-tagging --bucket "${RN_OLD_BUCKET}" --region "${REGION}" \
@@ -1940,6 +2191,10 @@ set -e
 printf '%s\n' "${RN_OUT}"
 RN_FLAT="$(printf '%s' "${RN_OUT}" | sed 's/\x1b\[[0-9;]*m//g' | tr '\n' ' ' | tr -s ' ')"
 # The pre-fix outcome first, so a regression names itself.
+if grep -qF -- 'was not deleted yet' <<<"${RN_FLAT}"; then
+  echo "FAIL [phase 2d]: the rollback RE-ADOPTED ${RN_OLD_BUCKET}, a bucket this stack never made" >&2
+  exit 1
+fi
 if grep -qF -- 'was ADOPTED, not created' <<<"${RN_FLAT}"; then
   echo "FAIL [phase 2d]: the re-create ADOPTED ${RN_OLD_BUCKET}, a bucket this stack never made" >&2
   exit 1
@@ -1948,11 +2203,20 @@ if [ "${RN_RC}" -eq 0 ]; then
   echo "FAIL [phase 2d]: cdkd rollback SUCCEEDED, so it reverted onto ${RN_OLD_BUCKET}, which it did not make" >&2
   exit 1
 fi
-# Literals of the executor's refusal (rollback-executor/replay-reverse-replacement.ts)
-# and the provider's (S3BucketProvider.refuseExplicitNameHeld).
-for needle in 'Cannot reverse the replacement of RenameArmBucket (AWS::S3::Bucket)' \
-  'Nothing was deleted.' "Refusing to adopt S3 bucket ${RN_OLD_BUCKET} for RenameArmBucket" \
-  'its BucketName is set explicitly'; do
+# Literals of the executor's refusals (rollback-executor/replay-reverse-replacement.ts).
+# The stranger is this account's, created after the deferral, so its
+# CreationDate differs from the journaled one. In us-east-1 only a re-create
+# moves it (foreignSurvivorRefusal); elsewhere a configuration write does too,
+# so the refusal says it cannot tell (modifiedSurvivorRefusal).
+if [ "${REGION}" = "us-east-1" ]; then
+  RN_NEEDLES=('Cannot reverse the replacement of RenameArmBucket (AWS::S3::Bucket): AWS reports a resource under the old physical id'
+    "its creation date differs from the one read when the deploy deferred the old bucket's delete, and in us-east-1 only a re-create changes it"
+    "so another resource took that name after the stack's was deleted")
+else
+  RN_NEEDLES=('Cannot reverse the replacement of RenameArmBucket (AWS::S3::Bucket): the bucket under the old name'
+    'may have been re-created or modified since the failed deploy')
+fi
+for needle in "${RN_NEEDLES[@]}" 'Nothing was sent and the journal is kept.'; do
   if ! grep -qF -- "${needle}" <<<"${RN_FLAT}"; then
     echo "FAIL [phase 2d]: rollback output lacks message fragment: ${needle}" >&2
     exit 1
@@ -1975,7 +2239,12 @@ if [ "${RN_RECORD}" != "${RN_NEW_BUCKET}" ]; then
   echo "FAIL [phase 2d]: state records RenameArmBucket as ${RN_RECORD} after the refused revert, expected ${RN_NEW_BUCKET}" >&2
   exit 1
 fi
-echo "    [phase 2d] refused (rc=${RN_RC}): ${RN_OLD_BUCKET} untouched, ${RN_NEW_BUCKET} kept and still recorded"
+RN_OPS="$(rn_deferred_ops)"
+if [ "${RN_OPS}" != "1" ]; then
+  echo "FAIL [phase 2d]: the refused revert did not keep its journaled op (got ${RN_OPS} matching ops)" >&2
+  exit 1
+fi
+echo "    [phase 2d] refused (rc=${RN_RC}): ${RN_OLD_BUCKET} untouched, ${RN_NEW_BUCKET} kept and still recorded, journal kept"
 
 echo "==> Phase 2d teardown"
 # The refused revert keeps the journal for a re-run; this run abandons it.
@@ -1988,6 +2257,97 @@ assert_gone_eventually "[phase 2d] ${RN_NEW_BUCKET} survived the deploy that rem
   aws s3api head-bucket --bucket "${RN_NEW_BUCKET}" --region "${REGION}"
 assert_gone_eventually "[phase 2d] ${RN_OLD_BUCKET} survived its teardown" \
   aws s3api head-bucket --bucket "${RN_OLD_BUCKET}" --region "${REGION}"
+
+# --- Phase 2e: a rollback re-adopts the stack's own deferred bucket (go-to-k/cdkd#6621)
+# The negative control for phase 2d, in any region: the same failed rename,
+# nothing touched out of band afterwards, and `cdkd rollback` must take the
+# old bucket back. The marker tag goes on BEFORE the failed deploy, so the
+# CreationDate it moves outside us-east-1 is the one the deferral journals.
+RL_OLD_BUCKET="cdkd-lifecycle-rlold-${ACCOUNT_ID}-${CC_ARM_STAMP}"
+RL_NEW_BUCKET="cdkd-lifecycle-rlnew-${ACCOUNT_ID}-${CC_ARM_STAMP}"
+echo "==> Phase 2e: a rollback of a failed bucket rename must RE-ADOPT ${RL_OLD_BUCKET}"
+CDKD_TEST_UPDATE=true CDKD_RENAME_ARM_BUCKET="${RL_OLD_BUCKET}" \
+  node "${LOCAL_DIST}" deploy "${STACK}" \
+  --state-bucket "${STATE_BUCKET}" --region "${REGION}" --yes
+RL_MARKER="phase2e-$(date -u +%s)"
+# The template's own tag kept beside the marker: put-bucket-tagging replaces the set.
+aws s3api put-bucket-tagging --bucket "${RL_OLD_BUCKET}" --region "${REGION}" \
+  --tagging "TagSet=[{Key=cdkd-integ-arm,Value=template},{Key=cdkd-integ-marker,Value=${RL_MARKER}}]" || {
+  echo "FAIL [phase 2e] premise: could not tag ${RL_OLD_BUCKET}" >&2
+  exit 1
+}
+set +e
+CDKD_TEST_UPDATE=true CDKD_RENAME_ARM_BUCKET="${RL_NEW_BUCKET}" CDKD_RENAME_ARM_FAIL=true \
+  node "${LOCAL_DIST}" deploy "${STACK}" \
+  --state-bucket "${STATE_BUCKET}" --region "${REGION}" --yes --no-rollback --force-stateful-recreation
+RL_FAIL_RC=$?
+set -e
+if [ "${RL_FAIL_RC}" -eq 0 ]; then
+  echo "FAIL [phase 2e]: the inject-fail deploy SUCCEEDED, so there is no replacement to roll back" >&2
+  exit 1
+fi
+aws s3api head-bucket --bucket "${RL_OLD_BUCKET}" --region "${REGION}" >/dev/null || {
+  echo "FAIL [phase 2e] premise: ${RL_OLD_BUCKET} did not survive the failed deploy" >&2
+  exit 1
+}
+aws s3api head-bucket --bucket "${RL_NEW_BUCKET}" --region "${REGION}" >/dev/null || {
+  echo "FAIL [phase 2e] premise: the replacement did not create ${RL_NEW_BUCKET}" >&2
+  exit 1
+}
+RL_OPS="$(aws s3 cp "s3://${STATE_BUCKET}/${JOURNAL_KEY}" - | jq --arg b "${RL_NEW_BUCKET}" --arg o "${RL_OLD_BUCKET}" --arg r "${REGION}" \
+  '[.segments[].operations[] | select(.logicalId == "RenameArmBucket" and .changeType == "UPDATE"
+    and .physicalId == $b and .previousState.physicalId == $o
+    and .oldResourceMaySurvive == "deferred"
+    and ((.oldResourceIdentity // "") | startswith($r + "|")))] | length')"
+if [ "${RL_OPS}" != "1" ]; then
+  echo "FAIL [phase 2e] premise: expected one journaled deferred UPDATE of RenameArmBucket ${RL_OLD_BUCKET} -> ${RL_NEW_BUCKET} with an oldResourceIdentity in ${REGION}, got ${RL_OPS}" >&2
+  exit 1
+fi
+
+set +e
+RL_OUT="$(node "${LOCAL_DIST}" rollback "${STACK}" \
+  --state-bucket "${STATE_BUCKET}" --region "${REGION}" --force 2>&1)"
+RL_RC=$?
+set -e
+printf '%s\n' "${RL_OUT}"
+RL_FLAT="$(printf '%s' "${RL_OUT}" | sed 's/\x1b\[[0-9;]*m//g' | tr '\n' ' ' | tr -s ' ')"
+if [ "${RL_RC}" -ne 0 ]; then
+  echo "FAIL [phase 2e]: cdkd rollback exited ${RL_RC}, refusing the stack's own bucket" >&2
+  exit 1
+fi
+# A re-adopt whose owner could not be verified (no s3:ListAllMyBuckets, a
+# throttle) warns instead of proving the bucket the stack's: not this phase.
+if grep -qF -- 'could not verify that the old resource' <<<"${RL_FLAT}"; then
+  echo "FAIL [phase 2e]: the re-adopt of ${RL_OLD_BUCKET} was unverified (its owner could not be read)" >&2
+  exit 1
+fi
+if ! grep -qF -- 'was not deleted yet' <<<"${RL_FLAT}"; then
+  echo "FAIL [phase 2e]: the rollback did not re-adopt ${RL_OLD_BUCKET} (no 'was not deleted yet' line)" >&2
+  exit 1
+fi
+RL_RECORD="$(aws s3 cp "s3://${STATE_BUCKET}/${STATE_KEY}" - | jq -r '.resources.RenameArmBucket.physicalId // "MISSING"')"
+if [ "${RL_RECORD}" != "${RL_OLD_BUCKET}" ]; then
+  echo "FAIL [phase 2e]: state records RenameArmBucket as ${RL_RECORD} after the rollback, expected ${RL_OLD_BUCKET}" >&2
+  exit 1
+fi
+assert_gone_eventually "[phase 2e] the rollback left the new bucket ${RL_NEW_BUCKET}" \
+  aws s3api head-bucket --bucket "${RL_NEW_BUCKET}" --region "${REGION}"
+RL_TAG="$(aws s3api get-bucket-tagging --bucket "${RL_OLD_BUCKET}" --region "${REGION}" \
+  --query "TagSet[?Key=='cdkd-integ-marker'].Value | [0]" --output text 2>&1)" || RL_TAG="<get-bucket-tagging failed: ${RL_TAG}>"
+if [ "${RL_TAG}" != "${RL_MARKER}" ]; then
+  echo "FAIL [phase 2e]: ${RL_OLD_BUCKET} lost its marker tag (got '${RL_TAG}', expected '${RL_MARKER}')" >&2
+  exit 1
+fi
+assert_gone "[phase 2e] the clean rollback left its journal ${JOURNAL_KEY}" \
+  aws s3api head-object --bucket "${STATE_BUCKET}" --key "${JOURNAL_KEY}"
+echo "    [phase 2e] re-adopted: state names ${RL_OLD_BUCKET} (marker kept), ${RL_NEW_BUCKET} deleted, journal gone"
+
+echo "==> Phase 2e teardown"
+# Back to the phase-2 template: removes RenameArmBucket (the re-adopted old bucket).
+CDKD_TEST_UPDATE=true node "${LOCAL_DIST}" deploy "${STACK}" \
+  --state-bucket "${STATE_BUCKET}" --region "${REGION}" --yes
+assert_gone_eventually "[phase 2e] ${RL_OLD_BUCKET} survived the deploy that removed it" \
+  aws s3api head-bucket --bucket "${RL_OLD_BUCKET}" --region "${REGION}"
 
 # --- Phase 3: destroy --------------------------------------------------
 echo "==> Phase 3: destroy"

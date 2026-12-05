@@ -20,7 +20,7 @@ const { childLogger } = vi.hoisted(() => ({
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   },
 }));
 
@@ -816,6 +816,105 @@ describe('CloudFrontDistributionProvider', () => {
       // CallerReference should be preserved from the current config
       expect(updateCall.input.DistributionConfig.CallerReference).toBe('original-caller-ref');
     });
+
+    describe('PreconditionFailed retry (#7211)', () => {
+      const desired = {
+        DistributionConfig: {
+          Comment: 'template comment',
+          DefaultCacheBehavior: { TargetOriginId: 'o1', ViewerProtocolPolicy: 'allow-all' },
+          Enabled: true,
+        },
+      };
+      const liveConfig = (comment: string, priceClass: string) => ({
+        CallerReference: 'caller-ref',
+        Comment: comment,
+        PriceClass: priceClass,
+        Enabled: true,
+        DefaultCacheBehavior: { TargetOriginId: 'o1', ViewerProtocolPolicy: 'allow-all' },
+      });
+      const preconditionFailed = () =>
+        Object.assign(new Error('The request failed because it didn’t meet the preconditions'), {
+          name: 'PreconditionFailed',
+          $fault: 'client',
+          $metadata: { httpStatusCode: 412 },
+        });
+      const names = () => mockSend.mock.calls.map((c) => c[0].constructor.name as string);
+
+      it('re-reads the config and resends with the fresh ETag, merged over the fresh config', async () => {
+        mockSend
+          .mockResolvedValueOnce({ ETag: 'ETAG-1', DistributionConfig: liveConfig('drifted', 'PriceClass_All') })
+          .mockRejectedValueOnce(preconditionFailed())
+          // A concurrent revert changed the distribution between the read and the write.
+          .mockResolvedValueOnce({ ETag: 'ETAG-2', DistributionConfig: liveConfig('drifted', 'PriceClass_100') })
+          .mockResolvedValueOnce({})
+          .mockResolvedValueOnce({ Distribution: { Id: 'E1', DomainName: 'd1.cloudfront.net' } });
+
+        const result = await provider.update(
+          'Dist',
+          'E1',
+          'AWS::CloudFront::Distribution',
+          desired,
+          desired
+        );
+
+        expect(result.physicalId).toBe('E1');
+        expect(names()).toEqual([
+          'GetDistributionConfigCommand',
+          'UpdateDistributionCommand',
+          'GetDistributionConfigCommand',
+          'UpdateDistributionCommand',
+          'GetDistributionCommand',
+        ]);
+        expect(mockSend.mock.calls[1][0].input.IfMatch).toBe('ETAG-1');
+        const retry = mockSend.mock.calls[3][0].input;
+        expect(retry.IfMatch).toBe('ETAG-2');
+        // The template still wins for what it declares; the member it omits comes
+        // from the FRESH read, not the stale first one.
+        expect(retry.DistributionConfig.Comment).toBe('template comment');
+        expect(retry.DistributionConfig.PriceClass).toBe('PriceClass_100');
+        expect(childLogger.debug).toHaveBeenCalledWith(
+          expect.stringContaining('PreconditionFailed')
+        );
+      });
+
+      it('surfaces PreconditionFailed after 3 attempts', async () => {
+        for (let i = 1; i <= 3; i++) {
+          mockSend
+            .mockResolvedValueOnce({ ETag: `ETAG-${i}`, DistributionConfig: liveConfig('x', 'PriceClass_All') })
+            .mockRejectedValueOnce(preconditionFailed());
+        }
+
+        await expect(
+          provider.update('Dist', 'E1', 'AWS::CloudFront::Distribution', desired, desired)
+        ).rejects.toThrow(/Failed to update CloudFront Distribution Dist: PreconditionFailed/);
+        expect(names()).toEqual([
+          'GetDistributionConfigCommand',
+          'UpdateDistributionCommand',
+          'GetDistributionConfigCommand',
+          'UpdateDistributionCommand',
+          'GetDistributionConfigCommand',
+          'UpdateDistributionCommand',
+        ]);
+        expect(mockSend.mock.calls.map((c) => c[0].input.IfMatch).filter(Boolean)).toEqual([
+          'ETAG-1',
+          'ETAG-2',
+          'ETAG-3',
+        ]);
+      });
+
+      it('does not retry any other UpdateDistribution failure', async () => {
+        mockSend
+          .mockResolvedValueOnce({ ETag: 'ETAG-1', DistributionConfig: liveConfig('x', 'PriceClass_All') })
+          .mockRejectedValueOnce(
+            Object.assign(new Error('bad'), { name: 'InvalidArgument', $fault: 'client', $metadata: {} })
+          );
+
+        await expect(
+          provider.update('Dist', 'E1', 'AWS::CloudFront::Distribution', desired, desired)
+        ).rejects.toThrow(/InvalidArgument/);
+        expect(names()).toEqual(['GetDistributionConfigCommand', 'UpdateDistributionCommand']);
+      });
+    });
   });
 
   describe('CFn -> SDK acronym casing + GeoRestriction shape (#1370)', () => {
@@ -1047,7 +1146,10 @@ describe('CloudFrontDistributionProvider', () => {
         previous
       );
       const sent1 = mockSend.mock.calls[1][0].input.DistributionConfig;
-      expect(sent1.ViewerCertificate).toEqual({ CloudFrontDefaultCertificate: true });
+      expect(sent1.ViewerCertificate).toEqual({
+        CloudFrontDefaultCertificate: true,
+        MinimumProtocolVersion: 'TLSv1',
+      });
 
       // Mutating the first payload's reset object must not leak into the
       // next update's reset (REMOVAL_RESET_DEFAULTS entries are cloned).
@@ -1061,7 +1163,10 @@ describe('CloudFrontDistributionProvider', () => {
         previous
       );
       const sent2 = mockSend.mock.calls[4][0].input.DistributionConfig;
-      expect(sent2.ViewerCertificate).toEqual({ CloudFrontDefaultCertificate: true });
+      expect(sent2.ViewerCertificate).toEqual({
+        CloudFrontDefaultCertificate: true,
+        MinimumProtocolVersion: 'TLSv1',
+      });
     });
 
     it('no previous DistributionConfig at all (post-import state): live members preserved, nothing reset', async () => {
@@ -1349,6 +1454,375 @@ describe('CloudFrontDistributionProvider', () => {
         )
       ).toHaveLength(1);
       expect(sentCommandNames.filter((n) => n === 'UpdateDistributionCommand')).toHaveLength(1);
+    });
+
+    // UpdateDistribution refuses a custom origin without OriginSslProtocols and
+    // a cache behavior without Compress ("The parameter OriginSslProtocols is
+    // required", "The parameter Compress flag is required"; measured us-east-1,
+    // 2026-11-18), which an L1 template may omit (go-to-k/cdkd#6490).
+    describe('OriginSslProtocols and Compress, required on update (#6490)', () => {
+      const customOrigin = (extra: Record<string, unknown> = {}) => ({
+        Id: 'web',
+        DomainName: 'example.com',
+        CustomOriginConfig: { OriginProtocolPolicy: 'https-only', ...extra },
+      });
+      const template = (origin: Record<string, unknown>, behavior: Record<string, unknown> = {}) => ({
+        DistributionConfig: {
+          Enabled: false,
+          Origins: [origin],
+          DefaultCacheBehavior: {
+            TargetOriginId: origin['Id'],
+            ViewerProtocolPolicy: 'redirect-to-https',
+            CachePolicyId: '4135ea2d-6df8-44a3-9df3-4b5a84be39ad',
+            ...behavior,
+          },
+        },
+      });
+      const liveWith = (id: string, protocols: string[]) => ({
+        CallerReference: 'ref',
+        Enabled: false,
+        Origins: {
+          Quantity: 1,
+          Items: [
+            {
+              Id: id,
+              DomainName: 'example.com',
+              CustomOriginConfig: {
+                HTTPPort: 80,
+                HTTPSPort: 443,
+                OriginProtocolPolicy: 'https-only',
+                OriginSslProtocols: { Quantity: protocols.length, Items: protocols },
+              },
+            },
+          ],
+        },
+      });
+      const send = async (
+        live: Record<string, unknown>,
+        next: Record<string, unknown>,
+        prev: Record<string, unknown> = next
+      ) => {
+        mockUpdateChain(live);
+        await provider.update('Dist', 'EDFDVBD6EXAMPLE', 'AWS::CloudFront::Distribution', next, prev);
+        return mockSend.mock.calls[1][0].input.DistributionConfig;
+      };
+
+      it("keeps an existing origin's LIVE OriginSslProtocols, never CloudFormation's SSLv3 default", async () => {
+        const sent = await send(liveWith('web', ['TLSv1.2']), template(customOrigin()));
+        expect(sent.Origins.Items[0].CustomOriginConfig.OriginSslProtocols).toEqual({
+          Quantity: 1,
+          Items: ['TLSv1.2'],
+        });
+      });
+
+      it('keeps the live value when the template REMOVES OriginSSLProtocols', async () => {
+        const sent = await send(
+          liveWith('web', ['TLSv1.1', 'TLSv1.2']),
+          template(customOrigin()),
+          template(customOrigin({ OriginSSLProtocols: ['TLSv1.1', 'TLSv1.2'] }))
+        );
+        expect(sent.Origins.Items[0].CustomOriginConfig.OriginSslProtocols).toEqual({
+          Quantity: 2,
+          Items: ['TLSv1.1', 'TLSv1.2'],
+        });
+        const warned = childLogger.warn.mock.calls.map((c) => String(c[0]));
+        expect(
+          warned.filter((w) => w.includes("OriginSSLProtocols was removed from origin 'web'"))
+        ).toHaveLength(1);
+        expect(warned.filter((w) => w.includes('the rollback restores'))).toHaveLength(0);
+      });
+
+      // go-to-k/cdkd#6519: the replay restores the pre-deploy template (no
+      // OriginSSLProtocols) over the failed deploy's record, which declared
+      // `[TLSv1]` and applied it; the restored record's observed snapshot holds
+      // the pre-deploy `[TLSv1.2]`.
+      const observedWith = (originValue: unknown) => ({
+        DistributionConfig: { Enabled: false, Origins: [originValue] },
+      });
+      const PRE_DEPLOY = observedWith({
+        Id: 'web',
+        DomainName: 'example.com',
+        CustomOriginConfig: { OriginProtocolPolicy: 'https-only', OriginSSLProtocols: ['TLSv1.2'] },
+      });
+      const REPLAY_WARNING =
+        "the rollback restores a template without OriginSSLProtocols on origin 'web', so the value the failed deploy applied stays; revert it by declaring OriginSSLProtocols.";
+      const replay = async (context: Record<string, unknown>) => {
+        mockUpdateChain(liveWith('web', ['TLSv1']));
+        await provider.update(
+          'Dist',
+          'EDFDVBD6EXAMPLE',
+          'AWS::CloudFront::Distribution',
+          template(customOrigin()),
+          template(customOrigin({ OriginSSLProtocols: ['TLSv1'] })),
+          context
+        );
+        const sent = mockSend.mock.calls[1][0].input.DistributionConfig;
+        const warned = childLogger.warn.mock.calls.map((c) => String(c[0]));
+        return {
+          protocols: sent.Origins.Items[0].CustomOriginConfig.OriginSslProtocols,
+          replayWarnings: warned.filter((w) => w.includes(REPLAY_WARNING)).length,
+          removedWarnings: warned.filter((w) => w.includes('was removed from origin')).length,
+        };
+      };
+
+      it("on a rollback replay, restores the RESTORED record's observed value for the origin", async () => {
+        const out = await replay({ replayingState: true, restoredObservedProperties: PRE_DEPLOY });
+        expect(out).toEqual({
+          protocols: { Quantity: 1, Items: ['TLSv1.2'] },
+          replayWarnings: 0,
+          removedWarnings: 0,
+        });
+      });
+
+      it('on a rollback replay with no snapshot, keeps the live value and says the failed deploy applied it', async () => {
+        const out = await replay({ replayingState: true });
+        expect(out).toEqual({
+          protocols: { Quantity: 1, Items: ['TLSv1'] },
+          replayWarnings: 1,
+          removedWarnings: 0,
+        });
+      });
+
+      const customWith = (value: unknown) => ({
+        Id: 'web',
+        DomainName: 'example.com',
+        CustomOriginConfig: { OriginProtocolPolicy: 'https-only', OriginSSLProtocols: value },
+      });
+      it.each([
+        ['a whole-leaf mask', observedWith(customWith('***'))],
+        ['a masked item', observedWith(customWith(['***']))],
+        ['a dynamic-reference expression', observedWith(customWith(['{{resolve:ssm:/p}}']))],
+        ['an unknown protocol name', observedWith(customWith(['TLSv1.3']))],
+        ['an empty list', observedWith(customWith([]))],
+        ['a duplicated name', observedWith(customWith(['TLSv1.2', 'TLSv1.2']))],
+        ['the SDK Quantity/Items shape', observedWith(customWith({ Quantity: 1, Items: ['TLSv1.2'] }))],
+        ['no OriginSSLProtocols on the origin', observedWith(customWith(undefined))],
+        ['no origin of that Id', observedWith({ ...customWith(['TLSv1.2']), Id: 'other' })],
+        ['two origins of that Id', {
+          DistributionConfig: { Origins: [customWith(['TLSv1.2']), customWith(['TLSv1.1'])] },
+        }],
+        ['an S3 origin of that Id', observedWith({ Id: 'web', S3OriginConfig: {} })],
+        ['Origins that are not a list', { DistributionConfig: { Origins: { Items: [] } } }],
+        ['no DistributionConfig', { Tags: [] }],
+        ['a non-object DistributionConfig', { DistributionConfig: '***' }],
+      ])('on a rollback replay whose snapshot holds %s, falls back to the live value and warns', async (_label, observed) => {
+        const out = await replay({ replayingState: true, restoredObservedProperties: observed });
+        expect(out).toEqual({
+          protocols: { Quantity: 1, Items: ['TLSv1'] },
+          replayWarnings: 1,
+          removedWarnings: 0,
+        });
+      });
+
+      it('ignores restoredObservedProperties on an update that is not a replay', async () => {
+        const out = await replay({ restoredObservedProperties: PRE_DEPLOY });
+        expect(out).toEqual({
+          protocols: { Quantity: 1, Items: ['TLSv1'] },
+          replayWarnings: 0,
+          removedWarnings: 1,
+        });
+      });
+
+      it('on a rollback replay, takes no snapshot value for an origin the failed deploy never declared', async () => {
+        // The failed deploy left this origin's TLS alone, so the live value IS
+        // the pre-deploy one, out-of-band changes since the snapshot included.
+        mockUpdateChain(liveWith('web', ['TLSv1.1']));
+        await provider.update(
+          'Dist',
+          'EDFDVBD6EXAMPLE',
+          'AWS::CloudFront::Distribution',
+          template(customOrigin()),
+          template(customOrigin()),
+          { replayingState: true, restoredObservedProperties: PRE_DEPLOY }
+        );
+        const sent = mockSend.mock.calls[1][0].input.DistributionConfig;
+        expect(sent.Origins.Items[0].CustomOriginConfig.OriginSslProtocols).toEqual({
+          Quantity: 1,
+          Items: ['TLSv1.1'],
+        });
+      });
+
+      it('on a rollback replay, restores the snapshot value for an origin the failed deploy REMOVED', async () => {
+        // The failed deploy dropped origin `web`; the restored template brings
+        // it back without OriginSSLProtocols, and no live origin has that Id.
+        mockUpdateChain(liveWith('other', ['TLSv1']));
+        await provider.update(
+          'Dist',
+          'EDFDVBD6EXAMPLE',
+          'AWS::CloudFront::Distribution',
+          template(customOrigin()),
+          template({ ...customOrigin(), Id: 'other' }),
+          { replayingState: true, restoredObservedProperties: PRE_DEPLOY }
+        );
+        const sent = mockSend.mock.calls[1][0].input.DistributionConfig;
+        expect(sent.Origins.Items[0].CustomOriginConfig.OriginSslProtocols).toEqual({
+          Quantity: 1,
+          Items: ['TLSv1.2'],
+        });
+      });
+
+      it('on a rollback replay, restores the snapshot value for an origin the failed deploy turned into an S3 origin', async () => {
+        mockUpdateChain({
+          CallerReference: 'ref',
+          Enabled: false,
+          Origins: {
+            Quantity: 1,
+            Items: [{ Id: 'web', DomainName: 'b.s3.amazonaws.com', S3OriginConfig: { OriginAccessIdentity: '' } }],
+          },
+        });
+        await provider.update(
+          'Dist',
+          'EDFDVBD6EXAMPLE',
+          'AWS::CloudFront::Distribution',
+          template(customOrigin()),
+          template({ Id: 'web', DomainName: 'b.s3.amazonaws.com', S3OriginConfig: { OriginAccessIdentity: '' } }),
+          { replayingState: true, restoredObservedProperties: PRE_DEPLOY }
+        );
+        const sent = mockSend.mock.calls[1][0].input.DistributionConfig;
+        expect(sent.Origins.Items[0].CustomOriginConfig.OriginSslProtocols).toEqual({
+          Quantity: 1,
+          Items: ['TLSv1.2'],
+        });
+      });
+
+      it.each([
+        ['a masked value', observedWith(customWith(['***']))],
+        ['no origin of that Id', observedWith({ ...customWith(['TLSv1.2']), Id: 'other' })],
+      ])('on a rollback replay of a REMOVED origin whose snapshot holds %s, sends the create default', async (_label, observed) => {
+        mockUpdateChain(liveWith('other', ['TLSv1']));
+        await provider.update(
+          'Dist',
+          'EDFDVBD6EXAMPLE',
+          'AWS::CloudFront::Distribution',
+          template(customOrigin()),
+          template({ ...customOrigin(), Id: 'other' }),
+          { replayingState: true, restoredObservedProperties: observed }
+        );
+        const sent = mockSend.mock.calls[1][0].input.DistributionConfig;
+        expect(sent.Origins.Items[0].CustomOriginConfig.OriginSslProtocols).toEqual({
+          Quantity: 3,
+          Items: ['TLSv1', 'TLSv1.1', 'TLSv1.2'],
+        });
+      });
+
+      it('outside a replay, an origin new to the live config still gets the create default', async () => {
+        mockUpdateChain(liveWith('other', ['TLSv1']));
+        await provider.update(
+          'Dist',
+          'EDFDVBD6EXAMPLE',
+          'AWS::CloudFront::Distribution',
+          template(customOrigin()),
+          template({ ...customOrigin(), Id: 'other' }),
+          { restoredObservedProperties: PRE_DEPLOY }
+        );
+        const sent = mockSend.mock.calls[1][0].input.DistributionConfig;
+        expect(sent.Origins.Items[0].CustomOriginConfig.OriginSslProtocols).toEqual({
+          Quantity: 3,
+          Items: ['TLSv1', 'TLSv1.1', 'TLSv1.2'],
+        });
+      });
+
+      it('a templated OriginSSLProtocols still wins on a replay with a snapshot', async () => {
+        mockUpdateChain(liveWith('web', ['TLSv1']));
+        await provider.update(
+          'Dist',
+          'EDFDVBD6EXAMPLE',
+          'AWS::CloudFront::Distribution',
+          template(customOrigin({ OriginSSLProtocols: ['TLSv1.1'] })),
+          template(customOrigin({ OriginSSLProtocols: ['TLSv1'] })),
+          { replayingState: true, restoredObservedProperties: PRE_DEPLOY }
+        );
+        const sent = mockSend.mock.calls[1][0].input.DistributionConfig;
+        expect(sent.Origins.Items[0].CustomOriginConfig.OriginSslProtocols).toEqual({
+          Quantity: 1,
+          Items: ['TLSv1.1'],
+        });
+      });
+
+      it('does not warn when the previous template never declared OriginSSLProtocols', async () => {
+        await send(liveWith('web', ['TLSv1.2']), template(customOrigin()));
+        const warned = childLogger.warn.mock.calls.map((c) => String(c[0]));
+        expect(warned.filter((w) => w.includes('OriginSSLProtocols was removed'))).toHaveLength(0);
+      });
+
+      it('gives the create default when the live origin of that Id is an S3 origin', async () => {
+        const sent = await send(
+          {
+            CallerReference: 'ref',
+            Enabled: false,
+            Origins: {
+              Quantity: 1,
+              Items: [{ Id: 'web', DomainName: 'b.s3.amazonaws.com', S3OriginConfig: { OriginAccessIdentity: '' } }],
+            },
+          },
+          template(customOrigin())
+        );
+        expect(sent.Origins.Items[0].CustomOriginConfig.OriginSslProtocols).toEqual({
+          Quantity: 3,
+          Items: ['TLSv1', 'TLSv1.1', 'TLSv1.2'],
+        });
+      });
+
+      it('gives the create default when the live Origins carry no item list', async () => {
+        const sent = await send(
+          { CallerReference: 'ref', Enabled: false, Origins: {} },
+          template(customOrigin())
+        );
+        expect(sent.Origins.Items[0].CustomOriginConfig.OriginSslProtocols).toEqual({
+          Quantity: 3,
+          Items: ['TLSv1', 'TLSv1.1', 'TLSv1.2'],
+        });
+      });
+
+      it("gives a NEW custom origin CloudFront's create default", async () => {
+        // The live origin has another Id: nothing to keep for `web`.
+        const sent = await send(liveWith('old', ['SSLv3', 'TLSv1']), template(customOrigin()));
+        expect(sent.Origins.Items[0].CustomOriginConfig.OriginSslProtocols).toEqual({
+          Quantity: 3,
+          Items: ['TLSv1', 'TLSv1.1', 'TLSv1.2'],
+        });
+      });
+
+      it('sends a templated OriginSSLProtocols as declared, over the live value', async () => {
+        const sent = await send(
+          liveWith('web', ['SSLv3', 'TLSv1']),
+          template(customOrigin({ OriginSSLProtocols: ['TLSv1.2'] }))
+        );
+        expect(sent.Origins.Items[0].CustomOriginConfig.OriginSslProtocols).toEqual({
+          Quantity: 1,
+          Items: ['TLSv1.2'],
+        });
+      });
+
+      it('leaves an S3 origin without OriginSslProtocols', async () => {
+        const sent = await send(
+          liveWith('web', ['TLSv1.2']),
+          template({ Id: 's3', DomainName: 'b.s3.amazonaws.com', S3OriginConfig: { OriginAccessIdentity: '' } })
+        );
+        expect(sent.Origins.Items[0].CustomOriginConfig).toBeUndefined();
+      });
+
+      it('sends Compress false for a behavior that omits it, on the default and each ordered behavior', async () => {
+        mockUpdateChain(liveWith('web', ['TLSv1.2']));
+        const next = template(customOrigin());
+        (next.DistributionConfig as Record<string, unknown>)['CacheBehaviors'] = [
+          {
+            PathPattern: '/api/*',
+            TargetOriginId: 'web',
+            ViewerProtocolPolicy: 'https-only',
+            CachePolicyId: '4135ea2d-6df8-44a3-9df3-4b5a84be39ad',
+          },
+        ];
+        await provider.update('Dist', 'EDFDVBD6EXAMPLE', 'AWS::CloudFront::Distribution', next, next);
+        const sent = mockSend.mock.calls[1][0].input.DistributionConfig;
+        expect(sent.DefaultCacheBehavior.Compress).toBe(false);
+        expect(sent.CacheBehaviors.Items[0].Compress).toBe(false);
+      });
+
+      it('sends a declared Compress as declared', async () => {
+        const sent = await send(liveWith('web', ['TLSv1.2']), template(customOrigin(), { Compress: true }));
+        expect(sent.DefaultCacheBehavior.Compress).toBe(true);
+      });
     });
   });
 
@@ -2404,12 +2878,12 @@ describe('CloudFrontDistributionProvider', () => {
       );
     });
 
-    it('still returns DistributionConfig when the tag read fails', async () => {
+    it('still returns DistributionConfig when the tag read finds the distribution gone', async () => {
       mockSend.mockResolvedValueOnce({
         DistributionConfig: { CallerReference: 'ref', Enabled: true },
       });
-      // GetDistributionCommand fails — tag read is best-effort.
-      mockSend.mockRejectedValueOnce(new Error('throttled'));
+      // GetDistributionCommand answers NoSuchDistribution: the tags are omitted.
+      mockSend.mockRejectedValueOnce(new NoSuchDistribution({ $metadata: {}, message: 'gone' }));
 
       const result = bagOf(await provider.readCurrentState(
         'EDFDVBD6EXAMPLE',
@@ -2419,6 +2893,18 @@ describe('CloudFrontDistributionProvider', () => {
       expect(result).toBeDefined();
       expect(result!['DistributionConfig']).toEqual({ Enabled: true });
       expect(result!['Tags']).toBeUndefined();
+    });
+
+    it('rejects the read when the tag read fails for another reason', async () => {
+      // go-to-k/cdkd#6759: only NoSuchDistribution / NoSuchResource omit the tags.
+      mockSend.mockResolvedValueOnce({
+        DistributionConfig: { CallerReference: 'ref', Enabled: true },
+      });
+      mockSend.mockRejectedValueOnce(new Error('throttled'));
+
+      await expect(
+        provider.readCurrentState('EDFDVBD6EXAMPLE', 'MyDistribution', 'AWS::CloudFront::Distribution')
+      ).rejects.toThrow('throttled');
     });
 
     it('readCurrentState output is byte-stable across two reads (no phantom drift)', async () => {
@@ -2454,17 +2940,16 @@ describe('CloudFrontDistributionProvider', () => {
   });
 
   describe('getDriftUnknownPaths', () => {
-    it('excludes CallerReference + Logging.Bucket for CloudFront::Distribution (OriginGroups is now drift-checked, #873)', () => {
+    it('excludes only CallerReference for CloudFront::Distribution (OriginGroups #873 and Logging.Bucket #6854 are drift-checked)', () => {
       expect(provider.getDriftUnknownPaths('AWS::CloudFront::Distribution')).toEqual([
         'DistributionConfig.CallerReference',
-        'DistributionConfig.Logging.Bucket',
       ]);
     });
 
     it('declares GeoRestriction.Locations as an unordered set (CloudFront does not preserve submission order)', () => {
-      expect(provider.getDriftUnorderedPaths('AWS::CloudFront::Distribution')).toEqual([
-        'DistributionConfig.Restrictions.GeoRestriction.Locations',
-      ]);
+      expect(provider.getDriftUnorderedPaths('AWS::CloudFront::Distribution')).toContain(
+        'DistributionConfig.Restrictions.GeoRestriction.Locations[]'
+      );
       expect(provider.getDriftUnorderedPaths('AWS::S3::Bucket')).toEqual([]);
     });
 

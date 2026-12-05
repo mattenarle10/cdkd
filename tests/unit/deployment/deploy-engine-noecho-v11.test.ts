@@ -10,6 +10,10 @@
 import { describe, it, expect, vi, beforeEach } from 'vite-plus/test';
 import { DeployEngine } from '../../../src/deployment/deploy-engine.js';
 import {
+  GUARD_READ_MAX_THROTTLE_RETRIES,
+  guardReadRetryDelays,
+} from '../../../src/deployment/guard-read-retry.js';
+import {
   applyNoEchoPersist,
   establishNoEchoEchoFidelity,
   noteNoEchoExactEchoes,
@@ -209,12 +213,15 @@ describe('DeployEngine - NoEcho parameter persistence under schema v11', () => {
   let provider: Record<string, ReturnType<typeof vi.fn>>;
   let stateBackend: {
     getState: ReturnType<typeof vi.fn>;
+    listStacks: ReturnType<typeof vi.fn>;
     saveState: ReturnType<typeof vi.fn>;
     appendRollbackJournalSegment: ReturnType<typeof vi.fn>;
   };
   const logger = getLogger() as unknown as Record<string, ReturnType<typeof vi.fn>>;
 
   beforeEach(() => {
+    // go-to-k/cdkd#7269: a throttled readback is retried; no real waits.
+    guardReadRetryDelays.sleep = async () => {};
     lostChildKnob.forType = undefined;
     describeType.writeOnly.clear();
     describeType.fail = false;
@@ -243,6 +250,7 @@ describe('DeployEngine - NoEcho parameter persistence under schema v11', () => {
     };
     stateBackend = {
       getState: vi.fn().mockResolvedValue({ state: v11State(), etag: 'etag-old' }),
+      listStacks: vi.fn().mockResolvedValue([]),
       saveState: vi.fn().mockResolvedValue('etag-new'),
       appendRollbackJournalSegment: vi.fn().mockResolvedValue(undefined),
     } as never;
@@ -603,6 +611,61 @@ describe('DeployEngine - NoEcho parameter persistence under schema v11', () => {
       expect(callsFor(provider.update, 'Topic')).toHaveLength(0);
     });
 
+    it.each([
+      [
+        'a denied readback names the permission to grant, not a retry (#6759)',
+        Object.assign(
+          new Error('User: u is not authorized to perform: sns:GetTopicAttributes on resource: t'),
+          { name: 'AuthorizationError' }
+        ),
+        'grant the sns:GetTopicAttributes permission',
+        ': re-run the deploy.',
+      ],
+      [
+        'a throttled readback keeps the retry wording',
+        Object.assign(new Error('Rate exceeded'), { name: 'ThrottlingException' }),
+        'cdkd does not replace a resource on a failed read: re-run the deploy.',
+        'grant the',
+      ],
+    ])('%s', async (_name, failure, expected, absent) => {
+      provider.readCurrentState.mockImplementation((physicalId: string) =>
+        physicalId === TOPIC_ARN
+          ? Promise.reject(failure)
+          : Promise.resolve({ Name: '/app/p', Value: TOKEN })
+      );
+      const error = await makeEngine()
+        .deploy(STACK, template())
+        .then(
+          () => undefined,
+          (e: unknown) => e
+        );
+      const text =
+        String(error) +
+        JSON.stringify(stateBackend.saveState.mock.calls) +
+        lines(logger.error).join('\n');
+      expect(text).toContain(expected);
+      expect(text).not.toContain(absent);
+      expect(callsFor(provider.create, 'Topic')).toHaveLength(0);
+    });
+
+    // go-to-k/cdkd#7269: the create-only comparison readback asks a throttle
+    // again, so one throttled read is no failed read.
+    it('compares a create-only property after one throttled readback, failing nothing', async () => {
+      let topicReads = 0;
+      provider.readCurrentState.mockImplementation((physicalId: string) => {
+        if (physicalId !== TOPIC_ARN) return Promise.resolve({ Name: '/app/p', Value: TOKEN });
+        topicReads++;
+        return topicReads === 1
+          ? Promise.reject(Object.assign(new Error('Rate exceeded'), { name: 'ThrottlingException' }))
+          : Promise.resolve({ TopicName: TOPIC, DisplayName: 'd' });
+      });
+      await makeEngine().deploy(STACK, template());
+      expect(topicReads).toBe(2);
+      expect(callsFor(provider.create, 'Topic')).toHaveLength(0);
+      expect(callsFor(provider.delete, 'Topic')).toHaveLength(0);
+      expect(lines(logger.error).join('\n')).not.toContain('reading the resource back');
+    });
+
     it('UPDATES a Number value that rotated, which no needle can key', async () => {
       const state = v11State();
       state.resources['Queue'] = {
@@ -636,6 +699,54 @@ describe('DeployEngine - NoEcho parameter persistence under schema v11', () => {
   });
 
   describe('the migration witness (a record a pre-v11 binary wrote)', () => {
+    // go-to-k/cdkd#7269: the echo-fidelity readback (#4656) asks a throttle
+    // again: one throttled read reads as the answered one, and a throttle on
+    // every attempt ends as a non-throttle failure does.
+    describe('the echo-fidelity readback under a throttle', () => {
+      const topicReads = (failFor: (n: number) => Error | undefined) => {
+        let n = 0;
+        provider.readCurrentState.mockImplementation((physicalId: string) => {
+          if (physicalId !== TOPIC_ARN) return Promise.resolve({ Name: '/app/p', Value: TOKEN });
+          n++;
+          const failure = failFor(n);
+          return failure ? Promise.reject(failure) : Promise.resolve({ TopicName: TOPIC, DisplayName: 'd' });
+        });
+        return () => n;
+      };
+      const throttle = () => Object.assign(new Error('Rate exceeded'), { name: 'ThrottlingException' });
+      const outcome = () => ({
+        create: callsFor(provider.create, 'Topic').length,
+        update: callsFor(provider.update, 'Topic').length,
+        delete: callsFor(provider.delete, 'Topic').length,
+        topic: lastSaved().resources['Topic']!.properties['TopicName'],
+      });
+
+      it('one throttled read: the same outcome as an answered one', async () => {
+        stateBackend.getState.mockResolvedValue({ state: v10State(), etag: 'etag-old' });
+        await makeEngine().deploy(STACK, template());
+        const answered = outcome();
+        vi.clearAllMocks();
+        stateBackend.getState.mockResolvedValue({ state: v10State(), etag: 'etag-old' });
+        const reads = topicReads((n) => (n === 1 ? throttle() : undefined));
+        await makeEngine().deploy(STACK, template());
+        expect(reads()).toBe(2);
+        expect(outcome()).toEqual(answered);
+      });
+
+      it('a throttle on every attempt: the outcome of any failed read', async () => {
+        stateBackend.getState.mockResolvedValue({ state: v10State(), etag: 'etag-old' });
+        topicReads(() => new Error('boom'));
+        await makeEngine().deploy(STACK, template()).catch(() => undefined);
+        const failed = outcome();
+        vi.clearAllMocks();
+        stateBackend.getState.mockResolvedValue({ state: v10State(), etag: 'etag-old' });
+        const reads = topicReads(() => throttle());
+        await makeEngine().deploy(STACK, template()).catch(() => undefined);
+        expect(reads()).toBe(GUARD_READ_MAX_THROTTLE_RETRIES + 1);
+        expect(outcome()).toEqual(failed);
+      });
+    });
+
     it('skips an unchanged value with no comparison readback, and the save migrates the record', async () => {
       stateBackend.getState.mockResolvedValue({ state: v10State(), etag: 'etag-old' });
       await makeEngine().deploy(STACK, template());
@@ -656,6 +767,38 @@ describe('DeployEngine - NoEcho parameter persistence under schema v11', () => {
       expect(allSaved()).not.toContain(TOKEN);
       expect(JSON.stringify(saved.resources['Topic']!.properties)).not.toContain(TOPIC);
     });
+
+    it.each([
+      ['an unchanged value', TOKEN, TOPIC],
+      ['a changed value', TOKEN2, TOPIC],
+    ])(
+      'reads an EMPTY noEchoLeaves exactly as an absent one, over %s (go-to-k/cdkd#7194)',
+      async (_case, paramValue, topicName) => {
+        // A v11+ save positioned these records with none (the parameter was
+        // not NoEcho then); the parameter is NoEcho now.
+        const runWith = async (empty: boolean): Promise<string> => {
+          for (const fn of Object.values(provider)) fn.mockClear();
+          stateBackend.saveState.mockClear();
+          const state = v10State(paramValue, topicName);
+          if (empty) {
+            state.resources['Param']!.noEchoLeaves = [];
+            state.resources['Topic']!.noEchoLeaves = [];
+          }
+          stateBackend.getState.mockResolvedValue({ state, etag: 'etag-old' });
+          await makeEngine().deploy(STACK, template());
+          return JSON.stringify({
+            calls: Object.fromEntries(
+              Object.entries(provider).map(([name, fn]) => [name, fn.mock.calls])
+            ),
+            saved: lastSaved().resources,
+          });
+        };
+        const absent = await runWith(false);
+        const empty = await runWith(true);
+        expect(JSON.parse(empty)).toEqual(JSON.parse(absent));
+        expect(allSaved()).not.toContain(TOKEN);
+      }
+    );
 
     it('UPDATES when the stored plaintext differs from the value this deploy binds', async () => {
       stateBackend.getState.mockResolvedValue({ state: v10State(TOKEN2), etag: 'etag-old' });
@@ -724,6 +867,136 @@ describe('DeployEngine - NoEcho parameter persistence under schema v11', () => {
       const cr = lastSaved().resources['Cr']!;
       expect(cr.noEchoAttributeNames).toEqual(['Count', 'Pin', 'Secret']);
       expect(cr.attributes).toEqual({ Secret: '***', Pin: '***', Count: '***' });
+    });
+
+    it('drops a custom resource attribute KEY equal to a 1-3 character NoEcho input, keeping one that only contains it (go-to-k/cdkd#7181)', async () => {
+      stateBackend.getState.mockResolvedValue({ state: null, etag: undefined });
+      provider.create.mockImplementation((logicalId: string) =>
+        Promise.resolve(
+          logicalId === 'Cr'
+            ? { physicalId: 'cr-1', attributes: { abc: 'k-short', xabcx: 'k-contains', Plain: 'ok' } }
+            : { physicalId: `${logicalId}-phys`, attributes: {} }
+        )
+      );
+      await makeEngine().deploy(
+        STACK,
+        template(TOKEN, {
+          Cr: {
+            Type: 'Custom::Thing',
+            Properties: { ServiceToken: 'arn:aws:lambda:us-east-1:1:function:h', Pin: { Ref: 'Short' } },
+          },
+        })
+      );
+      const cr = lastSaved().resources['Cr']!;
+      expect(cr.properties['Pin']).toBe('***');
+      expect(cr.attributes).toEqual({ xabcx: 'k-contains', Plain: 'ok' });
+    });
+
+    describe('a custom resource attribute EQUAL to a 1-3 character NoEcho input under another name (go-to-k/cdkd#7183)', () => {
+      const CR = { Type: 'Custom::Thing', Properties: { ServiceToken: 'arn:aws:lambda:us-east-1:1:function:h', Pin: { Ref: 'Short' } } };
+      const crReturns = (attributes: Record<string, unknown>): void => {
+        provider.create.mockImplementation((logicalId: string) =>
+          Promise.resolve(logicalId === 'Cr' ? { physicalId: 'cr-1', attributes } : { physicalId: `${logicalId}-phys`, attributes: {} })
+        );
+      };
+      beforeEach(() => stateBackend.getState.mockResolvedValue({ state: null, etag: undefined }));
+
+      it('masks and declares one no template Fn::GetAtt reads; one that only CONTAINS the value is untouched', async () => {
+        crReturns({ Other: 'abc', Contains: 'xabcx', Plain: 'ok' });
+        await makeEngine().deploy(STACK, template(TOKEN, { Cr: CR }));
+        const cr = lastSaved().resources['Cr']!;
+        expect(cr.attributes).toEqual({ Other: '***', Contains: 'xabcx', Plain: 'ok' });
+        expect(cr.noEchoAttributeNames).toEqual(['Other']);
+      });
+
+      it.each([
+        ['an Fn::GetAtt', { 'Fn::GetAtt': ['Cr', 'Other'] }],
+        ['an Fn::Sub ${X.Attr}', { 'Fn::Sub': '${Cr.Other}' }],
+      ])('keeps one %s reads in the clear and undeclared, so that reader keeps resolving it', async (_label, value) => {
+        crReturns({ Other: 'abc' });
+        const reader = (name: string) => ({ Type: 'AWS::SSM::Parameter', Properties: { Name: '/app/r', Type: 'String', Description: name, Value: value } });
+        await makeEngine().deploy(STACK, template(TOKEN, { Cr: CR, Reader: reader('d1') }));
+        const first = lastSaved();
+        expect(first.resources['Cr']!.attributes).toEqual({ Other: 'abc' });
+        expect(first.resources['Cr']!.noEchoAttributeNames).toBeUndefined();
+        // A later deploy changes only the reader. The producer's update returns no `Data`, so the
+        // reader resolves the attribute the record CARRIED, in the clear.
+        stateBackend.getState.mockResolvedValue({ state: first, etag: 'etag-1' });
+        await makeEngine().deploy(STACK, template(TOKEN, { Cr: CR, Reader: reader('d2') }));
+        expect(callsFor(provider.update, 'Reader')).toHaveLength(1);
+        expect(lastSaved().resources['Reader']!.properties['Description']).toBe('d2');
+        expect(callsFor(provider.update, 'Reader')[0]![3]).toMatchObject({ Value: 'abc' });
+      });
+
+      it('refuses a reader a LATER template adds while the producer does not run, naming the remedy (the stated cost)', async () => {
+        crReturns({ Other: 'abc' });
+        await makeEngine().deploy(STACK, template(TOKEN, { Cr: CR }));
+        const first = lastSaved();
+        expect(first.resources['Cr']!.noEchoAttributeNames).toEqual(['Other']);
+        stateBackend.getState.mockResolvedValue({ state: first, etag: 'etag-1' });
+        const error = await makeEngine()
+          .deploy(
+            STACK,
+            template(TOKEN, {
+              Cr: CR,
+              Reader: { Type: 'AWS::SSM::Parameter', Properties: { Name: '/app/r', Type: 'String', Value: { 'Fn::GetAtt': ['Cr', 'Other'] } } },
+            })
+          )
+          .then(
+            () => undefined,
+            (e: unknown) => e
+          );
+        const text = String(error) + lines(logger.error).join('\n');
+        expect(text).toContain('declared that attribute NoEcho');
+        expect(callsFor(provider.create, 'Reader')).toHaveLength(0);
+      });
+
+      it('declares one equal to a NoEcho input the physical id contains (a needle-length value, under any name)', async () => {
+        provider.create.mockImplementation((logicalId: string) =>
+          Promise.resolve(
+            logicalId === 'Cr'
+              ? { physicalId: `cr-${TOPIC}`, attributes: { Name: TOPIC, Plain: 'ok' } }
+              : { physicalId: `${logicalId}-phys`, attributes: {} }
+          )
+        );
+        await makeEngine().deploy(
+          STACK,
+          template(TOKEN, { Cr: { Type: 'Custom::Thing', Properties: { ServiceToken: 'arn:aws:lambda:us-east-1:1:function:h', Topic: { Ref: 'TopicName' } } } })
+        );
+        const cr = lastSaved().resources['Cr']!;
+        expect(cr.attributes).toEqual({ Name: '***', Plain: 'ok' });
+        expect(cr.noEchoAttributeNames).toEqual(['Name']);
+      });
+
+      it('declares nothing on equality when a template names an attribute through an expression', async () => {
+        crReturns({ Other: 'abc' });
+        await makeEngine().deploy(
+          STACK,
+          template(TOKEN, {
+            Cr: CR,
+            Reader: { Type: 'AWS::SSM::Parameter', Properties: { Name: '/app/r', Type: 'String', Value: { 'Fn::GetAtt': ['Cr', { Ref: 'Plain' }] } } },
+          })
+        );
+        expect(lastSaved().resources['Cr']!.noEchoAttributeNames).toBeUndefined();
+      });
+
+      it('declares nothing for a resource that is not a custom resource (its attributes are AWS text)', async () => {
+        provider.create.mockImplementation((logicalId: string) =>
+          Promise.resolve(logicalId === 'Thing' ? { physicalId: 'thing-1', attributes: { Other: 'abc' } } : { physicalId: `${logicalId}-phys`, attributes: {} })
+        );
+        await makeEngine().deploy(STACK, template(TOKEN, { Thing: { Type: 'AWS::SNS::Topic', Properties: { DisplayName: { Ref: 'Short' } } } }));
+        const thing = lastSaved().resources['Thing']!;
+        expect(thing.attributes).toEqual({ Other: 'abc' });
+        expect(thing.noEchoAttributeNames).toBeUndefined();
+      });
+
+      it('never declares one equal to the stack name, which is public', async () => {
+        crReturns({ Other: 'abc' });
+        await makeEngine().deploy('abc', template(TOKEN, { Cr: CR }));
+        const cr = lastSaved().resources['Cr']!;
+        expect(cr.attributes).toEqual({ Other: 'abc' });
+        expect(cr.noEchoAttributeNames).toBeUndefined();
+      });
     });
 
     it('declares and masks an attribute that ECHOES a NoEcho parameter value, in the producer and its same-run reader', async () => {

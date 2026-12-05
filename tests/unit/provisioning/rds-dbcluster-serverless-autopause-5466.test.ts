@@ -10,7 +10,7 @@ vi.mock('@aws-sdk/client-rds', async () => {
   const actual = await vi.importActual('@aws-sdk/client-rds');
   return {
     ...actual,
-    RDSClient: vi.fn().mockImplementation(() => ({
+    RDSClient: vi.fn(() => ({
       send: mockSend,
       config: { region: () => Promise.resolve('us-east-1') },
     })),
@@ -23,7 +23,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -37,6 +37,7 @@ vi.mock('../../../src/utils/logger.js', () => {
 });
 
 import { RDSProvider } from '../../../src/provisioning/providers/rds-provider.js';
+import type { UpdateContext } from '../../../src/types/resource.js';
 
 const TYPE = 'AWS::RDS::DBCluster';
 const LIVE_CLUSTER = {
@@ -152,9 +153,9 @@ describe('RDSProvider DBCluster SecondsUntilAutoPause (issue #5466)', () => {
     });
   });
 
-  it('sends the block without SecondsUntilAutoPause when the template drops it, as CloudFormation does', async () => {
-    // Measured (us-east-1): CloudFormation sends the block without the member
-    // and AWS resets the delay to its 300-second default.
+  it('sends the 300-second default when the template drops SecondsUntilAutoPause (go-to-k/cdkd#7697)', async () => {
+    // Measured (us-east-1): RDS keeps an omitted delay on ModifyDBCluster,
+    // while CloudFormation's removal leaves the 300-second default.
     await provider.update(
       'MyCluster',
       'my-cluster',
@@ -164,8 +165,81 @@ describe('RDSProvider DBCluster SecondsUntilAutoPause (issue #5466)', () => {
     );
 
     const sent = sentInput('ModifyDBClusterCommand')['ServerlessV2ScalingConfiguration'];
-    expect(sent).toEqual({ MinCapacity: 0, MaxCapacity: 1 });
-    expect(Object.keys(sent as object)).not.toContain('SecondsUntilAutoPause');
+    expect(sent).toEqual({ MinCapacity: 0, MaxCapacity: 1, SecondsUntilAutoPause: 300 });
+  });
+
+  it('sends no SecondsUntilAutoPause for a dropped delay once MinCapacity leaves 0 (go-to-k/cdkd#7697)', async () => {
+    // RDS refuses the member above MinCapacity 0 and drops the delay itself.
+    await provider.update(
+      'MyCluster',
+      'my-cluster',
+      TYPE,
+      { ...base, ServerlessV2ScalingConfiguration: { MinCapacity: 0.5, MaxCapacity: 1 } },
+      { ...base, ServerlessV2ScalingConfiguration: { MinCapacity: 0, MaxCapacity: 1, SecondsUntilAutoPause: 1800 } }
+    );
+
+    const sent = sentInput('ModifyDBClusterCommand')['ServerlessV2ScalingConfiguration'];
+    expect(sent).toEqual({ MinCapacity: 0.5, MaxCapacity: 1 });
+  });
+
+  it('a rollback replay back to a record without the delay restores the default (go-to-k/cdkd#7697)', async () => {
+    // The revert arm hands the pre-deploy RECORD as the desired bag and the
+    // failed deploy's template as the previous one.
+    await provider.update(
+      'MyCluster',
+      'my-cluster',
+      TYPE,
+      { ...base, ServerlessV2ScalingConfiguration: { MinCapacity: 0, MaxCapacity: 1 } },
+      { ...base, ServerlessV2ScalingConfiguration: { MinCapacity: 0, MaxCapacity: 1, SecondsUntilAutoPause: 1800 } },
+      { replayingState: true } satisfies UpdateContext
+    );
+
+    const sent = sentInput('ModifyDBClusterCommand')['ServerlessV2ScalingConfiguration'];
+    expect(sent).toEqual({ MinCapacity: 0, MaxCapacity: 1, SecondsUntilAutoPause: 300 });
+  });
+
+  it('drift --revert sends the delay its readback-borne desired bag names (go-to-k/cdkd#7697)', async () => {
+    await provider.update(
+      'MyCluster',
+      'my-cluster',
+      TYPE,
+      { ...base, ServerlessV2ScalingConfiguration: { MinCapacity: 0, MaxCapacity: 1, SecondsUntilAutoPause: 600 } },
+      { ...base, ServerlessV2ScalingConfiguration: { MinCapacity: 0, MaxCapacity: 1, SecondsUntilAutoPause: 900 } },
+      { desiredFromAwsReadback: true } satisfies UpdateContext
+    );
+
+    const sent = sentInput('ModifyDBClusterCommand')['ServerlessV2ScalingConfiguration'];
+    expect(sent).toEqual({ MinCapacity: 0, MaxCapacity: 1, SecondsUntilAutoPause: 600 });
+  });
+
+  it('drift --revert of an undeclared delay sends the default against a readback previous (go-to-k/cdkd#7697)', async () => {
+    // The template never declared the delay (the readback-borne desired bag
+    // lacks it), while the previous bag is the readback, which names it at
+    // MinCapacity 0: the revert puts back the default the template means.
+    await provider.update(
+      'MyCluster',
+      'my-cluster',
+      TYPE,
+      { ...base, ServerlessV2ScalingConfiguration: { MinCapacity: 0, MaxCapacity: 1 } },
+      { ...base, ServerlessV2ScalingConfiguration: { MinCapacity: 0, MaxCapacity: 1, SecondsUntilAutoPause: 900 } },
+      { desiredFromAwsReadback: true } satisfies UpdateContext
+    );
+
+    const sent = sentInput('ModifyDBClusterCommand')['ServerlessV2ScalingConfiguration'];
+    expect(sent).toEqual({ MinCapacity: 0, MaxCapacity: 1, SecondsUntilAutoPause: 300 });
+  });
+
+  it('sends no SecondsUntilAutoPause when neither template declared it (go-to-k/cdkd#7697)', async () => {
+    await provider.update(
+      'MyCluster',
+      'my-cluster',
+      TYPE,
+      { ...base, ServerlessV2ScalingConfiguration: { MinCapacity: 0, MaxCapacity: 2 } },
+      { ...base, ServerlessV2ScalingConfiguration: { MinCapacity: 0, MaxCapacity: 1 } }
+    );
+
+    const sent = sentInput('ModifyDBClusterCommand')['ServerlessV2ScalingConfiguration'];
+    expect(sent).toEqual({ MinCapacity: 0, MaxCapacity: 2 });
   });
 
   it('reads SecondsUntilAutoPause back for drift', async () => {
@@ -184,16 +258,17 @@ describe('RDSProvider DBCluster SecondsUntilAutoPause (issue #5466)', () => {
       provider.getDriftUnknownPaths(TYPE, {
         ServerlessV2ScalingConfiguration: { MinCapacity: 0, MaxCapacity: 1, SecondsUntilAutoPause: 600 },
       })
-    ).toEqual([]);
+    ).not.toContain(path);
     expect(
       provider.getDriftUnknownPaths(TYPE, {
         ServerlessV2ScalingConfiguration: { MinCapacity: 0.5, MaxCapacity: 1 },
       })
-    ).toEqual([path]);
-    expect(provider.getDriftUnknownPaths(TYPE, { Engine: 'aurora-postgresql' })).toEqual([path]);
+    ).toContain(path);
+    expect(provider.getDriftUnknownPaths(TYPE, { Engine: 'aurora-postgresql' })).toContain(path);
     // An absent or empty bag records nothing to scope by: the path is compared.
-    expect(provider.getDriftUnknownPaths(TYPE, {})).toEqual([]);
-    expect(provider.getDriftUnknownPaths(TYPE)).toEqual([]);
+    // (go-to-k/cdkd#5639's never-read keys are listed on every bag.)
+    expect(provider.getDriftUnknownPaths(TYPE, {})).not.toContain(path);
+    expect(provider.getDriftUnknownPaths(TYPE)).not.toContain(path);
     // The cluster path never reaches a DB instance (whose own unreadable flags
     // are go-to-k/cdkd#2762's).
     expect(provider.getDriftUnknownPaths('AWS::RDS::DBInstance', {})).not.toContain(path);

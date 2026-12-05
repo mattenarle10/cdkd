@@ -35,7 +35,7 @@ vi.mock('../../../src/cli/config-loader.js', () => ({
 }));
 
 vi.mock('../../../src/utils/aws-clients.ts', () => ({
-  AwsClients: vi.fn().mockImplementation(() => ({
+  AwsClients: vi.fn(() => ({
     get s3() {
       return {};
     },
@@ -52,7 +52,7 @@ const mockListStacks = vi.hoisted(() => vi.fn());
 const mockVerifyBucketExists = vi.hoisted(() => vi.fn(async () => undefined));
 const mockRotateCreateTokenNonce = vi.hoisted(() => vi.fn(async () => undefined));
 vi.mock('../../../src/state/s3-state-backend.js', () => ({
-  S3StateBackend: vi.fn().mockImplementation(() => ({
+  S3StateBackend: vi.fn(() => ({
     destroyClient: vi.fn(),
     getState: mockGetState,
     saveState: mockSaveState,
@@ -70,7 +70,7 @@ const mockAcquireLock = vi.hoisted(() => vi.fn(async () => true));
 const mockGetLockInfo = vi.hoisted(() => vi.fn<() => Promise<unknown>>(async () => null));
 const mockReleaseLock = vi.hoisted(() => vi.fn(async () => undefined));
 vi.mock('../../../src/state/lock-manager.js', () => ({
-  LockManager: vi.fn().mockImplementation(() => ({
+  LockManager: vi.fn(() => ({
     acquireLock: mockAcquireLock,
     getLockInfo: mockGetLockInfo,
     releaseLock: mockReleaseLock,
@@ -79,7 +79,7 @@ vi.mock('../../../src/state/lock-manager.js', () => ({
 
 const mockSynthesize = vi.hoisted(() => vi.fn());
 vi.mock('../../../src/synthesis/synthesizer.js', () => ({
-  Synthesizer: vi.fn().mockImplementation(() => ({
+  Synthesizer: vi.fn(() => ({
     synthesize: mockSynthesize,
   })),
   synthesisStatusMessage: (_app: unknown, msg: string) => msg,
@@ -92,7 +92,7 @@ vi.mock('../../../src/provisioning/register-providers.js', () => ({
 }));
 
 vi.mock('../../../src/provisioning/provider-registry.js', () => ({
-  ProviderRegistry: vi.fn().mockImplementation(() => ({
+  ProviderRegistry: vi.fn(() => ({
     getProvider: vi.fn(() => ({ getAttribute: vi.fn(async () => undefined) })),
   })),
 }));
@@ -323,6 +323,26 @@ describe('cdkd orphan (per-resource)', () => {
     ).rejects.toThrow();
     const message = String(errorSpy.mock.calls[0]?.[0] ?? '');
     expect(message).toMatch(/All construct paths must reference the same stack/);
+  });
+
+  it("refuses the name's only record in another region than the app pins (go-to-k/cdkd#7430)", async () => {
+    mockSynthesize.mockResolvedValue({
+      stacks: [
+        {
+          stackName: 'MyStack',
+          displayName: 'MyStack',
+          template: templateWith({ Bucket: 'MyStack/Bucket' }),
+          region: 'us-west-2',
+        },
+      ],
+    });
+    mockListStacks.mockResolvedValue([{ stackName: 'MyStack', region: 'us-east-1' }]);
+    await expect(runOrphan(['MyStack/Bucket', '--app', 'noop', '--yes'])).rejects.toThrow();
+    const message = String(errorSpy.mock.calls[0]?.[0] ?? '');
+    expect(message).toContain("No state found for stack MyStack in region us-west-2 (the app's env.region)");
+    expect(message).toContain('Its name has state in us-east-1, another deployment');
+    expect(mockGetState).not.toHaveBeenCalled();
+    expect(mockSaveState).not.toHaveBeenCalled();
   });
 
   it('errors when no app is configured', async () => {
@@ -760,8 +780,12 @@ describe('cdkd orphan (per-resource)', () => {
         // `readLegacyRegion` lists a legacy key under its body's region, so a
         // `--stack-region` naming it selects the record — dropping it would
         // widen the remedy to every region holding the name.
+        // The app pins us-east-1, so the record is selected explicitly: a record
+        // in another region is never taken by default (go-to-k/cdkd#7430).
         mockListStacks.mockResolvedValue([{ stackName: 'MyStack', region: 'eu-west-1' }]);
-        await expect(runOrphan(['MyStack/Bucket', '--app', 'noop', '--yes'])).rejects.toThrow();
+        await expect(
+          runOrphan(['MyStack/Bucket', '--app', 'noop', '--yes', '--stack-region', 'eu-west-1'])
+        ).rejects.toThrow();
         const message = String(errorSpy.mock.calls[0]?.[0] ?? '');
         expect(dropCommand(message)).toBe(
           'cdkd state orphan MyStack --stack-region eu-west-1 --state-bucket test-bucket'
@@ -1817,5 +1841,46 @@ describe('cdkd orphan: a construct path under a CDK Stage (go-to-k/cdkd#3943)', 
       "Error: Construct path 'MyStage/Api/Bucket' does not start with the path of any stack " +
         'in the synthesized app. The assembly has no stacks'
     );
+  });
+
+  // go-to-k/cdkd#5807: a failed context lookup blocks only the stack orphaned from.
+  describe('a failed context lookup (go-to-k/cdkd#5807)', () => {
+    function arrange(): void {
+      mockSynthesize.mockResolvedValue({
+        stacks: ['Asking', 'Other'].map((name) => ({
+          stackName: name,
+          displayName: name,
+          template: templateWith({ Bucket: `${name}/Bucket` }),
+          region: 'us-east-1',
+          ...(name === 'Asking' && {
+            messages: [{ level: 'error', path: '/Asking', message: 'AccessDenied' }],
+          }),
+        })),
+        failedLookups: [{ key: 'ssm:k', error: 'AccessDenied' }],
+      });
+    }
+
+    it('refuses the stack that asked, before any state read', async () => {
+      arrange();
+
+      await expect(runOrphan(['Asking/Bucket', '--app', 'noop', '--yes'])).rejects.toThrow(
+        'process.exit-mock'
+      );
+      expect(mockSynthesize.mock.calls[0]![0]).toMatchObject({ failedLookupsCheckedByCaller: true });
+      expect(reported()).toContain('Context lookup failed: ssm:k: AccessDenied');
+      expect(mockListStacks).not.toHaveBeenCalled();
+      expect(mockGetState).not.toHaveBeenCalled();
+      expect(mockSaveState).not.toHaveBeenCalled();
+    });
+
+    it('proceeds for a stack that did not ask', async () => {
+      arrange();
+
+      await expect(runOrphan(['Other/Bucket', '--app', 'noop', '--yes'])).rejects.toThrow(
+        'process.exit-mock'
+      );
+      expect(reported()).not.toContain('Context lookup failed');
+      expect(mockListStacks).toHaveBeenCalled();
+    });
   });
 });

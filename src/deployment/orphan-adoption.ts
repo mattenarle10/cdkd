@@ -34,6 +34,7 @@
  * decision can be tested without an engine.
  */
 
+import { displayPhysicalId } from '../provisioning/secret-physical-id.js';
 import { alternateNamePropertiesFor } from '../provisioning/resource-name.js';
 import type { CloudFormationTemplate, ResourceProvider } from '../types/resource.js';
 import { isReadableBag, type ResourceState, type StackOrphanRecord } from '../types/state.js';
@@ -44,8 +45,14 @@ import {
   displaySafe,
   safeMsg,
 } from '../utils/display-safe.js';
+import { cdkdRemedy } from '../utils/pasteable-command.js';
 import { describeAwsFailure } from '../utils/aws-failure-text.js';
 import { carriesSecretMask } from './secret-redaction.js';
+import { isUsableIdentityValue } from './recorded-identity-attributes.js';
+import { recordedIdentityId } from '../provisioning/recorded-identity.js';
+import { stateOrphanRecordRemedy } from '../provisioning/state-orphan-remedy.js';
+import { RESOURCE_NOT_FOUND } from '../types/resource.js';
+import { withGuardReadRetry } from './guard-read-retry.js';
 
 /**
  * What the pre-pass decided. Every field is always present so a caller cannot
@@ -235,10 +242,11 @@ export async function planOrphanAdoption(params: {
       if (declared?.Type !== record.state.resourceType) continue;
       outcome.warnings.push(
         `${displayIdent(record.logicalId)} (${displayIdent(record.state.resourceType)}) was ` +
-          `left in AWS by an earlier rollback as ${displaySafe(record.state.physicalId)} ` +
+          `left in AWS by an earlier rollback as ${displaySafe(displayPhysicalId(record.state.resourceType, record.state.physicalId))} ` +
           '(DeletionPolicy: Retain). This deploy does not take it back: it creates a new ' +
           'resource under a new name, as CloudFormation does. To manage the kept resource ' +
-          "again, adopt it with 'cdkd import'."
+          // With the run's flags, `--aws-emulator` included (go-to-k/cdkd#6245).
+          `again, adopt it with: ${cdkdRemedy('cdkd import')}`
       );
     }
     return outcome;
@@ -278,7 +286,7 @@ export async function planOrphanAdoption(params: {
     // one.
     const shownId = displayIdent(logicalId);
     const shownType = displayIdent(state.resourceType);
-    const shownPhysicalId = displaySafe(state.physicalId);
+    const shownPhysicalId = displaySafe(displayPhysicalId(state.resourceType, state.physicalId));
 
     // Already managed? Then the record describes a past that state has moved
     // on from — drop it, before any AWS call. Splicing over the live record
@@ -326,14 +334,21 @@ export async function planOrphanAdoption(params: {
     // says, so a resource the user deleted by hand always clears its record.
     let found;
     try {
-      found = await provider.import({
-        logicalId,
-        resourceType: state.resourceType,
-        stackName: params.stackName,
-        region: params.region,
-        properties: state.properties,
-        knownPhysicalId: state.physicalId,
-      });
+      const lookup = provider.import.bind(provider);
+      // go-to-k/cdkd#7269: a throttle is re-asked, never the not-adopted
+      // arm below that walks the deploy into the collision.
+      found = await withGuardReadRetry(
+        () =>
+          lookup({
+            logicalId,
+            resourceType: state.resourceType,
+            stackName: params.stackName,
+            region: params.region,
+            properties: state.properties,
+            knownPhysicalId: state.physicalId,
+          }),
+        logicalId
+      );
     } catch (error) {
       // A throw is NOT absence. A throttle or a transient network failure that
       // dropped the record would lose the only trace of a live, billing
@@ -360,7 +375,7 @@ export async function planOrphanAdoption(params: {
       outcome.remaining.push(record);
       outcome.notices.push(
         `${shownId} (${shownType}): cdkd asked about ${shownPhysicalId} and its ` +
-          `provider answered for ${displaySafe(found.physicalId)} — not adopting.`
+          `provider answered for ${displaySafe(displayPhysicalId(state.resourceType, found.physicalId))} — not adopting.`
       );
       continue;
     }
@@ -444,6 +459,30 @@ export async function planOrphanAdoption(params: {
       continue;
     }
 
+    // (d2) Is the resource holding the name the one cdkd created
+    // (go-to-k/cdkd#6655)? A name match is not identity: a hand-deleted
+    // orphan's name can be taken again. Compared only where the record holds
+    // an AWS-minted id; a legacy record without one adopts as before.
+    const identity = await orphanIdentityVerdict(provider, state, found.attributes, params.region);
+    if (identity.verdict === 'differs') {
+      outcome.refusals.push(
+        `${shownId}: the ${shownType} now holding ${shownPhysicalId} is not the one cdkd ` +
+          `created (its ${identity.attribute} differs from the recorded one), so cdkd will not ` +
+          `adopt it. If that resource belongs in this stack, adopt it with: ` +
+          `${cdkdRemedy('cdkd import')}; otherwise free the name before deploying again.`
+      );
+      outcome.remaining.push(record);
+      continue;
+    }
+    if (identity.verdict === 'unverified') {
+      outcome.warnings.push(
+        `${shownId} (${shownType}): cdkd could not read the ${identity.attribute} of ` +
+          `${shownPhysicalId} to confirm it is the resource cdkd created, and adopts it by its ` +
+          `name. If it is not, drop its record after this deploy with ` +
+          `${stateOrphanRecordRemedy(undefined, logicalId)}.`
+      );
+    }
+
     // (e) Adopt: the RECORDED state, with attributes refreshed from the
     // readback. Attributes are MERGED rather than replaced — a provider whose
     // `import()` reports a narrower set than `create()` did would otherwise
@@ -520,6 +559,68 @@ export async function planOrphanAdoption(params: {
 }
 
 /**
+ * go-to-k/cdkd#6655: the live holder of an orphan record's name, judged
+ * against the AWS-minted id the record carries (`SURVIVOR_IDENTITY_ATTRIBUTES`).
+ *
+ * - `none`: the type has no table entry, or the record holds no usable id (a
+ *   legacy record, a masked or secret-reference value): adopted as before.
+ *   A record WITHOUT the key acquires the id `import()` returned through the
+ *   attribute merge (trust on first use); a masked one stays masked, since a
+ *   recorded value always wins that merge.
+ * - `match` / `differs`: the live id is the recorded one / another one.
+ * - `unverified`: no usable live id (D5: adopted, with a warning).
+ *
+ * The live id is the one the existence check's `import()` already returned
+ * (every SDK provider of the listed types returns it), so the usual path adds
+ * no call. Only when `import()` did not return a usable one is the record's
+ * provider asked once through `resourceIdentity`, on this adoption path only:
+ * an SDK import whose response lacked the id. A Cloud Control record whose
+ * model masked it is `unverified`, since Cloud Control has no
+ * `resourceIdentity`. A throw or `RESOURCE_NOT_FOUND` there is `unverified`,
+ * never a refusal.
+ *
+ * One read decides `differs`, without the delete path's delayed re-read
+ * (`RECORDED_IDENTITY_REREAD_DELAY_MS`): an orphan is adopted on a deploy
+ * after the rollback, not right after a same-name replacement, and a refusal
+ * deletes nothing, so a lagging read costs only a re-run.
+ */
+async function orphanIdentityVerdict(
+  provider: ResourceProvider,
+  state: ResourceState,
+  importedAttributes: Record<string, unknown> | undefined,
+  region: string
+): Promise<
+  { verdict: 'none' | 'match' } | { verdict: 'differs' | 'unverified'; attribute: string }
+> {
+  const recorded = recordedIdentityId(state.resourceType, {
+    recordedAttributes: isReadableBag(state.attributes) ? state.attributes : undefined,
+  });
+  if (recorded === undefined) return { verdict: 'none' };
+  let live: unknown =
+    importedAttributes !== undefined && Object.hasOwn(importedAttributes, recorded.key)
+      ? importedAttributes[recorded.key]
+      : undefined;
+  if (!isUsableIdentityValue(live) && typeof provider.resourceIdentity === 'function') {
+    try {
+      const read = provider.resourceIdentity.bind(provider);
+      // go-to-k/cdkd#7269: a throttle is re-asked, never `unverified` at once.
+      live = await withGuardReadRetry(
+        () => read(state.physicalId, state.resourceType, { expectedRegion: region }),
+        state.resourceType
+      );
+    } catch {
+      live = undefined;
+    }
+  }
+  if (live === RESOURCE_NOT_FOUND || !isUsableIdentityValue(live)) {
+    return { verdict: 'unverified', attribute: recorded.key };
+  }
+  return live === recorded.value
+    ? { verdict: 'match' }
+    : { verdict: 'differs', attribute: recorded.key };
+}
+
+/**
  * How many unreadable sibling rows the claim scan's debug line names before
  * it says "and N more" — the same cap `namedEntriesClause` takes for the
  * user-facing texts (go-to-k/cdkd#3202 review).
@@ -531,7 +632,8 @@ export interface SiblingStateReader {
   listStacks(): Promise<readonly { stackName: string; region?: string }[]>;
   getState(
     stackName: string,
-    region: string
+    region: string,
+    options?: { readOnly?: boolean }
   ): Promise<{ state: { resources: Record<string, { physicalId: string }> } } | null>;
 }
 
@@ -600,7 +702,7 @@ export function makeSiblingClaimReader(params: {
       // in `orphan-adoption-wiring.test.ts`.
       if (ref.region === undefined) continue;
       try {
-        const sibling = await stateBackend.getState(ref.stackName, ref.region);
+        const sibling = await stateBackend.getState(ref.stackName, ref.region, { readOnly: true });
         if (!sibling) continue;
         // The sibling's record is a hand-editable file this stack does not
         // own, so its shape is checked here rather than trusted

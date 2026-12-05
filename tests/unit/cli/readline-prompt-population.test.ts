@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vite-plus/test';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, relative, sep } from 'node:path';
+import { stateSourceRelPaths } from './_state-source.js';
 
 /**
  * Issue [#2275](https://github.com/go-to-k/cdkd/issues/2275) was a DUPLICATION
@@ -120,9 +121,10 @@ const EXPECTED: Readonly<Record<string, { readonly sites: number; readonly why: 
     why:
       'THE shared helpers. `confirmOrRefuse` carries issue #2275\'s guard; ' +
       '`promptYesNo` is the deliberate default-YES carve-out whose only caller ' +
-      '(`deploy.ts`) short-circuits on a non-TTY before reaching it.',
+      '(`deploy/command.ts`) short-circuits on a non-TTY before reaching it.',
   },
-  'src/cli/commands/destroy-runner.ts': {
+  // Moved with the destroy-runner split (go-to-k/cdkd#5835): `announceOrphansAndConfirm`.
+  'src/cli/commands/destroy-runner/preflight.ts': {
     sites: 1,
     why:
       'The issue #2259 per-stack destroy prompt. Keeps its own inline guard: it ' +
@@ -130,7 +132,8 @@ const EXPECTED: Readonly<Record<string, { readonly sites: number; readonly why: 
       'form, and it sits in the integ-destroy gate scope, so ' +
       'folding it would buy a real-AWS run for a pure refactor.',
   },
-  'src/cli/commands/gc.ts': {
+  // `promptGcConfirm`, moved out of `gc.ts` (go-to-k/cdkd#5835).
+  'src/cli/commands/gc/candidates.ts': {
     sites: 1,
     why: 'Pre-existing guarded prompt (`process.stdin.isTTY` + NON_INTERACTIVE_CONFIRM).',
   },
@@ -146,7 +149,8 @@ const EXPECTED: Readonly<Record<string, { readonly sites: number; readonly why: 
     sites: 1,
     why: 'Pre-existing guarded prompt (`process.stdin.isTTY`, throws a bare Error).',
   },
-  'src/cli/commands/local-invoke-agentcore.ts': {
+  // Moved with the invoke-agentcore split (go-to-k/cdkd#5835): `readStdinLines`.
+  'src/cli/commands/local-invoke-agentcore/event-input.ts': {
     sites: 1,
     why:
       'NOT a confirmation prompt: a line reader over stdin for the interactive ' +
@@ -157,7 +161,8 @@ const EXPECTED: Readonly<Record<string, { readonly sites: number; readonly why: 
 /**
  * The SEVEN files that lost their whole readline interface to the fold. The
  * nine folded SITES are these seven plus two inside `state.ts` (`state orphan`
- * and `state refresh-observed`). `state.ts` kept a third, deliberately unfolded
+ * and `state refresh-observed`, now in `state/orphan.ts` and
+ * `state/refresh-observed.ts`). `state.ts` kept a third, deliberately unfolded
  * one — the `state destroy --all` batch prompt — until that option was removed
  * (go-to-k/cdkd#3865), so it is asserted separately below.
  *
@@ -165,12 +170,16 @@ const EXPECTED: Readonly<Record<string, { readonly sites: number; readonly why: 
  * showing up as an anonymous change in the total.
  */
 const FOLDED_FILES: readonly string[] = [
-  'src/cli/commands/rollback.ts',
+  // `confirm` moved with the rollback split (go-to-k/cdkd#5835).
+  'src/cli/commands/rollback/render.ts',
   'src/cli/commands/orphan.ts',
-  'src/cli/commands/import.ts',
-  'src/cli/commands/export.ts',
-  'src/cli/commands/drift.ts',
-  'src/cli/commands/retire-cfn-stack.ts',
+  // `cdkd import`'s and `cdkd export`'s prompts moved with their splits into
+  // `import/*.ts` and `export/*.ts`.
+  'src/cli/commands/import/import-one.ts',
+  'src/cli/commands/export/command-helpers.ts',
+  'src/cli/commands/drift/plan.ts',
+  // `confirmPrompt` moved with the retire-cfn-stack split (go-to-k/cdkd#5835).
+  'src/cli/commands/retire-cfn-stack/prepare.ts',
   'src/cli/commands/state-migrate.ts',
 ];
 
@@ -235,20 +244,38 @@ describe('readline interface population (issue #2275)', () => {
     // `state.ts` held THREE before the fold: two were folded (`state orphan`,
     // `state refresh-observed`) and the third, the `state destroy --all` batch
     // prompt, went with that option (go-to-k/cdkd#3865).
-    expect(
-      actual['src/cli/commands/state.ts'],
-      'state.ts constructs a readline interface again'
-    ).toBeUndefined();
+    // Since the split (go-to-k/cdkd#5835) that is `state.ts` and every module
+    // under `state/`.
+    const stateFiles = stateSourceRelPaths();
+    expect(stateFiles).toContain('src/cli/commands/state.ts');
+    expect(stateFiles.length).toBeGreaterThan(1);
+    for (const path of stateFiles) {
+      expect(actual[path], `${path} constructs a readline interface again`).toBeUndefined();
+    }
   });
 
   it('every folded site imports the shared guarded helper instead', () => {
     // The complement of the count assertion above: a site could stop
     // constructing an interface by having its prompt DELETED rather than
     // routed, which the counts alone read as an improvement.
-    for (const path of [...FOLDED_FILES, 'src/cli/commands/state.ts']) {
+    // `state.ts`'s two folded sites moved with its split (go-to-k/cdkd#5835):
+    // `state orphan`'s prompt into `state/orphan.ts`, `state refresh-observed`'s
+    // into `state/refresh-observed.ts`.
+    for (const path of [
+      ...FOLDED_FILES,
+      'src/cli/commands/state/orphan.ts',
+      'src/cli/commands/state/refresh-observed.ts',
+    ]) {
       const text = readFileSync(join(REPO_ROOT, path), 'utf-8');
+      // `drift/plan.ts`, `export/command-helpers.ts`, `import/import-one.ts`,
+      // `retire-cfn-stack/prepare.ts`, `rollback/render.ts` and the two
+      // `state/` modules sit one directory below their siblings, so they reach
+      // the helper as `../`.
+      const spec = /^src\/cli\/commands\/(drift|export|import|retire-cfn-stack|rollback|state)\//.test(path)
+        ? '../confirm-prompt.js'
+        : './confirm-prompt.js';
       expect(text, `${path} no longer routes through confirmOrRefuse`).toContain(
-        "import { confirmOrRefuse } from './confirm-prompt.js';"
+        `import { confirmOrRefuse } from '${spec}';`
       );
     }
   });

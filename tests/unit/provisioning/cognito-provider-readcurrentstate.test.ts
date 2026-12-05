@@ -11,7 +11,7 @@ vi.mock('@aws-sdk/client-cognito-identity-provider', async (importOriginal) => {
   const orig = (await importOriginal()) as Record<string, unknown>;
   return {
     ...orig,
-    CognitoIdentityProviderClient: vi.fn().mockImplementation(() => ({
+    CognitoIdentityProviderClient: vi.fn(() => ({
       send: mockSend,
       config: { region: () => Promise.resolve('us-east-1') },
     })),
@@ -24,7 +24,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -60,11 +60,30 @@ describe('KeyConfiguration / IssuerConfiguration drift (#2762)', () => {
   });
 });
 
+describe('DcrConfiguration drift (PR #6630)', () => {
+  it('the OpenDcrEnabled AWS fills in is no drift against a template-only baseline', () => {
+    const declared = { DcrConfiguration: { EnableStatus: 'Enabled' } };
+    const readback = { DcrConfiguration: { EnableStatus: 'Enabled', OpenDcrEnabled: false } };
+    expect(calculateResourceDrift(declared, readback)).toEqual([]);
+  });
+
+  it('a console switch-off is drift', () => {
+    const changes = calculateResourceDrift(
+      { DcrConfiguration: { EnableStatus: 'Enabled', OpenDcrEnabled: false } },
+      { DcrConfiguration: { EnableStatus: 'Disabled', OpenDcrEnabled: false } }
+    );
+    expect(changes.map((c) => c.path)).toEqual(['DcrConfiguration.EnableStatus']);
+  });
+});
+
 describe('CognitoUserPoolProvider.readCurrentState', () => {
   let provider: CognitoUserPoolProvider;
 
   beforeEach(() => {
     vi.clearAllMocks();
+    // go-to-k/cdkd#6759: a follow-up read the test does not script answers "nothing
+    // configured" (a failed sub-read now rejects the read, so `undefined` would be a TypeError).
+    mockSend.mockResolvedValue({});
     provider = new CognitoUserPoolProvider();
   });
 
@@ -95,6 +114,10 @@ describe('CognitoUserPoolProvider.readCurrentState', () => {
 
     expect(mockSend.mock.calls[0]?.[0]).toBeInstanceOf(DescribeUserPoolCommand);
     expect(mockSend.mock.calls[1]?.[0]).toBeInstanceOf(GetUserPoolMfaConfigCommand);
+    // Both reads address the PHYSICAL id, never the logical id passed beside
+    // it (the class delegates to `cognito/read-state.ts` positionally).
+    expect(mockSend.mock.calls[0]?.[0].input).toEqual({ UserPoolId: 'us-east-1_abcd' });
+    expect(mockSend.mock.calls[1]?.[0].input).toEqual({ UserPoolId: 'us-east-1_abcd' });
     expect(result).toEqual({
       UserPoolName: 'my-pool',
       AutoVerifiedAttributes: ['email'],
@@ -141,6 +164,7 @@ describe('CognitoUserPoolProvider.readCurrentState', () => {
           KmsKeyArn: 'arn:aws:kms:us-east-1:123456789012:key/k',
         },
         IssuerConfiguration: { Type: 'UPDATED' },
+        DcrConfiguration: { EnableStatus: 'Disabled', OpenDcrEnabled: false },
       },
     });
     mockSend.mockResolvedValueOnce({
@@ -166,6 +190,7 @@ describe('CognitoUserPoolProvider.readCurrentState', () => {
       KmsKeyArn: 'arn:aws:kms:us-east-1:123456789012:key/k',
     });
     expect(result['IssuerConfiguration']).toEqual({ Type: 'UPDATED' });
+    expect(result['DcrConfiguration']).toEqual({ EnableStatus: 'Disabled', OpenDcrEnabled: false });
     expect(result['EnabledMfas']).toEqual(['SMS_MFA', 'SOFTWARE_TOKEN_MFA', 'EMAIL_OTP']);
     expect(result['EmailAuthenticationMessage']).toBe('code {####}');
     expect(result['EmailAuthenticationSubject']).toBe('Your code');
@@ -214,11 +239,13 @@ describe('CognitoUserPoolProvider.readCurrentState', () => {
     expect(result['EnabledMfas']).toEqual([]);
   });
 
-  it('skips MFA-derived keys (still returns Describe fields) when GetUserPoolMfaConfig fails', async () => {
+  it('skips MFA-derived keys (still returns Describe fields) when GetUserPoolMfaConfig answers not-found', async () => {
     mockSend.mockResolvedValueOnce({
       UserPool: { Id: 'us-east-1_abcd', Name: 'my-pool', UserPoolTier: 'LITE' },
     });
-    mockSend.mockRejectedValueOnce(new Error('AccessDenied on MFA API'));
+    mockSend.mockRejectedValueOnce(
+      new ResourceNotFoundException({ message: 'gone', $metadata: {} })
+    );
 
     const result = (await provider.readCurrentState(
       'us-east-1_abcd',
@@ -230,6 +257,18 @@ describe('CognitoUserPoolProvider.readCurrentState', () => {
     expect(result['UserPoolName']).toBe('my-pool');
     expect('EnabledMfas' in result).toBe(false);
     expect('WebAuthnRelyingPartyID' in result).toBe(false);
+  });
+
+  it('rejects the read when GetUserPoolMfaConfig fails for another reason', async () => {
+    // go-to-k/cdkd#6759: only the not-found code skips the MFA-derived keys.
+    mockSend.mockResolvedValueOnce({
+      UserPool: { Id: 'us-east-1_abcd', Name: 'my-pool', UserPoolTier: 'LITE' },
+    });
+    mockSend.mockRejectedValueOnce(new Error('AccessDenied on MFA API'));
+
+    await expect(
+      provider.readCurrentState('us-east-1_abcd', 'PoolLogical', 'AWS::Cognito::UserPool')
+    ).rejects.toThrow('AccessDenied on MFA API');
   });
 
   it('returns RESOURCE_NOT_FOUND when pool is gone', async () => {
@@ -333,6 +372,7 @@ describe('CognitoUserPoolProvider.readCurrentState', () => {
 
     // No `{}` placeholder for KeyConfiguration / IssuerConfiguration (#2762):
     // UpdateUserPool refuses an empty block, so a revert could not send one.
+    // Nor for DcrConfiguration (PR #6630): AWS reads `{}` as registration ON.
     expect(Object.keys(result ?? {}).sort()).toEqual(
       [
         'AccountRecoverySetting',

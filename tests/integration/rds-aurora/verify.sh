@@ -103,16 +103,46 @@
 # and disables in one call (asserted live). Cleanup deletes the CloudWatch log
 # groups RDS created for the exports.
 #
+# go-to-k/cdkd#5639 (DBCluster AssociatedRoles): the SecurityCluster attaches
+# an import role for `s3Import` in phase 1 (asserted live; before #5639 the
+# provisionedBy=sdk guard fails), swaps it for an export role for `s3Export`
+# in phase 1b, which detaches one and attaches the other, and drops the
+# property in phase 2, which detaches the export role (each asserted live).
+# Both roles are stack resources in every phase.
+#
 # go-to-k/cdkd#5639 (DBCluster scalars): phase 1 declares
 # AutoMinorVersionUpgrade false, Performance Insights on with 7-day retention,
 # NetworkType IPV4 and EnableHttpEndpoint true (each asserted live; before
 # #5639 the provisionedBy=sdk guard fails). Phase 2 flips
-# AutoMinorVersionUpgrade to true, raises the retention to 31 days and DROPS
-# EnableHttpEndpoint, which turns the Data API off as CloudFormation does
-# (each asserted live). NetworkType IPV4 is AWS's default: only the routing
-# guard discriminates it.
+# AutoMinorVersionUpgrade to true, raises the retention to 465 days with
+# DatabaseInsightsMode `standard` -> `advanced`, and DROPS EnableHttpEndpoint,
+# which turns the Data API off as CloudFormation does (each asserted live).
+# NetworkType IPV4 is AWS's default: only the routing guard discriminates it.
+# EngineLifecycleSupport (Extended Support disabled, asserted live) stays
+# unchanged.
 # go-to-k/cdkd#5707: phase 1a turns that declared Data API off out of band
 # and asserts `cdkd drift --revert` turns it back on and converges.
+#
+# go-to-k/cdkd#5639 (DBCluster BacktrackWindow, EnableLocalWriteForwarding,
+# ClusterScalabilityType): the EngineCluster (aurora-mysql) declares
+# ClusterScalabilityType standard in every phase, BacktrackWindow 3600 and
+# write forwarding on in phase 1 (asserted live; before #5639 its
+# provisionedBy=sdk check fails), BacktrackWindow 7200 in phases 1b / 1c
+# (asserted live), and DROPS both in phase 2: the live window stays 7200 and
+# forwarding turns off, as CloudFormation's handler does (both asserted live).
+# go-to-k/cdkd#5639 (EngineMode, AvailabilityZones): the EngineCluster also
+# declares EngineMode provisioned in every phase and the VPC's zones in phases
+# 1-1c (route, record and live values asserted), and DROPS the zones in phase
+# 2, which completes in place keeping the live zones (asserted).
+# go-to-k/cdkd#5639 (DBInstanceParameterGroupName): the UpgradeCluster (one
+# writer) records the 16 instance parameter group in phase 1 (route asserted),
+# and phase 2 upgrades it 16.13 -> 17.9 with the 17 group, which its writer
+# must hold once the upgrade settles (asserted live).
+# go-to-k/cdkd#5639 (EnableGlobalWriteForwarding / ReplicationSourceIdentifier /
+# SourceRegion): phase 1 asserts the GlobalMemberCluster requests global write
+# forwarding, and that the ReplicaCluster (an Aurora MySQL read replica of an
+# RDS for MySQL instance, SourceRegion declared) is provisionedBy=sdk and
+# replicates from that instance's ARN (live).
 #
 # The SecurityCluster is also asserted to carry `provisionedBy=sdk` in cdkd
 # state — a routing guard proving none of the set props flipped the resource
@@ -164,6 +194,7 @@ assert_gone() { # usage: assert_gone "<leak description>" aws <service> <read-ve
 # `cleanup` can fire.
 REPO_ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 . "${REPO_ROOT}/tests/integration/s3-versions.sh"
+. "${REPO_ROOT}/tests/integration/revert-identity.sh"
 
 cd "$(dirname "$0")"
 
@@ -174,6 +205,20 @@ STATE_PREFIX="$(s3_stack_prefix "${STACK}" "${REGION}")"
 # Issue #5467: tagged onto the EngineCluster, so cleanup's sweep for an
 # unrecorded replacement matches only THIS run's clusters, never a peer's.
 export CDKD_TEST_RUN_ID="rds-aurora-$(date +%s)-$$"
+# go-to-k/cdkd#5639: the GlobalCluster's name, as lib/ derives it from the run id.
+GLOBAL_CLUSTER_NAME="rdsaurorastack-${CDKD_TEST_RUN_ID}"
+# The GlobalMemberCluster's generated identifier, resolved from state after phase 1.
+GLOBAL_MEMBER_ID=""
+# go-to-k/cdkd#5639: the UpgradeCluster, its writer and its two instance
+# parameter groups, resolved from state after phase 1.
+UPGRADE_CLUSTER_ID=""
+UPGRADE_WRITER_ID=""
+UPGRADE_PARAMS16=""
+UPGRADE_PARAMS17=""
+# go-to-k/cdkd#5639: the ReplicaCluster and its RDS for MySQL source instance,
+# resolved from state after phase 1.
+REPLICA_CLUSTER_ID=""
+REPLICA_SOURCE_ID=""
 
 EXPECTED_MONITORING_INTERVAL=60
 EXPECTED_IAM_AUTH="true"
@@ -201,6 +246,8 @@ EVENT_KEYS_2B=""
 EVENTS_2B=""
 # Phase 1a's captured drift --revert output (issue #5707), likewise.
 REVERT_1A_LOG=""
+# Phase 1a's revert identity snapshots (go-to-k/cdkd#6639), removed by cleanup.
+REVERT_1A_DIR=""
 # Phase 1c's captured deploy output (issue #4087), removed by cleanup likewise.
 DEPLOY_1C_LOG=""
 # Phase 2's captured deploy output (issue #1160 DBProxy arm), likewise.
@@ -305,6 +352,7 @@ cleanup() {
   [ -n "${EVENTS_2B}" ] && rm -f "${EVENTS_2B}"
   [ -n "${DEPLOY_1C_LOG}" ] && rm -f "${DEPLOY_1C_LOG}"
   [ -n "${REVERT_1A_LOG}" ] && rm -f "${REVERT_1A_LOG}"
+  [ -n "${REVERT_1A_DIR}" ] && rm -rf "${REVERT_1A_DIR}"
   [ -n "${DEPLOY_2_LOG}" ] && rm -f "${DEPLOY_2_LOG}"
   [ -n "${DEPLOY_2C_LOG}" ] && rm -f "${DEPLOY_2C_LOG}"
   if [ -n "${OOB_INSTANCE_ID}" ]; then
@@ -318,6 +366,53 @@ cleanup() {
   if [ -z "${LOG_CLUSTER_ID}" ] && [ -n "${STATE_BUCKET:-}" ]; then
     LOG_CLUSTER_ID=$(aws s3 cp "s3://${STATE_BUCKET}/${STATE_KEY}" - 2>/dev/null |
       jq -r '[.resources | to_entries[] | select(.value.resourceType == "AWS::RDS::DBCluster" and (.key | test("SecurityCluster"))) | .value.physicalId // empty] | first // ""')
+  fi
+  # go-to-k/cdkd#5639: RDS refuses to delete a cluster mid-upgrade, so let an
+  # in-flight phase-2 upgrade settle first (up to 60 minutes). Only a cluster
+  # still `upgrading` / `modifying` is waited on; a gone one ends it at once.
+  # The writer is waited on too: it can still read `upgrading` once the
+  # cluster reads `available`.
+  if [ -n "${UPGRADE_CLUSTER_ID}" ]; then
+    for _ in $(seq 1 120); do
+      UPGRADE_STATUS_CLEAN=$(aws rds describe-db-clusters --db-cluster-identifier "${UPGRADE_CLUSTER_ID}" \
+        --region "${REGION}" --query 'DBClusters[0].Status' --output text 2>&1)
+      UPGRADE_WRITER_STATUS_CLEAN=""
+      [ -n "${UPGRADE_WRITER_ID}" ] && UPGRADE_WRITER_STATUS_CLEAN=$(aws rds describe-db-instances \
+        --db-instance-identifier "${UPGRADE_WRITER_ID}" --region "${REGION}" \
+        --query 'DBInstances[0].DBInstanceStatus' --output text 2>&1)
+      case "${UPGRADE_STATUS_CLEAN} ${UPGRADE_WRITER_STATUS_CLEAN}" in
+        upgrading* | modifying* | *" upgrading" | *" modifying") sleep 30 ;;
+        *) break ;;
+      esac
+    done
+  fi
+  # go-to-k/cdkd#5639: the ReplicaCluster and its source instance. A failed
+  # phase 1 never set their ids, so read them from a leftover state record,
+  # before state destroy deletes it. RDS refuses to delete a cluster or an
+  # instance still `creating`, so let either settle first (up to 60 minutes);
+  # a gone one ends the wait at once.
+  if [ -z "${REPLICA_CLUSTER_ID}${REPLICA_SOURCE_ID}" ] && [ -n "${STATE_BUCKET:-}" ]; then
+    REPLICA_STATE_CLEAN=$(aws s3 cp "s3://${STATE_BUCKET}/${STATE_KEY}" - 2>/dev/null || true)
+    if [ -n "${REPLICA_STATE_CLEAN}" ]; then
+      REPLICA_CLUSTER_ID=$(jq -r '.resources.ReplicaCluster.physicalId // ""' <<<"${REPLICA_STATE_CLEAN}" 2>/dev/null)
+      REPLICA_SOURCE_ID=$(jq -r '.resources.ReplicaSourceInstance.physicalId // ""' <<<"${REPLICA_STATE_CLEAN}" 2>/dev/null)
+    fi
+  fi
+  if [ -n "${REPLICA_CLUSTER_ID}${REPLICA_SOURCE_ID}" ]; then
+    for _ in $(seq 1 120); do
+      REPLICA_STATUS_CLEAN=""
+      [ -n "${REPLICA_CLUSTER_ID}" ] && REPLICA_STATUS_CLEAN=$(aws rds describe-db-clusters \
+        --db-cluster-identifier "${REPLICA_CLUSTER_ID}" --region "${REGION}" \
+        --query 'DBClusters[0].Status' --output text 2>&1)
+      REPLICA_SOURCE_STATUS_CLEAN=""
+      [ -n "${REPLICA_SOURCE_ID}" ] && REPLICA_SOURCE_STATUS_CLEAN=$(aws rds describe-db-instances \
+        --db-instance-identifier "${REPLICA_SOURCE_ID}" --region "${REGION}" \
+        --query 'DBInstances[0].DBInstanceStatus' --output text 2>&1)
+      case "${REPLICA_STATUS_CLEAN} ${REPLICA_SOURCE_STATUS_CLEAN}" in
+        creating* | backing-up* | modifying* | *" creating" | *" backing-up" | *" modifying") sleep 30 ;;
+        *) break ;;
+      esac
+    done
   fi
   if [ -x "${LOCAL_DIST}" ] && [ -n "${STATE_BUCKET:-}" ]; then
     # --remove-protection: an aborted run can leave the phase-1
@@ -346,6 +441,40 @@ cleanup() {
       --region "${REGION}" \
       --skip-final-snapshot >/dev/null 2>&1 || true
   fi
+  # go-to-k/cdkd#5639: the UpgradeCluster's writer, the cluster and its two
+  # instance parameter groups, in that order; a no-op once state destroy
+  # deleted them. Each waits for the previous delete, since RDS refuses to
+  # delete a cluster with a member or a group still in use.
+  if [ -n "${UPGRADE_WRITER_ID}" ]; then
+    if UPGRADE_DELETE_OUT=$(aws rds delete-db-instance --db-instance-identifier "${UPGRADE_WRITER_ID}" \
+      --region "${REGION}" --skip-final-snapshot 2>&1); then
+      aws rds wait db-instance-deleted --db-instance-identifier "${UPGRADE_WRITER_ID}" --region "${REGION}" >/dev/null 2>&1
+    elif grep -qiE 'already being deleted|deleting' <<<"${UPGRADE_DELETE_OUT}"; then
+      # state destroy's delete is still in flight: wait for it instead.
+      aws rds wait db-instance-deleted --db-instance-identifier "${UPGRADE_WRITER_ID}" --region "${REGION}" >/dev/null 2>&1
+    elif ! grep -qiE 'not ?found|no ?such|does ?not ?exist|non ?existent|\(404' <<<"${UPGRADE_DELETE_OUT}"; then
+      echo "WARN: cleanup could not delete the #5639 UpgradeWriter ${UPGRADE_WRITER_ID}; delete it by hand: ${UPGRADE_DELETE_OUT}" >&2
+    fi
+  fi
+  if [ -n "${UPGRADE_CLUSTER_ID}" ]; then
+    if UPGRADE_DELETE_OUT=$(aws rds delete-db-cluster --db-cluster-identifier "${UPGRADE_CLUSTER_ID}" \
+      --region "${REGION}" --skip-final-snapshot 2>&1); then
+      aws rds wait db-cluster-deleted --db-cluster-identifier "${UPGRADE_CLUSTER_ID}" --region "${REGION}" >/dev/null 2>&1
+    elif grep -qiE 'already being deleted|deleting' <<<"${UPGRADE_DELETE_OUT}"; then
+      # state destroy's delete is still in flight: wait for it instead.
+      aws rds wait db-cluster-deleted --db-cluster-identifier "${UPGRADE_CLUSTER_ID}" --region "${REGION}" >/dev/null 2>&1
+    elif ! grep -qiE 'not ?found|no ?such|does ?not ?exist|non ?existent|\(404' <<<"${UPGRADE_DELETE_OUT}"; then
+      echo "WARN: cleanup could not delete the #5639 UpgradeCluster ${UPGRADE_CLUSTER_ID}; delete it by hand: ${UPGRADE_DELETE_OUT}" >&2
+    fi
+  fi
+  for upgrade_params in "${UPGRADE_PARAMS16}" "${UPGRADE_PARAMS17}"; do
+    [ -n "${upgrade_params}" ] || continue
+    if ! UPGRADE_DELETE_OUT=$(aws rds delete-db-parameter-group --db-parameter-group-name "${upgrade_params}" \
+      --region "${REGION}" 2>&1); then
+      grep -qiE 'not ?found|no ?such|does ?not ?exist|non ?existent|\(404' <<<"${UPGRADE_DELETE_OUT}" \
+        || echo "WARN: cleanup could not delete the #5639 parameter group ${upgrade_params}; delete it by hand: ${UPGRADE_DELETE_OUT}" >&2
+    fi
+  done
   # go-to-k/cdkd#2762: the SecurityCluster's parameter group, which RDS refuses
   # to delete while the cluster still uses it, so after the cluster is gone.
   # Best effort: a no-op once state destroy deleted it.
@@ -395,6 +524,87 @@ cleanup() {
       --region "${REGION}" \
       --skip-final-snapshot >/dev/null 2>&1 || true
   done
+  # go-to-k/cdkd#5639: this run's GlobalMemberCluster and global cluster; a
+  # no-op once destroyed. A member must leave before either delete is accepted.
+  # The members are read from this run's global cluster too, so a member whose
+  # create returned before its state record was saved is still swept.
+  GLOBAL_MEMBER_ARNS_CLEAN=$(aws rds describe-global-clusters --global-cluster-identifier "${GLOBAL_CLUSTER_NAME}" \
+    --region "${REGION}" --query "join(' ', GlobalClusters[0].GlobalClusterMembers[].DBClusterArn || \`[]\`)" --output text 2>/dev/null)
+  if [ -n "${GLOBAL_MEMBER_ID}" ]; then
+    GLOBAL_MEMBER_ARN_CLEAN=$(aws rds describe-db-clusters --db-cluster-identifier "${GLOBAL_MEMBER_ID}" \
+      --region "${REGION}" --query 'DBClusters[0].DBClusterArn' --output text 2>/dev/null)
+    case " ${GLOBAL_MEMBER_ARNS_CLEAN} " in
+      *" ${GLOBAL_MEMBER_ARN_CLEAN} "*) ;;
+      *) [ -n "${GLOBAL_MEMBER_ARN_CLEAN}" ] && [ "${GLOBAL_MEMBER_ARN_CLEAN}" != "None" ] \
+        && GLOBAL_MEMBER_ARNS_CLEAN="${GLOBAL_MEMBER_ARNS_CLEAN} ${GLOBAL_MEMBER_ARN_CLEAN}" ;;
+    esac
+  fi
+  [ "${GLOBAL_MEMBER_ARNS_CLEAN}" = "None" ] && GLOBAL_MEMBER_ARNS_CLEAN=""
+  for member_arn in ${GLOBAL_MEMBER_ARNS_CLEAN}; do
+    # Only a cluster ARN: an unexpected `None` or other text never reaches a call.
+    case "${member_arn}" in arn:*:cluster:?*) ;; *) continue ;; esac
+    aws rds remove-from-global-cluster --global-cluster-identifier "${GLOBAL_CLUSTER_NAME}" \
+      --db-cluster-identifier "${member_arn}" --region "${REGION}" >/dev/null 2>&1 || true
+  done
+  if [ -n "${GLOBAL_MEMBER_ARNS_CLEAN}" ]; then
+    # The detach is asynchronous, and RDS refuses either delete until the
+    # member list is empty: wait up to 10 minutes for it.
+    for _ in $(seq 1 60); do
+      GLOBAL_MEMBERS_CLEAN=$(aws rds describe-global-clusters --global-cluster-identifier "${GLOBAL_CLUSTER_NAME}" \
+        --region "${REGION}" --query "length(GlobalClusters[0].GlobalClusterMembers || \`[]\`)" --output text 2>&1)
+      [ "${GLOBAL_MEMBERS_CLEAN}" = "0" ] && break
+      grep -qiE 'not ?found|no ?such|does ?not ?exist|non ?existent|\(404' <<<"${GLOBAL_MEMBERS_CLEAN}" && break
+      sleep 10
+    done
+  fi
+  for member_arn in ${GLOBAL_MEMBER_ARNS_CLEAN}; do
+    case "${member_arn}" in arn:*:cluster:?*) ;; *) continue ;; esac
+    member_id="${member_arn##*:cluster:}"
+    # A just-detached cluster is `modifying` for a while: wait up to 10
+    # minutes for `available` (or gone) before the delete.
+    for _ in $(seq 1 60); do
+      MEMBER_STATUS_CLEAN=$(aws rds describe-db-clusters --db-cluster-identifier "${member_id}" \
+        --region "${REGION}" --query 'DBClusters[0].Status' --output text 2>&1)
+      [ "${MEMBER_STATUS_CLEAN}" = "available" ] && break
+      grep -qiE 'not ?found|no ?such|does ?not ?exist|non ?existent|\(404' <<<"${MEMBER_STATUS_CLEAN}" && break
+      sleep 10
+    done
+    if ! MEMBER_DELETE_OUT=$(aws rds delete-db-cluster --db-cluster-identifier "${member_id}" \
+      --region "${REGION}" --skip-final-snapshot 2>&1); then
+      grep -qiE 'not ?found|no ?such|does ?not ?exist|non ?existent|\(404' <<<"${MEMBER_DELETE_OUT}" \
+        || echo "WARN: cleanup could not delete the #5639 global-cluster member ${member_id}; delete it by hand: ${MEMBER_DELETE_OUT}" >&2
+    fi
+  done
+  # go-to-k/cdkd#5639: the ReplicaCluster, then its source instance, which
+  # RDS keeps while a replica reads from it; a no-op once state destroy
+  # deleted them.
+  if [ -n "${REPLICA_CLUSTER_ID}" ]; then
+    if REPLICA_DELETE_OUT=$(aws rds delete-db-cluster --db-cluster-identifier "${REPLICA_CLUSTER_ID}" \
+      --region "${REGION}" --skip-final-snapshot 2>&1); then
+      aws rds wait db-cluster-deleted --db-cluster-identifier "${REPLICA_CLUSTER_ID}" --region "${REGION}" >/dev/null 2>&1
+    elif grep -qiE 'already being deleted|deleting' <<<"${REPLICA_DELETE_OUT}"; then
+      # state destroy's delete is still in flight: wait for it instead.
+      aws rds wait db-cluster-deleted --db-cluster-identifier "${REPLICA_CLUSTER_ID}" --region "${REGION}" >/dev/null 2>&1
+    elif ! grep -qiE 'not ?found|no ?such|does ?not ?exist|non ?existent|\(404' <<<"${REPLICA_DELETE_OUT}"; then
+      echo "WARN: cleanup could not delete the #5639 ReplicaCluster ${REPLICA_CLUSTER_ID}; delete it by hand: ${REPLICA_DELETE_OUT}" >&2
+    fi
+  fi
+  if [ -n "${REPLICA_SOURCE_ID}" ]; then
+    if REPLICA_DELETE_OUT=$(aws rds delete-db-instance --db-instance-identifier "${REPLICA_SOURCE_ID}" \
+      --region "${REGION}" --skip-final-snapshot --delete-automated-backups 2>&1); then
+      :
+    elif grep -qiE 'already being deleted|deleting' <<<"${REPLICA_DELETE_OUT}"; then
+      # state destroy's delete is still in flight.
+      :
+    elif ! grep -qiE 'not ?found|no ?such|does ?not ?exist|non ?existent|\(404' <<<"${REPLICA_DELETE_OUT}"; then
+      echo "WARN: cleanup could not delete the #5639 ReplicaSourceInstance ${REPLICA_SOURCE_ID}; delete it by hand: ${REPLICA_DELETE_OUT}" >&2
+    fi
+  fi
+  if ! GLOBAL_DELETE_OUT=$(aws rds delete-global-cluster \
+    --global-cluster-identifier "${GLOBAL_CLUSTER_NAME}" --region "${REGION}" 2>&1); then
+    grep -qiE 'not ?found|no ?such|does ?not ?exist|non ?existent|\(404' <<<"${GLOBAL_DELETE_OUT}" \
+      || echo "WARN: cleanup could not delete the #5639 global cluster ${GLOBAL_CLUSTER_NAME}; delete it by hand: ${GLOBAL_DELETE_OUT}" >&2
+  fi
   # Issue #4030: the SecurityCluster's final snapshot from this run's destroy.
   # Older ones are not this run's to delete.
   if [ -n "${DB_CLUSTER_ID}" ] && [ -n "${RUN_START}" ]; then
@@ -403,6 +613,20 @@ cleanup() {
       SEC_SNAPS_TO_CLEAN=""
     fi
     for snap in ${SEC_SNAPS_TO_CLEAN}; do
+      aws rds wait db-cluster-snapshot-available --db-cluster-snapshot-identifier "${snap}" --region "${REGION}"
+      aws rds delete-db-cluster-snapshot --db-cluster-snapshot-identifier "${snap}" --region "${REGION}" >/dev/null \
+        && echo "    cleanup: deleted this run's manual snapshot ${snap}"
+    done
+  fi
+  # go-to-k/cdkd#5639: RDS takes a manual `preupgrade-<cluster>-...` snapshot
+  # of the UpgradeCluster before phase 2's major upgrade, and no destroy
+  # deletes it. This run's cluster only (its name is generated per run).
+  if [ -n "${UPGRADE_CLUSTER_ID}" ] && [ -n "${RUN_START}" ]; then
+    if ! UPGRADE_SNAPS_TO_CLEAN=$(this_run_cluster_snapshots "${UPGRADE_CLUSTER_ID}"); then
+      echo "    WARN: cleanup could not list the manual snapshots of ${UPGRADE_CLUSTER_ID}; check for a leftover preupgrade-* by hand" >&2
+      UPGRADE_SNAPS_TO_CLEAN=""
+    fi
+    for snap in ${UPGRADE_SNAPS_TO_CLEAN}; do
       aws rds wait db-cluster-snapshot-available --db-cluster-snapshot-identifier "${snap}" --region "${REGION}"
       aws rds delete-db-cluster-snapshot --db-cluster-snapshot-identifier "${snap}" --region "${REGION}" >/dev/null \
         && echo "    cleanup: deleted this run's manual snapshot ${snap}"
@@ -542,6 +766,205 @@ if [ "${CLUSTER_PROVISIONED_BY}" != "sdk" ]; then
   exit 1
 fi
 echo "    OK: SecurityCluster provisionedBy=sdk (no SDK-unwired CC-API flip)"
+
+# go-to-k/cdkd#5639 (EngineMode, AvailabilityZones): the EngineCluster
+# declares EngineMode `provisioned` and the VPC's zones. Before #5639 either
+# routed the cluster to Cloud Control, so the record line below fails a
+# pre-fix cdkd. Neither is read back by cdkd; the live DescribeDBClusters
+# must report the engine mode and every declared zone (RDS may list more).
+ENGINE_AZ_RECORD=$(echo "${STATE}" | jq -r '.resources.EngineCluster | "\(.provisionedBy // "sdk") \(.properties.EngineMode // "absent") \((.properties.AvailabilityZones // []) | length)"')
+if [ "${ENGINE_AZ_RECORD}" != "sdk provisioned 2" ]; then
+  echo "FAIL: #5639: EngineCluster record [provisionedBy, EngineMode, declared zone count] is '${ENGINE_AZ_RECORD}', want 'sdk provisioned 2' (EngineMode / AvailabilityZones still SDK-unwired, so the cluster routed via Cloud Control)" >&2
+  exit 1
+fi
+ENGINE_AZ_DECLARED=$(echo "${STATE}" | jq -r '.resources.EngineCluster.properties.AvailabilityZones | sort | join(",")')
+ENGINE_AZ_CLUSTER_ID=$(echo "${STATE}" | jq -r '.resources.EngineCluster.physicalId // ""')
+# usage: engine_cluster_azs -> "<EngineMode> <sorted live zones, comma-joined>"
+engine_cluster_azs() {
+  local out
+  out=$(aws rds describe-db-clusters --db-cluster-identifier "${ENGINE_AZ_CLUSTER_ID}" \
+    --region "${REGION}" --output json) || return 1
+  echo "${out}" | jq -r '.DBClusters[0] | "\(.EngineMode // "absent") \((.AvailabilityZones // []) | sort | join(","))"'
+}
+if [ -z "${ENGINE_AZ_CLUSTER_ID}" ]; then
+  echo "FAIL: #5639: could not resolve the EngineCluster identifier from state" >&2
+  exit 1
+fi
+ENGINE_AZ_LIVE=$(engine_cluster_azs) || { echo "FAIL: #5639: DescribeDBClusters on the EngineCluster failed" >&2; exit 1; }
+if [ "${ENGINE_AZ_LIVE%% *}" != "provisioned" ]; then
+  echo "FAIL: #5639: EngineCluster live EngineMode is '${ENGINE_AZ_LIVE%% *}', want 'provisioned'" >&2
+  exit 1
+fi
+for zone in $(echo "${ENGINE_AZ_DECLARED}" | tr ',' ' '); do
+  case ",${ENGINE_AZ_LIVE#* }," in
+    *",${zone},"*) ;;
+    *)
+      echo "FAIL: #5639: declared zone ${zone} is not among the EngineCluster's live zones '${ENGINE_AZ_LIVE#* }'" >&2
+      exit 1
+      ;;
+  esac
+done
+echo "    OK: EngineCluster provisionedBy=sdk, EngineMode provisioned, zones ${ENGINE_AZ_DECLARED} live (#5639)"
+
+# go-to-k/cdkd#5639: the EngineCluster declares MasterUserAuthenticationType
+# `password` (the SecurityCluster cannot: CreateDBCluster refuses any declared
+# type beside its Data API). Before #5639 the property routed the cluster to
+# Cloud Control; it is write-only (no Describe field), so the route and the
+# record are what can be checked.
+ENGINE_ROUTE=$(echo "${STATE}" | jq -r '[.resources | to_entries[] | select(.value.resourceType == "AWS::RDS::DBCluster" and (.key | test("EngineCluster"))) | "\(.value.provisionedBy // "sdk") \(.value.properties.MasterUserAuthenticationType // "absent")"] | first // "<no EngineCluster record>"')
+if [ "${ENGINE_ROUTE}" != "sdk password" ]; then
+  echo "FAIL: #5639: EngineCluster [provisionedBy, recorded MasterUserAuthenticationType] is '${ENGINE_ROUTE}', want 'sdk password' (MasterUserAuthenticationType is still SDK-unwired, so the cluster routed via Cloud Control)" >&2
+  exit 1
+fi
+echo "    OK: EngineCluster provisionedBy=sdk with MasterUserAuthenticationType password (#5639)"
+
+# go-to-k/cdkd#5639: the EngineCluster also declares ClusterScalabilityType,
+# BacktrackWindow and EnableLocalWriteForwarding, each SDK-unwired before
+# #5639 (the route check above fails a pre-fix cdkd). Live values, in one
+# line: [BacktrackWindow, write forwarding on/off, ClusterScalabilityType].
+# Forwarding reads as CloudFormation projects LocalWriteForwardingStatus:
+# `requested` / `enabled` are on. A status still in transition prints itself,
+# which no assertion accepts: the deploy returns only once it settled.
+# `standard` is AWS's default scalability type, so a describe that omits the
+# field reads as `standard`: only the route check discriminates that value.
+ENGINE_CLUSTER_ID=$(echo "${STATE}" | jq -r '.resources.EngineCluster.physicalId // ""')
+if [ -z "${ENGINE_CLUSTER_ID}" ]; then
+  echo "FAIL: #5639: could not resolve the EngineCluster identifier from state" >&2
+  exit 1
+fi
+# usage: engine_cluster_5639 -> "<window> <on|off|status> <scalability type>"
+engine_cluster_5639() {
+  local out
+  out=$(aws rds describe-db-clusters --db-cluster-identifier "${ENGINE_CLUSTER_ID}" \
+    --region "${REGION}" --output json) || return 1
+  echo "${out}" | jq -r '.DBClusters[0] | [(.BacktrackWindow // "absent" | tostring), (.LocalWriteForwardingStatus // "absent" | if . == "enabled" or . == "requested" then "on" elif . == "disabled" or . == "absent" then "off" else . end), (.ClusterScalabilityType // "standard")] | join(" ")'
+}
+ENGINE_5639=$(engine_cluster_5639) || { echo "FAIL: #5639: DescribeDBClusters on the EngineCluster failed" >&2; exit 1; }
+if [ "${ENGINE_5639}" != "3600 on standard" ]; then
+  echo "FAIL: #5639: phase 1: EngineCluster [BacktrackWindow, write forwarding, ClusterScalabilityType] is '${ENGINE_5639}', want '3600 on standard' (CreateDBCluster did not send them, or returned before forwarding settled)" >&2
+  exit 1
+fi
+echo "    OK: phase 1: EngineCluster backtracks 3600 s, forwards writes, scalability standard (#5639)"
+
+# go-to-k/cdkd#5639 (DBCluster GlobalClusterIdentifier): the GlobalMemberCluster
+# joins this run's empty global cluster on create. Before #5639 the declared
+# GlobalClusterIdentifier routed it to Cloud Control, which the route check
+# fails; the global cluster's member list proves the join reached AWS.
+GLOBAL_MEMBER_RECORD=$(echo "${STATE}" | jq -r '.resources.GlobalMemberCluster | "\(.provisionedBy // "sdk") \(.properties.GlobalClusterIdentifier // "absent")"')
+if [ "${GLOBAL_MEMBER_RECORD}" != "sdk ${GLOBAL_CLUSTER_NAME}" ]; then
+  echo "FAIL: #5639: phase 1: GlobalMemberCluster record [provisionedBy, GlobalClusterIdentifier] is '${GLOBAL_MEMBER_RECORD}', want 'sdk ${GLOBAL_CLUSTER_NAME}' (a property it declares, GlobalClusterIdentifier or EnableGlobalWriteForwarding, is still SDK-unwired, so the cluster routed via Cloud Control)" >&2
+  exit 1
+fi
+GLOBAL_MEMBER_ID=$(echo "${STATE}" | jq -r '.resources.GlobalMemberCluster.physicalId // ""')
+if [ -z "${GLOBAL_MEMBER_ID}" ]; then
+  echo "FAIL: #5639: could not resolve the GlobalMemberCluster identifier from state" >&2
+  exit 1
+fi
+# usage: global_member_arn -> the GlobalMemberCluster's ARN
+global_member_arn() {
+  aws rds describe-db-clusters --db-cluster-identifier "${GLOBAL_MEMBER_ID}" \
+    --region "${REGION}" --query 'DBClusters[0].DBClusterArn' --output text
+}
+# usage: global_cluster_members -> the global cluster's member ARNs, sorted, space-joined
+global_cluster_members() {
+  aws rds describe-global-clusters --global-cluster-identifier "${GLOBAL_CLUSTER_NAME}" \
+    --region "${REGION}" \
+    --query "join(' ', sort(GlobalClusters[0].GlobalClusterMembers[].DBClusterArn || \`[]\`))" \
+    --output text
+}
+GLOBAL_MEMBER_ARN=$(global_member_arn) || { echo "FAIL: #5639: DescribeDBClusters on the GlobalMemberCluster failed" >&2; exit 1; }
+if [ -z "${GLOBAL_MEMBER_ARN}" ] || [ "${GLOBAL_MEMBER_ARN}" = "None" ]; then
+  echo "FAIL: #5639: could not read the GlobalMemberCluster ARN" >&2
+  exit 1
+fi
+GLOBAL_MEMBERS=$(global_cluster_members) || { echo "FAIL: #5639: DescribeGlobalClusters on ${GLOBAL_CLUSTER_NAME} failed" >&2; exit 1; }
+if [ "${GLOBAL_MEMBERS}" != "${GLOBAL_MEMBER_ARN}" ]; then
+  echo "FAIL: #5639: phase 1: global cluster ${GLOBAL_CLUSTER_NAME} lists members '${GLOBAL_MEMBERS}', want '${GLOBAL_MEMBER_ARN}' (CreateDBCluster did not send GlobalClusterIdentifier)" >&2
+  exit 1
+fi
+echo "    OK: phase 1: GlobalMemberCluster provisionedBy=sdk and the only member of ${GLOBAL_CLUSTER_NAME} (#5639)"
+
+# go-to-k/cdkd#5639 (DBCluster EnableGlobalWriteForwarding): the
+# GlobalMemberCluster's CreateDBCluster carried the flag, which RDS reports as
+# requested. Before #5639 the declared key routed it to Cloud Control, which
+# the route check above fails.
+GLOBAL_FORWARDING_RECORD=$(echo "${STATE}" | jq -r '.resources.GlobalMemberCluster.properties.EnableGlobalWriteForwarding // "absent" | tostring')
+if [ "${GLOBAL_FORWARDING_RECORD}" != "true" ]; then
+  echo "FAIL: #5639: phase 1: GlobalMemberCluster recorded EnableGlobalWriteForwarding is '${GLOBAL_FORWARDING_RECORD}', want 'true'" >&2
+  exit 1
+fi
+GLOBAL_FORWARDING_LIVE=$(aws rds describe-db-clusters --db-cluster-identifier "${GLOBAL_MEMBER_ID}" \
+  --region "${REGION}" --query 'DBClusters[0].GlobalWriteForwardingRequested' --output text) \
+  || { echo "FAIL: #5639: DescribeDBClusters on the GlobalMemberCluster failed" >&2; exit 1; }
+if [ "${GLOBAL_FORWARDING_LIVE}" != "True" ]; then
+  echo "FAIL: #5639: phase 1: GlobalMemberCluster GlobalWriteForwardingRequested is '${GLOBAL_FORWARDING_LIVE}', want 'True' (CreateDBCluster did not send EnableGlobalWriteForwarding)" >&2
+  exit 1
+fi
+echo "    OK: phase 1: GlobalMemberCluster requests global write forwarding (#5639)"
+
+# go-to-k/cdkd#5639 (DBCluster ReplicationSourceIdentifier / SourceRegion):
+# the ReplicaCluster is a read replica of the ReplicaSourceInstance. Before
+# #5639 either declared key routed it to Cloud Control, which the route check
+# fails; the live ReplicationSourceIdentifier proves CreateDBCluster sent it.
+REPLICA_CLUSTER_ID=$(echo "${STATE}" | jq -r '.resources.ReplicaCluster.physicalId // ""')
+REPLICA_SOURCE_ID=$(echo "${STATE}" | jq -r '.resources.ReplicaSourceInstance.physicalId // ""')
+if [ -z "${REPLICA_CLUSTER_ID}" ] || [ -z "${REPLICA_SOURCE_ID}" ]; then
+  echo "FAIL: #5639: could not resolve the ReplicaCluster / ReplicaSourceInstance identifiers from state" >&2
+  exit 1
+fi
+REPLICA_RECORD=$(echo "${STATE}" | jq -r '.resources.ReplicaCluster | "\(.provisionedBy // "sdk") \(.properties.SourceRegion // "absent")"')
+if [ "${REPLICA_RECORD}" != "sdk ${REGION}" ]; then
+  echo "FAIL: #5639: phase 1: ReplicaCluster record [provisionedBy, SourceRegion] is '${REPLICA_RECORD}', want 'sdk ${REGION}' (ReplicationSourceIdentifier or SourceRegion is still SDK-unwired, so the cluster routed via Cloud Control)" >&2
+  exit 1
+fi
+REPLICA_SOURCE_ARN=$(aws rds describe-db-instances --db-instance-identifier "${REPLICA_SOURCE_ID}" \
+  --region "${REGION}" --query 'DBInstances[0].DBInstanceArn' --output text) \
+  || { echo "FAIL: #5639: DescribeDBInstances on the ReplicaSourceInstance failed" >&2; exit 1; }
+REPLICA_LIVE_SOURCE=$(aws rds describe-db-clusters --db-cluster-identifier "${REPLICA_CLUSTER_ID}" \
+  --region "${REGION}" --query 'DBClusters[0].ReplicationSourceIdentifier' --output text) \
+  || { echo "FAIL: #5639: DescribeDBClusters on the ReplicaCluster failed" >&2; exit 1; }
+if [ -z "${REPLICA_SOURCE_ARN}" ] || [ "${REPLICA_SOURCE_ARN}" = "None" ] \
+  || [ "${REPLICA_LIVE_SOURCE}" != "${REPLICA_SOURCE_ARN}" ]; then
+  echo "FAIL: #5639: phase 1: ReplicaCluster ReplicationSourceIdentifier is '${REPLICA_LIVE_SOURCE}', want the source ARN '${REPLICA_SOURCE_ARN}' (CreateDBCluster did not send it)" >&2
+  exit 1
+fi
+echo "    OK: phase 1: ReplicaCluster provisionedBy=sdk and replicates from ${REPLICA_SOURCE_ID} (#5639)"
+
+# go-to-k/cdkd#5639 (DBCluster DBInstanceParameterGroupName): the
+# UpgradeCluster declares the 16 instance parameter group, which
+# CreateDBCluster cannot carry. Before #5639 the declared key routed the
+# cluster to Cloud Control, which the route check fails. The writer starts on
+# the engine's default instance group, which phase 2's upgrade replaces.
+UPGRADE_PARAMS16=$(echo "${STATE}" | jq -r '.resources.UpgradeInstanceParams16.physicalId // ""')
+UPGRADE_PARAMS17=$(echo "${STATE}" | jq -r '.resources.UpgradeInstanceParams17.physicalId // ""')
+UPGRADE_CLUSTER_ID=$(echo "${STATE}" | jq -r '.resources.UpgradeCluster.physicalId // ""')
+UPGRADE_WRITER_ID=$(echo "${STATE}" | jq -r '.resources.UpgradeWriter.physicalId // ""')
+if [ -z "${UPGRADE_PARAMS16}" ] || [ -z "${UPGRADE_PARAMS17}" ] || [ -z "${UPGRADE_CLUSTER_ID}" ] || [ -z "${UPGRADE_WRITER_ID}" ]; then
+  echo "FAIL: #5639: could not resolve the UpgradeCluster, its writer and both instance parameter groups from state" >&2
+  exit 1
+fi
+UPGRADE_RECORD=$(echo "${STATE}" | jq -r '.resources.UpgradeCluster | "\(.provisionedBy // "sdk") \(.properties.DBInstanceParameterGroupName // "absent")"')
+if [ "${UPGRADE_RECORD}" != "sdk ${UPGRADE_PARAMS16}" ]; then
+  echo "FAIL: #5639: phase 1: UpgradeCluster record [provisionedBy, DBInstanceParameterGroupName] is '${UPGRADE_RECORD}', want 'sdk ${UPGRADE_PARAMS16}' (DBInstanceParameterGroupName is still SDK-unwired, so the cluster routed via Cloud Control)" >&2
+  exit 1
+fi
+# usage: upgrade_state -> "<cluster status> <engine version> <writer status> <writer parameter group> <its apply status>"
+upgrade_state() {
+  local cluster writer
+  cluster=$(aws rds describe-db-clusters --db-cluster-identifier "${UPGRADE_CLUSTER_ID}" \
+    --region "${REGION}" --query 'DBClusters[0].[Status, EngineVersion]' --output text) || return 1
+  writer=$(aws rds describe-db-instances --db-instance-identifier "${UPGRADE_WRITER_ID}" \
+    --region "${REGION}" \
+    --query 'DBInstances[0].[DBInstanceStatus, DBParameterGroups[0].DBParameterGroupName, DBParameterGroups[0].ParameterApplyStatus]' \
+    --output text) || return 1
+  printf '%s %s\n' "${cluster}" "${writer}" | tr -s '\t ' ' '
+}
+UPGRADE_1=$(upgrade_state) || { echo "FAIL: #5639: describing the UpgradeCluster or its writer failed" >&2; exit 1; }
+if [ "${UPGRADE_1}" != "available 16.13 available default.aurora-postgresql16 in-sync" ]; then
+  echo "FAIL: #5639: phase 1: UpgradeCluster [status, version, writer status, writer parameter group, apply status] is '${UPGRADE_1}', want 'available 16.13 available default.aurora-postgresql16 in-sync'" >&2
+  exit 1
+fi
+echo "    OK: phase 1: UpgradeCluster provisionedBy=sdk on 16.13, ${UPGRADE_PARAMS16} recorded, writer on the default group (#5639)"
 
 # Issue #4030 premise: the L1 SecurityCluster declares NO DeletionPolicy, so
 # its destroy applies CloudFormation's default for a DBCluster, Snapshot.
@@ -713,14 +1136,39 @@ echo "    OK: phase 1: SecurityCluster exports postgresql (#5639)"
 # go-to-k/cdkd#5639: the scalars, in one line so a mismatch prints them all.
 # usage: sec_scalars <DescribeDBClusters JSON>
 sec_scalars() {
-  echo "${1}" | jq -r '[(.AutoMinorVersionUpgrade | tostring), (.PerformanceInsightsEnabled | tostring), (.PerformanceInsightsRetentionPeriod | tostring), (.NetworkType // "absent"), (.HttpEndpointEnabled // false | tostring)] | join(" ")'
+  echo "${1}" | jq -r '[(.AutoMinorVersionUpgrade | tostring), (.PerformanceInsightsEnabled | tostring), (.PerformanceInsightsRetentionPeriod | tostring), (.NetworkType // "absent"), (.HttpEndpointEnabled // false | tostring), (.DatabaseInsightsMode // "absent"), (.EngineLifecycleSupport // "absent")] | join(" ")'
 }
 BASE_SCALARS=$(sec_scalars "${CLUSTER}")
-if [ "${BASE_SCALARS}" != "false true 7 IPV4 true" ]; then
-  echo "FAIL: #5639: phase 1: SecurityCluster [AutoMinorVersionUpgrade, PerformanceInsightsEnabled, PerformanceInsightsRetentionPeriod, NetworkType, HttpEndpointEnabled] is '${BASE_SCALARS}', want 'false true 7 IPV4 true' (CreateDBCluster did not send them)" >&2
+if [ "${BASE_SCALARS}" != "false true 7 IPV4 true standard open-source-rds-extended-support-disabled" ]; then
+  echo "FAIL: #5639: phase 1: SecurityCluster [AutoMinorVersionUpgrade, PerformanceInsightsEnabled, PerformanceInsightsRetentionPeriod, NetworkType, HttpEndpointEnabled, DatabaseInsightsMode, EngineLifecycleSupport] is '${BASE_SCALARS}', want 'false true 7 IPV4 true standard open-source-rds-extended-support-disabled' (CreateDBCluster did not send them)" >&2
   exit 1
 fi
-echo "    OK: phase 1: SecurityCluster carries AutoMinorVersionUpgrade false, Performance Insights on (7 days), NetworkType IPV4 and the Data API on (#5639)"
+echo "    OK: phase 1: SecurityCluster carries AutoMinorVersionUpgrade false, Performance Insights on (7 days), NetworkType IPV4, the Data API on, Database Insights standard and Extended Support disabled (#5639)"
+
+# go-to-k/cdkd#5639: the associations, as `<role name>:<feature>` sorted (RDS
+# answers in its own order). cdkd returns once each change reads back. An
+# unread cluster or a missing list prints a marker, never the empty string a
+# detached list prints.
+# usage: sec_roles <DescribeDBClusters JSON>
+sec_roles() {
+  echo "${1}" | jq -r 'if type != "object" then "<no cluster read>" elif .AssociatedRoles == null then "<no AssociatedRoles field>" else ([.AssociatedRoles[] | ((.RoleArn | split("/") | last) + ":" + (.FeatureName // ""))] | sort | join(" ")) end'
+}
+# usage: state_role_name <logical id fragment> -> the IAM role's name from state
+state_role_name() {
+  echo "${STATE}" | jq -r --arg frag "$1" '[.resources | to_entries[] | select(.value.resourceType == "AWS::IAM::Role" and (.key | test($frag))) | .value.physicalId] | first // ""'
+}
+IMPORT_ROLE_NAME=$(state_role_name "SecurityS3ImportRole")
+EXPORT_ROLE_NAME=$(state_role_name "SecurityS3ExportRole")
+if [ -z "${IMPORT_ROLE_NAME}" ] || [ -z "${EXPORT_ROLE_NAME}" ]; then
+  echo "FAIL: #5639: could not resolve the SecurityCluster's import / export role names from state (got '${IMPORT_ROLE_NAME}' / '${EXPORT_ROLE_NAME}')" >&2
+  exit 1
+fi
+BASE_ROLES=$(sec_roles "${CLUSTER}")
+if [ "${BASE_ROLES}" != "${IMPORT_ROLE_NAME}:s3Import" ]; then
+  echo "FAIL: #5639: phase 1: SecurityCluster AssociatedRoles is '${BASE_ROLES}', want '${IMPORT_ROLE_NAME}:s3Import' (the create did not attach the declared role)" >&2
+  exit 1
+fi
+echo "    OK: phase 1: SecurityCluster has the import role attached for s3Import (#5639)"
 
 # --- Phase 1a: drift --revert restores a DECLARED Data API (#5707) -----
 # The template declares EnableHttpEndpoint: true. Turn the Data API off out of
@@ -783,7 +1231,16 @@ STACK_DRIFT_RC=0
 STACK_DRIFT=$(node "${LOCAL_DIST}" drift "${STACK}" --state-bucket "${STATE_BUCKET}" \
   --region "${REGION}" --json) || STACK_DRIFT_RC=$?
 if [ "${STACK_DRIFT_RC}" -ne 0 ]; then
-  printf '%s' "${STACK_DRIFT}" | jq -r '[.[] | .drifted[]? | .logicalId + " (" + .resourceType + "): " + ([.changes[].path] | join(" "))] | .[]' >&2 || true
+  # go-to-k/cdkd#7198: exit 2 is a clean but INCOMPLETE run (a resource not
+  # compared or not supported), so name those rows and the warnings too: one
+  # run then says which resource and why. The JSON row spells the type `type`.
+  printf '%s' "${STACK_DRIFT}" | jq -r '.[] | (
+      (.drifted[]? | "drifted: " + .logicalId + " (" + .type + "): " + ([.changes[].path] | join(" "))),
+      (.notCompared[]? | "notCompared: " + .logicalId + " (" + .type + "): cause " + (.cause | tostring)),
+      (.notSupported[]? | "notSupported: " + .logicalId + " (" + .type + ")"),
+      (.deleted[]? | "deleted: " + .logicalId + " (" + .type + ")"),
+      (.warnings[]? | "warning: " + .)
+    )' >&2 || printf 'raw drift output: %s\n' "${STACK_DRIFT}" >&2
   echo "FAIL: #5723: cdkd drift on the freshly deployed stack exited ${STACK_DRIFT_RC}, want 0 (phantom drift; an AWS::RDS::DBProxy Auth row is #5723)" >&2
   exit 1
 fi
@@ -803,11 +1260,13 @@ fi
 # The stack was drift-clean above, so the SecurityCluster is the only row the
 # revert touches and it must succeed outright.
 REVERT_1A_LOG="$(mktemp)"
+REVERT_1A_DIR="$(mktemp -d)"
+revert_identity_snapshot "${REVERT_1A_DIR}/revert-ids-1-before" "${STACK}" "${SEC_LOGICAL}" || exit 1
 REVERT_RC=0
 node "${LOCAL_DIST}" drift "${STACK}" --state-bucket "${STATE_BUCKET}" \
   --region "${REGION}" --revert --yes >"${REVERT_1A_LOG}" 2>&1 || REVERT_RC=$?
+revert_identity_verify "${REVERT_1A_DIR}/revert-ids-1-before" "${REVERT_1A_DIR}/revert-ids-1-after" 1 "${REVERT_1A_LOG}" || exit 1
 REVERT_1A_PLAIN="$(sed $'s/\x1b\\[[0-9;]*m//g' "${REVERT_1A_LOG}")"
-rm -f "${REVERT_1A_LOG}"
 if [ "${REVERT_RC}" -ne 0 ]; then
   printf '%s\n' "${REVERT_1A_PLAIN}" >&2
   echo "FAIL: #5707: drift --revert exited ${REVERT_RC}, want 0" >&2
@@ -856,6 +1315,27 @@ if [ "${TAGS}" != "cdkd-drop=me cdkd-team=db" ]; then
   exit 1
 fi
 echo "    OK: Tags reached the target group on the SDK route (${TAGS})"
+
+# go-to-k/cdkd#5639: phase 1b changes the EngineCluster's BacktrackWindow
+# 3600 -> 7200 (keyed on CDKD_TEST_TG_TAGS); ModifyDBCluster must send it.
+ENGINE_5639=$(engine_cluster_5639) || { echo "FAIL: #5639: DescribeDBClusters on the EngineCluster failed" >&2; exit 1; }
+if [ "${ENGINE_5639}" != "7200 on standard" ]; then
+  echo "FAIL: #5639: phase 1b: EngineCluster [BacktrackWindow, write forwarding, ClusterScalabilityType] is '${ENGINE_5639}', want '7200 on standard' (the changed BacktrackWindow was not sent, or the update returned before it applied)" >&2
+  exit 1
+fi
+echo "    OK: phase 1b: EngineCluster BacktrackWindow changed to 7200 s in place (#5639)"
+
+# go-to-k/cdkd#5639: phase 1b swapped the import role (s3Import) for the export
+# role (s3Export). cdkd returns once the detach and the attach read back, so
+# one read decides: a cdkd sending neither call keeps the import role.
+ROLES_1B_JSON=$(aws rds describe-db-clusters --db-cluster-identifier "${DB_CLUSTER_ID}" \
+  --region "${REGION}" --query 'DBClusters[0]' --output json)
+ROLES_1B=$(sec_roles "${ROLES_1B_JSON}")
+if [ "${ROLES_1B}" != "${EXPORT_ROLE_NAME}:s3Export" ]; then
+  echo "FAIL: #5639: phase 1b: SecurityCluster AssociatedRoles is '${ROLES_1B}', want '${EXPORT_ROLE_NAME}:s3Export' (the update must detach the dropped import role and attach the export role)" >&2
+  exit 1
+fi
+echo "    OK: phase 1b: SecurityCluster detached the import role and attached the export role for s3Export (#5639)"
 
 # --- Phase 1c: a cc-api record returns to the SDK provider (issue #4087) --
 echo "==> Phase 1c: seed provisionedBy=cc-api, then redeploy with changed Tags (CDKD_TEST_TG_TAGS=v2)"
@@ -1035,6 +1515,109 @@ rm -f "${DEPLOY_2_LOG}"
 DEPLOY_2_LOG=""
 printf '%s\n' "${DEPLOY_2_PLAIN}"
 
+# go-to-k/cdkd#5639: phase 2 DROPS the EngineCluster's BacktrackWindow (sent
+# nothing, so the live 7200 is kept) and EnableLocalWriteForwarding: true
+# (sent false, as CloudFormation's handler does, so forwarding is off). The
+# disable is the witness that this deploy's ModifyDBCluster reached the
+# cluster, so the kept window is not vacuous. The record must hold neither.
+ENGINE_5639=$(engine_cluster_5639) || { echo "FAIL: #5639: DescribeDBClusters on the EngineCluster failed" >&2; exit 1; }
+if [ "${ENGINE_5639}" != "7200 off standard" ]; then
+  echo "FAIL: #5639: phase 2: EngineCluster [BacktrackWindow, write forwarding, ClusterScalabilityType] is '${ENGINE_5639}', want '7200 off standard' (a removed BacktrackWindow keeps the live window; a removed EnableLocalWriteForwarding: true turns forwarding off)" >&2
+  exit 1
+fi
+ENGINE_5639_STATE=$(aws s3 cp "s3://${STATE_BUCKET}/${STATE_KEY}" -) \
+  || { echo "FAIL: #5639: could not read the state file" >&2; exit 1; }
+ENGINE_5639_RECORD=$(echo "${ENGINE_5639_STATE}" | jq -r '.resources.EngineCluster | "\(.provisionedBy // "sdk") \(if .properties | has("BacktrackWindow") then (.properties.BacktrackWindow | tostring) else "absent" end) \(if .properties | has("EnableLocalWriteForwarding") then (.properties.EnableLocalWriteForwarding | tostring) else "absent" end)"')
+if [ "${ENGINE_5639_RECORD}" != "sdk absent absent" ]; then
+  echo "FAIL: #5639: phase 2: EngineCluster record [provisionedBy, BacktrackWindow, EnableLocalWriteForwarding] is '${ENGINE_5639_RECORD}', want 'sdk absent absent'" >&2
+  exit 1
+fi
+echo "    OK: phase 2: dropping BacktrackWindow kept 7200 s, dropping EnableLocalWriteForwarding turned forwarding off (#5639)"
+
+# go-to-k/cdkd#5639 (DBCluster DBInstanceParameterGroupName): phase 2 upgrades
+# the UpgradeCluster 16.13 -> 17.9 and swaps its instance parameter group for
+# the 17 one, which ModifyDBCluster carries beside EngineVersion and
+# AllowMajorVersionUpgrade, as CloudFormation's handler sends it. cdkd does not
+# wait for an engine upgrade, so wait here (up to 60 minutes) for the cluster
+# and its writer to settle on 17.9, then assert the writer took the 17 group:
+# RDS applies the parameter group to every instance only when the call
+# carried it, so a cdkd that never sent it leaves the writer on
+# default.aurora-postgresql17.
+UPGRADE_2=""
+for _ in $(seq 1 120); do
+  UPGRADE_2=$(upgrade_state) || { echo "FAIL: #5639: describing the UpgradeCluster or its writer failed" >&2; exit 1; }
+  case "${UPGRADE_2}" in "available 17.9 available "*" in-sync") break ;; esac
+  # A failed upgrade rolls back to `available` on 16.13 and says so only in
+  # the cluster's events: stop at once rather than wait out the hour.
+  # Only a fail-fast aid: a failed read (a throttle) waits on, warned.
+  if ! UPGRADE_EVENTS=$(aws rds describe-events --source-type db-cluster --source-identifier "${UPGRADE_CLUSTER_ID}" \
+    --duration 120 --region "${REGION}" --query 'Events[].Message' --output text 2>&1); then
+    echo "    WARN: #5639: describe-events on the UpgradeCluster failed; waiting on: ${UPGRADE_EVENTS}" >&2
+    UPGRADE_EVENTS=""
+  fi
+  # Both wordings: the probe's rollback said "pg_upgrade can not be completed".
+  if grep -qiE 'cannot be upgraded|can not be completed' <<<"${UPGRADE_EVENTS}"; then
+    echo "FAIL: #5639: phase 2: RDS rolled the UpgradeCluster's major upgrade back (${UPGRADE_2}): $(tr '\t' '\n' <<<"${UPGRADE_EVENTS}" | grep -iE 'cannot be upgraded|can not be completed')" >&2
+    exit 1
+  fi
+  sleep 30
+done
+if [ "${UPGRADE_2}" != "available 17.9 available ${UPGRADE_PARAMS17} in-sync" ]; then
+  echo "FAIL: #5639: phase 2: UpgradeCluster [status, version, writer status, writer parameter group, apply status] is '${UPGRADE_2}', want 'available 17.9 available ${UPGRADE_PARAMS17} in-sync' (ModifyDBCluster did not carry DBInstanceParameterGroupName beside the engine upgrade)" >&2
+  exit 1
+fi
+UPGRADE_STATE_2=$(aws s3 cp "s3://${STATE_BUCKET}/${STATE_KEY}" -) \
+  || { echo "FAIL: #5639: could not read the state file" >&2; exit 1; }
+UPGRADE_RECORD_2=$(echo "${UPGRADE_STATE_2}" | jq -r '.resources.UpgradeCluster | "\(.provisionedBy // "sdk") \(.properties.EngineVersion // "absent") \(.properties.DBInstanceParameterGroupName // "absent")"')
+if [ "${UPGRADE_RECORD_2}" != "sdk 17.9 ${UPGRADE_PARAMS17}" ]; then
+  echo "FAIL: #5639: phase 2: UpgradeCluster record [provisionedBy, EngineVersion, DBInstanceParameterGroupName] is '${UPGRADE_RECORD_2}', want 'sdk 17.9 ${UPGRADE_PARAMS17}'" >&2
+  exit 1
+fi
+echo "    OK: phase 2: UpgradeCluster upgraded to 17.9 and its writer took ${UPGRADE_PARAMS17} (#5639)"
+
+# go-to-k/cdkd#5639: phase 2 also DROPS the EngineCluster's AvailabilityZones.
+# ModifyDBCluster has no member for it and CloudFormation's update sends none,
+# so the drop completes in place: the same cluster, the same live zones, and a
+# record without the list. The forwarding disable above proves this deploy
+# reached the cluster, so the kept zones are not vacuous.
+ENGINE_AZ_RECORD_2=$(echo "${ENGINE_5639_STATE}" | jq -r '.resources.EngineCluster | "\(.physicalId // "") \(.provisionedBy // "sdk") \(.properties.EngineMode // "absent") \(if .properties | has("AvailabilityZones") then "declared" else "absent" end)"')
+if [ "${ENGINE_AZ_RECORD_2}" != "${ENGINE_AZ_CLUSTER_ID} sdk provisioned absent" ]; then
+  echo "FAIL: #5639: phase 2: EngineCluster record [physicalId, provisionedBy, EngineMode, AvailabilityZones] is '${ENGINE_AZ_RECORD_2}', want '${ENGINE_AZ_CLUSTER_ID} sdk provisioned absent' (dropping AvailabilityZones must update in place, not replace)" >&2
+  exit 1
+fi
+ENGINE_AZ_LIVE_2=$(engine_cluster_azs) || { echo "FAIL: #5639: DescribeDBClusters on the EngineCluster failed" >&2; exit 1; }
+if [ "${ENGINE_AZ_LIVE_2}" != "${ENGINE_AZ_LIVE}" ]; then
+  echo "FAIL: #5639: phase 2: EngineCluster [EngineMode, live zones] is '${ENGINE_AZ_LIVE_2}', want '${ENGINE_AZ_LIVE}' (a dropped AvailabilityZones keeps the live zones)" >&2
+  exit 1
+fi
+echo "    OK: phase 2: dropping AvailabilityZones kept ${ENGINE_AZ_CLUSTER_ID} and its zones in place (#5639)"
+
+# go-to-k/cdkd#5639: phase 2 DROPS the GlobalMemberCluster's
+# GlobalClusterIdentifier, which detaches it in place, as CloudFormation's
+# update handler does: the same cluster, on the SDK route, a record without the
+# key, an empty member list, and the cluster `available` (standalone).
+GLOBAL_MEMBER_RECORD_2=$(echo "${ENGINE_5639_STATE}" | jq -r '.resources.GlobalMemberCluster | "\(.physicalId // "") \(.provisionedBy // "sdk") \(if .properties | has("GlobalClusterIdentifier") then "declared" else "absent" end)"')
+if [ "${GLOBAL_MEMBER_RECORD_2}" != "${GLOBAL_MEMBER_ID} sdk absent" ]; then
+  echo "FAIL: #5639: phase 2: GlobalMemberCluster record [physicalId, provisionedBy, GlobalClusterIdentifier] is '${GLOBAL_MEMBER_RECORD_2}', want '${GLOBAL_MEMBER_ID} sdk absent' (dropping GlobalClusterIdentifier must detach in place, not replace)" >&2
+  exit 1
+fi
+GLOBAL_MEMBERS_2=$(global_cluster_members) || { echo "FAIL: #5639: DescribeGlobalClusters on ${GLOBAL_CLUSTER_NAME} failed" >&2; exit 1; }
+if [ -n "${GLOBAL_MEMBERS_2}" ]; then
+  echo "FAIL: #5639: phase 2: global cluster ${GLOBAL_CLUSTER_NAME} still lists '${GLOBAL_MEMBERS_2}' (a dropped GlobalClusterIdentifier must detach the cluster)" >&2
+  exit 1
+fi
+GLOBAL_MEMBER_STATUS_2=$(aws rds describe-db-clusters --db-cluster-identifier "${GLOBAL_MEMBER_ID}" \
+  --region "${REGION}" --query 'DBClusters[0].Status' --output text) \
+  || { echo "FAIL: #5639: DescribeDBClusters on the GlobalMemberCluster failed" >&2; exit 1; }
+case "${GLOBAL_MEMBER_STATUS_2}" in
+  available | modifying) ;;
+  *)
+    echo "FAIL: #5639: phase 2: GlobalMemberCluster is '${GLOBAL_MEMBER_STATUS_2}' after the detach, want it standing (available, or modifying from the update's ModifyDBCluster)" >&2
+    exit 1
+    ;;
+esac
+echo "    OK: phase 2: dropping GlobalClusterIdentifier detached ${GLOBAL_MEMBER_ID} from ${GLOBAL_CLUSTER_NAME} in place (#5639)"
+
 # --- #1160 DBProxy removal: kept on AWS, and warned about -------------
 if ! grep -qF "${PROXY_LOGICAL} (AWS::RDS::DBProxy): property DebugLogging was removed from the template and keeps its current AWS value, as CloudFormation leaves it; ModifyDBProxy keeps a setting it is not sent" <<<"${DEPLOY_2_PLAIN}"; then
   echo "FAIL: #1160: phase 2 dropped DebugLogging from ${PROXY_LOGICAL}, but the deploy printed no warning naming it as left in place" >&2
@@ -1209,15 +1792,26 @@ if [ "${AFTER_LOGS}" != "iam-db-auth-error pending=null" ]; then
 fi
 echo "    OK: phase 2: SecurityCluster exports iam-db-auth-error only; postgresql was disabled (#5639)"
 
-# go-to-k/cdkd#5639: phase 2 flipped AutoMinorVersionUpgrade, raised the
-# Performance Insights retention and dropped EnableHttpEndpoint. cdkd returns
-# once the Data API reports off, so the same read decides.
-AFTER_SCALARS=$(sec_scalars "${AFTER_LOGS_JSON}")
-if [ "${AFTER_SCALARS}" != "true true 31 IPV4 false" ]; then
-  echo "FAIL: #5639: phase 2: SecurityCluster [AutoMinorVersionUpgrade, PerformanceInsightsEnabled, PerformanceInsightsRetentionPeriod, NetworkType, HttpEndpointEnabled] is '${AFTER_SCALARS}', want 'true true 31 IPV4 false' (ModifyDBCluster must send the changed flag and retention; the removed EnableHttpEndpoint must turn the Data API off)" >&2
+# go-to-k/cdkd#5639: phase 2 dropped AssociatedRoles; phase 1b asserted the
+# export role live. cdkd returns once the detach reads back, so the same read
+# decides: a cdkd sending nothing on a removal keeps the export role.
+AFTER_ROLES=$(sec_roles "${AFTER_LOGS_JSON}")
+if [ "${AFTER_ROLES}" != "" ]; then
+  echo "FAIL: #5639: phase 2: SecurityCluster AssociatedRoles is '${AFTER_ROLES}', want none (a removed AssociatedRoles must detach the recorded export role)" >&2
   exit 1
 fi
-echo "    OK: phase 2: AutoMinorVersionUpgrade true, retention 31 days, Data API off after its removal (#5639)"
+echo "    OK: phase 2: the removed AssociatedRoles detached the export role (#5639)"
+
+# go-to-k/cdkd#5639: phase 2 flipped AutoMinorVersionUpgrade, raised the
+# Performance Insights retention to 465 days with DatabaseInsightsMode
+# `advanced`, and dropped EnableHttpEndpoint. cdkd returns once the Data API
+# reports off, so the same read decides. EngineLifecycleSupport is unchanged.
+AFTER_SCALARS=$(sec_scalars "${AFTER_LOGS_JSON}")
+if [ "${AFTER_SCALARS}" != "true true 465 IPV4 false advanced open-source-rds-extended-support-disabled" ]; then
+  echo "FAIL: #5639: phase 2: SecurityCluster [AutoMinorVersionUpgrade, PerformanceInsightsEnabled, PerformanceInsightsRetentionPeriod, NetworkType, HttpEndpointEnabled, DatabaseInsightsMode, EngineLifecycleSupport] is '${AFTER_SCALARS}', want 'true true 465 IPV4 false advanced open-source-rds-extended-support-disabled' (ModifyDBCluster must send the changed flag, retention and Database Insights mode; the removed EnableHttpEndpoint must turn the Data API off)" >&2
+  exit 1
+fi
+echo "    OK: phase 2: AutoMinorVersionUpgrade true, retention 465 days, Database Insights advanced, Data API off after its removal (#5639)"
 
 # Phase 2 sets no CDKD_TEST_TG_TAGS, so the template dropped Tags (#4087).
 TAGS=$(tg_tags "${TG_ARN}")
@@ -1260,6 +1854,96 @@ if [ "${POST_TG_CLUSTERS}" != "[\"${AURORA_CLUSTER_ID}\"]" ]; then
   exit 1
 fi
 echo "    OK: #3945: target group update applied MaxConnectionsPercent=90; ${AURORA_CLUSTER_ID} is still the only cluster target"
+
+# go-to-k/cdkd#7697: the same template minus SecondsUntilAutoPause. RDS keeps
+# an omitted delay on ModifyDBCluster, so a pre-fix cdkd leaves 1800 live;
+# CloudFormation's removal resets it to the 300-second default. It runs after
+# phase 2's settle-polled checks, so no other ModifyDBCluster is pending; the
+# later phases deploy without CDKD_TEST_AUTOPAUSE_DROP and put 1800 back, which
+# no later assertion reads.
+echo "==> Phase 2-autopause: drop SecondsUntilAutoPause (expect the 300-second default, #7697)"
+AUTOPAUSE_SYNTH_DIR="$(mktemp -d)"
+CDKD_TEST_UPDATE=true CDKD_TEST_AUTOPAUSE_DROP=true node "${LOCAL_DIST}" synth --region "${REGION}" --output "${AUTOPAUSE_SYNTH_DIR}" >/dev/null
+DROPPED_SCALING=$(jq -cS '[.Resources | to_entries[] | select(.value.Type == "AWS::RDS::DBCluster" and (.key | test("SecurityCluster"))) | .value.Properties.ServerlessV2ScalingConfiguration] | first' \
+  "${AUTOPAUSE_SYNTH_DIR}/${STACK}.template.json")
+rm -rf "${AUTOPAUSE_SYNTH_DIR}"
+if [ "${DROPPED_SCALING}" != '{"MaxCapacity":1,"MinCapacity":0}' ]; then
+  echo "FAIL: #7697 premise: the synthesized SecurityCluster scaling block is ${DROPPED_SCALING}, expected MinCapacity 0 / MaxCapacity 1 with no SecondsUntilAutoPause" >&2
+  exit 1
+fi
+DEPLOY_AP_LOG="$(mktemp)"
+if ! CDKD_TEST_UPDATE=true CDKD_TEST_AUTOPAUSE_DROP=true node "${LOCAL_DIST}" deploy "${STACK}" \
+  --state-bucket "${STATE_BUCKET}" \
+  --region "${REGION}" \
+  --yes >"${DEPLOY_AP_LOG}" 2>&1; then
+  cat "${DEPLOY_AP_LOG}" >&2
+  rm -f "${DEPLOY_AP_LOG}"
+  echo "FAIL: #7697: the SecondsUntilAutoPause removal deploy failed" >&2
+  exit 1
+fi
+rm -f "${DEPLOY_AP_LOG}"
+DROPPED_AUTO_PAUSE=""
+for i in $(seq 1 12); do
+  DROPPED_AUTO_PAUSE=$(aws rds describe-db-clusters --db-cluster-identifier "${DB_CLUSTER_ID}" \
+    --region "${REGION}" \
+    --query 'DBClusters[0].ServerlessV2ScalingConfiguration.SecondsUntilAutoPause' --output text)
+  [ "${DROPPED_AUTO_PAUSE}" = "300" ] && break
+  if [ "${i}" -lt 12 ]; then
+    sleep 10
+  fi
+done
+if [ "${DROPPED_AUTO_PAUSE}" != "300" ]; then
+  echo "FAIL: #7697: after dropping SecondsUntilAutoPause, the SecurityCluster reads '${DROPPED_AUTO_PAUSE}', expected the 300-second default (RDS kept the omitted delay)" >&2
+  exit 1
+fi
+echo "    OK: SecondsUntilAutoPause dropped -> 300 (#7697)"
+
+# --- Phase 2d: the pool block leaves the template (go-to-k/cdkd#7538) -------
+# CloudFormation keeps the live pool settings on this removal (real A/B; no
+# ModifyDBProxyTargetGroup was sent). cdkd used to send `{}`; it now sends
+# nothing and names the kept block.
+echo "==> Phase 2d: drop the target group's ConnectionPoolConfigurationInfo (kept, as CloudFormation keeps it)"
+POOL_SYNTH_DIR="$(mktemp -d)"
+CDKD_TEST_UPDATE=true CDKD_TEST_POOL_REMOVAL=true node "${LOCAL_DIST}" synth --region "${REGION}" --output "${POOL_SYNTH_DIR}" >/dev/null
+POOL_DECLARED=$(jq '[.Resources[] | select(.Type == "AWS::RDS::DBProxyTargetGroup") | .Properties | has("ConnectionPoolConfigurationInfo")] | any' \
+  "${POOL_SYNTH_DIR}/${STACK}.template.json")
+rm -rf "${POOL_SYNTH_DIR}"
+if [ "${POOL_DECLARED}" != "false" ]; then
+  echo "FAIL: #7538 premise: the phase-2d template still declares ConnectionPoolConfigurationInfo" >&2
+  exit 1
+fi
+# The whole pool config, every member, compared before and after (#7538).
+pool_config() {
+  aws rds describe-db-proxy-target-groups --db-proxy-name "${PROXY_NAME}" \
+    --target-group-name default --region "${REGION}" --output json \
+    | jq -c '.TargetGroups[0].ConnectionPoolConfig | {MaxConnectionsPercent, MaxIdleConnectionsPercent, ConnectionBorrowTimeout, InitQuery, SessionPinningFilters}'
+}
+POOL_BEFORE="$(pool_config)"
+if [ "$(echo "${POOL_BEFORE}" | jq -r '.MaxConnectionsPercent')" != "90" ]; then
+  echo "FAIL: #7538 premise: before phase 2d the pool reads ${POOL_BEFORE}, expected MaxConnectionsPercent 90" >&2
+  exit 1
+fi
+POOL_LOG="$(mktemp)"
+if ! CDKD_TEST_UPDATE=true CDKD_TEST_POOL_REMOVAL=true node "${LOCAL_DIST}" deploy "${STACK}" \
+  --state-bucket "${STATE_BUCKET}" --region "${REGION}" --yes >"${POOL_LOG}" 2>&1; then
+  tail -n 40 "${POOL_LOG}" >&2
+  rm -f "${POOL_LOG}"
+  echo "FAIL: #7538: the phase-2d deploy (pool block removed) failed" >&2
+  exit 1
+fi
+if ! grep -qF "ConnectionPoolConfigurationInfo was removed from the template; the target group keeps its current pool settings, as CloudFormation keeps them" "${POOL_LOG}"; then
+  tail -n 40 "${POOL_LOG}" >&2
+  rm -f "${POOL_LOG}"
+  echo "FAIL: #7538: the phase-2d deploy did not name the kept pool settings" >&2
+  exit 1
+fi
+rm -f "${POOL_LOG}"
+POOL_AFTER="$(pool_config)"
+if [ "${POOL_AFTER}" != "${POOL_BEFORE}" ]; then
+  echo "FAIL: #7538: the pool config changed when its block left the template: before ${POOL_BEFORE}, after ${POOL_AFTER}" >&2
+  exit 1
+fi
+echo "    OK: #7538: the removed pool block was kept (${POOL_AFTER}) and named"
 
 # --- Phase 2c: an Engine change replaces the EngineCluster (issue #5467) ---
 # CloudFormation replaces a DBCluster whose Engine changes (measured), where a
@@ -1432,9 +2116,11 @@ printf '%s\n' "${DESTROY_2B_PLAIN}" >&2
 # (go-to-k/cdkd#2319), and the same class also covers the final-snapshot
 # refusal "isn't currently in the available state" (#5184), so the member
 # refusal itself is read on the wrap's --verbose debug line. Both lines are
-# the provider's own DeleteDBCluster catch-wrap.
-if ! grep -qE "Failed to delete DBCluster SecurityCluster: InvalidDBClusterStateFault\. Re-run with --verbose" <<<"${DESTROY_2B_PLAIN}"; then
-  echo "FAIL: phase 2b destroy failed, but not with the DeleteDBCluster catch-wrap (InvalidDBClusterStateFault + --verbose pointer) -- the arm did not reach the compensation" >&2
+# the provider's own DeleteDBCluster catch-wrap. This destroy IS --verbose,
+# so the wrap carries no "Re-run with --verbose" pointer (go-to-k/cdkd#6162):
+# the class ends the message (the line may close its quote).
+if ! grep -qE "Failed to delete DBCluster SecurityCluster: InvalidDBClusterStateFault\.(\"|$)" <<<"${DESTROY_2B_PLAIN}"; then
+  echo "FAIL: phase 2b destroy failed, but not with the DeleteDBCluster catch-wrap (InvalidDBClusterStateFault, class only) -- the arm did not reach the compensation" >&2
   exit 1
 fi
 if ! grep -qE "Failed to delete DBCluster SecurityCluster: .*(still contains DB instances|non-deleting state)" <<<"${DESTROY_2B_PLAIN}"; then
@@ -1486,8 +2172,9 @@ assert_failed_event_class_only_2B() { # usage: <logicalId> <wrap prefix>
     echo "FAIL: phase 2b: the destroy persisted no RESOURCE_FAILED event with an error message for $1 (the #2319 checks below would pass for free)" >&2
     exit 1
   fi
-  if ! grep -qE "$2: [A-Za-z0-9]+\. Re-run with --verbose for AWS's own message\." <<<"${msg}"; then
-    echo "FAIL: phase 2b: $1's RESOURCE_FAILED message is not '$2: <ErrorClass>. Re-run with --verbose for AWS's own message.' (#2319); observed prefix: '$(msg_prefix "${msg}")', ${#msg} chars" >&2
+  # The destroy is --verbose, so no "Re-run with --verbose" pointer (#6162).
+  if ! grep -qE "$2: [A-Za-z0-9]+\.(\"|$)" <<<"${msg}"; then
+    echo "FAIL: phase 2b: $1's RESOURCE_FAILED message is not '$2: <ErrorClass>.' (#2319, #6162); observed prefix: '$(msg_prefix "${msg}")', ${#msg} chars" >&2
     exit 1
   fi
   # Every FAILED event this destroy wrote for it, not only the last.
@@ -1591,6 +2278,27 @@ if [ "${ENGINE_STATUS}" != "gone" ] && [ "${ENGINE_STATUS}" != "deleting" ]; the
   exit 1
 fi
 echo "    OK: EngineCluster ${ENGINE_CLUSTER_NEW} is gone or deleting (status: ${ENGINE_STATUS})"
+
+# go-to-k/cdkd#5639: the UpgradeCluster is gone or deleting too.
+if gone_probe aws rds describe-db-clusters --db-cluster-identifier "${UPGRADE_CLUSTER_ID}" --region "${REGION}"; then
+  UPGRADE_STATUS="gone"
+elif ! UPGRADE_STATUS=$(aws rds describe-db-clusters \
+    --db-cluster-identifier "${UPGRADE_CLUSTER_ID}" \
+    --region "${REGION}" \
+    --query 'DBClusters[0].Status' --output text 2>&1); then
+  grep -qiE 'not ?found|no ?such|does ?not ?exist|non ?existent|\(404' <<<"${UPGRADE_STATUS}" \
+    && UPGRADE_STATUS="gone" \
+    || { echo "FAIL: describe-db-clusters requery undetermined: ${UPGRADE_STATUS}" >&2; exit 1; }
+fi
+if [ "${UPGRADE_STATUS}" != "gone" ] && [ "${UPGRADE_STATUS}" != "deleting" ]; then
+  echo "FAIL: #5639: the UpgradeCluster ${UPGRADE_CLUSTER_ID} is '${UPGRADE_STATUS}' after destroy" >&2
+  exit 1
+fi
+echo "    OK: UpgradeCluster ${UPGRADE_CLUSTER_ID} is gone or deleting (status: ${UPGRADE_STATUS})"
+
+# go-to-k/cdkd#5639: the destroy deleted this run's global cluster.
+assert_gone "global cluster ${GLOBAL_CLUSTER_NAME} still exists after destroy (#5639)" aws rds describe-global-clusters --global-cluster-identifier "${GLOBAL_CLUSTER_NAME}" --region "${REGION}"
+echo "    OK: global cluster ${GLOBAL_CLUSTER_NAME} is gone (#5639)"
 
 # Issue #4030: the phase-3 destroy of the policy-less SecurityCluster took
 # exactly one cdkd final snapshot (CloudFormation's default is Snapshot).

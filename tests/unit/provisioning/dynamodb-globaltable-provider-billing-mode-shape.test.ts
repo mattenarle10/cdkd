@@ -1,15 +1,18 @@
 import { describe, it, expect, vi, beforeEach } from 'vite-plus/test';
 
-const { mockSend, childLogger } = vi.hoisted(() => ({
-  mockSend: vi.fn(),
-  childLogger: {
+const { mockSend, childLogger } = vi.hoisted(() => {
+  const childLogger = {
     debug: vi.fn(),
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn(),
-  },
-}));
+    child: vi.fn((): unknown => childLogger),
+  };
+  return {
+    mockSend: vi.fn(),
+    childLogger,
+  };
+});
 
 vi.mock('../../../src/utils/aws-clients.js', () => ({
   getAwsClients: () => ({
@@ -25,7 +28,7 @@ vi.mock('@aws-sdk/client-dynamodb', async (importOriginal) => {
   const { getAwsClients } = await import('../../../src/utils/aws-clients.js');
   return {
     ...actual,
-    DynamoDBClient: vi.fn().mockImplementation((cfg: { region?: string } | undefined) =>
+    DynamoDBClient: vi.fn((cfg: { region?: string } | undefined) =>
       cfg?.region === 'us-east-1' ? getAwsClients().dynamoDB : new actual.DynamoDBClient(cfg ?? {})
     ),
   };
@@ -91,14 +94,11 @@ vi.mock('@aws-sdk/client-application-auto-scaling', async (importOriginal) => {
     await importOriginal<typeof import('@aws-sdk/client-application-auto-scaling')>();
   return {
     ...actual,
-    ApplicationAutoScalingClient: vi
-      .fn()
-      .mockImplementation(() => ({ send: autoScalingSend, destroy: vi.fn() })),
+    ApplicationAutoScalingClient: vi.fn(() => ({ send: autoScalingSend, destroy: vi.fn() })),
   };
 });
 
 vi.mock('../../../src/utils/logger.js', () => {
-  childLogger.child.mockReturnValue(childLogger);
   return {
     getLogger: () => ({
       child: () => childLogger,
@@ -410,12 +410,11 @@ describe('DynamoDBGlobalTableProvider malformed BillingMode (issue #1513)', () =
     );
   });
 
-  it('an ABSENT desired value still flips to the PAY_PER_REQUEST default', async () => {
+  it('an ABSENT desired value keeps the live mode, as CloudFormation does (#7538)', async () => {
     activeTable();
 
-    // The suppression above is scoped to present-but-unusable ONLY. A genuinely
-    // absent property IS a template-declared flip and must keep working, or the
-    // fix would break the ordinary remove-the-property deploy.
+    // CloudFormation keeps a PROVISIONED table PROVISIONED when the property is
+    // removed (A/B on go-to-k/cdkd#7538), so no billing UpdateTable goes out.
     await provider.update('MyTable', TABLE_NAME, RESOURCE_TYPE, { ...baseProps }, {
       ...baseProps,
       BillingMode: 'PROVISIONED',
@@ -424,8 +423,7 @@ describe('DynamoDBGlobalTableProvider malformed BillingMode (issue #1513)', () =
     const billingUpdates = mockSend.mock.calls
       .filter((c) => c[0].constructor.name === 'UpdateTableCommand')
       .filter((c) => c[0].input.BillingMode !== undefined);
-    expect(billingUpdates).toHaveLength(1);
-    expect(billingUpdates[0][0].input.BillingMode).toBe('PAY_PER_REQUEST');
+    expect(billingUpdates).toHaveLength(0);
   });
 
   it('does not warn on a well-formed update', async () => {

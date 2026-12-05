@@ -108,7 +108,7 @@ leave the lock behind. What happens depends on the command:
 | Command | On the second signal | It prints |
 | --- | --- | --- |
 | `cdkd destroy`, `cdkd state destroy` | Attempts a release without waiting for it | The first message below |
-| `cdkd deploy` | Does not attempt a release | The second message below |
+| `cdkd deploy` | Does not attempt a release; records what it changed in the rollback journal first | The second message below |
 | `cdkd rollback` | Keeps running; it cannot be force-quit this way | Nothing |
 
 ```text
@@ -116,11 +116,17 @@ Force-quit: stack lock may not be released. If the next run reports a lock, run:
 ```
 
 ```text
-Force-quit: stack locks may not be released. If the next run reports a lock, run this for EACH stack it names (the region-qualified form — see the message that run prints): cdkd force-unlock <stackName> --stack-region <region>
+Force-quit: stack locks may not be released. If the next run reports a lock, run this for EACH stack it names, in the region-qualified form — see the message that run prints.
+Release with: cdkd force-unlock '<stackName>' --stack-region '<region>'
+What the deploy changed so far was recorded; revert it with: cdkd rollback MyStack
 ```
 
 After a destroy force-quit the release usually lands and no lock is left.
 After a deploy force-quit, expect one and clear it with the printed command.
+To undo what the deploy changed before it stopped, run the printed
+`cdkd rollback` command after releasing the lock. A deploy whose terminal was
+closed does the same and exits `129`; see
+[A deploy that was killed](cli-rollback-limitations.md#a-deploy-that-was-killed).
 
 ## Stale lock after a cancelled CI job
 
@@ -239,6 +245,16 @@ and the fix is to upgrade cdkd. Do not restore a backup.
 StateError: Unsupported state schema version 12 for stack MyStack. This cdkd binary supports versions 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11. Upgrade cdkd to a version that supports schema 12.
 ```
 
+A command that writes state can also stop on a record a newer cdkd wrote whose
+newer version only added fields. Read-only commands such as `cdkd diff` and
+`cdkd state show` still read that record
+([Reading a newer record read-only](state-management-schema-versions.md#reading-a-newer-record-read-only)).
+The fix is the same: upgrade cdkd.
+
+```
+StateError: State for stack MyStack was written by a newer cdkd (state schema version 18). This cdkd binary can read it but must not write it: a write would drop the fields it does not know. Upgrade cdkd to a version that supports schema 18.
+```
+
 ## State and Resources Don't Match
 
 Someone deleted or changed a resource outside cdkd, for example in the AWS
@@ -321,9 +337,8 @@ a bug in cdkd. Please
 [open an issue](https://github.com/go-to-k/cdkd/issues) with the output of the
 command re-run under `--verbose`.
 
-`AWS_REGION` or your AWS profile sets the region resources are provisioned in.
-`--region` is an option of `cdkd bootstrap`, where it picks the new bucket's
-region; on other commands it is deprecated but still honored.
+`--region`, `AWS_REGION` or your AWS profile sets the region resources are
+provisioned in. On `cdkd bootstrap`, `--region` picks the new bucket's region.
 
 ## "Refusing to deploy stack X: it is already recorded under another state prefix"
 
@@ -374,9 +389,11 @@ before it creates a queue, topic, log group, alarm, EventBridge rule, S3
 bucket, ECS cluster, load balancer, target group or state machine. Nothing
 was created for that resource.
 
-For these types, a create call under a taken name does not fail. It hands
-back the existing resource, or overwrites it. A resource already holds the
-name cdkd generated, and nothing this stack records names that resource.
+For these types except log groups, a create call under a taken name does not
+fail. It hands back the existing resource, or overwrites it. A log group's
+create fails on a taken name; it is checked so that one this stack's own
+records name is taken back. A resource already holds the name cdkd generated,
+and nothing this stack records names that resource.
 
 Most often, the same stack name is also deployed under another state backend:
 another `--state-prefix`, another `--state-bucket` or another account's

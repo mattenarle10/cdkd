@@ -1,3 +1,5 @@
+import { isMaskLeaf, mentionsDynamicReference } from '../secret-redaction/recorded-secrecy.js';
+import { displayPhysicalId } from '../../provisioning/secret-physical-id.js';
 import type { ResourceState } from '../../types/state.js';
 import type { Logger } from '../../types/config.js';
 import {
@@ -21,6 +23,7 @@ import {
 import {
   buildFinalSnapshotIdentifier,
   finalSnapshotNamePrefix,
+  ccRoutedInstanceTakesNoSnapshot,
   ccRoutedFinalSnapshotError,
   createPreDeleteFinalSnapshot,
   finalSnapshotMechanism,
@@ -29,10 +32,10 @@ import {
 import { getAwsClients } from '../../utils/aws-clients.js';
 import { CdkdError } from '../../utils/error-handler.js';
 import { displayIdent } from '../../utils/display-safe.js';
+import { cdkdRemedy, proseQuoted } from '../../utils/pasteable-command.js';
 import {
   createUnionSecretMasker,
   maskSecretsInText,
-  SECRET_MASK,
   type RecordedSecretValues,
 } from '../secret-redaction.js';
 import { safe, shownLogicalId, SKIP_FINAL_SNAPSHOT_FLAG } from './messages.js';
@@ -60,7 +63,7 @@ import { type RollbackExecutorContext, type CompletedOperation } from './types.j
  *   segment pops, and the operator re-converges with `cdkd deploy`.
  * - PRESENT but unusable (`null`, a string, an array): something was recorded
  *   and only its shape is wrong. REFUSED by throwing, like
- *   {@link refuseMaskedReplayBaseline}, whose case is the same class (a
+ *   `refuseMaskedReplayBaseline`, whose case is the same class (a
  *   desired bag that exists and cannot be used): the op counts as a FAILURE,
  *   which keeps the segment from popping so a repaired record can be retried.
  *   "Repairable" is the conservative reading rather than a promise -- the
@@ -75,13 +78,13 @@ import { type RollbackExecutorContext, type CompletedOperation } from './types.j
  * Reachability, because it decides what the message may promise, and it is NOT
  * uniform across the three arms:
  *
- * - The two {@link replaySingle} arms are reached from the AUTOMATIC rollback
- *   (`deploy-engine.ts` calls `replayRollback` directly), whose ops come from
+ * - The two `replaySingle` arms are reached from the AUTOMATIC rollback
+ *   (`deploy-engine/rollback/perform.ts` calls `replayRollback` directly), whose ops come from
  *   `state.json` and pass no parser. That is where the throw has a live
  *   producer. On the `cdkd rollback` path go-to-k/cdkd#3149 refuses the same
  *   record at `parseRollbackJournal` first, with its own remedy.
  * - The failed-op arm has NO such producer for its THROW.
- *   `replayFailedOperations` has ONE caller (`src/cli/commands/rollback.ts`),
+ *   `replayFailedOperations` has ONE caller (`src/cli/commands/rollback/replay.ts`),
  *   and that path is fed by `parseRollbackJournal`, whose
  *   `refuseMalformedOperation` runs over `failedOperations[]` as well and
  *   already rejects a non-object `previousState.properties`. So its throw, its
@@ -202,7 +205,7 @@ export function replayPrefixScope(
           `user-supplied-name prefix setting that created ` +
           (withheld
             ? `it (its physical id is withheld, as its name is secret-derived): `
-            : `${shown(input.physicalId)} (`) +
+            : `${shown(displayPhysicalId(input.resourceType, input.physicalId))} (`) +
           `stack-name prefix ${setting(choice.skipPrefix)}; the failed deploy ran with it ` +
           `${setting(choice.recorded)}${withheld ? '' : ')'}`
       )
@@ -227,7 +230,7 @@ export function replayPrefixScope(
           `old resource (` +
           (withheld
             ? `its physical id is withheld, as its name is secret-derived or unreadable`
-            : shown(input.physicalId)) +
+            : shown(displayPhysicalId(input.resourceType, input.physicalId))) +
           `) — ` +
           (choice.names === undefined
             ? unreadable !== undefined
@@ -486,7 +489,7 @@ export function secretDerivedNamePairs(record: {
       // Nor a value that IS the mask (`***`, a NoEcho-recorded name): its
       // "derivation" is `MyStack-***` -> `MyStack`, a needle that would mask
       // every `MyStack` in the op's text. Its ids stay needles above.
-      key === primary && !value.includes('{{resolve:') && value !== SECRET_MASK
+      key === primary && !mentionsDynamicReference(value) && !isMaskLeaf(value)
         ? rewrittenNameSpellings(resourceType, value, logicalId)
         : [];
     for (const spelling of [...idSpellings, ...derived]) pairs.push([value, spelling]);
@@ -580,8 +583,8 @@ export function requireRestorableBaseline(
       // `--revert-failed` arm that value carries a 20-word parenthetical, and
       // trailing the clause put it between the verb and its own condition.
       `The rollback JOURNAL record is kept: once that record holds a property bag again, ` +
-      `${retry}. Otherwise fix forward with \`cdkd deploy\`, or remove the stack with ` +
-      `\`cdkd destroy\`.`,
+      `${retry}. Otherwise fix forward with ${proseQuoted(cdkdRemedy('cdkd deploy'), '`')}, or remove the stack with ` +
+      `${proseQuoted(cdkdRemedy('cdkd destroy'), '`')}.`,
     'ROLLBACK_UNUSABLE_BASELINE'
   );
 }
@@ -608,17 +611,19 @@ function isRestorableBag(bag: unknown): bag is Record<string, unknown> {
 
 /**
  * `DeletionPolicy: Snapshot` on a rolled-back CREATE (issue #1358) — the
- * executor's copy of `deploy-engine/replacement.ts`'s `prepareFinalSnapshotForDelete`
+ * executor's copy of `deploy-engine/replacement/delete-context.ts`'s `prepareFinalSnapshotForDelete`
  * mechanism matrix, run BEFORE the delete. Shared with the FAILED in-flight
  * CREATE's delete (`--revert-failed`, issue #1362) so the two sibling paths
- * cannot drift; that caller's op is a {@link FailedOperation}, hence the
+ * cannot drift; that caller's op is a `FailedOperation`, hence the
  * structural parameter type:
  *
  *   - atomic type, SDK-routed → returns the generated identifier for the
  *     provider's atomic final-snapshot delete parameter.
  *   - atomic type, cc-api-routed → refuses (Cloud Control's DeleteResource
  *     has no final-snapshot parameter; `CloudControlProvider.delete` also
- *     fail-closes on the context field as defense-in-depth).
+ *     fail-closes on the context field as defense-in-depth), unless it
+ *     is a live RDS read replica or cluster member: undefined, a plain
+ *     delete (go-to-k/cdkd#6047).
  *   - `PRE_DELETE_SNAPSHOT_TYPES` → creates the snapshot and waits for it
  *     here, then returns undefined (the subsequent delete is plain).
  *   - anything else Snapshot-tagged → refuses.
@@ -638,6 +643,7 @@ export async function prepareCreateRollbackFinalSnapshot(
    */
   mask: MaskerFn
 ): Promise<string | undefined> {
+  const attemptStartedAt = Date.now();
   const { logicalId, resourceType } = op;
   // Callers reach this only past the SAME falsy physical-id guard:
   // `replaySingle`'s `!op.physicalId` early return, or `classifyFailedOp`'s
@@ -663,12 +669,29 @@ export async function prepareCreateRollbackFinalSnapshot(
         {
           info: (message) => ctx.logger.info(mask(message)),
           debug: (message) => ctx.logger.debug(mask(message)),
-        }
+        },
+        // go-to-k/cdkd#6473: an EBS snapshot completed before this delete
+        // began (an older attempt's) predates writes since; not reused.
+        { attemptStartedAt }
       );
       return undefined;
     // Raw values: both builders describe a non-plain id or type themselves
     // (go-to-k/cdkd#4265), so a value described here would be described twice.
     case 'refuse-cc-routed':
+      // go-to-k/cdkd#6047: a live RDS read replica or cluster member is
+      // deleted without one, as CloudFormation does.
+      if (
+        await ccRoutedInstanceTakesNoSnapshot({
+          resourceType,
+          logicalId,
+          physicalId,
+          region: ctx.region,
+          logger: ctx.logger,
+          mask,
+        })
+      ) {
+        return undefined;
+      }
       throw ccRoutedFinalSnapshotError(logicalId, resourceType, SKIP_FINAL_SNAPSHOT_FLAG);
     case 'refuse-unsupported-type':
       throw unsupportedFinalSnapshotError(logicalId, resourceType, SKIP_FINAL_SNAPSHOT_FLAG);

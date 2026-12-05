@@ -42,6 +42,12 @@ manages, then drop the stack's record:
 cdkd state orphan MyStack --stack-region us-east-1
 ```
 
+One case is not skipped: CDK's `Custom::S3AutoDeleteObjects`, which reports
+FAILED when you turn `autoDeleteObjects` off on a bucket that has no other tags.
+When that handler fails, for any reason, cdkd reads the bucket's tags itself.
+If S3 confirms the bucket has none, it is not tagged for auto-delete and there
+was nothing to empty, so cdkd counts the delete as done.
+
 ### `Delete request to the handler did not complete — resource unproven`
 
 cdkd could not complete the call to the handler. Do the same: tear down what
@@ -232,9 +238,9 @@ A run with both errors and skips prints each remedy separately.
 
 `cdkd deploy` is affected too. Removing a nested stack from your template
 makes the deploy delete it. If a resource in the nested stack then fails to
-delete, the deploy fails and the resources deployed beside it roll back.
-Check that a nested stack destroys cleanly before you remove it from the
-template.
+delete, the deploy keeps the nested stack's entry and exits `2`, as for any
+removed resource whose delete fails (see the list below), and the next deploy
+retries the child's destroy.
 
 ## Skips during `cdkd deploy`
 
@@ -248,8 +254,18 @@ given. cdkd keeps the entry, so the next deploy tries the delete again. Pass
 
 What the deploy does depends on which delete was skipped:
 
-- **A resource removed from the template.** The deploy warns, keeps the entry
-  and counts it under `Skipped (not deleted)`.
+- **A resource removed from the template.** It is deleted only after the
+  deploy succeeded, in its cleanup phase, as CloudFormation's cleanup phase
+  deletes it. The deploy warns, keeps the entry and counts it under
+  `Skipped (not deleted)`. A delete AWS refuses (a bucket that still holds
+  objects, a Lambda version an alias still routes to) is handled the same way:
+  the deploy's other changes stay applied, and every resource the kept one
+  depends on is kept with it. So is a delete that is interrupted (Ctrl-C), or
+  that runs past its `--resource-timeout`, and every removal the interrupted
+  cleanup had not reached yet: CloudFormation cannot cancel a cleanup and never
+  rolls one back, so nothing is rolled back and the next deploy deletes them.
+  A deploy that fails or is interrupted before its cleanup deletes no removed
+  resource: each stays in AWS and in state, and the rollback leaves it alone.
 - **The old resource of a replacement** (`--replace`, `--recreate-via-*`, or
   an update AWS cannot apply in place). The resource fails. Otherwise the new
   resource would run beside a live old one, or collide with its name.
@@ -264,8 +280,8 @@ What the deploy does depends on which delete was skipped:
 ### Edge cases
 
 - **A rollback that already re-created the old resource.** When a rollback
-  reverses a replacement, it re-creates the old resource and then deletes the
-  new one. A skip of that last delete only warns, because the revert itself
+  reverses a replacement, it re-creates the old resource (or adopts it again,
+  when its delete had not been sent) and then deletes the new one. A skip of that last delete only warns, because the revert itself
   succeeded. The new resource is left untracked for you to delete by hand.
 - **A custom resource whose Lambda function is gone.** On a deploy cdkd drops
   the entry with a warning. CloudFormation likewise ignores delete failures in

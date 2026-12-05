@@ -5,6 +5,7 @@
 // open the scope itself — would put the same call in four places where one of
 // them will eventually be forgotten. Revisit if that module ever grows an
 // import of its own.
+import { pasteableCommand } from './pasteable-command.js';
 import {
   beginCommandInterruptScope,
   endCommandInterruptScope,
@@ -191,7 +192,7 @@ export interface CommandInterruptWatch {
  * flags answer different questions and both are kept, one owner each:
  *
  *  - PER-STACK, "did THIS stack finish, or is there work left in it?" —
- *    `DestroyRunnerResult.interrupted`, owned by `destroy-runner.ts`. It has FOUR
+ *    `DestroyRunnerResult.interrupted`, owned by `destroy-runner/types.ts`. It has FOUR
  *    consumers: that stack's state preservation, its summary line,
  *    `destroy.ts`'s `--purge-events` skip, and — the one earlier revisions of
  *    this list omitted — `NestedStackProvider.delete`, which reads the CHILD's
@@ -270,8 +271,8 @@ export function watchCommandInterrupt(opts: { command: string }): CommandInterru
    * A provider's transient wait listener does count, and that is correct
    * rather than a false positive: three providers install one — grep
    * `process.on('SIGINT'` under `src/provisioning/providers/**` for the
-   * closed set, today `acm-certificate-provider.ts`,
-   * `cloudfront-distribution-provider.ts` and `custom-resource-provider.ts`,
+   * closed set, today `acm-certificate/wait.ts`,
+   * `cloudfront-distribution/delete.ts` and `custom-resource/response.ts`,
    * NOT Route53, whose provider registers none — and each exists only
    * DURING a provider wait, which is strictly inside the runner handler's own
    * lifetime, so one cannot be present while the runner's is absent.
@@ -322,7 +323,7 @@ export function watchCommandInterrupt(opts: { command: string }): CommandInterru
       // dependency at the site.
       process.stderr.write(
         '\nForce-quit.\n' +
-          'If the next run reports a stack lock, release it with: cdkd force-unlock <stack-name>\n'
+          `If the next run reports a stack lock, release it with: ${pasteableCommand('cdkd force-unlock', [{ hole: 'stack-name' }]).command}\n`
       );
       process.exit(130);
     }
@@ -346,7 +347,7 @@ export function watchCommandInterrupt(opts: { command: string }): CommandInterru
         `\nInterrupted before ${opts.command} armed its per-stack teardown — ` +
           `quitting now. No delete was issued for this stack; on a multi-stack run, ` +
           `stacks processed earlier are already destroyed.\n` +
-          `If the next run reports a stack lock, release it with: cdkd force-unlock <stack-name>\n`
+          `If the next run reports a stack lock, release it with: ${pasteableCommand('cdkd force-unlock', [{ hole: 'stack-name' }]).command}\n`
       );
       process.exit(130);
     }

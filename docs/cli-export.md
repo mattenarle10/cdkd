@@ -141,9 +141,9 @@ blocks, including a damaged state record and a recorded value of `***`.
 
 - [cdkd export: what blocks an export](cli-export-blocks.md): every reason an
   export is refused, and the remedy for each.
-- [cdkd export: custom resources and IAM policies](cli-export-two-phase.md):
-  the two kinds of resource that need a second phase, and what that phase
-  does to them.
+- [cdkd export: custom resources and policies](cli-export-two-phase.md):
+  the resources that need a second phase (Custom Resources, IAM policies,
+  queue and topic policies), and what that phase does to them.
 - [cdkd export: nested stacks](cli-export-nested-stacks.md): how a tree of
   nested stacks is exported, named, and recovered after a failure.
 - [cdkd export: the template CloudFormation receives](cli-export-template.md):
@@ -157,19 +157,21 @@ blocks, including a damaged state record and a recorded value of `***`.
 | `[stack]` | — | Stack to export. Detected when the app defines a single stack. |
 | `--dry-run` | off | Print the import plan and exit. No lock, no changeset, no AWS writes. |
 | `--cfn-stack-name <name>` | the cdkd stack name | Name of the destination CloudFormation stack. |
-| `--cfn-child-stack-name <pair...>` | `~` replaced by `-` | Name for a nested child, as `'<cdkdName>=<cfnName>'`. Repeatable. |
+| `--cfn-child-stack-name <pair>` | `~` replaced by `-` | Name for a nested child, as `'<cdkdName>=<cfnName>'`. Repeatable. |
 | `--template <path>` | — | Use this CloudFormation template (JSON or YAML) and skip synthesis. |
-| `--stack-region <region>` | — | Region of the cdkd state record. Required when the stack name has state in several regions. |
-| `--include-non-importable` | off | Migrate Custom Resources in a second phase instead of refusing. |
-| `--no-recreate-import-unsupported` | off | Refuse on `AWS::IAM::Policy` instead of deleting and re-creating it. |
-| `--parameter <key=value...>` | template `Default` | Template Parameter value. Repeatable. |
+| `-t`, `--tags <key=value>` | the stack's tags | Tags for the CloudFormation stack in place of the stack's own, as [`cdkd deploy --tags`](cli-deploy.md#stack-tags) applies them. Repeatable. Also read from `tags` in `cdk.json`. |
+| `--stack-region <region>` | — | Region of the cdkd state record. Required when the stack name has state in several regions, or only in a region other than the app's `env.region`. |
+| `--include-non-importable` | off | Migrate Custom Resources in a second phase instead of refusing. [Notifications on a bucket the stack does not own](cli-export-two-phase.md#notifications-on-a-bucket-the-stack-does-not-own) pause briefly. |
+| `--no-recreate-import-unsupported` | off | Refuse on `AWS::IAM::Policy`, `AWS::SQS::QueuePolicy` and `AWS::SNS::TopicPolicy` instead of re-creating them in phase 2. |
+| `--parameter <key=value>` | template `Default` | Template Parameter value. Repeatable. |
 | `--accept-transient-context` | off | Allow `-c` overrides at export time. |
 | `--strict-cross-stack` | off | Refuse when other stacks in the app read this one through `Fn::GetStackOutput`. |
 | `--skip-import-support-preflight` | off | Skip the checks for types CloudFormation cannot import. |
 | `-y`, `--yes` | off | Answer the confirmation prompts automatically. |
 | `-a`, `--app <command>` | `cdk.json` / `CDKD_APP` | CDK app command, or a synthesized cloud assembly directory. |
 | `--output <path>` | `cdk.out` | Synthesis output directory. |
-| `-c`, `--context <key=value...>` | — | Context values. Refused without `--accept-transient-context`. |
+| `-c`, `--context <key=value>` | — | Context values. Refused without `--accept-transient-context`. |
+| `--lookups`, `--no-lookups` | on | With `--no-lookups`, synthesis fails when the app needs a context lookup, instead of calling AWS. |
 | `--state-bucket <bucket>` | `CDKD_STATE_BUCKET` / `cdk.json` | S3 bucket holding the state records. |
 | `--state-prefix <prefix>` | `cdkd` | S3 key prefix for state files. |
 | `--profile <profile>` | — | AWS profile. |
@@ -201,8 +203,9 @@ modifying them.
                   ▼
 ┌────────────────────────────────────┐
 │ Phase 2: UPDATE changeset          │  A failure here leaves the
-│  only with Custom Resources or     │  CloudFormation stack and
-│  AWS::IAM::Policy                  │  the cdkd state in place
+│  full template: restores outputs,  │  CloudFormation stack and
+│  creates Custom Resources/policies │  the cdkd state in place
+│  inline IAM policies deleted first │
 └─────────────────┬──────────────────┘
                   ▼
 ┌────────────────────────────────────┐
@@ -213,14 +216,29 @@ modifying them.
 The lock keeps a concurrent `cdkd deploy` or `cdkd destroy` out of the stack
 for the whole run.
 
-Most stacks need only phase 1. Phase 2 runs when the stack has Custom
-Resources or `AWS::IAM::Policy` resources, which CloudFormation cannot import
-and has to create instead.
-[cdkd export: custom resources and IAM policies](cli-export-two-phase.md)
-describes it.
+Phase 2 submits the full synthesized template. It restores what an IMPORT
+changeset may not carry, such as the stack's outputs, as
+[What cdkd changes in the template](cli-export-template.md#what-cdkd-changes-in-the-template)
+lists. It also creates the Custom Resources, `AWS::IAM::Policy`,
+`AWS::SQS::QueuePolicy` and `AWS::SNS::TopicPolicy` resources, which
+CloudFormation cannot import.
+[cdkd export: custom resources and policies](cli-export-two-phase.md)
+describes those. When phase 2 creates a Custom Resource, the stack's assets
+are also published to the locations its template names, before phase 1.
 
 cdkd deletes its state record only after the last changeset completes. A
 failure before that point leaves the record intact.
+
+### Stack tags
+
+A stack with [stack tags](cli-deploy.md#stack-tags) (`tags` in the CDK
+`StackProps`) gets them on its CloudFormation stack, as `cdk deploy` passes
+them. CloudFormation refuses stack tags on an IMPORT changeset that creates a
+stack, so cdkd sets them with one more stack update after the last changeset.
+That update re-applies the tags to the stack's resources, which already hold
+them from `cdkd deploy`. If it fails, the export still completes and cdkd
+warns: the next `cdk deploy` sets the stack tags. A stack without stack tags
+makes no extra call.
 
 ### When a changeset fails
 
@@ -230,6 +248,32 @@ each resource. The cdkd state record is kept.
 Two failures print recovery steps of their own:
 [a failed phase 2](cli-export-two-phase.md#if-phase-2-fails), and
 [a failure inside a nested-stack tree](cli-export-nested-stacks.md#when-one-stack-of-the-tree-fails).
+
+A changeset that fails while CloudFormation creates it leaves its new stack in
+`REVIEW_IN_PROGRESS`. cdkd deletes that empty stack too, so a re-run is not
+refused on it.
+
+### If the export is interrupted
+
+Ctrl-C (or SIGTERM) at any point after cdkd takes the lock does not strand it.
+cdkd says it is stopping, finishes the step in progress, releases every stack
+lock it holds and prints what is left to do:
+
+| When the signal lands | What cdkd does |
+| --- | --- |
+| Before the IMPORT changeset is created, the confirmation prompt included | Stops. CloudFormation and cdkd state are unchanged; run the same `cdkd export` again. |
+| While CloudFormation creates an IMPORT changeset | Never executes it. Deletes it, and the empty `REVIEW_IN_PROGRESS` stack it made. Past a tree's first stack, follow the printed resume steps; otherwise run `cdkd export` again. |
+| While CloudFormation runs an IMPORT | Waits for it. Stops before that stack's phase 2 and prints the steps to finish by hand. A stack with no phase 2 is complete: the last one finishes the export. |
+| Between the stacks of a nested-stack tree | Stops before the next step and prints the same recovery as [a failure at that point](cli-export-nested-stacks.md#when-one-stack-of-the-tree-fails). |
+| During phase 2 | As [an interrupt during phase 2](cli-export-two-phase.md#if-the-export-is-interrupted). With no policy to put back, cdkd waits for an executed update. |
+| Once only cdkd's own state clean-up is left | Finishes the export. |
+
+An export that stops exits with code 130.
+
+Press Ctrl-C a second time to quit at once. cdkd prints what CloudFormation
+may still be doing and the steps for each outcome, releases its locks
+best-effort and prints a `cdkd force-unlock` command for each, in case one is
+left behind.
 
 ### Values printed as `(not shown: it is not a plain identifier)`
 
@@ -265,26 +309,36 @@ that identifier is the physical id cdkd already recorded, and you have nothing
 to do.
 
 cdkd reads the identifier's property names from the type's CloudFormation
-registry schema, through `cloudformation:DescribeType`. A built-in table for
-about thirty common single-field types is the fallback.
+registry schema, through `cloudformation:DescribeType`. When that call cannot
+answer (the permission is missing, or AWS Emulator's registry lacks the
+type), cdkd falls back to a built-in table of about thirty common
+single-field types, then to the schemas it ships for the types it covers. A
+type neither holds blocks the export, as does, from the shipped schemas, a
+type CloudFormation cannot import.
 
 ### Composite identifiers
 
 Some types have an identifier with more than one field. cdkd builds it from
 the physical id. Where a field is the parent's id (`ApiId`, `FunctionName`,
-`RestApiId`), cdkd takes it from the recorded properties.
+`RestApiId`, `UserPoolId`) and the physical id holds only the child's,
+cdkd takes it from the recorded properties.
 
 | Service | Resource types |
 | --- | --- |
 | API Gateway (REST) | `AWS::ApiGateway::Method`, `AWS::ApiGateway::Resource`, `AWS::ApiGateway::Deployment`, `AWS::ApiGateway::Stage`, `AWS::ApiGateway::Authorizer`, `AWS::ApiGateway::Model`, `AWS::ApiGateway::RequestValidator` |
-| API Gateway (HTTP) | `AWS::ApiGatewayV2::Integration`, `AWS::ApiGatewayV2::Route`, `AWS::ApiGatewayV2::Stage` |
+| API Gateway (HTTP) | `AWS::ApiGatewayV2::Integration`, `AWS::ApiGatewayV2::Route`, `AWS::ApiGatewayV2::Stage`, `AWS::ApiGatewayV2::Authorizer` |
+| Cognito | `AWS::Cognito::UserPoolClient`, `AWS::Cognito::UserPoolDomain` |
 | EC2 | `AWS::EC2::VPCGatewayAttachment`, `AWS::EC2::VPCCidrBlock`, `AWS::EC2::Route`, `AWS::EC2::EIP` |
 | Lambda | `AWS::Lambda::EventInvokeConfig`, `AWS::Lambda::Permission` |
 | AppSync | `AWS::AppSync::ApiKey` |
 | S3 Tables | `AWS::S3Tables::Namespace` |
 
 A type with a multi-field identifier that is not in this table is refused, and
-the message names the type.
+the message names the type. To keep such a resource, detach it with
+[`cdkd state orphan --resource`](cli-state-writing.md#cdkd-state-orphan) and remove it from the app before exporting,
+then adopt it into the CloudFormation stack with a resource import
+(`cdk import`). Or destroy it and let CloudFormation create it fresh. Please
+also open a cdkd issue naming the type.
 
 Five more types use an identifier that cdkd reads from what it recorded at
 deploy time. See

@@ -13,7 +13,7 @@ vi.mock('@aws-sdk/client-route-53', async () => {
   );
   return {
     ...actual,
-    Route53Client: vi.fn().mockImplementation(() => ({
+    Route53Client: vi.fn(() => ({
       send: mockSend,
       config: { region: () => Promise.resolve('us-east-1') },
     })),
@@ -26,7 +26,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -167,17 +167,65 @@ describe('Route53 RecordSet physicalId: CloudFormation form vs cdkd composite (i
       });
     });
 
-    it('stays override-only: declines with no override, per docs/import.md', async () => {
-      const result = await provider.import({
-        logicalId: 'WebsiteRecord',
-        resourceType: 'AWS::Route53::RecordSet',
-        stackName: 'MyStack',
-        region: 'us-east-1',
-        properties: RECORD_PROPS,
-      });
+    // go-to-k/cdkd#6662: auto mode finds the record by the template's identity.
+    const autoInput = (properties: Record<string, unknown>) => ({
+      logicalId: 'WebsiteRecord',
+      resourceType: 'AWS::Route53::RecordSet',
+      stackName: 'MyStack',
+      region: 'us-east-1',
+      properties,
+    });
 
-      expect(result).toBeNull();
-      expect(mockSend).not.toHaveBeenCalled();
+    it('auto mode adopts a live record under the composite id', async () => {
+      mockSend.mockResolvedValueOnce(AWS_RECORD);
+      const result = await provider.import(autoInput(RECORD_PROPS));
+      expect(result).toEqual({
+        physicalId: 'Z0123456789ABCDEFGHIJ|record.example.com.|A',
+        attributes: {},
+      });
+    });
+
+    it('auto mode declines a record that is not live', async () => {
+      mockSend.mockResolvedValue({ ResourceRecordSets: [], IsTruncated: false });
+      expect(await provider.import(autoInput(RECORD_PROPS))).toBeNull();
+    });
+
+    it('auto mode picks the sibling by SetIdentifier, and declines when only another is live', async () => {
+      const sibling = (id: string) => ({
+        Name: 'record.example.com.',
+        Type: 'A',
+        SetIdentifier: id,
+        Weight: 10,
+        TTL: 300,
+        ResourceRecords: [{ Value: '1.2.3.4' }],
+      });
+      mockSend.mockResolvedValue({ ResourceRecordSets: [sibling('other')], IsTruncated: false });
+      expect(
+        await provider.import(autoInput({ ...RECORD_PROPS, SetIdentifier: 'mine', Weight: 10 }))
+      ).toBeNull();
+      mockSend.mockReset();
+      mockSend.mockResolvedValue({ ResourceRecordSets: [sibling('mine')], IsTruncated: false });
+      expect(
+        await provider.import(autoInput({ ...RECORD_PROPS, SetIdentifier: 'mine', Weight: 10 }))
+      ).toEqual({ physicalId: 'Z0123456789ABCDEFGHIJ|record.example.com.|A', attributes: {} });
+    });
+
+    it('auto mode declines an unresolved zone or SetIdentifier without a record read', async () => {
+      expect(
+        await provider.import(autoInput({ ...RECORD_PROPS, HostedZoneId: { Ref: 'Zone' } }))
+      ).toBeNull();
+      expect(
+        await provider.import(autoInput({ ...RECORD_PROPS, SetIdentifier: { Ref: 'P' } }))
+      ).toBeNull();
+      // A dynamic reference is a string the read cannot match on either.
+      expect(
+        await provider.import(
+          autoInput({ ...RECORD_PROPS, SetIdentifier: '{{resolve:ssm:/id}}', Weight: 10 })
+        )
+      ).toBeNull();
+      expect(
+        mockSend.mock.calls.some((c) => c[0] instanceof ListResourceRecordSetsCommand)
+      ).toBe(false);
     });
 
     // The import command aborts only when ZERO resources import, so a `null`
@@ -552,26 +600,25 @@ describe('Route53 RecordSet physicalId: CloudFormation form vs cdkd composite (i
       expect(mockSend.mock.calls[0]?.[0].input.HostedZoneId).toBe('Z0123456789ABCDEFGHIJ');
     });
 
-    it('does NOT refuse split-horizon on create (first-match preserved)', async () => {
-      // Deliberate asymmetry: refusing here would break deploys that work
-      // today. Only the destructive / state-freezing paths require an
-      // unambiguous zone.
-      mockSend
-        .mockResolvedValueOnce({
-          HostedZones: [
-            { Id: '/hostedzone/ZPUBLIC000000000000', Name: 'example.com.' },
-            { Id: '/hostedzone/ZPRIVATE00000000000', Name: 'example.com.' },
-          ],
-        })
-        .mockResolvedValueOnce({});
-
-      const result = await provider.create('WebsiteRecord', 'AWS::Route53::RecordSet', {
-        ...RECORD_PROPS,
-        HostedZoneId: undefined,
-        HostedZoneName: 'example.com',
+    it('refuses split-horizon on create, as CloudFormation does (#6540)', async () => {
+      // CloudFormation fails this create with "Multiple hosted zones with name
+      // ... Please specify HostedZoneId instead" (measured), so cdkd no longer
+      // takes the first zone the listing returns.
+      mockSend.mockResolvedValueOnce({
+        HostedZones: [
+          { Id: '/hostedzone/ZPUBLIC000000000000', Name: 'example.com.' },
+          { Id: '/hostedzone/ZPRIVATE00000000000', Name: 'example.com.' },
+        ],
       });
 
-      expect(result.physicalId).toBe('ZPUBLIC000000000000|record.example.com.|A');
+      await expect(
+        provider.create('WebsiteRecord', 'AWS::Route53::RecordSet', {
+          ...RECORD_PROPS,
+          HostedZoneId: undefined,
+          HostedZoneName: 'example.com.',
+        })
+      ).rejects.toThrow(/matches 2 hosted zones/);
+      expect(mockSend).toHaveBeenCalledTimes(1);
     });
   });
 

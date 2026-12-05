@@ -74,7 +74,7 @@ vi.mock('../../../../src/utils/logger.js', () => {
 
 const synthStacks = vi.hoisted(() => [] as unknown[]);
 vi.mock('../../../../src/synthesis/synthesizer.js', () => ({
-  Synthesizer: vi.fn().mockImplementation(() => ({
+  Synthesizer: vi.fn(() => ({
     synthesize: vi.fn().mockImplementation(() => Promise.resolve({ stacks: synthStacks })),
     expandMacrosForStacks: vi.fn().mockResolvedValue(undefined),
   })),
@@ -92,17 +92,17 @@ const stateBackend = vi.hoisted(() => ({
   prefix: 'cdkd',
   getState: vi.fn(),
   saveState: vi.fn(),
-  purgeNoncurrentVersions: vi.fn().mockResolvedValue(undefined),
+  purgeNoncurrentVersions: vi.fn(async (_keys: string[]): Promise<void> => undefined),
   // The post-migration check of a legacy key: gone.
-  getRawObject: vi.fn().mockResolvedValue(null),
+  getRawObject: vi.fn(async () => null),
   listStacks: vi.fn(),
 }));
 vi.mock('../../../../src/state/s3-state-backend.js', () => ({
-  S3StateBackend: vi.fn().mockImplementation(() => stateBackend),
+  S3StateBackend: vi.fn(() => stateBackend),
 }));
 const lockCalls = vi.hoisted(() => [] as string[]);
 vi.mock('../../../../src/state/lock-manager.js', () => ({
-  LockManager: vi.fn().mockImplementation(() => ({
+  LockManager: vi.fn(() => ({
     acquireLockWithRetry: vi.fn().mockImplementation((stack: string) => {
       lockCalls.push(stack);
       return Promise.resolve(undefined);
@@ -112,7 +112,7 @@ vi.mock('../../../../src/state/lock-manager.js', () => ({
 }));
 vi.mock('../../../../src/state/export-index-store.js', () => ({
   // No exports in these fixtures, so the region's index object does not exist.
-  ExportIndexStore: vi.fn().mockImplementation(() => ({
+  ExportIndexStore: vi.fn(() => ({
     readPersistedEntries: vi.fn().mockResolvedValue(undefined),
     patchEntry: vi.fn().mockResolvedValue(true),
   })),
@@ -123,6 +123,7 @@ import { resetAccountInfoCache } from '../../../../src/deployment/intrinsic-func
 import { clearRecordedSecretExpressions } from '../../../../src/deployment/secret-redaction.js';
 import { scrubCommand, ScrubNeededError } from '../../../../src/cli/commands/scrub.js';
 import type { StackState } from '../../../../src/types/state.js';
+import { registerVerboseRunProbe } from '../../../../src/utils/aws-failure-text.js';
 import type { CloudFormationTemplate } from '../../../../src/types/resource.js';
 
 const REGION = 'us-east-1';
@@ -450,6 +451,64 @@ describe('cdkd scrub - nested-stack child records (go-to-k/cdkd#2252)', () => {
       Pw: SECRET_EXPR,
     });
     expect(lockCalls).toEqual([PARENT, CHILD, GRANDCHILD]);
+  });
+
+  // go-to-k/cdkd#7284: a child row whose own value holds nothing above the
+  // scan's floor has an EMPTY bag, and only the sub-floor marks beside it say
+  // the grandchild's reads hold the pin. A gate on the bag's values alone
+  // handed the grandchild nothing, so scrub left an older binary's plaintext.
+  it('repairs a grandchild reading the pin through a child row whose bag is empty', async () => {
+    const grandPath = writeTemplate('GrandStack.nested.template.json', {
+      Parameters: { Z: { Type: 'String' } },
+      Resources: { Grand: { Type: 'AWS::SSM::Parameter', Properties: { Value: { Ref: 'Z' } } } },
+      Outputs: { O: { Value: { 'Fn::Join': ['', ['gc-', { Ref: 'Z' }]] } } },
+    } as CloudFormationTemplate);
+    const childPath = writeTemplate('ChildStack.nested.template.json', {
+      Parameters: { X: { Type: 'String' }, Y: { Type: 'String' } },
+      Resources: { GrandStack: nestedRow(path.basename(grandPath), { Z: { Ref: 'X' } }) },
+    } as unknown as CloudFormationTemplate);
+    const leaked = `x${PIN}:plain`;
+    synthStacks.push(
+      parentStack(
+        { ChildStack: nestedRow(path.basename(childPath), { X: leaked, Y: PIN_EXPR }) },
+        { ChildStack: childPath }
+      )
+    );
+    seed(PARENT, parentRecord({ X: leaked, Y: PIN_EXPR }));
+    seed(
+      CHILD,
+      record(CHILD, {
+        GrandStack: {
+          physicalId: `arn:cdkd-local:${REGION}:111122223333:nested-stack/${CHILD}/GrandStack`,
+          resourceType: 'AWS::CloudFormation::Stack',
+          properties: { TemplateURL: 'https://example.invalid/child.json', Parameters: { Z: '***' } },
+          attributes: {},
+        },
+      })
+    );
+    seed(
+      GRANDCHILD,
+      record(
+        GRANDCHILD,
+        {
+          Grand: {
+            physicalId: 'grand-param',
+            resourceType: 'AWS::SSM::Parameter',
+            properties: { Value: leaked },
+            attributes: {},
+          },
+        },
+        { O: `gc-${leaked}` }
+      )
+    );
+
+    const err = await run([PARENT]);
+
+    expect(err).toBeUndefined();
+    const grand = stored(GRANDCHILD)!;
+    expect(grand.resources['Grand']!.properties['Value']).toBe('***');
+    expect(grand.outputs['O']).toBe('***');
+    expect(JSON.stringify(grand)).not.toContain(leaked);
   });
 
   it('repairs an OBJECT-spelled parameter the frame carry covers (the #3062 residual)', async () => {
@@ -1154,7 +1213,26 @@ describe('cdkd scrub - nested-stack child records (go-to-k/cdkd#2252)', () => {
     const log = logLines.join('\n');
     expect(log).toContain(`Scrub of ${CHILD} failed`);
     expect(log).toContain('could not be resolved to the values a deploy would hand it');
+    expect(log).toContain('Re-run cdkd scrub with --verbose to see which value failed to resolve');
     expect(log).not.toContain(`No plaintext secrets found in ${CHILD}`);
+  });
+
+  it('on a --verbose run, points at the debug output instead of a re-run (go-to-k/cdkd#6162)', async () => {
+    registerVerboseRunProbe(() => true);
+    try {
+      standardApp();
+      secretValues.delete('app/db');
+      seed(PARENT, parentRecord());
+      seed(CHILD, leakyChildRecord());
+
+      await run([PARENT], { dryRun: true, fail: true });
+
+      const log = logLines.join('\n');
+      expect(log).toContain('The debug output above shows which value failed to resolve; fix that.');
+      expect(log).not.toContain('Re-run cdkd scrub with --verbose');
+    } finally {
+      registerVerboseRunProbe(() => false);
+    }
   });
 
   it('REFUSES a child whose row the parent record lost, when its record exists', async () => {

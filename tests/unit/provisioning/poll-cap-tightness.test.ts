@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vite-plus/test';
 import { readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
+import { companionFiles } from '../../../scripts/provider-companion-files.ts';
 
 /**
  * Mechanical non-regression backstop for the "sparse poll-loop backoff" latency
@@ -25,11 +26,9 @@ import { dirname, join } from 'node:path';
  *      <name>)` loop.
  *
  * Deliberately scoped to loops whose delay variable is named exactly `delay`.
- * The DynamoDB `retryOnTransientControlPlane` loop uses `delayMs` and is
- * ATTEMPT-based (`for (attempt; attempt < maxAttempts)`), not a deadline-guarded
- * terminal-state poll — its cap is part of a deliberately-tuned fixed ~2min
- * retry budget, so lowering it would SHRINK that budget rather than just
- * densify polling. It is intentionally out of this rule's scope.
+ * The DynamoDB `retryOnTransientControlPlane` loop uses `delayMs` and retries
+ * at a FIXED 2 s interval within a ~2min budget, so it has no backoff cap for
+ * this rule to bound. It is intentionally out of this rule's scope.
  */
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 const providersDir = join(repoRoot, 'src', 'provisioning', 'providers');
@@ -39,7 +38,8 @@ const MAX_ALLOWED_CAP_MS = 15_000;
 function providerFiles(): string[] {
   return readdirSync(providersDir)
     .filter((f) => f.endsWith('-provider.ts'))
-    .map((f) => join(providersDir, f));
+    // With each provider's companion files (scripts/provider-companion-files.ts).
+    .flatMap((f) => [join(providersDir, f), ...companionFiles(join(providersDir, f))]);
 }
 
 function parseCap(literal: string): number {

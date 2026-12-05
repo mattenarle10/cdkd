@@ -10,6 +10,9 @@
 # Provider. Without the fix, every CDK-deployed CloudFront distro
 # silently lost its tags on the way through cdkd.
 #
+# go-to-k/cdkd#6854: the out-of-band drift write also switches the standard
+# logging bucket to AltLogBucket, and drift must report `Logging.Bucket`.
+#
 # Required env vars:
 #   STATE_BUCKET — cdkd state bucket (e.g. cdkd-state-{accountId})
 #   AWS_REGION   — defaults to us-east-1
@@ -177,6 +180,39 @@ if [ -z "${DIST_ID}" ]; then
 fi
 echo "    OK: deployed distribution id = ${DIST_ID}"
 
+# --- Assertion: CloudFormation's defaults reach a legacy distribution (#7741) ---
+# LegacyDistribution omits every member below; before go-to-k/cdkd#7741 the
+# API refused the create ("The parameter MinTTL is required.", ...), so the
+# deploy above failed. Each value is what CloudFormation recorded for the same
+# template (us-east-1, 2026-12-05).
+LEGACY_ID=$(echo "${STATE}" | jq -r '.outputs.LegacyDistributionId // empty')
+if [ -z "${LEGACY_ID}" ]; then
+  echo "FAIL: cdkd state did not emit a LegacyDistributionId output (#7741)" >&2
+  exit 1
+fi
+# usage: legacy_defaults '<DistributionConfig json>' -> one compact JSON line of
+# the members the #7741 arm asserts.
+legacy_defaults() {
+  echo "$1" | jq -c '{
+    d: (.DefaultCacheBehavior | {MinTTL, DefaultTTL, MaxTTL, H: .ForwardedValues.Headers.Quantity, Q: .ForwardedValues.QueryStringCacheKeys.Quantity, C: .ForwardedValues.Cookies.Forward}),
+    api: (.CacheBehaviors.Items[0] | {MinTTL, H: .ForwardedValues.Headers.Quantity}),
+    e: .CustomErrorResponses.Items[0].ErrorCachingMinTTL,
+    oai: (.Origins.Items[] | select(.Id == "legacy-s3") | .S3OriginConfig.OriginAccessIdentity),
+    ssl: (.Origins.Items[] | select(.Id == "legacy-custom") | .CustomOriginConfig.OriginSslProtocols.Items | sort),
+    geo: (.Restrictions.GeoRestriction | {RestrictionType, Quantity}),
+    mpv: .ViewerCertificate.MinimumProtocolVersion
+  }'
+}
+LEGACY_CONF=$(aws cloudfront get-distribution-config --id "${LEGACY_ID}" --region "${REGION}" \
+  --query 'DistributionConfig' --output json)
+LEGACY_GOT=$(legacy_defaults "${LEGACY_CONF}")
+LEGACY_WANT='{"d":{"MinTTL":0,"DefaultTTL":86400,"MaxTTL":31536000,"H":0,"Q":0,"C":"none"},"api":{"MinTTL":5,"H":1},"e":300,"oai":"","ssl":["TLSv1","TLSv1.1","TLSv1.2"],"geo":{"RestrictionType":"whitelist","Quantity":1},"mpv":"TLSv1"}'
+if [ "${LEGACY_GOT}" != "${LEGACY_WANT}" ]; then
+  echo "FAIL: legacy distribution ${LEGACY_ID} after create is ${LEGACY_GOT}, expected CloudFormation's ${LEGACY_WANT} (#7741)" >&2
+  exit 1
+fi
+echo "    OK: legacy distribution created with CloudFormation's defaults (#7741)"
+
 # Issue #2613: the bucket the policy is on, read off the policy's state record
 # (its physical id is the bucket name), for the Phase 1.5 policy assertion.
 POLICY_BUCKET=$(echo "${STATE}" | jq -r '[.resources | to_entries[] | select(.value.resourceType == "AWS::S3::BucketPolicy") | .value.physicalId] | if length == 1 then .[0] else empty end')
@@ -323,7 +359,9 @@ set -e
 # The distribution must be in the `clean` bucket and NOT in `drifted`.
 DIST_CLEAN=$(echo "${DRIFT_JSON}" | jq '[.[].clean[] | select(.type == "AWS::CloudFront::Distribution")] | length')
 DIST_DRIFTED=$(echo "${DRIFT_JSON}" | jq '[.[].drifted[] | select(.type == "AWS::CloudFront::Distribution")] | length')
-if [ "${DIST_CLEAN}" != "1" ] || [ "${DIST_DRIFTED}" != "0" ]; then
+# Two distributions: the L2 one and the #7741 legacy one, whose filled
+# defaults must not read as drift either.
+if [ "${DIST_CLEAN}" != "2" ] || [ "${DIST_DRIFTED}" != "0" ]; then
   echo "FAIL: CloudFront::Distribution drift not clean on a fresh deploy (clean=${DIST_CLEAN}, drifted=${DIST_DRIFTED})" >&2
   echo "${DRIFT_JSON}" | jq '.[].drifted[] | select(.type == "AWS::CloudFront::Distribution")' >&2
   exit 1
@@ -341,6 +379,67 @@ if [ "${BP_CLEAN}" != "1" ] || [ "${BP_DRIFTED}" != "0" ]; then
 fi
 echo "    OK: S3::BucketPolicy reports clean on a fresh deploy — OAI principal phantom drift (#872) CLOSED"
 
+# --- Assertion: repeated drift reads stay clean in any list order (#7761) ---
+# IAM returns the EdgeTrustRole trust policy's Principal.Service list, and
+# CloudFront an origin's custom headers, in a varying order (us-east-1,
+# 2026-12-05: 6 of 6 GetRole reads of three services differed from the order
+# sent; 6 of 8 GetDistributionConfig reads reordered three headers). Before
+# the fix drift compared both lists by position, so a read whose order
+# differed from the deploy-time baseline reported drift. Five reads of three
+# three-element lists make an all-clean pre-fix run vanishingly unlikely. Each
+# list's orders are collected per list, the role's starting from its recorded
+# baseline and each header list's from its declared (sent) order; a run where every list kept one order (so no reorder was compared)
+# proves nothing and FAILs.
+EDGE_ROLE=$(echo "${STATE}" | jq -r '.outputs.EdgeTrustRoleName // empty')
+if [ -z "${EDGE_ROLE}" ] || [ -z "${LEGACY_ID}" ]; then
+  echo "FAIL: #7761 premise: no EdgeTrustRoleName output (got '${EDGE_ROLE}') or no legacy distribution" >&2
+  exit 1
+fi
+echo "==> Reading cdkd drift five times: the role and both distributions stay clean whatever order AWS returns (#7761)"
+ROLE_BASELINE=$(echo "${STATE}" | jq -c '[.resources | to_entries[] | select(.key == "EdgeTrustRole") | (.value.observedProperties // .value.properties).AssumeRolePolicyDocument.Statement[0].Principal.Service] | .[0] // empty')
+ROLE_SEEN="${ROLE_BASELINE}"$'\n'
+# The declared (sent) header order counts as one order for each distribution,
+# as the role's recorded baseline does: an AWS fixed order that differs from
+# the sent one is then a second order.
+SENT_HDR_JQ='[.resources | to_entries[] | select(.value.resourceType == "AWS::CloudFront::Distribution" and .value.physicalId == $id) | .value.properties.DistributionConfig.Origins[] | select((.OriginCustomHeaders // []) | length > 1) | [.OriginCustomHeaders[].HeaderName]] | select(length > 0)'
+L2_SENT=$(echo "${STATE}" | jq -c --arg id "${DIST_ID}" "${SENT_HDR_JQ}")
+LEGACY_SENT=$(echo "${STATE}" | jq -c --arg id "${LEGACY_ID}" "${SENT_HDR_JQ}")
+L2_SEEN="${L2_SENT}"$'\n'
+LEGACY_SEEN="${LEGACY_SENT}"$'\n'
+for i in 1 2 3 4 5; do
+  ROLE_ORDER=$(aws iam get-role --role-name "${EDGE_ROLE}" --query 'Role.AssumeRolePolicyDocument.Statement[0].Principal.Service' --output json </dev/null | jq -c .)
+  HDR_ORDER=$(aws cloudfront get-distribution-config --id "${DIST_ID}" --region "${REGION}" --output json </dev/null \
+    | jq -c '[.DistributionConfig.Origins.Items[] | select(.CustomHeaders.Quantity > 1) | [.CustomHeaders.Items[].HeaderName]]')
+  LEGACY_HDR_ORDER=$(aws cloudfront get-distribution-config --id "${LEGACY_ID}" --region "${REGION}" --output json </dev/null \
+    | jq -c '[.DistributionConfig.Origins.Items[] | select(.CustomHeaders.Quantity > 1) | [.CustomHeaders.Items[].HeaderName]]')
+  ROLE_SEEN="${ROLE_SEEN}${ROLE_ORDER}"$'\n'
+  L2_SEEN="${L2_SEEN}${HDR_ORDER}"$'\n'
+  LEGACY_SEEN="${LEGACY_SEEN}${LEGACY_HDR_ORDER}"$'\n'
+  set +e
+  DRIFT_JSON=$(node "${LOCAL_DIST}" drift "${STACK}" \
+    --state-bucket "${STATE_BUCKET}" \
+    --region "${REGION}" \
+    --json 2>/dev/null)
+  set -e
+  BAD=$(echo "${DRIFT_JSON}" | jq -c '[.[].drifted[] | select(.type == "AWS::CloudFront::Distribution" or .type == "AWS::IAM::Role") | {logicalId, paths: [.changes[].path]}]')
+  ROLE_CLEAN=$(echo "${DRIFT_JSON}" | jq '[.[].clean[] | select(.logicalId == "EdgeTrustRole")] | length')
+  DISTS_CLEAN=$(echo "${DRIFT_JSON}" | jq '[.[].clean[] | select(.type == "AWS::CloudFront::Distribution")] | length')
+  if [ "${BAD}" != "[]" ] || [ "${ROLE_CLEAN}" != "1" ] || [ "${DISTS_CLEAN}" != "2" ]; then
+    echo "FAIL: drift read ${i} reported ${BAD} (EdgeTrustRole clean matches=${ROLE_CLEAN}, distributions clean=${DISTS_CLEAN} of 2); a list AWS returned in another order read as drift (#7761). Live orders just before it: role=${ROLE_ORDER} l2=${HDR_ORDER} legacy=${LEGACY_HDR_ORDER}" >&2
+    exit 1
+  fi
+  echo "    read ${i} clean (role ${ROLE_ORDER}, L2 headers ${HDR_ORDER}, legacy headers ${LEGACY_HDR_ORDER})"
+done
+distinct() { printf '%s' "$1" | sort -u | grep -c . || true; }
+ROLE_N=$(distinct "${ROLE_SEEN}")
+L2_N=$(distinct "${L2_SEEN}")
+LEGACY_N=$(distinct "${LEGACY_SEEN}")
+if [ -z "${ROLE_BASELINE}" ] || { [ "${ROLE_N}" -lt 2 ] && [ "${L2_N}" -lt 2 ] && [ "${LEGACY_N}" -lt 2 ]; }; then
+  echo "FAIL: #7761 arm is vacuous: no list was read in a second order (role baseline '${ROLE_BASELINE}', orders seen: role ${ROLE_N}, L2 headers ${L2_N}, legacy headers ${LEGACY_N})" >&2
+  exit 1
+fi
+echo "    OK: orders seen over five reads: role ${ROLE_N} (with its baseline), L2 headers ${L2_N}, legacy headers ${LEGACY_N} (each with its sent order); every drift read clean (#7761)"
+
 # --- Assertion: cdkd drift DETECTS an out-of-band console-style change ---
 # Mutate the distribution Comment via update-distribution (the console path)
 # and assert cdkd drift now exits 1 and names the changed key.
@@ -349,7 +448,16 @@ ETAG=$(aws cloudfront get-distribution-config --id "${DIST_ID}" --region "${REGI
   --query 'ETag' --output text)
 CONF=$(aws cloudfront get-distribution-config --id "${DIST_ID}" --region "${REGION}" \
   --query 'DistributionConfig' --output json)
-DRIFTED_CONF=$(echo "${CONF}" | jq '.Comment = "drifted-out-of-band"')
+# go-to-k/cdkd#6854: the same write switches the log bucket to AltLogBucket.
+LOG_BUCKET_DOMAIN=$(echo "${STATE}" | jq -r '.outputs.LogBucketDomain // empty')
+ALT_LOG_BUCKET_DOMAIN=$(echo "${STATE}" | jq -r '.outputs.AltLogBucketDomain // empty')
+LIVE_LOG_BUCKET=$(echo "${CONF}" | jq -r '.Logging.Bucket')
+if [ -z "${ALT_LOG_BUCKET_DOMAIN}" ] || [ -z "${LOG_BUCKET_DOMAIN}" ] || [ "${LIVE_LOG_BUCKET}" != "${LOG_BUCKET_DOMAIN}" ]; then
+  echo "FAIL: #6854 premise: the distribution does not log to LogBucket (live '${LIVE_LOG_BUCKET}', LogBucketDomain '${LOG_BUCKET_DOMAIN}', AltLogBucketDomain '${ALT_LOG_BUCKET_DOMAIN}')" >&2
+  exit 1
+fi
+DRIFTED_CONF=$(echo "${CONF}" | jq --arg alt "${ALT_LOG_BUCKET_DOMAIN}" \
+  '.Comment = "drifted-out-of-band" | .Logging.Bucket = $alt')
 echo "${DRIFTED_CONF}" > /tmp/cdkd-cf-drift-conf.json
 aws cloudfront update-distribution --id "${DIST_ID}" --region "${REGION}" \
   --if-match "${ETAG}" \
@@ -371,6 +479,15 @@ if [ "${DIST_COMMENT_DRIFT}" -lt 1 ]; then
   exit 1
 fi
 echo "    OK: cdkd drift detected the out-of-band Comment change on the distribution"
+# go-to-k/cdkd#6854: Logging.Bucket was a drift-unknown path, so the switch
+# reported nothing.
+DIST_LOG_BUCKET_DRIFT=$(echo "${DRIFT_JSON}" | jq '[.[].drifted[] | select(.type == "AWS::CloudFront::Distribution") | .changes[] | select(.path | test("Logging\\.Bucket$"))] | length')
+if [ "${DIST_LOG_BUCKET_DRIFT}" -lt 1 ]; then
+  echo "FAIL: cdkd drift did not detect the out-of-band Logging.Bucket switch on the distribution (#6854)" >&2
+  echo "${DRIFT_JSON}" | jq '.[].drifted[] | select(.type == "AWS::CloudFront::Distribution")' >&2
+  exit 1
+fi
+echo "    OK: cdkd drift detected the out-of-band Logging.Bucket switch (#6854)"
 
 # Revert the out-of-band change so the disable+delete in Phase 2 starts from
 # the cdkd-managed config (avoids an extra propagation cycle on a drifted config).
@@ -478,6 +595,43 @@ if [ "$(echo "${POST_TKG_JSON}" | jq -c '{Enabled, Quantity, Items}')" != "${TKG
 fi
 echo "    OK: /private/* TrustedKeyGroups kept Enabled: true across the update (#5393)"
 
+# go-to-k/cdkd#7741: the same update removed the /api/* behavior's MinTTL and
+# Headers and the geo Locations; CloudFormation ends on MinTTL 0, no headers
+# and RestrictionType none. The update itself used to be refused for the
+# missing MinimumProtocolVersion and TTLs.
+LEGACY_UPDATED=""
+for _ in $(seq 1 12); do
+  LEGACY_CONF=$(aws cloudfront get-distribution-config --id "${LEGACY_ID}" --region "${REGION}" \
+    --query 'DistributionConfig' --output json)
+  if [ "$(echo "${LEGACY_CONF}" | jq -r '.Comment')" = "cdkd #7741 legacy defaults (updated)" ]; then
+    LEGACY_UPDATED=1
+    break
+  fi
+  sleep 5
+done
+LEGACY_GOT=$(legacy_defaults "${LEGACY_CONF}")
+LEGACY_WANT='{"d":{"MinTTL":0,"DefaultTTL":86400,"MaxTTL":31536000,"H":0,"Q":0,"C":"none"},"api":{"MinTTL":0,"H":0},"e":300,"oai":"","ssl":["TLSv1","TLSv1.1","TLSv1.2"],"geo":{"RestrictionType":"none","Quantity":0},"mpv":"TLSv1"}'
+if [ -z "${LEGACY_UPDATED}" ] || [ "${LEGACY_GOT}" != "${LEGACY_WANT}" ]; then
+  echo "FAIL: legacy distribution ${LEGACY_ID} after Phase 1.5 is ${LEGACY_GOT} (comment updated: ${LEGACY_UPDATED:-no}), expected CloudFormation's ${LEGACY_WANT} (#7741)" >&2
+  exit 1
+fi
+echo "    OK: legacy distribution updated; removed MinTTL / Headers / Locations reset to CloudFormation's defaults (#7741)"
+
+echo "==> Asserting cdkd drift is clean on the updated legacy distribution (#7741)"
+set +e
+DRIFT_JSON=$(node "${LOCAL_DIST}" drift "${STACK}" \
+  --state-bucket "${STATE_BUCKET}" \
+  --region "${REGION}" \
+  --json 2>/dev/null)
+set -e
+LEGACY_CLEAN=$(echo "${DRIFT_JSON}" | jq '[.[].clean[] | select(.logicalId | startswith("LegacyDistribution"))] | length')
+if [ "${LEGACY_CLEAN}" != "1" ]; then
+  echo "FAIL: legacy distribution is not drift-clean after Phase 1.5 (clean matches=${LEGACY_CLEAN}); a filled default read as drift (#7741)" >&2
+  echo "${DRIFT_JSON}" | jq '.[].drifted[] | select(.logicalId | startswith("LegacyDistribution"))' >&2
+  exit 1
+fi
+echo "    OK: legacy distribution drift-clean after the update (#7741)"
+
 # Issue #2613: the same update adds a bucket policy statement, an in-place
 # PutBucketPolicy through the provider's update() and its recorded-region guard.
 POST_SIDS=$(update_sid_count "${POLICY_BUCKET}")
@@ -539,12 +693,33 @@ if [ -z "${DIST_GONE}" ]; then
   exit 1
 fi
 echo "    OK: CloudFront distribution is gone"
+LEGACY_GONE=""
+for _ in $(seq 1 80); do
+  if gone_probe aws cloudfront get-distribution --id "${LEGACY_ID}" --region "${REGION}"; then
+    LEGACY_GONE=1
+    break
+  fi
+  sleep 15
+done
+if [ -z "${LEGACY_GONE}" ]; then
+  echo "FAIL: legacy CloudFront distribution ${LEGACY_ID} still exists ~20min after destroy (#7741)" >&2
+  exit 1
+fi
+echo "    OK: legacy CloudFront distribution is gone (#7741)"
 
 # The key group can only go once the distribution no longer references it,
 # and the public key only once the key group is gone (#5393 arm).
 assert_gone "CloudFront key group ${KG_ID} still exists after destroy" aws cloudfront get-key-group --id "${KG_ID}"
 assert_gone "CloudFront public key ${PK_ID} still exists after destroy" aws cloudfront get-public-key --id "${PK_ID}"
+assert_gone "IAM role ${EDGE_ROLE} still exists after destroy (#7761)" aws iam get-role --role-name "${EDGE_ROLE}"
 echo "    OK: CloudFront key group and public key are gone"
+
+# go-to-k/cdkd#6854: the two log buckets.
+for domain in "${LOG_BUCKET_DOMAIN}" "${ALT_LOG_BUCKET_DOMAIN}"; do
+  log_bucket="${domain%%.s3.*}"
+  assert_gone "log bucket ${log_bucket} still exists after destroy" aws s3api head-bucket --bucket "${log_bucket}"
+done
+echo "    OK: both log buckets are gone"
 
 assert_gone "state file s3://${STATE_BUCKET}/${STATE_KEY} still exists after destroy" aws s3api head-object --bucket "${STATE_BUCKET}" --key "${STATE_KEY}"
 echo "    OK: state file is gone"

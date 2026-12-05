@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
+import { availableParallelism } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineConfig, type Plugin, type ViteBuilder } from 'vite-plus';
@@ -95,6 +96,12 @@ export default defineConfig({
     globals: true,
     environment: 'node',
     setupFiles: ['./tests/setup.ts'],
+    // Reset every mock before each test (issue #6928): it drains a `*Once`
+    // primer a test left unconsumed, which `clearAllMocks` does not, so the
+    // primer cannot shift a later test's calls. It also wipes any default set
+    // outside `beforeEach` / a test, which `vi.fn(impl)` survives;
+    // `scripts/check-module-scope-mock-defaults.ts` refuses such a default.
+    mockReset: true,
     // Materialises the gitignored docs/changelog-cdkd.md before any suite
     // runs. Two suites read it by PATH -- a link-target check cannot be
     // satisfied in memory -- and a fresh clone does not have it, so both were
@@ -103,7 +110,29 @@ export default defineConfig({
     // run` invokes vitest directly. See the file's own header.
     // run-tmpdir-setup points TMPDIR at a per-run directory and removes it at
     // the end, so suites that never clean their mkdtemp dirs leak nothing.
-    globalSetup: ['./tests/assemble-changelog-setup.ts', './tests/run-tmpdir-setup.ts'],
+    // full-suite-lock-setup runs FIRST: a large run (more than LARGE_RUN_FILES
+    // files) waits for any other on the machine (parallel lanes crashed the
+    // host), and it must read the
+    // shared temp root before run-tmpdir-setup moves TMPDIR.
+    globalSetup: [
+      './tests/full-suite-lock-setup.ts',
+      './tests/assemble-changelog-setup.ts',
+      './tests/run-tmpdir-setup.ts',
+    ],
+    // The lock above serializes large runs but does not narrow one: vitest's
+    // default is `cpus - 1` forks, many spawning the paste harness's bash and
+    // zsh per span. A single full run at that width froze a 15-cpu, 48 GB host
+    // within seconds of starting, while the same suite at 4 forks had just
+    // completed on it. So a local run takes half the available parallelism,
+    // never fewer than 4. Measured 2026-11-23 on a 12-core Mac, full suite of
+    // 2,728 files, with another heavy session running concurrently: 4 workers
+    // took 801 s and 6 workers 561 s (-30%), both green with no `[vitest-pool]`
+    // worker loss, peak 1-min load 13.4 vs 13.7, minimum free memory 37% vs
+    // 40%. Hosts with more cores are extrapolated from that one measurement;
+    // the full-suite lock still allows one large run per machine. Any
+    // non-empty CI keeps the default (sharded runners, nothing else on them);
+    // an explicit `--maxWorkers` still overrides this.
+    maxWorkers: process.env.CI ? undefined : Math.max(4, Math.floor(availableParallelism() / 2)),
     coverage: {
       provider: 'v8',
       reporter: ['text', 'json', 'html'],
@@ -185,6 +214,14 @@ export default defineConfig({
     outputOptions: {
       sourcemapExcludeSources: true,
       comments: { legal: true, annotation: true, jsdoc: false },
+    },
+    // No entry chunk gains exports. The default lets the bundler move a module
+    // shared by `cli.js` and a lazy chunk INTO `cli.js` (it has no exports of
+    // its own), so that chunk then imports `cli.js`, and anything loading it
+    // outside the CLI runs the CLI's top-level main() on its own argv (#6601).
+    // Fenced by tests/unit/cli/dist-entry-chunks.test.ts.
+    inputOptions: {
+      preserveEntrySignatures: 'strict',
     },
     define: {
       __CDKD_VERSION__: JSON.stringify(pkg.version),
@@ -272,8 +309,8 @@ export default defineConfig({
         command: 'vp check',
         cache: false,
       },
-      // NOT cached, for the same reason `typecheck` / `typecheck:test` /
-      // `test:once-leak` below are not: a correctness gate must never replay a
+      // NOT cached, for the same reason `typecheck` / `typecheck:test` below
+      // are not: a correctness gate must never replay a
       // cached green. The cache cost two distinct false greens here rather than
       // one.
       //
@@ -309,27 +346,13 @@ export default defineConfig({
         command: 'vp test run --coverage',
         cache: false,
       },
-      // Issue #1618 — the unit suite with the runtime `*Once`-leak detector
-      // armed. `vp test run` rather than `vp run test` on purpose: the latter
-      // USED to be cached, with a key that ignores env vars, so it could replay
-      // an earlier green summary and report "no leaks" without having looked.
-      // Nothing caches any more, but the direct spelling is still the one to
-      // use — see the `test` task above.
-      'test:once-leak': {
-        command: 'CDKD_ONCE_LEAK_DETECT=1 vp test run',
-        cache: false,
-      },
-      // Runs the deliberately-leaking canary suite with the grandfather list
-      // ignored. Expected to FAIL — CI inverts the exit code. See the
-      // `detector canary` step in .github/workflows/ci.yml.
-      'test:once-leak-canary': {
-        command:
-          'CDKD_ONCE_LEAK_DETECT=1 CDKD_ONCE_LEAK_IGNORE_ALLOWLIST=1 ' +
-          'vp test run tests/unit/scripts/once-leak-canary.test.ts',
-        cache: false,
-      },
-      'gen:once-leak-allowlist': {
-        command: 'node --experimental-strip-types scripts/gen-once-leak-allowlist.ts',
+      // Issue #6928 — no mock default where `mockReset: true` (above) wipes it
+      // (module scope, a describe body, a vi.mock factory, vi.hoisted,
+      // beforeAll / afterAll / afterEach). The unit suite
+      // (`module-scope-mock-defaults.test.ts`) is what CI enforces; this is the
+      // same verdict from the command line.
+      'audit:module-scope-mock-defaults:check': {
+        command: 'node --experimental-strip-types scripts/check-module-scope-mock-defaults.ts --check',
         cache: false,
       },
       // A replay measured 2026-08-30: two consecutive `vp run lint` printed a
@@ -476,8 +499,18 @@ export default defineConfig({
         command: 'node --experimental-strip-types scripts/gen-nested-required.ts',
         cache: false,
       },
+      'gen:top-level-required': {
+        command: 'node --experimental-strip-types scripts/gen-top-level-required.ts',
+        cache: false,
+      },
       'gen:property-shape': {
         command: 'node --experimental-strip-types scripts/gen-property-shape.ts',
+        cache: false,
+      },
+      // go-to-k/cdkd#7271: every registry type's `insertionOrder: false` array
+      // paths, the Cloud Control provider's unordered drift answer.
+      'gen:unordered-paths': {
+        command: 'node --experimental-strip-types scripts/gen-unordered-paths.ts',
         cache: false,
       },
       'gen:enrichment-coverage': {
@@ -496,6 +529,18 @@ export default defineConfig({
         command: 'node --experimental-strip-types scripts/gen-sdk-attr-coverage.ts --check',
         cache: false,
       },
+      // go-to-k/cdkd#7366: what each SDK provider's create sends for an omitted
+      // property the SDK requires and CloudFormation fills. Offline (installed
+      // SDK models + schema fixtures + aws-service-spec); `:check` fails on an
+      // unmapped site and on stale output.
+      'gen:sdk-create-defaults': {
+        command: 'node --experimental-strip-types scripts/gen-sdk-create-defaults.ts',
+        cache: false,
+      },
+      'audit:sdk-create-defaults:check': {
+        command: 'node --experimental-strip-types scripts/gen-sdk-create-defaults.ts --check',
+        cache: false,
+      },
       // Issue #3735: the Fn::GetAtt names that are also writable properties,
       // from the pinned `@aws-cdk/aws-service-spec` devDependency. Offline, so
       // it is chained into `gen:all-matrices` (CI's staleness guard); `:check`
@@ -508,12 +553,153 @@ export default defineConfig({
         command: 'node --experimental-strip-types scripts/gen-getatt-attributes.ts --check',
         cache: false,
       },
+      // Issue #7391: the Fn::GetAtt attribute paths whose value is a
+      // credential, from the reviewed classification over the same spec.
+      // Chained into `gen:all-matrices`: an unclassified credential-looking
+      // attribute a spec bump adds throws there, failing CI.
+      'gen:credential-attributes': {
+        command: 'node --experimental-strip-types scripts/gen-credential-attributes.ts',
+        cache: false,
+      },
+      'audit:credential-attributes:check': {
+        command: 'node --experimental-strip-types scripts/gen-credential-attributes.ts --check',
+        cache: false,
+      },
       'gen:update-wrap-coverage': {
         command: 'node --experimental-strip-types scripts/gen-update-wrap-coverage.ts',
         cache: false,
       },
       'audit:update-wrap-coverage:check': {
         command: 'node --experimental-strip-types scripts/gen-update-wrap-coverage.ts --check',
+        cache: false,
+      },
+      // Issue #6611: every handled property of an SDK provider is read on its
+      // update() path or replaces, so a change cannot be dropped silently.
+      'gen:update-path-coverage': {
+        command: 'node --experimental-strip-types scripts/gen-update-path-coverage.ts',
+        cache: false,
+      },
+      'audit:update-path-coverage:check': {
+        command: 'node --experimental-strip-types scripts/gen-update-path-coverage.ts --check',
+        cache: false,
+      },
+      // Issue #6696: every handled property of an SDK provider is returned by
+      // its drift readback, declared unreadable, or in the committed baseline.
+      'gen:drift-readback-coverage': {
+        command: 'node --experimental-strip-types scripts/gen-drift-readback-coverage.ts',
+        cache: false,
+      },
+      'audit:drift-readback-coverage:check': {
+        command: 'node --experimental-strip-types scripts/gen-drift-readback-coverage.ts --check',
+        cache: false,
+      },
+      // Issue #7001: every read-only GetAtt attribute is classified for whether
+      // an in-place update moves it (SDK types by hand, Cloud Control types by
+      // rule or the committed baseline).
+      'gen:in-place-attr-coverage': {
+        command: 'node --experimental-strip-types scripts/gen-in-place-attr-coverage.ts',
+        cache: false,
+      },
+      'audit:in-place-attr-coverage:check': {
+        command: 'node --experimental-strip-types scripts/gen-in-place-attr-coverage.ts --check',
+        cache: false,
+      },
+      // Issue #7132: every provider call the SDK model marks asynchronous is
+      // classified for whether the provider waits for it.
+      'gen:async-operation-waits': {
+        command: 'node --experimental-strip-types scripts/gen-async-operation-waits.ts',
+        cache: false,
+      },
+      'audit:async-operation-waits:check': {
+        command: 'node --experimental-strip-types scripts/gen-async-operation-waits.ts --check',
+        cache: false,
+      },
+      // Issue #7070: the spec-replacement candidates measured as replacing,
+      // unioned with the schema's create-only paths. Offline; the registry
+      // snapshot it reads is refreshed by the network-only task below, which
+      // is outside `gen:all-matrices` like `gen:cfn-schemas-from-zip`.
+      'gen:spec-replacement-properties': {
+        command: 'node --experimental-strip-types scripts/gen-spec-replacement-properties.ts',
+        cache: false,
+      },
+      'audit:spec-replacement-properties:check': {
+        command:
+          'node --experimental-strip-types scripts/gen-spec-replacement-properties.ts --check',
+        cache: false,
+      },
+      'gen:cfn-registry-create-only-paths': {
+        command: 'node --experimental-strip-types scripts/refresh-registry-create-only-paths.ts',
+        cache: false,
+      },
+      // go-to-k/cdkd#7061 slice (c): every type's write-only and secret-named
+      // property paths, read OFFLINE by the schema redaction invariant.
+      // Network-only, refreshed weekly beside the create-only snapshot.
+      'gen:cfn-registry-secret-paths': {
+        command: 'node --experimental-strip-types scripts/refresh-registry-secret-paths.ts',
+        cache: false,
+      },
+      // go-to-k/cdkd#7271: every type's `insertionOrder: false` array paths,
+      // rendered by `gen:unordered-paths`. Network-only, refreshed weekly
+      // beside the create-only snapshot.
+      'gen:cfn-registry-unordered-paths': {
+        command: 'node --experimental-strip-types scripts/refresh-registry-unordered-paths.ts',
+        cache: false,
+      },
+      // Issue #6676: the measured table of Cloud Control update paths; every type
+      // measured as refusing has a registered fix or a recorded exemption.
+      'gen:cc-update-measurements': {
+        command: 'node --experimental-strip-types scripts/gen-cc-update-measurements.ts',
+        cache: false,
+      },
+      'gen:cc-update-measurements:check': {
+        command: 'node --experimental-strip-types scripts/gen-cc-update-measurements.ts --check',
+        cache: false,
+      },
+      // Issue #6612: every compound-id type has a decided CloudFormation `Ref`
+      // (a segment mapping, or a recorded "compound" / "no Ref" / ... with source).
+      'gen:ref-segment-coverage': {
+        command: 'node --experimental-strip-types scripts/gen-ref-segment-coverage.ts',
+        cache: false,
+      },
+      'audit:ref-segment-coverage:check': {
+        command: 'node --experimental-strip-types scripts/gen-ref-segment-coverage.ts --check',
+        cache: false,
+      },
+      // Issue #6656: every property change an SDK provider's update() meets by
+      // replacing the resource is a replacement in `cdkd diff` too.
+      'gen:provider-replace-branches': {
+        command: 'node --experimental-strip-types scripts/gen-provider-replace-branches.ts',
+        cache: false,
+      },
+      'audit:provider-replace-branches:check': {
+        command: 'node --experimental-strip-types scripts/gen-provider-replace-branches.ts --check',
+        cache: false,
+      },
+      // go-to-k/cdkd#7313: every rollback replay outcome has a row saying what it
+      // leaves in the record and the journal (the invariant test runs each).
+      'gen:rollback-outcomes': {
+        command: 'node --experimental-strip-types scripts/gen-rollback-outcomes.ts',
+        cache: false,
+      },
+      'audit:rollback-outcomes:check': {
+        command: 'node --experimental-strip-types scripts/gen-rollback-outcomes.ts --check',
+        cache: false,
+      },
+      // go-to-k/cdkd#7372: what every SDK provider's create does on a key another
+      // record of the stack holds; a create landing on a held object needs a guard.
+      'gen:held-key-creates': {
+        command: 'node --experimental-strip-types scripts/gen-held-key-creates.ts',
+        cache: false,
+      },
+      'audit:held-key-creates:check': {
+        command: 'node --experimental-strip-types scripts/gen-held-key-creates.ts --check',
+        cache: false,
+      },
+      // Re-captures tests/fixtures/cfn-primary-identifiers.json from AWS's
+      // public schema bundle (network, no AWS identity). NOT in CI or
+      // gen:all-matrices: the capture is the oracle the critic reads.
+      'gen:ref-segment-identifiers': {
+        command: 'node --experimental-strip-types scripts/gen-ref-segment-coverage.ts --refresh-identifiers',
         cache: false,
       },
       // Re-captures the AWS CLI's removed-command table into
@@ -571,6 +757,13 @@ export default defineConfig({
       // it would report "no dropped causes" without having looked.
       'audit:provider-error-cause:check': {
         command: 'node --experimental-strip-types scripts/check-provider-error-cause.ts',
+        cache: false,
+      },
+      // Issue #6713 — a replaced resource's old copy is deleted only in the
+      // deploy's cleanup phase, or at a site on the reviewed exception list.
+      // `cache: false` for the sibling critics' reason.
+      'audit:replaced-delete-deferral:check': {
+        command: 'node --experimental-strip-types scripts/check-replaced-delete-deferral.ts',
         cache: false,
       },
       // Issue #2053 — every `withRetry` under `src/provisioning/**` must thread
@@ -654,7 +847,9 @@ export default defineConfig({
           'vp run gen:unsupported-types',
           'vp run gen:property-coverage',
           'vp run gen:nested-required',
+          'vp run gen:top-level-required',
           'vp run gen:property-shape',
+          'vp run gen:unordered-paths',
           // The property-coverage codegen writes a raw multi-line shape while
           // the committed module is Prettier-formatted, so CI's guard runs
           // `format` before diffing. Regenerating WITHOUT it produces a
@@ -663,9 +858,21 @@ export default defineConfig({
           'vp run format',
           'vp run gen:enrichment-coverage',
           'vp run gen:sdk-attr-coverage',
+          'vp run gen:sdk-create-defaults',
           'vp run gen:update-wrap-coverage',
+          'vp run gen:update-path-coverage',
+          'vp run gen:drift-readback-coverage',
+          'vp run gen:cc-update-measurements',
+          'vp run gen:ref-segment-coverage',
+          'vp run gen:provider-replace-branches',
+          'vp run gen:rollback-outcomes',
+          'vp run gen:held-key-creates',
           'vp run gen:nested-key-coverage',
           'vp run gen:getatt-attributes',
+          'vp run gen:credential-attributes',
+          'vp run gen:in-place-attr-coverage',
+          'vp run gen:async-operation-waits',
+          'vp run gen:spec-replacement-properties',
           // Not a matrix, but the same class of CI guard: a rebase can
           // denormalize the committed integ ledger, and the failure looks
           // identical (regenerate-and-commit).

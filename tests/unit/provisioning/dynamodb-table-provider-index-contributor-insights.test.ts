@@ -15,7 +15,7 @@ const { mockSend, childLogger } = vi.hoisted(() => ({
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn(),
+    child: vi.fn((): unknown => childLogger),
   },
 }));
 
@@ -33,14 +33,12 @@ vi.mock('@aws-sdk/client-dynamodb', async (importOriginal) => {
   const { getAwsClients } = await import('../../../src/utils/aws-clients.js');
   return {
     ...actual,
-    DynamoDBClient: vi.fn().mockImplementation((cfg: { region?: string } | undefined) =>
-      cfg?.region === 'us-east-1' ? getAwsClients().dynamoDB : new actual.DynamoDBClient(cfg ?? {})
-    ),
+    DynamoDBClient: vi.fn((cfg: { region?: string } | undefined) =>
+      cfg?.region === 'us-east-1' ? getAwsClients().dynamoDB : new actual.DynamoDBClient(cfg ?? {})),
   };
 });
 
 vi.mock('../../../src/utils/logger.js', () => {
-  childLogger.child.mockReturnValue(childLogger);
   return {
     getLogger: () => ({
       child: () => childLogger,
@@ -104,7 +102,7 @@ type InsightsAnswer = { status: string; mode?: string } | Error;
 
 /**
  * Dispatch by COMMAND, never `*Once`: the number of `DescribeTable` calls is
- * not the subject, and a surplus primer would leak into the next test.
+ * not the subject, and a `*Once` chain would pin it.
  */
 function primeAws(
   initialIndexNames: string[],
@@ -117,7 +115,17 @@ function primeAws(
   // the opening DescribeTable, or update() takes its already-exists recovery
   // arm and never issues the Create at all.
   const liveIndexNames = [...initialIndexNames];
+  // What an UpdateContributorInsights left behind, per index ('' = the table):
+  // the wait after each write reads that status until it settles (#7132).
+  const applied = new Map<string, string>();
   mockSend.mockImplementation((cmd: unknown) => {
+    if (cmd instanceof UpdateContributorInsightsCommand) {
+      applied.set(
+        cmd.input.IndexName ?? '',
+        cmd.input.ContributorInsightsAction === 'ENABLE' ? 'ENABLED' : 'DISABLED'
+      );
+      return Promise.resolve({});
+    }
     if (cmd instanceof UpdateTableCommand) {
       for (const op of cmd.input.GlobalSecondaryIndexUpdates ?? []) {
         if (op.Create?.IndexName !== undefined) liveIndexNames.push(op.Create.IndexName);
@@ -139,6 +147,14 @@ function primeAws(
     }
     if (cmd instanceof DescribeContributorInsightsCommand) {
       const indexName = cmd.input.IndexName;
+      const settled = applied.get(indexName ?? '');
+      if (settled !== undefined) {
+        return Promise.resolve({
+          TableName: TABLE_NAME,
+          ...(indexName === undefined ? {} : { IndexName: indexName }),
+          ContributorInsightsStatus: settled,
+        });
+      }
       if (indexName === undefined) return Promise.resolve({ ContributorInsightsStatus: 'DISABLED' });
       const answer = insights[indexName];
       if (answer instanceof Error) return Promise.reject(answer);
@@ -171,7 +187,6 @@ let provider: DynamoDBTableProvider;
 beforeEach(() => {
   mockSend.mockReset();
   vi.clearAllMocks();
-  childLogger.child.mockReturnValue(childLogger);
   provider = new DynamoDBTableProvider();
 });
 
@@ -534,13 +549,19 @@ describe('DynamoDBTableProvider per-index ContributorInsightsSpecification (issu
       expect(result?.['GlobalSecondaryIndexes']).toEqual([gsi('on', { Enabled: enabled })]);
     });
 
-    it('omits the block on FAILED and on a failed read, without failing the whole read', async () => {
+    it('omits the block on FAILED', async () => {
+      primeAws(['failed'], { failed: { status: 'FAILED' } });
+      const result = await readBack(tableProps([gsi('failed', { Enabled: true })]));
+      expect(result?.['GlobalSecondaryIndexes']).toEqual([gsi('failed')]);
+    });
+
+    it('rejects the whole read when an index read fails', async () => {
+      // go-to-k/cdkd#6759: a failed read throws instead of omitting the block.
       const denied = Object.assign(new Error('not authorized'), { name: 'AccessDeniedException' });
       primeAws(['failed', 'denied'], { failed: { status: 'FAILED' }, denied });
-      const result = await readBack(
-        tableProps([gsi('failed', { Enabled: true }), gsi('denied', { Enabled: true })])
-      );
-      expect(result?.['GlobalSecondaryIndexes']).toEqual([gsi('failed'), gsi('denied')]);
+      await expect(
+        readBack(tableProps([gsi('failed', { Enabled: true }), gsi('denied', { Enabled: true })]))
+      ).rejects.toThrow('not authorized');
     });
 
     describe('index-list ORDER (measured: DescribeTable returned [giB, giA] for a [giA, giB] template)', () => {

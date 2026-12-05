@@ -6,6 +6,7 @@ import type { DestructiveChange } from '../../analyzer/destructive-changes.js';
 import type { ForeignHolding } from '../rollback-executor/journaled-orphans.js';
 import type { RecordedSecretValues } from '../secret-redaction.js';
 import type { ProducerRegionEvidence } from '../producer-regions-scope.js';
+import type { NestedCleanupQueue } from '../nested-cleanup-scope.js';
 import type { LockRecoveryContext } from '../../state/lock-contention-message.js';
 import type { ProducerLookup } from '../intrinsic-resolver/cdk-cross-account-ref.js';
 
@@ -118,6 +119,21 @@ export interface DeployEngineOptions {
   captureObservedState?: boolean;
 
   /**
+   * go-to-k/cdkd#6437: `--update-policy` (`true`) / `--no-update-policy`
+   * (`false`), or `cdk.json context.cdkd.updatePolicy`. `true` hands a
+   * resource's template `UpdatePolicy` to its provider's `update()` as
+   * `UpdateContext.updatePolicy`; anything else hands nothing, so the update is
+   * byte-identical to a build without this option.
+   *
+   * `undefined` is the DEFAULT and is deliberately left undefined (never
+   * defaulted in the constructor): today it SKIPS, like `false`, but it also
+   * prints the one-line hint (`deploy-engine/update-policy.ts`), and the v1
+   * release (go-to-k/cdkd#6443) flips it to HONOR. Performance gave way to
+   * parity there for the templates that ask for a slower rollout only.
+   */
+  updatePolicy?: boolean;
+
+  /**
    * Issue #1002 PR 2 — §6 asset-location mapping table, present when the
    * deploy region is in cdkd-assets mode and the stack has redirected
    * assets. The engine uses it for the §7 step 3 post-resolution audit:
@@ -136,6 +152,31 @@ export interface DeployEngineOptions {
    * child (`parentStackInfo`).
    */
   terminationProtection?: boolean;
+  /**
+   * This stack's effective stack tags (go-to-k/cdkd#6871): the root stack's
+   * `StackProps.tags`, or for a nested child its parent's merged with the
+   * parent row's own `Tags`. Merged into every taggable resource before the
+   * diff (`applyStackTagsToTemplate`). Always overwritten for a child, never
+   * inherited as is. Absent or empty: nothing is merged and no lookup runs.
+   */
+  stackTags?: Readonly<Record<string, string>>;
+  /**
+   * Every stack this `cdkd deploy` run deploys, as `inRunStackKey` keys
+   * (go-to-k/cdkd#6088). A consumer in this set is exempt from the in-use
+   * export refusal: it deploys in the same run, after its producer when it
+   * still imports. Absent reads as a run of this stack alone.
+   */
+  inRunStacks?: ReadonlySet<string>;
+  /**
+   * go-to-k/cdkd#7012: set by `cdkd deploy` for a stack whose outputs a later
+   * stack of the same run imports. The engine queues its cleanup phase (the
+   * replaced resources' old copies, the superseded entries carried in state,
+   * and the resources removed from the template, go-to-k/cdkd#7209) here
+   * instead of running it, and the CLI runs the queue once every
+   * such stack deployed, or abandons it, keeping the old copies, when one
+   * did not. Read by a ROOT engine only (no `parentStackInfo`).
+   */
+  consumerCleanupQueue?: NestedCleanupQueue;
   /**
    * When set, every state save during this deploy stamps the supplied
    * parent-stack identity onto `StackState.parentStack` /
@@ -159,7 +200,7 @@ export interface DeployEngineOptions {
   /**
    * Secrets the PARENT already resolved on this child's behalf (issue
    * [#1903](https://github.com/go-to-k/cdkd/issues/1903)) — the seed map
-   * `NestedStackProvider` hands the child {@link DeployEngine} it builds.
+   * `NestedStackProvider` hands the child `DeployEngine` it builds.
    *
    * WHY A CHILD ENGINE NEEDS ONE AT ALL. cdkd's secret redaction rests on the
    * resolver recording `plaintext -> {{resolve:...}} expression` into
@@ -375,6 +416,16 @@ export interface DeployEngineOptions {
     stackName: string;
     logicalIds: ReadonlySet<string>;
   };
+  /**
+   * `--replace-resource` targets (go-to-k/cdkd#7079): logical ids whose change
+   * this deploy plans as a replacement (`replace-resource-targets.ts`).
+   * SELF-SCOPED by `stackName`, as `pinCcApi` is.
+   */
+  replaceResources?: {
+    /** The stack these ids were named for — the ONLY stack they apply to. */
+    stackName: string;
+    logicalIds: ReadonlySet<string>;
+  };
   recreateTargets?: {
     /** The stack the ids below were validated against — the ONLY stack they apply to. */
     stackName: string;
@@ -449,7 +500,7 @@ export interface DeployEngineOptions {
   /**
    * `--strict-getatt` (issue #1111) — promote every unknown-attribute
    * `Fn::GetAtt` physicalId fallback (any suffix, not just the always-fatal
-   * `*Arn` / `*Url` shape mismatches) to a hard error, and fail the deploy
+   * `*Arn` / `*ARN` / `*Url` / `*URL` shape mismatches) to a hard error, and fail the deploy
    * when a stack Output cannot be resolved (default: warn and store no
    * value). Threaded into the engine's `IntrinsicFunctionResolver` at
    * construction and consulted by `resolveOutputs`. Nested-stack child
@@ -519,8 +570,18 @@ export interface DeployEngineOptions {
    * return, so a dry run never asks. A nested child engine inherits both
    * members through the options spread and asks for its own changes when the
    * parent reaches its row; declining fails that row like any other failure.
+   * While a question can be asked, the parent starts no row its nested rows
+   * do not wait on until each child has asked (go-to-k/cdkd#7312), so a
+   * declined child leaves those rows untouched.
    */
   requireApproval?: RequireApprovalLevel;
+
+  /**
+   * go-to-k/cdkd#7312: a nested child's signal to its parent's deploy that its
+   * approval question, and every one its own nested rows ask, is behind it.
+   * Set per row by `NestedStackProvider` (never inherited); called once.
+   */
+  onApprovalSettled?: (() => void) | undefined;
 
   /**
    * Asks the operator whether to deploy. Resolves `false` to abort the stack's
@@ -579,10 +640,14 @@ export type DeploymentApprover = ((request: DeploymentApprovalRequest) => Promis
 export interface DeploymentApprovalRequest {
   stackName: string;
   level: Exclude<RequireApprovalLevel, 'never'>;
-  counts: { create: number; update: number; delete: number };
+  /** `delete` excludes the removals kept in AWS, counted as `orphan` (go-to-k/cdkd#7005). */
+  counts: { create: number; update: number; delete: number; orphan?: number };
   /** The changes that replace, delete or orphan a resource; non-empty under `destructive`. */
   destructiveChanges: DestructiveChange[];
-  /** The stack's Outputs (or its export set) change with no resource change. */
+  /**
+   * The stack's Outputs (or its export set) change with no resource change,
+   * besides the old copies in `destructiveChanges` (go-to-k/cdkd#7235).
+   */
   outputsOnly?: true;
   /**
    * Under `broadening`: the security-change table (IAM and security-group
@@ -658,6 +723,8 @@ export interface DeployResult {
    * check. Absent means 0.
    */
   crossPrefixKept?: number;
+  /** go-to-k/cdkd#7209: `ProvisionCounts.queuedRemovals`. Absent means 0. */
+  queuedRemovals?: number;
   /** Number of resources unchanged */
   unchanged: number;
   /** Total deployment time in milliseconds */

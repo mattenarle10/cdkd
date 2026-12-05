@@ -12,7 +12,7 @@ vi.mock('@aws-sdk/client-ec2', async () => {
   const actual = await vi.importActual<typeof import('@aws-sdk/client-ec2')>('@aws-sdk/client-ec2');
   return {
     ...actual,
-    EC2Client: vi.fn().mockImplementation(() => ({
+    EC2Client: vi.fn(() => ({
       send: vi.fn(),
       config: { region: () => Promise.resolve('us-east-1') },
     })),
@@ -26,7 +26,7 @@ vi.mock('@aws-sdk/client-auto-scaling', async () => {
     );
   return {
     ...actual,
-    AutoScalingClient: vi.fn().mockImplementation(() => ({
+    AutoScalingClient: vi.fn(() => ({
       send: mockSend,
       config: { region: () => Promise.resolve('us-east-1') },
     })),
@@ -39,7 +39,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -165,7 +165,11 @@ describe('ASGProvider drift — an ALL MetricsCollection baseline (#4021)', () =
   it('only ADDS to the baseline and never rewrites the readback side', async () => {
     const readback = await readbackFor(provider, ['GroupFutureMetric', 'GroupMaxSize']);
     const canonicalAws = provider.canonicalizeDriftProperties(TYPE, readback);
-    const out = await compared(provider, { MetricsCollection: [{ Granularity: '1Minute' }] }, readback);
+    const out = await provider.canonicalizeDriftPair(
+      TYPE,
+      provider.canonicalizeDriftProperties(TYPE, { MetricsCollection: [{ Granularity: '1Minute' }] }),
+      canonicalAws
+    );
     expect(out.aws).toBe(canonicalAws);
     const b = (out.baseline['MetricsCollection'] as Array<{ Metrics: string[] }>)[0]!.Metrics;
     expect(b).toEqual([...new Set([...ALL_GROUP_METRICS, 'GroupFutureMetric'])].sort());

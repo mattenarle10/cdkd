@@ -24,13 +24,14 @@
  * survives a reader skimming for "the SDK check".
  */
 import { existsSync, readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import ts from 'typescript-v6';
 
 import { collectSdkInterfaces, lowerFirst } from './gen-nested-key-coverage.ts';
 import type { SdkMemberType } from './gen-nested-key-coverage.ts';
+import { companionFiles } from './provider-companion-files.ts';
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -175,7 +176,7 @@ export interface WiringEvidence {
  *
  * **The object is not checked, and that bounds what this excludes.** A read-back
  * indexing its own result — `result['GeoProximityLocation']` in
- * `route53-provider.ts` — is reported too, so the drift direction is only half
+ * `route53/read-state.ts` — is reported too, so the drift direction is only half
  * excluded here; what IS excluded is the `.X` property access, which is how a
  * read-back walks a typed SDK response and was the sole evidence for fifteen
  * `AWS::Glue::Job` properties. Scoping to the template bag would need the bag's
@@ -194,8 +195,8 @@ export interface WiringEvidence {
  *
  * A PROPERTY ACCESS (`recordSet.X`) is deliberately NOT counted, though an
  * earlier revision did. It cannot tell sending from reading back: a drift
- * comparator walking the SDK's response (`glue-provider.ts`'s
- * `readJobCurrentState`) accesses exactly the same names, and it was the sole
+ * comparator walking the SDK's response (`glue/job.ts`'s
+ * `jobReadCurrentState`) accesses exactly the same names, and it was the sole
  * evidence for fifteen Glue Job properties. Evidence for "cdkd sends this" has
  * to come from the SENDING direction, and a template read is that direction.
  *
@@ -221,31 +222,36 @@ export function providerWiresProperty(
   const abs = join(repoRoot, providerRelPath);
   if (!existsSync(abs)) return undefined;
 
-  const source = ts.createSourceFile(
-    abs,
-    readFileSync(abs, 'utf8'),
-    ts.ScriptTarget.Latest,
-    /* setParentNodes */ true,
-    ts.ScriptKind.TS
-  );
-
   const sites = new Set<string>();
-  const record = (node: ts.Node): void => {
-    const { line } = source.getLineAndCharacterOfPosition(node.getStart(source));
-    sites.add(`${providerRelPath}:${line + 1}`);
-  };
+  // The provider's companion files (scripts/provider-companion-files.ts) hold
+  // the bodies split out of it, so their reads are the provider's reads too.
+  for (const file of [abs, ...companionFiles(abs)]) {
+    const relPath = file === abs ? providerRelPath : relative(repoRoot, file).split(sep).join('/');
+    const source = ts.createSourceFile(
+      file,
+      readFileSync(file, 'utf8'),
+      ts.ScriptTarget.Latest,
+      /* setParentNodes */ true,
+      ts.ScriptKind.TS
+    );
 
-  const visit = (node: ts.Node): void => {
-    if (
-      ts.isElementAccessExpression(node) &&
-      ts.isStringLiteralLike(node.argumentExpression) &&
-      node.argumentExpression.text === property
-    ) {
-      record(node);
-    }
-    ts.forEachChild(node, visit);
-  };
-  visit(source);
+    const record = (node: ts.Node): void => {
+      const { line } = source.getLineAndCharacterOfPosition(node.getStart(source));
+      sites.add(`${relPath}:${line + 1}`);
+    };
+
+    const visit = (node: ts.Node): void => {
+      if (
+        ts.isElementAccessExpression(node) &&
+        ts.isStringLiteralLike(node.argumentExpression) &&
+        node.argumentExpression.text === property
+      ) {
+        record(node);
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(source);
+  }
 
   if (sites.size === 0) return undefined;
   return { sites: [...sites].sort() };

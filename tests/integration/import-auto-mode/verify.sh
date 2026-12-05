@@ -302,6 +302,83 @@ fi
 echo "==> Phase 4b ok: table adopted as ${IMPORTED_TABLE}, database as ${IMPORTED_DB}"
 
 # ---------------------------------------------------------------------------
+echo "==> Phase 4c: cdkd import refuses a schema-required property's absence (#7580)"
+# ---------------------------------------------------------------------------
+# The app adds an AWS::IAM::InstanceProfile whose `Roles` is deleted under this
+# context key. CloudFormation's IMPORT change set refuses that template
+# (`Required property [Roles] not found`); cdkd import must refuse it before
+# the dispatch, leaving the state phase 3 wrote untouched. `--force` because
+# state exists: without the refusal this auto-mode run would rewrite it.
+STATE_KEY="cdkd/${STACK}/${REGION}/state.json"
+ETAG_BEFORE="$(aws s3api head-object --bucket "${STATE_BUCKET}" --key "${STATE_KEY}" \
+  --query ETag --output text)"
+REFUSE_LOG="$(mktemp)"
+set +e
+AWS_REGION="${REGION}" node "${LOCAL_DIST}" import "${STACK}" \
+  --state-bucket "${STATE_BUCKET}" -c cdkdImportNoRoles=1 \
+  --yes --force >"${REFUSE_LOG}" 2>&1
+REFUSE_RC=$?
+set -e
+if [ "${REFUSE_RC}" -eq 0 ]; then
+  echo "FAIL: cdkd import accepted an instance profile without Roles" >&2
+  cat "${REFUSE_LOG}" >&2
+  rm -f "${REFUSE_LOG}"
+  exit 1
+fi
+if ! grep -qF "(AWS::IAM::InstanceProfile): missing required property Roles" "${REFUSE_LOG}" ||
+  ! grep -qF "nothing was imported and cdkd state was not written" "${REFUSE_LOG}"; then
+  echo "FAIL: cdkd import failed, but not with the required-property refusal" >&2
+  cat "${REFUSE_LOG}" >&2
+  rm -f "${REFUSE_LOG}"
+  exit 1
+fi
+rm -f "${REFUSE_LOG}"
+ETAG_AFTER="$(aws s3api head-object --bucket "${STATE_BUCKET}" --key "${STATE_KEY}" \
+  --query ETag --output text)"
+if [ "${ETAG_AFTER}" != "${ETAG_BEFORE}" ]; then
+  echo "FAIL: state.json changed (${ETAG_BEFORE} -> ${ETAG_AFTER}) although the import refused" >&2
+  exit 1
+fi
+echo "==> Phase 4c ok: refused with the required-property message, state.json unchanged"
+
+# ---------------------------------------------------------------------------
+echo "==> Phase 4d: cdkd import refuses a property the type does not have (#7590)"
+# ---------------------------------------------------------------------------
+# The app adds `CdkdBogus7590` to the adopted policy under this context key.
+# CloudFormation refuses that template (`Unsupported property`); cdkd import
+# must refuse it (after the live DescribeType confirms the key is unknown)
+# before the dispatch, leaving the state phase 3 wrote untouched. Pre-fix the
+# import recorded the key and exited 0.
+REFUSE_LOG="$(mktemp)"
+set +e
+AWS_REGION="${REGION}" node "${LOCAL_DIST}" import "${STACK}" \
+  --state-bucket "${STATE_BUCKET}" -c cdkdImportUndeclaredKey=1 \
+  --yes --force >"${REFUSE_LOG}" 2>&1
+REFUSE_RC=$?
+set -e
+if [ "${REFUSE_RC}" -eq 0 ]; then
+  echo "FAIL: cdkd import accepted a policy declaring CdkdBogus7590" >&2
+  cat "${REFUSE_LOG}" >&2
+  rm -f "${REFUSE_LOG}"
+  exit 1
+fi
+if ! grep -qF "(AWS::IAM::ManagedPolicy): property CdkdBogus7590" "${REFUSE_LOG}" ||
+  ! grep -qF "so nothing was imported and cdkd state was not written" "${REFUSE_LOG}"; then
+  echo "FAIL: cdkd import failed, but not with the undeclared-property refusal" >&2
+  cat "${REFUSE_LOG}" >&2
+  rm -f "${REFUSE_LOG}"
+  exit 1
+fi
+rm -f "${REFUSE_LOG}"
+ETAG_AFTER="$(aws s3api head-object --bucket "${STATE_BUCKET}" --key "${STATE_KEY}" \
+  --query ETag --output text)"
+if [ "${ETAG_AFTER}" != "${ETAG_BEFORE}" ]; then
+  echo "FAIL: state.json changed (${ETAG_BEFORE} -> ${ETAG_AFTER}) although the import refused" >&2
+  exit 1
+fi
+echo "==> Phase 4d ok: refused with the undeclared-property message, state.json unchanged"
+
+# ---------------------------------------------------------------------------
 echo "==> Phase 5: cdkd destroy + assert the policy is gone"
 # ---------------------------------------------------------------------------
 AWS_REGION="${REGION}" node "${LOCAL_DIST}" destroy "${STACK}" \

@@ -14,7 +14,7 @@ vi.mock('@aws-sdk/client-kinesis', async () => {
   );
   return {
     ...actual,
-    KinesisClient: vi.fn().mockImplementation(() => ({
+    KinesisClient: vi.fn(() => ({
       send: mockSend,
       config: { region: () => Promise.resolve('us-east-1') },
     })),
@@ -32,7 +32,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: warnSpy,
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -50,12 +50,21 @@ import { createdBeforeFailure } from '../../../src/provisioning/auxiliary-failur
 
 const ACTIVE = {
   StreamDescription: { StreamName: 'mystream', StreamStatus: 'ACTIVE', StreamARN: 'arn:describe' },
+  // The ACTIVE wait polls DescribeStreamSummary (go-to-k/cdkd#6242).
+  StreamDescriptionSummary: { StreamName: 'mystream', StreamStatus: 'ACTIVE', StreamARN: 'arn:describe' },
 };
 // A DISTINCT ARN from the DescribeStream one on purpose: `UpdateMaxRecordSize`
 // must source its `StreamARN` from `resolveStreamArn` (DescribeStreamSummary).
 // With both fixtures carrying the same string, reading the wrong response field
 // would be undetectable.
-const SUMMARY = { StreamDescriptionSummary: { StreamARN: 'arn:summary', OpenShardCount: 1 } };
+const SUMMARY = {
+  StreamDescriptionSummary: {
+    StreamARN: 'arn:summary',
+    StreamStatus: 'ACTIVE',
+    OpenShardCount: 1,
+    RetentionPeriodHours: 24,
+  },
+};
 
 /** The seven names AWS expands `ALL` into (measured us-east-1, 2026-08-12). */
 const ALL_SEVEN = [
@@ -85,6 +94,7 @@ describe('KinesisStreamProvider MaxRecordSizeInKiB (issue #609)', () => {
     mockSend.mockResolvedValue(ACTIVE);
 
     await provider.create('L', 'AWS::Kinesis::Stream', {
+      ShardCount: 1,
       Name: 'mystream',
       MaxRecordSizeInKiB: 2048,
     });
@@ -96,7 +106,7 @@ describe('KinesisStreamProvider MaxRecordSizeInKiB (issue #609)', () => {
   it('omits MaxRecordSizeInKiB from CreateStream when the template does not declare it', async () => {
     mockSend.mockResolvedValue(ACTIVE);
 
-    await provider.create('L', 'AWS::Kinesis::Stream', { Name: 'mystream' });
+    await provider.create('L', 'AWS::Kinesis::Stream', { ShardCount: 1, Name: 'mystream' });
 
     const create = commandsOfType(CreateStreamCommand)[0];
     // Guard against the vacuous read: without this, the `not.toHaveProperty`
@@ -130,6 +140,7 @@ describe('KinesisStreamProvider MaxRecordSizeInKiB (issue #609)', () => {
     // CFn coerces scalars and cdkd does not, so an unquoted-YAML or
     // parameter-sourced value legitimately arrives as a string.
     await provider.create('L', 'AWS::Kinesis::Stream', {
+      ShardCount: 1,
       Name: 'mystream',
       MaxRecordSizeInKiB: '2048',
     });
@@ -167,6 +178,7 @@ describe('KinesisStreamProvider MaxRecordSizeInKiB (issue #609)', () => {
 
     await expect(
       provider.create('L', 'AWS::Kinesis::Stream', {
+        ShardCount: 1,
         Name: 'mystream',
         MaxRecordSizeInKiB: value,
       })
@@ -182,7 +194,7 @@ describe('KinesisStreamProvider MaxRecordSizeInKiB (issue #609)', () => {
     const result = await provider.create(
       'L',
       'AWS::Kinesis::Stream',
-      { Name: 'mystream', MaxRecordSizeInKiB: 'not-a-number' },
+      { ShardCount: 1, Name: 'mystream', MaxRecordSizeInKiB: 'not-a-number' },
       { replayingState: true }
     );
 
@@ -239,6 +251,7 @@ describe('KinesisStreamProvider DesiredShardLevelMetrics (issue #609)', () => {
     mockSend.mockResolvedValue(ACTIVE);
 
     await provider.create('L', 'AWS::Kinesis::Stream', {
+      ShardCount: 1,
       Name: 'mystream',
       DesiredShardLevelMetrics: ['IncomingBytes', 'OutgoingBytes'],
     });
@@ -251,7 +264,7 @@ describe('KinesisStreamProvider DesiredShardLevelMetrics (issue #609)', () => {
   it('makes no enhanced-monitoring call when the template declares none', async () => {
     mockSend.mockResolvedValue(ACTIVE);
 
-    await provider.create('L', 'AWS::Kinesis::Stream', { Name: 'mystream' });
+    await provider.create('L', 'AWS::Kinesis::Stream', { ShardCount: 1, Name: 'mystream' });
 
     expect(commandsOfType(EnableEnhancedMonitoringCommand)).toHaveLength(0);
   });
@@ -260,6 +273,7 @@ describe('KinesisStreamProvider DesiredShardLevelMetrics (issue #609)', () => {
     mockSend.mockResolvedValue(ACTIVE);
 
     await provider.create('L', 'AWS::Kinesis::Stream', {
+      ShardCount: 1,
       Name: 'mystream',
       DesiredShardLevelMetrics: ['ALL'],
     });
@@ -273,6 +287,7 @@ describe('KinesisStreamProvider DesiredShardLevelMetrics (issue #609)', () => {
     mockSend.mockResolvedValue(ACTIVE);
 
     const result = await provider.create('L', 'AWS::Kinesis::Stream', {
+      ShardCount: 1,
       Name: 'mystream',
       DesiredShardLevelMetrics: ['ALL'],
     });
@@ -288,6 +303,7 @@ describe('KinesisStreamProvider DesiredShardLevelMetrics (issue #609)', () => {
     mockSend.mockResolvedValue(ACTIVE);
 
     const result = await provider.create('L', 'AWS::Kinesis::Stream', {
+      ShardCount: 1,
       Name: 'mystream',
       DesiredShardLevelMetrics: ['IncomingBytes'],
     });
@@ -301,6 +317,7 @@ describe('KinesisStreamProvider DesiredShardLevelMetrics (issue #609)', () => {
     mockSend.mockResolvedValue(ACTIVE);
 
     await provider.create('L', 'AWS::Kinesis::Stream', {
+      ShardCount: 1,
       Name: 'mystream',
       DesiredShardLevelMetrics: ['IncomingBytes', 'ALL'],
     });
@@ -346,7 +363,7 @@ describe('KinesisStreamProvider DesiredShardLevelMetrics (issue #609)', () => {
     expect(commandsOfType(EnableEnhancedMonitoringCommand)).toHaveLength(0);
   });
 
-  it('disables every metric when the template drops the property', async () => {
+  it('keeps every live metric when the template drops the property, as CloudFormation does (#7506)', async () => {
     mockSend.mockResolvedValue({ ...ACTIVE, ...SUMMARY });
 
     await provider.update(
@@ -354,6 +371,21 @@ describe('KinesisStreamProvider DesiredShardLevelMetrics (issue #609)', () => {
       'mystream',
       'AWS::Kinesis::Stream',
       { Name: 'mystream' },
+      { Name: 'mystream', DesiredShardLevelMetrics: ['IncomingBytes'] }
+    );
+
+    expect(commandsOfType(DisableEnhancedMonitoringCommand)).toHaveLength(0);
+    expect(commandsOfType(EnableEnhancedMonitoringCommand)).toHaveLength(0);
+  });
+
+  it('still disables every recorded metric when the template DECLARES an empty list', async () => {
+    mockSend.mockResolvedValue({ ...ACTIVE, ...SUMMARY });
+
+    await provider.update(
+      'L',
+      'mystream',
+      'AWS::Kinesis::Stream',
+      { Name: 'mystream', DesiredShardLevelMetrics: [] },
       { Name: 'mystream', DesiredShardLevelMetrics: ['IncomingBytes'] }
     );
 
@@ -387,6 +419,7 @@ describe('KinesisStreamProvider DesiredShardLevelMetrics (issue #609)', () => {
 
     await expect(
       provider.create('L', 'AWS::Kinesis::Stream', {
+        ShardCount: 1,
         Name: 'mystream',
         DesiredShardLevelMetrics: { Ref: 'SomeParam' },
       })
@@ -403,6 +436,7 @@ describe('KinesisStreamProvider DesiredShardLevelMetrics (issue #609)', () => {
     // through the back door.
     await expect(
       provider.create('L', 'AWS::Kinesis::Stream', {
+        ShardCount: 1,
         Name: 'mystream',
         DesiredShardLevelMetrics: ['IncomingBytes', { Ref: 'SomeParam' }],
       })
@@ -419,7 +453,7 @@ describe('KinesisStreamProvider DesiredShardLevelMetrics (issue #609)', () => {
     const result = await provider.create(
       'L',
       'AWS::Kinesis::Stream',
-      { Name: 'mystream', DesiredShardLevelMetrics: { Ref: 'SomeParam' } },
+      { ShardCount: 1, Name: 'mystream', DesiredShardLevelMetrics: { Ref: 'SomeParam' } },
       { replayingState: true }
     );
 
@@ -438,10 +472,9 @@ describe('KinesisStreamProvider DesiredShardLevelMetrics (issue #609)', () => {
       { Name: 'mystream', DesiredShardLevelMetrics: ['IncomingBytes', 'OutgoingBytes'] }
     );
 
-    // An UNUSABLE desired side must not collapse to the same empty list an
-    // ABSENT one does: absent is a removal, unusable is unreadable, and
-    // treating them alike destroys live monitoring on a value cdkd could not
-    // parse. The update path warns and skips rather than refusing, because
+    // An UNUSABLE desired side must not collapse to an empty list: unusable
+    // is unreadable, and treating it as `[]` destroys live monitoring on a
+    // value cdkd could not parse. The update path warns and skips rather than refusing, because
     // rollback / drift --revert replay state records through update().
     expect(commandsOfType(DisableEnhancedMonitoringCommand)).toHaveLength(0);
     expect(commandsOfType(EnableEnhancedMonitoringCommand)).toHaveLength(0);
@@ -553,7 +586,7 @@ describe('KinesisStreamProvider create-path PRE-FLIGHT (issue #609)', () => {
     mockSend.mockResolvedValue(ACTIVE);
 
     await expect(
-      provider.create('L', 'AWS::Kinesis::Stream', { Name: 'mystream', ...bad })
+      provider.create('L', 'AWS::Kinesis::Stream', { ShardCount: 1, Name: 'mystream', ...bad })
     ).rejects.toThrow(expected);
 
     // Not "no CreateStreamCommand" — NO send whatsoever. A refusal that ran
@@ -565,6 +598,7 @@ describe('KinesisStreamProvider create-path PRE-FLIGHT (issue #609)', () => {
     mockSend.mockResolvedValue(ACTIVE);
 
     const result = await provider.create('L', 'AWS::Kinesis::Stream', {
+      ShardCount: 1,
       Name: 'mystream',
       DesiredShardLevelMetrics: ['IncomingBytes'],
       MaxRecordSizeInKiB: 2048,
@@ -600,7 +634,7 @@ describe('KinesisStreamProvider create: the created-before-failure mark (go-to-k
       return ACTIVE;
     });
     const error = await provider
-      .create('L', 'AWS::Kinesis::Stream', { Name: 'mystream', RetentionPeriodHours: 9000 })
+      .create('L', 'AWS::Kinesis::Stream', { ShardCount: 1, Name: 'mystream', RetentionPeriodHours: 9000 })
       .then(
         () => undefined,
         (e: unknown) => e
@@ -614,7 +648,7 @@ describe('KinesisStreamProvider create: the created-before-failure mark (go-to-k
       return ACTIVE;
     });
     const error = await provider
-      .create('L', 'AWS::Kinesis::Stream', { Name: 'mystream' })
+      .create('L', 'AWS::Kinesis::Stream', { ShardCount: 1, Name: 'mystream' })
       .then(
         () => undefined,
         (e: unknown) => e
@@ -625,7 +659,7 @@ describe('KinesisStreamProvider create: the created-before-failure mark (go-to-k
 
   it('does not mark a pre-flight refusal', async () => {
     const error = await provider
-      .create('L', 'AWS::Kinesis::Stream', { Name: 'mystream', RetentionPeriodHours: 'abc' })
+      .create('L', 'AWS::Kinesis::Stream', { ShardCount: 1, Name: 'mystream', RetentionPeriodHours: 'abc' })
       .then(
         () => undefined,
         (e: unknown) => e
@@ -639,6 +673,7 @@ describe('KinesisStreamProvider create: the created-before-failure mark (go-to-k
   it('sends a numeric-string RetentionPeriodHours as a number', async () => {
     mockSend.mockResolvedValue(ACTIVE);
     await provider.create('L', 'AWS::Kinesis::Stream', {
+      ShardCount: 1,
       Name: 'mystream',
       RetentionPeriodHours: '48',
     });
@@ -655,7 +690,7 @@ describe('KinesisStreamProvider create: the created-before-failure mark (go-to-k
     await provider.create(
       'L',
       'AWS::Kinesis::Stream',
-      { Name: 'mystream', RetentionPeriodHours: 'abc' },
+      { ShardCount: 1, Name: 'mystream', RetentionPeriodHours: 'abc' },
       { replayingState: true }
     );
     const sent = mockSend.mock.calls.map((c) => nameOf(c[0]));
@@ -672,7 +707,7 @@ describe('KinesisStreamProvider create: the created-before-failure mark (go-to-k
       provider.create(
         'L',
         'AWS::Kinesis::Stream',
-        { Name: 'mystream', StreamEncryption: { EncryptionType: 'KMS' } },
+        { ShardCount: 1, Name: 'mystream', StreamEncryption: { EncryptionType: 'KMS' } },
         { replayingState: true }
       )
     ).rejects.toThrow(/StreamEncryption selects KMS but KeyId is not a non-empty string/);
@@ -685,6 +720,7 @@ describe('KinesisStreamProvider create: the created-before-failure mark (go-to-k
       'L',
       'AWS::Kinesis::Stream',
       {
+        ShardCount: 1,
         Name: 'mystream',
         RetentionPeriodHours: 'abc',
         StreamEncryption: { EncryptionType: 'KMS', KeyId: 'alias/k' },
@@ -724,7 +760,8 @@ describe('KinesisStreamProvider update: RetentionPeriodHours (go-to-k/cdkd#1710)
     expect(call.input.RetentionPeriodHours).toBe(48);
   });
 
-  it('reads an unusable PREVIOUS value as the default, never refusing it', async () => {
+  // go-to-k/cdkd#7563: unknown, so the live retention (24 here) is compared.
+  it('reads an unusable PREVIOUS value as unknown (the live retention), never refusing it', async () => {
     await provider.update(
       'L',
       'mystream',
@@ -786,7 +823,11 @@ describe('KinesisStreamProvider.canonicalizeDesiredProperties (issue #609)', () 
     mockSend.mockReset();
     mockSend.mockResolvedValue(ACTIVE);
 
-    const declared = { Name: 'mystream', DesiredShardLevelMetrics: ['IncomingBytes', 'ALL'] };
+    const declared = {
+      Name: 'mystream',
+      ShardCount: 1,
+      DesiredShardLevelMetrics: ['IncomingBytes', 'ALL'],
+    };
     const created = await new KinesisStreamProvider().create(
       'L',
       'AWS::Kinesis::Stream',

@@ -18,9 +18,11 @@ For how to run the command and read its output, see
 
 `cdkd diff` runs the same verification the deploy runs before it draws this
 row, in the stack's own region: the resource must still exist, still answer to the recorded physical id,
-and be claimed by no other cdkd stack. A record that fails any of those is not
+and be claimed by no other cdkd stack. Where the record holds an id AWS assigned
+at create and never reuses (an IAM role's `RoleId`, for one), the resource
+holding the name must not report another one. A record that fails any of those is not
 adopted, and the row stays a create — which is what the deploy will attempt.
-A record that fails the ownership check is reported under `Blocking` instead;
+A record that fails the ownership or id check is reported under `Blocking` instead;
 see [Exit codes](cli-diff.md#exit-codes).
 
 The annotation is not cosmetic. Without it the row is indistinguishable from an
@@ -285,6 +287,14 @@ deploy compares it with AWS, and updates a resource whose value changed.` That
 line is informational and never counts as a change for `--fail`; the deploy
 reads each such resource back and updates the ones whose value moved (see
 [`version: 11` stores `NoEcho` values as `***`](state-management-secrets.md#noecho-parameters)).
+The one exception is a property whose record carries a `noEchoValueMacs` MAC
+(a KMS keyed MAC of the value last sent): on a top-level stack the diff makes
+one `GenerateMac` per `NoEcho` parameter, and a write-only property (by the
+type's schema) whose MAC differs is shown as changed, with one note naming it,
+as the deploy sends it. That holds for a property reading nothing but `NoEcho`
+parameters and literals, and for one whose other inputs all resolve to values
+that hold no `NoEcho` value. A diff role without `kms:GenerateMac` logs that at debug and previews as
+before.
 
 A record written before `version: 11` still holds the value it last sent in
 the clear. `cdkd diff` compares that value with the current one: an equal value

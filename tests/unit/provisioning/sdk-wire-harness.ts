@@ -1,8 +1,35 @@
 import { readFileSync } from 'node:fs';
 import { describe, it, expect } from 'vite-plus/test';
-import type { ResourceProvider, UpdateContext } from '../../../src/types/resource.js';
+import type { CreateContext, ResourceProvider, UpdateContext } from '../../../src/types/resource.js';
 import { MEMBER_RENAMES, type TypeRenames } from './sdk-wire-member-renames.js';
 import { CALL_ROOTS, type CommandRoot } from './sdk-wire-call-roots.js';
+import { SDK_UNMODELLED_NESTED_PATHS } from '../../../src/provisioning/sdk-unmodelled-nested-paths.js';
+import { describeRevertReadback } from './sdk-wire-revert-readback.js';
+import {
+  REFUSE_CREATE_EXEMPT_FILE,
+  REFUSE_CREATE_UNWIRED,
+  refuseCreateExemptFor,
+} from './sdk-wire-refuse-create-exempt.js';
+import {
+  REMOVAL_LEDGER_FILE,
+  REMOVAL_RESETS,
+  unrecordedRemovalMessage,
+} from './sdk-wire-removal-resets.js';
+import {
+  NESTED_REMOVALS,
+  NESTED_REMOVAL_LEDGER_FILE,
+  nestedRemovalStruct,
+  unrecordedNestedRemovalMessage,
+} from './sdk-wire-nested-removals.js';
+import {
+  COMBINED_REMOVAL_LEDGER_FILE,
+  combinedRemovalKey,
+  noteCombinedRemovals,
+  skippedResetUnits,
+  staleCombinedRemovals,
+  unpinnedCombinedRemovals,
+  unrecordedCombinedRemovalMessage,
+} from './sdk-wire-combined-removals.js';
 
 /**
  * The differential wire harness behind `sdk-wire-coverage.test.ts` (#3723).
@@ -35,6 +62,12 @@ export const wire: string[] = [];
  */
 export const calls: string[] = [];
 
+/**
+ * How many `send`s the run in progress made, including ones the SDK refused
+ * before `build`, and how many of them were reads (`READ_COMMAND`).
+ */
+const sends = { count: 0, reads: 0 };
+
 /** The write sequence's command inputs, `[command, input]` JSON, beside `wire`. */
 const inputs: string[] = [];
 
@@ -48,11 +81,18 @@ let overrides: Record<string, OutputOverride> = {};
 export function setOutputOverrides(next: Record<string, OutputOverride> | undefined): void {
   overrides = next ?? {};
 }
+/** Merge `extra` over the overrides in force (a command it names answers `extra`'s). */
+export function addOutputOverrides(extra: Record<string, OutputOverride>): void {
+  overrides = { ...overrides, ...extra };
+}
 
 // A read delivers no property, so it is left out of the comparison: otherwise
 // an update that lists subscriptions but never unsubscribes one still differs
-// from one that does nothing.
-const READ_COMMAND = /^(Get|List|Describe)/;
+// from one that does nothing. The read verbs the providers send: `Get`,
+// `List`, `Describe`, `Head` (S3's HeadBucket / HeadObject) and `BatchGet`
+// (CodeBuild). Not `Batch` alone (`BatchDeleteImage` writes) nor `Check`
+// (License Manager's `CheckoutLicense` writes).
+const READ_COMMAND = /^(Get|List|Describe|Head|BatchGet)/;
 
 // --- Fake outputs from the operation's output schema --------------------------
 //
@@ -91,6 +131,19 @@ function unwrap(ref: SchemaRef): unknown {
  */
 const CONTINUATION = /^Next|Token$|Marker$/;
 
+/**
+ * How much of an operation's output the fake answers: every member (`full`,
+ * the default), the output and the structures directly under it with nothing
+ * nested below them (`shallow`), or only what an override answers (`bare`).
+ * The read-back check (`sdk-wire-revert-readback.ts`) reads a live resource
+ * with its optional blocks unset through the latter two.
+ */
+export type FakeShape = 'full' | 'shallow' | 'bare';
+let fakeShape: FakeShape = 'full';
+export function setFakeShape(next: FakeShape): void {
+  fakeShape = next;
+}
+
 /** A string answer: an ARN or URL where the member is named for one, else a marker. */
 function fakeString(member: string): string {
   if (/Arn$|ARN$/.test(member)) return `arn:aws:svc:${REGION}:${ACCOUNT}:fake-${member}`;
@@ -126,6 +179,9 @@ export function fakeValue(
   if (sc[0] === 4) return undefined; // a union: no member chosen
   if (sc[0] === 3 || sc[0] === -3) {
     if (seen.has(sc)) return undefined;
+    // A `shallow` answer stops at the resource's own description: a block it
+    // nests is reported unset, as AWS reports a block nobody configured.
+    if (fakeShape === 'shallow' && seen.size >= 2) return undefined;
     const inner = new Set(seen).add(sc);
     const names = sc[4] as string[];
     const refs = sc[5] as SchemaRef[];
@@ -152,7 +208,10 @@ function fakeOutput(context: SmithyContext, input: Record<string, unknown>): unk
   if (!Array.isArray(op) || op[0] !== 9) {
     throw new Error(`no operation schema on ${context.commandName ?? '?'}`);
   }
-  const generated = (fakeValue(op[5]) ?? {}) as Record<string, unknown>;
+  const generated = (fakeShape === 'bare' ? {} : (fakeValue(op[5]) ?? {})) as Record<
+    string,
+    unknown
+  >;
   const override = overrides[context.commandName ?? ''];
   return { ...generated, ...(override ? override(input) : {}), $metadata: {} };
 }
@@ -169,7 +228,37 @@ function fakeOutput(context: SmithyContext, input: Record<string, unknown>): unk
 const SDK_TOKEN =
   /("(?:ClientToken|ClientRequestToken|CreatorRequestId|UpdaterRequestId)"\s*:\s*")[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"/gi;
 
-/** The request body as text, the SDK-filled tokens in it normalized. */
+/**
+ * The clock-derived parts of a SigV4 presigned URL the SDK fills in: the RDS
+ * client's cross-region `PreSignedUrl` (`StartDBInstanceAutomatedBackupsReplication`,
+ * a cross-region read replica) is signed at the current SECOND, so two
+ * recordings either side of a second boundary differ in `X-Amz-Date`, the
+ * signature and, across midnight UTC, the credential scope's date
+ * (go-to-k/cdkd#6126: `create is not deterministic` under host load). Matched
+ * in each encoding the URL reaches the capture in: raw in the command input,
+ * once encoded as a query-body value, twice inside it. Only these three are
+ * normalized; the URL's other parameters (`KmsKeyId`, `SourceDBInstanceArn`)
+ * are declared values and stay in the comparison.
+ */
+const EQ = '(?:=|%3D|%253D)';
+const SLASH = '(?:/|%2F|%252F)';
+const SIGV4_CLOCK = new RegExp(
+  `(X-Amz-Date${EQ})\\d{8}T\\d{6}Z|(X-Amz-Signature${EQ})[0-9a-f]{64}|(${CREDENTIALS.accessKeyId}${SLASH})\\d{8}`,
+  'g'
+);
+
+/** `text` with the SDK-filled tokens and presigning clock normalized. */
+function normalizeSdkFilled(text: string): string {
+  return text
+    .replace(SDK_TOKEN, '$1<token>"')
+    .replace(
+      SIGV4_CLOCK,
+      (_m, date?: string, sig?: string, cred?: string) =>
+        `${date ?? sig ?? cred}${date ? '<date>' : sig ? '<signature>' : '<day>'}`
+    );
+}
+
+/** The request body as text, the SDK-filled values in it normalized. */
 function bodyText(body: unknown): string {
   // The JSON protocols hand the body over as bytes.
   const text =
@@ -178,8 +267,20 @@ function bodyText(body: unknown): string {
       : body instanceof Uint8Array
         ? new TextDecoder().decode(body)
         : JSON.stringify(body ?? null);
-  return text.replace(SDK_TOKEN, '$1<token>"');
+  return normalizeSdkFilled(text);
 }
+
+/**
+ * While set, every WRITE is answered by throwing: a probe that only asks
+ * whether a create refuses BEFORE its first write stops at that write instead
+ * of running on into waits a malformed value never satisfies. Reads answer as
+ * ever, so a refusal made after a read (go-to-k/cdkd#7632) is still reached.
+ */
+let abortOnCall = false;
+const ABORTED_AT_FIRST_CALL = 'sdk-wire-harness: aborted at the first write';
+
+/** The context a state replay hands `create()` (and the rollback reversal `refuseCreate`). */
+const REPLAY_CONTEXT: CreateContext = { replayingState: true };
 
 interface Capturable {
   middlewareStack: { add(middleware: never, options: never): void };
@@ -200,6 +301,7 @@ function capturing<T extends Capturable>(client: T): T {
       };
       calls.push(`${command} ${req.path}`);
       if (READ_COMMAND.test(command)) return { output, response: {} };
+      if (abortOnCall) throw new Error(ABORTED_AT_FIRST_CALL);
       // The command INPUT as the provider built it, in SDK member names and
       // before any protocol wrapping (`member.N`, XML, URI labels): what
       // `landingChains` reads to say WHICH member a value went to.
@@ -209,7 +311,7 @@ function capturing<T extends Capturable>(client: T): T {
         const raw = (this as Record<string, unknown>)[k];
         return raw instanceof Uint8Array ? new TextDecoder().decode(raw) : v;
       });
-      inputs.push(text.replace(SDK_TOKEN, '$1<token>"'));
+      inputs.push(normalizeSdkFilled(text));
       wire.push(
         JSON.stringify([
           command,
@@ -224,6 +326,15 @@ function capturing<T extends Capturable>(client: T): T {
     };
   const options = { step: 'build', name: 'wireCapture', priority: 'low' };
   client.middlewareStack.add(middleware as never, options as never);
+  // Every `send`, counted at its first step: a request the SDK's own
+  // serialization refuses never reaches `build`, yet the provider did call.
+  const sent =
+    (next: (args: unknown) => Promise<unknown>, context: SmithyContext) => (args: unknown) => {
+      sends.count++;
+      if (READ_COMMAND.test(context.commandName ?? '')) sends.reads++;
+      return next(args);
+    };
+  client.middlewareStack.add(sent as never, { step: 'initialize', name: 'wireSends' } as never);
   return client;
 }
 
@@ -266,6 +377,17 @@ function parentOf(bag: Bag, path: Path): Record<string | number, unknown> {
   let node: Record<string | number, unknown> = bag;
   for (const seg of path.slice(0, -1)) node = node[seg] as Record<string | number, unknown>;
   return node;
+}
+
+/** `bag` with the value at `path` of another JSON kind: a scalar becomes an object, a container a string. */
+export function malformed(bag: Bag, path: Path): Bag {
+  const copy = structuredClone(bag);
+  const node = parentOf(copy, path);
+  const last = path[path.length - 1]!;
+  const value = node[last];
+  node[last] =
+    value !== null && typeof value === 'object' ? 'cdkd-malformed' : { 'cdkd-malformed': true };
+  return copy;
 }
 
 export function without(bag: Bag, path: Path): Bag {
@@ -365,7 +487,7 @@ function varied(
 type Location = (string | number)[];
 
 /** Every leaf of a JSON value, by location. */
-function flattenJson(value: unknown, prefix: Location, out: Map<string, unknown>): void {
+export function flattenJson(value: unknown, prefix: Location, out: Map<string, unknown>): void {
   // An empty container is a leaf: `{}` is a value (S3's EventBridge switch).
   if (Array.isArray(value) && value.length > 0) {
     value.forEach((v, i) => flattenJson(v, [...prefix, i], out));
@@ -703,14 +825,37 @@ export type Outcome = { threw: false; wire: string } | { threw: true; message: s
  */
 const inputsOf = new WeakMap<Outcome, string[]>();
 
+/** A recorded run's command inputs, `[command, input]` JSON lines (none if it threw). */
+export function inputsOfOutcome(outcome: Outcome): readonly string[] {
+  return inputsOf.get(outcome) ?? [];
+}
+
+/** What a recorded run threw, beside its outcome (as `inputsOf`). */
+const errorsOf = new WeakMap<Outcome, unknown>();
+
+/** Whether `error` or a cause beneath it is a JavaScript runtime error, not a refusal. */
+function isCrash(error: unknown): boolean {
+  for (let e = error, depth = 0; e instanceof Error && depth < 10; depth++) {
+    if (e instanceof TypeError || e instanceof RangeError || e instanceof ReferenceError) {
+      return true;
+    }
+    e = e.cause;
+  }
+  return false;
+}
+
 export async function record(run: () => Promise<unknown>): Promise<Outcome> {
   wire.length = 0;
   calls.length = 0;
+  sends.count = 0;
+  sends.reads = 0;
   inputs.length = 0;
   try {
     await run();
   } catch (error) {
-    return { threw: true, message: (error as Error).message };
+    const thrown: Outcome = { threw: true, message: (error as Error).message };
+    errorsOf.set(thrown, error);
+    return thrown;
   }
   const outcome: Outcome = { threw: false, wire: wire.join('\n') };
   inputsOf.set(outcome, [...inputs]);
@@ -764,6 +909,160 @@ export interface ProbeResult {
   usedRenames: Set<string>;
   /** Commands a traced probe saw sent more than once with no root. */
   repeated: Set<string>;
+  /**
+   * Top-level properties whose `update-remove` probe is NOT silent: removing
+   * one from the template makes `update()` send something it would not send
+   * had the previous bag lacked it (a reset). Each needs a measurement
+   * (`sdk-wire-removal-resets.ts`).
+   */
+  removalResets: string[];
+  /**
+   * Structs (`Parent.Path`, list indices as `*`) a NESTED member's removal
+   * reaches without a throw: the population `sdk-wire-nested-removals.ts`
+   * must cite (#7683).
+   */
+  nestedRemovals: string[];
+  /**
+   * `<A>+<B>` -> the request members B's solo removal targets that removing
+   * A and B together lacks: the population `sdk-wire-combined-removals.ts`
+   * must cite (#7683).
+   */
+  combinedRemovals: Record<string, string[]>;
+  /**
+   * Create probes where `refuseCreate` disagrees with `create()`'s pre-flight
+   * (`refuseCreateMismatch`): probe label -> what each side did.
+   */
+  refuseCreateMismatches: Record<string, string>;
+}
+
+/**
+ * go-to-k/cdkd#7627: a destroy-then-create replacement deletes the old
+ * resource before `create()`, so a template `create()` refuses before its
+ * first AWS call must be refused by `refuseCreate` too, which every
+ * replacement arm runs BEFORE the delete — with the same message, and nothing
+ * else: a `refuseCreate` throwing where `create()` proceeds would block a
+ * replacement the create accepts. Run right after `record(create(bag))`,
+ * while `sends` still counts that create's calls. Undefined when the two
+ * agree.
+ *
+ * go-to-k/cdkd#7632: the arms then await `refuseCreateAfterReads`, so a
+ * refusal `create()` makes after its READS (`READ_COMMAND`, or none: the
+ * client's region) and before its first write must be that hook's, with the
+ * same message: awaited with the same armed reads (`rearm`), it must throw it,
+ * and send no write. Where `create()` reaches a write or succeeds, it must
+ * throw nothing. A refusal before any call may be the hook's when
+ * `refuseCreate` lets it through (a refusal decided by the client's region).
+ *
+ * A runtime error (`TypeError` & co.) before any write is no refusal to
+ * mirror; with `crashExempt` (the wrong-JSON-kind probe, a value
+ * CloudFormation's schema validation refuses before any handler runs) it is
+ * ignored, anywhere else it is reported like a refusal, so a crash on an
+ * ordinary template cannot pass unseen.
+ *
+ * Bounds (go-to-k/cdkd#7627): the probes remove, vary (to the next enum
+ * member, or another value of the same kind) and re-kind each path, so a
+ * refusal of a value of the RIGHT kind out of its range (a `DelaySeconds`
+ * above 900) is reached only when a bag already carries such a value; the
+ * shared driver's cases cover those per provider. A read answering what
+ * trips a refusal (another owner holding a name) is reached only where an
+ * arm answers it (`sdk-wire-read-refuse-7632.test.ts`). And only AWS calls
+ * are observed: a non-SDK side effect of either hook (a module-level cache,
+ * an idempotency token, `reportCreatedResource`) is not, which the pre-flight
+ * contract in docs/provider-rules.md forbids instead.
+ */
+export async function refuseCreateMismatch(
+  p: ResourceProvider,
+  resourceType: string,
+  bag: Bag,
+  outcome: Outcome,
+  crashExempt = false,
+  context?: CreateContext,
+  rearm?: () => void
+): Promise<string | undefined> {
+  const createSends = sends.count;
+  const createReads = sends.reads;
+  const createCalls = [...calls];
+  const preflight = outcome.threw && createSends === 0;
+  // Refused after reads alone: a write the harness aborted is a write.
+  const afterReads =
+    outcome.threw &&
+    createSends > 0 &&
+    createReads === createSends &&
+    outcome.message !== ABORTED_AT_FIRST_CALL;
+  const crashed = outcome.threw && isCrash(errorsOf.get(outcome));
+  let refused: string | undefined;
+  if (p.refuseCreate) {
+    calls.length = 0;
+    sends.count = 0;
+    sends.reads = 0;
+    try {
+      const result: unknown = p.refuseCreate('L', resourceType, structuredClone(bag), context);
+      if (typeof (result as { then?: unknown } | undefined)?.then === 'function') {
+        return 'refuseCreate returned a promise: the replacement arms do not await it';
+      }
+    } catch (error) {
+      refused = (error as Error).message;
+    }
+    if (sends.count > 0) return `refuseCreate made ${sends.count} AWS call(s): ${calls.join(', ')}`;
+  }
+  // The arms await the read-side hook only once `refuseCreate` let the bag
+  // through.
+  let hookRefused: string | undefined;
+  if (p.refuseCreateAfterReads && refused === undefined) {
+    rearm?.();
+    calls.length = 0;
+    sends.count = 0;
+    sends.reads = 0;
+    const outer = abortOnCall;
+    // A write the hook sends is refused, never answered.
+    abortOnCall = true;
+    try {
+      await p.refuseCreateAfterReads('L', resourceType, structuredClone(bag), context);
+    } catch (error) {
+      hookRefused = (error as Error).message;
+    } finally {
+      abortOnCall = outer;
+    }
+    if (sends.count > sends.reads) {
+      return `refuseCreateAfterReads made a write call: ${calls.join(', ')}`;
+    }
+  }
+  const theirs = (side: string, threw: string | undefined, implemented: boolean): string =>
+    !implemented
+      ? `${side} is not implemented`
+      : threw === undefined
+        ? `${side} did not throw`
+        : `${side} threw ${JSON.stringify(threw)}`;
+  if (preflight) {
+    const createMessage = (outcome as { message: string }).message;
+    if (refused === createMessage) return undefined;
+    // A refusal decided by the client's region: the read-side hook's.
+    if (refused === undefined && hookRefused === createMessage) return undefined;
+    if (crashed && crashExempt) return undefined;
+    const kind = crashed ? 'crashed' : 'refused';
+    return (
+      `create() ${kind} before any AWS call (${JSON.stringify(createMessage)}); ` +
+      theirs('refuseCreate', refused, p.refuseCreate !== undefined)
+    );
+  }
+  if (refused !== undefined) {
+    return `refuseCreate threw ${JSON.stringify(refused)} where create() did not refuse before its first AWS call`;
+  }
+  if (afterReads) {
+    const createMessage = (outcome as { message: string }).message;
+    if (hookRefused === createMessage) return undefined;
+    if (crashed && crashExempt) return undefined;
+    const kind = crashed ? 'crashed' : 'refused';
+    return (
+      `create() ${kind} after ${createReads} read(s) and before any write ` +
+      `(${JSON.stringify(createMessage)}; ${createCalls.join(', ')}); ` +
+      theirs('refuseCreateAfterReads', hookRefused, p.refuseCreateAfterReads !== undefined)
+    );
+  }
+  if (hookRefused !== undefined) {
+    return `refuseCreateAfterReads threw ${JSON.stringify(hookRefused)} where create() did not refuse before its first write`;
+  }
+  return undefined;
 }
 
 /**
@@ -842,7 +1141,50 @@ export async function probe(c: ProbeCase): Promise<ProbeResult> {
     );
   };
 
-  const full = await record(create(c.bag));
+  const refuseCreateMismatches: Record<string, string> = {};
+  // Every create probe below, recorded and checked against `refuseCreate`.
+  const recordCreate = async (label: string, bag: Bag): Promise<Outcome> => {
+    const outcome = await record(create(bag));
+    const crashExempt = label.startsWith('create-malformed:');
+    const rearm = (): void => armFor(c, {});
+    const mismatch = await refuseCreateMismatch(
+      p,
+      c.resourceType,
+      bag,
+      outcome,
+      crashExempt,
+      undefined,
+      rearm
+    );
+    if (mismatch !== undefined) refuseCreateMismatches[label] = mismatch;
+    // The same bag replayed from state (`replayingState`, the rollback's
+    // delete-first reversal): a pre-flight exempting the replay must be
+    // exempted on both sides, so a `refuseCreate` that drops its context
+    // fails here. Only its outcome before a write matters, so it stops at
+    // the first write.
+    const outer = abortOnCall;
+    abortOnCall = true;
+    try {
+      const replayed = await record(() => {
+        armFor(c, {});
+        return p.create('L', c.resourceType, structuredClone(bag), REPLAY_CONTEXT);
+      });
+      const replayMismatch = await refuseCreateMismatch(
+        p,
+        c.resourceType,
+        bag,
+        replayed,
+        crashExempt,
+        REPLAY_CONTEXT,
+        rearm
+      );
+      if (replayMismatch !== undefined) refuseCreateMismatches[`replay:${label}`] = replayMismatch;
+    } finally {
+      abortOnCall = outer;
+    }
+    return outcome;
+  };
+  const full = await recordCreate('create:', c.bag);
   const settled = await record(update(c.bag, c.bag));
   // Every create comparison is made against `full`, so a throwing `full` would
   // make them vacuous; `settled` guards that a no-op update succeeds at all.
@@ -862,6 +1204,8 @@ export async function probe(c: ProbeCase): Promise<ProbeResult> {
   const wrongMembers: Record<string, string> = {};
   const usedRenames = new Set<string>();
   const repeated = new Set<string>();
+  const removalResets: string[] = [];
+  const nestedRemovals: string[] = [];
   // Through `traceLanding`, the seam sdk-wire-tracer.test.ts pins.
   const trace = (label: string, path: Path, alt: Bag, from: Outcome, to: Outcome): void => {
     const { wrong, used } = traceLanding(
@@ -890,7 +1234,20 @@ export async function probe(c: ProbeCase): Promise<ProbeResult> {
   for (const path of paths(c.bag)) {
     const label = path.join('.');
     const reduced = without(c.bag, path);
-    const createThrew = compare('create', label, await record(create(reduced)), full);
+    // go-to-k/cdkd#7627: the path's value of the wrong JSON kind, which a
+    // create's shape guards refuse; only `refuseCreate` reads this probe.
+    abortOnCall = true;
+    try {
+      await recordCreate(`create-malformed:${label}`, malformed(c.bag, path));
+    } finally {
+      abortOnCall = false;
+    }
+    const createThrew = compare(
+      'create',
+      label,
+      await recordCreate(`create:${label}`, reduced),
+      full
+    );
     const replaces = touchesCreateOnly(c.createOnly, path, c.bag);
     let updateThrew = false;
     if (!replaces) {
@@ -901,13 +1258,21 @@ export async function probe(c: ProbeCase): Promise<ProbeResult> {
           await record(update(c.bag, reduced)),
           await record(update(reduced, reduced))
         ) || updateThrew;
-      updateThrew =
-        compare(
-          'update-remove',
-          label,
-          await record(update(reduced, c.bag)),
-          await record(update(reduced, reduced))
-        ) || updateThrew;
+      const removed = await record(update(reduced, c.bag));
+      const kept = await record(update(reduced, reduced));
+      const removeThrew = compare('update-remove', label, removed, kept);
+      updateThrew = removeThrew || updateThrew;
+      // A top-level removal the wire SEES: update() sends something (a reset
+      // value, a Delete* / Disable* call, a full-replace call without the
+      // property) only because the previous bag carried it.
+      if (!removed.threw && !kept.threw && path.length === 1 && removed.wire !== kept.wire) {
+        removalResets.push(label);
+      }
+      // A NESTED member's removal, whatever update() sends for it (#7683): an
+      // API that keeps an omitted member and one that resets it look alike on
+      // the wire, so every such struct must cite its measurement.
+      const struct = nestedRemovalStruct(path);
+      if (!removed.threw && !kept.threw && struct !== undefined) nestedRemovals.push(struct);
     }
     const isLeaf = paths(parentOf(c.bag, [...path, ''])).length === 0;
     const leaf = parentOf(c.bag, path)[path[path.length - 1]!];
@@ -933,7 +1298,8 @@ export async function probe(c: ProbeCase): Promise<ProbeResult> {
       enums[schemaKey(path)]
     );
     if (varyOnCreate) {
-      const altOutcome = alt === undefined ? undefined : await record(create(alt));
+      const altOutcome =
+        alt === undefined ? undefined : await recordCreate(`create-vary:${label}`, alt);
       if (altOutcome === undefined || altOutcome.threw || altOutcome.wire === fullWire) {
         silent.push(`create-vary:${label}`);
       } else {
@@ -951,7 +1317,89 @@ export async function probe(c: ProbeCase): Promise<ProbeResult> {
       }
     }
   }
-  return { silent, removalThrows, messages, wrongMembers, usedRenames, repeated };
+  return {
+    silent,
+    removalThrows,
+    messages,
+    wrongMembers,
+    usedRenames,
+    repeated,
+    removalResets,
+    nestedRemovals,
+    combinedRemovals: await combinedRemovalsOf(c, removalResets, update),
+    refuseCreateMismatches,
+  };
+}
+
+/**
+ * go-to-k/cdkd#7683: each pair `<A>+<B>` of top-level properties whose
+ * combined removal lacks a reset B's removal alone targets
+ * (`skippedResetUnits`, the shape of #7677), with the request members it
+ * lacks. B ranges over `resets` (top-levels whose solo removal sends
+ * something), A over every other top-level an update reaches that the
+ * schema does not require.
+ */
+async function combinedRemovalsOf(
+  c: ProbeCase,
+  resets: readonly string[],
+  update: (next: Bag, prev: Bag) => () => Promise<unknown>
+): Promise<Record<string, string[]>> {
+  const fixture = fixtureOf(c.resourceType);
+  const enums = fixture.propertyEnums ?? {};
+  // A required top-level is never removed from a valid template.
+  const required = new Set(fixture.definitionRequired?.['#top'] ?? []);
+  // `bag` with every scalar leaf at or under `top` varied.
+  const variedAt = (bag: Bag, top: string): Bag =>
+    paths(bag)
+      .filter((p) => p[0] === top)
+      .reduce((out, p) => {
+        const label = p.join('.');
+        const variant = c.variants && label in c.variants ? { value: c.variants[label] } : undefined;
+        return varied(out, p, variant, enums[schemaKey(p)]) ?? out;
+      }, bag);
+  // Run `update(next, prev)`; `replaced` when it re-created the resource.
+  const run = async (next: Bag, prev: Bag) => {
+    let replaced = false;
+    const outcome = await record(async () => {
+      const result = (await update(next, prev)()) as { wasReplaced?: boolean } | undefined;
+      replaced = result?.wasReplaced === true;
+    });
+    return { outcome, replaced };
+  };
+  const flagged: Record<string, string[]> = {};
+  const tops = Object.keys(c.bag).filter(
+    (k) => !required.has(k) && !touchesCreateOnly(c.createOnly, [k], c.bag)
+  );
+  for (const b of resets) {
+    const withoutB = without(c.bag, [b]);
+    const soloRemoved = await run(withoutB, c.bag);
+    const soloKept = await run(withoutB, withoutB);
+    if (soloRemoved.outcome.threw || soloKept.outcome.threw) continue;
+    for (const a of tops) {
+      if (a === b) continue;
+      const neither = without(withoutB, [a]);
+      const aVaried = variedAt(c.bag, a);
+      const soloVaried = await run(without(aVaried, [b]), aVaried);
+      const combinedRemoved = await run(neither, c.bag);
+      const combinedKept = await run(neither, withoutB);
+      // A combined removal that REPLACES the resource owes no reset: the new
+      // one never held B (an SNS subscription re-created for a dropped
+      // `SubscriptionRoleArn`).
+      if (combinedRemoved.replaced || combinedRemoved.outcome.threw || combinedKept.outcome.threw) {
+        continue;
+      }
+      const skipped = skippedResetUnits({
+        soloRemoved: inputsOfOutcome(soloRemoved.outcome),
+        soloKept: inputsOfOutcome(soloKept.outcome),
+        // A refused variation strips nothing: A's own members then show up.
+        soloVaried: inputsOfOutcome((soloVaried.outcome.threw ? soloRemoved : soloVaried).outcome),
+        combinedRemoved: inputsOfOutcome(combinedRemoved.outcome),
+        combinedKept: inputsOfOutcome(combinedKept.outcome),
+      });
+      if (skipped.length > 0) flagged[combinedRemovalKey(a, b)] = skipped;
+    }
+  }
+  return flagged;
 }
 
 // --- Cases and the suite that runs them ---------------------------------------
@@ -1039,6 +1487,8 @@ interface SchemaFixture {
   propertyTypes?: Record<string, string>;
   /** Path -> the only values it admits. */
   propertyEnums?: Record<string, unknown[]>;
+  /** Definition -> its required members; `#top` holds the top level's. */
+  definitionRequired?: Record<string, string[]>;
 }
 
 /** A type's committed schema fixture. */
@@ -1154,6 +1604,10 @@ export function describeWireCases(cases: TypeCase[]): void {
     const callRoots = CALL_ROOTS[t.resourceType] ?? {};
     const usedRenames = new Set<string>();
     const repeatedSeen = new Set<string>();
+    const resetsSeen = new Set<string>();
+    const nestedSeen = new Set<string>();
+    const combinedSeen = new Map<string, Map<string, number>>();
+    const unwiredSeen = new Set<string>();
     let bagsProbed = 0;
     it('its bags carry every handledProperties entry not exempted', () => {
       const handled = [...(t.provider().handledProperties?.get(t.resourceType) ?? [])].sort();
@@ -1179,7 +1633,17 @@ export function describeWireCases(cases: TypeCase[]): void {
 
     it('its bags carry every nested path the schema lists under a carried top-level', () => {
       const nested = nestedPathsOf(t.resourceType);
-      const exempt = t.nestedExempt ?? {};
+      // A path the shipped SDK does not model routes its resource through
+      // Cloud Control (#6690), so no SDK wire carries it.
+      const exempt: Record<string, string> = {
+        ...Object.fromEntries(
+          (SDK_UNMODELLED_NESTED_PATHS[t.resourceType] ?? []).map((p) => [
+            p,
+            'routed through Cloud Control (sdk-unmodelled-nested-paths.ts)',
+          ])
+        ),
+        ...t.nestedExempt,
+      };
       const missing: string[] = [];
       for (const [top, schemaPaths] of Object.entries(nested)) {
         const carriers = t.bags.filter((b) => top in b.bag).map((b) => b.bag[top]);
@@ -1235,6 +1699,11 @@ export function describeWireCases(cases: TypeCase[]): void {
         });
         expect(created).toMatchObject({ threw: false });
         expect([...calls], 'create').toEqual(expected.create);
+        expect(
+          await refuseCreateMismatch(p, t.resourceType, {}, created, false, undefined, () =>
+            armFor(t, {})
+          )
+        ).toBeUndefined();
         const createdId = (createdResult as { physicalId: string }).physicalId;
         const want = t.noProperties!.createdId;
         if (typeof want === 'string') expect(createdId).toBe(want);
@@ -1252,17 +1721,61 @@ export function describeWireCases(cases: TypeCase[]): void {
     }
 
     it.each(t.bags)('delivers every path of the $name bag', async (b) => {
-      const { silent, removalThrows, messages, wrongMembers, ...rest } = await probe({
-        ...t,
-        bag: b.bag,
-        variants: b.variants,
-        arm: b.arm ?? t.arm,
-        renames,
-        roots: callRoots.roots,
-      });
+      const { silent, removalThrows, messages, wrongMembers, refuseCreateMismatches, ...rest } =
+        await probe({
+          ...t,
+          bag: b.bag,
+          variants: b.variants,
+          arm: b.arm ?? t.arm,
+          renames,
+          roots: callRoots.roots,
+        });
+      // go-to-k/cdkd#7627: every create probe's pre-flight refusal is
+      // `refuseCreate`'s too, and nothing else is. A type still listed as
+      // unwired may only lack `refuseCreate`, and must still need it.
+      if (Object.hasOwn(REFUSE_CREATE_UNWIRED, t.resourceType)) {
+        const wired = Object.values(refuseCreateMismatches).filter(
+          (m) => !m.endsWith('; refuseCreate is not implemented')
+        );
+        expect(wired, `${t.resourceType} implements refuseCreate: leave REFUSE_CREATE_UNWIRED`).toEqual(
+          []
+        );
+        for (const label of Object.keys(refuseCreateMismatches)) unwiredSeen.add(label);
+      } else {
+        expect(
+          Object.keys(refuseCreateMismatches).sort(),
+          `refuseCreate disagrees with create() (refuseCreateMismatch; exemptions in ${REFUSE_CREATE_EXEMPT_FILE}): ` +
+            JSON.stringify(refuseCreateMismatches, null, 2)
+        ).toEqual(Object.keys(refuseCreateExemptFor(t.resourceType, b.name)).sort());
+      }
       for (const r of rest.usedRenames) usedRenames.add(r);
       for (const r of rest.repeated) repeatedSeen.add(r);
       bagsProbed++;
+      // A removal update() answers by SENDING something must cite what
+      // CloudFormation does on the same removal (#7506).
+      const ledger = REMOVAL_RESETS[t.resourceType] ?? {};
+      for (const key of rest.removalResets) resetsSeen.add(key);
+      for (const key of rest.nestedRemovals) nestedSeen.add(key);
+      const unrecorded = rest.removalResets.filter((key) => !Object.hasOwn(ledger, key));
+      expect(unrecorded, unrecordedRemovalMessage(t.resourceType, unrecorded)).toEqual([]);
+      // A nested member's removal must cite how the API treats the omitted
+      // member, measured against CloudFormation (#7683).
+      const nestedLedger = NESTED_REMOVALS[t.resourceType] ?? {};
+      const unrecordedNested = [...new Set(rest.nestedRemovals)].filter(
+        (key) => !Object.hasOwn(nestedLedger, key)
+      );
+      expect(
+        unrecordedNested,
+        unrecordedNestedRemovalMessage(t.resourceType, unrecordedNested)
+      ).toEqual([]);
+      // A combined removal must not skip a reset the solo removal targets,
+      // beyond the members its row pins (#7683, the shape of #7677).
+      noteCombinedRemovals(combinedSeen, rest.combinedRemovals);
+      const unpinned = unpinnedCombinedRemovals(t.resourceType, rest.combinedRemovals);
+      expect(
+        Object.keys(unpinned),
+        unrecordedCombinedRemovalMessage(t.resourceType, unpinned)
+      ).toEqual([]);
       // A varied value must land in its own member (or an accepted rename):
       // probe label -> the members it landed in instead.
       expect(wrongMembers, 'landed in another member; see sdk-wire-member-renames.ts').toEqual({});
@@ -1333,6 +1846,55 @@ export function describeWireCases(cases: TypeCase[]): void {
       if (bagsProbed < t.bags.length) ctx.skip();
       expect([...repeatedSeen].sort()).toEqual(Object.keys(callRoots.repeated ?? {}).sort());
     });
+
+    // After the bag probes: a row whose removal no bag sees reset any more
+    // (a KEEP fix, or the property left the bags) is stale, and staying
+    // listed it would excuse a later reset of that property unmeasured.
+    it('lists in the removal-reset ledger only removals that still send something', (ctx) => {
+      if (bagsProbed < t.bags.length) ctx.skip();
+      const rows = Object.keys(REMOVAL_RESETS[t.resourceType] ?? {});
+      const stale = rows.filter((key) => !resetsSeen.has(key));
+      expect(
+        stale,
+        `${t.resourceType}: removing these no longer makes update() send anything; ` +
+          `delete their rows from ${REMOVAL_LEDGER_FILE} and lower MAX_UNMEASURED for each UNMEASURED one`
+      ).toEqual([]);
+    });
+
+    // After the bag probes: a struct no bag reaches any more is stale.
+    it('lists in the nested-removal ledger only structs a nested removal still reaches', (ctx) => {
+      if (bagsProbed < t.bags.length) ctx.skip();
+      const rows = Object.keys(NESTED_REMOVALS[t.resourceType] ?? {});
+      const stale = rows.filter((key) => !nestedSeen.has(key));
+      expect(
+        stale,
+        `${t.resourceType}: no bag removes a member of these any more; delete their rows from ` +
+          `${NESTED_REMOVAL_LEDGER_FILE} and lower MAX_NESTED_UNMEASURED for each unmeasured one`
+      ).toEqual([]);
+    });
+
+    // After the bag probes: a pair no bag flags any more, or a pinned member
+    // no bag skips any more, is stale.
+    it('lists in the combined-removal ledger only pairs and members a bag still skips', (ctx) => {
+      if (bagsProbed < t.bags.length) ctx.skip();
+      expect(
+        staleCombinedRemovals(t.resourceType, combinedSeen),
+        `${t.resourceType}: removing these together no longer skips these members; delete them (or ` +
+          `the row) from ${COMBINED_REMOVAL_LEDGER_FILE}, lowering MAX_COMBINED_UNMEASURED for each ` +
+          'unmeasured row deleted'
+      ).toEqual({});
+    });
+
+    // After the bag probes: an unwired row whose create refuses nothing any
+    // more before its first call is stale.
+    it('lists as unwired for refuseCreate only a type whose create still refuses before any call', (ctx) => {
+      if (bagsProbed < t.bags.length || !Object.hasOwn(REFUSE_CREATE_UNWIRED, t.resourceType)) {
+        ctx.skip();
+      }
+      expect(unwiredSeen.size, `${t.resourceType}: leave REFUSE_CREATE_UNWIRED`).toBeGreaterThan(0);
+    });
+
+    describeRevertReadback(t);
 
     it('uses every accepted rename', (ctx) => {
       // A filtered run (`-t`) probes only some bags; their usage says nothing.

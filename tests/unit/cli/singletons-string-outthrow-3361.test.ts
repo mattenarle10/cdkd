@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import ts from 'typescript-v6';
+import { importSourceFiles } from './_import-source.js';
+import { localStartApiSourceRelPaths } from './_local-start-api-source.js';
 
 /**
  * Issue [#3361](https://github.com/go-to-k/cdkd/issues/3361), the CLI
@@ -202,10 +204,7 @@ describe('docker push auth classification (#3361)', () => {
 describe('no handler in the slice stringifies its caught value with String() (#3361)', () => {
   /** File -> the floor of handlers the scan must see, so a parse that saw nothing cannot pass. */
   const FILES: Readonly<Record<string, number>> = {
-    'src/cli/commands/local-start-api.ts': 10,
-    'src/cli/commands/export.ts': 20,
-    'src/cli/commands/import.ts': 5,
-    'src/analyzer/orphan-rewriter.ts': 1,
+    'src/analyzer/orphan-rewriter/attribute-fetcher.ts': 1,
     'src/assets/docker-asset-publisher.ts': 1,
     'src/cli/config-loader.ts': 1,
     'src/cli/upload-cfn-template.ts': 1,
@@ -286,5 +285,66 @@ describe('no handler in the slice stringifies its caught value with String() (#3
     const { handlers, offenders } = scan(file);
     expect(handlers).toBeGreaterThanOrEqual(floor);
     expect(offenders).toEqual([]);
+  });
+
+  /**
+   * `cdkd export` is `export.ts` plus its `export/*.ts` modules. Every one of
+   * them is scanned, read from the directory so a new module cannot be
+   * missed, and their handlers TOGETHER keep the floor of 20 the single file
+   * had.
+   */
+  const EXPORT_FILES = [
+    'src/cli/commands/export.ts',
+    ...readdirSync(join(process.cwd(), 'src/cli/commands/export'), { recursive: true, encoding: 'utf8' })
+      .filter((name) => name.endsWith('.ts'))
+      .sort()
+      .map((name) => `src/cli/commands/export/${name}`),
+  ];
+
+  it.each(EXPORT_FILES)('%s', (file) => {
+    expect(scan(file).offenders).toEqual([]);
+  });
+
+  it('the cdkd export modules together hold at least 20 handlers', () => {
+    // export.ts plus the 18 modules it was split into.
+    expect(EXPORT_FILES.length).toBeGreaterThanOrEqual(19);
+    const handlers = EXPORT_FILES.reduce((sum, file) => sum + scan(file).handlers, 0);
+    expect(handlers).toBeGreaterThanOrEqual(20);
+  });
+
+  /**
+   * `cdkd import` likewise: `import.ts` plus its `import/*.ts` modules, every
+   * one scanned, their handlers together keeping the floor of 5 the single
+   * file had.
+   */
+  const IMPORT_FILES = importSourceFiles();
+
+  it.each(IMPORT_FILES)('%s', (file) => {
+    expect(scan(file).offenders).toEqual([]);
+  });
+
+  it('the cdkd import modules together hold at least 5 handlers', () => {
+    // import.ts plus the 12 modules it was split into.
+    expect(IMPORT_FILES.length).toBeGreaterThanOrEqual(13);
+    const handlers = IMPORT_FILES.reduce((sum, file) => sum + scan(file).handlers, 0);
+    expect(handlers).toBeGreaterThanOrEqual(5);
+  });
+
+  /**
+   * `cdkd local start-api` likewise: `local-start-api.ts` plus its
+   * `local-start-api/*.ts` modules, every one scanned, their handlers together
+   * keeping the floor of 10 the single file had.
+   */
+  const LOCAL_START_API_FILES = localStartApiSourceRelPaths();
+
+  it.each(LOCAL_START_API_FILES)('%s', (file) => {
+    expect(scan(file).offenders).toEqual([]);
+  });
+
+  it('the cdkd local start-api modules together hold at least 10 handlers', () => {
+    // local-start-api.ts plus the 15 modules it was split into.
+    expect(LOCAL_START_API_FILES.length).toBeGreaterThanOrEqual(16);
+    const handlers = LOCAL_START_API_FILES.reduce((sum, file) => sum + scan(file).handlers, 0);
+    expect(handlers).toBeGreaterThanOrEqual(10);
   });
 });

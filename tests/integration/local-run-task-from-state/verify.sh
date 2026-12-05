@@ -61,6 +61,7 @@ TASK_PATH_SUB="${STACK}/NginxTaskDef"
 TASK_PATH_JOIN="${STACK}/NginxTaskDefL2"
 TASK_PATH_ENV="${STACK}/EnvTaskDef"
 TASK_PATH_JSONKEY="${STACK}/JsonKeyTaskDef"
+TASK_PATH_ROLE="${STACK}/RoleTaskDef"
 TASK_PATH_DUALSTACK="${STACK}/NginxTaskDefDualStack"
 TASK_PATH_FIPS="${STACK}/NginxTaskDefFips"
 # Issue #2189: the literal this fixture's PlainSecret holds. verify.sh greps
@@ -76,6 +77,7 @@ HOST_PORT_FIPS=18085
 SIDECAR_IMAGE="amazon/amazon-ecs-local-container-endpoints:latest-amd64"
 NGINX_IMAGE="public.ecr.aws/nginx/nginx:alpine"
 BUSYBOX_IMAGE="public.ecr.aws/docker/library/busybox:1.36"
+AWSCLI_IMAGE="public.ecr.aws/aws-cli/aws-cli:2.31.0"
 
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 TEST_DIR="${REPO_ROOT}/tests/integration/local-run-task-from-state"
@@ -122,6 +124,7 @@ echo "[verify] step 1c: pulling fixture images"
 docker pull "${SIDECAR_IMAGE}"
 docker pull "${NGINX_IMAGE}"
 docker pull "${BUSYBOX_IMAGE}"
+docker pull "${AWSCLI_IMAGE}"
 
 # Cleanup trap: empty ECR repo (cdkd destroy fails if it has images),
 # cdkd destroy, then docker rm orphan containers + networks. Runs on
@@ -135,6 +138,17 @@ PULL_DOCKER_CONFIG=""
 # busybox that prints and EXITS, so by teardown time it is already `Exited` and
 # a running-only `docker ps` never lists it — it survived every run until the
 # issue 2183 pre-merge integs caught it twice in a row.
+# Issue #5768: the image step 10b's --image-override builds. The tag is
+# `cdkd-local-override-<first 24 chars of the slugged target>-<hash>:local`, so
+# this prefix names this fixture's build only, whatever the hash.
+OVERRIDE_IMAGE_PREFIX="cdkd-local-override-cdkdlocalruntaskfromstat-"
+sweep_override_images() {
+  ( set +eu
+    docker images --format '{{.Repository}}:{{.Tag}}' | grep "^${OVERRIDE_IMAGE_PREFIX}" \
+      | xargs -r docker rmi -f >/dev/null 2>&1
+    true )
+}
+
 cleanup() {
   rc=$?
   set +e
@@ -143,6 +157,8 @@ cleanup() {
   # Sweep local docker containers + networks first (cheap, low-risk).
   docker ps -a --filter "name=cdkd-local-" --format '{{.ID}}' | xargs -r docker rm -f >/dev/null 2>&1 || true
   docker network ls --filter "name=cdkd-local-task-" --format '{{.ID}}' | xargs -r docker network rm >/dev/null 2>&1 || true
+  # Issue #5768: step 10b's --image-override build, also when its run failed.
+  sweep_override_images
   if [ -n "${PULL_DOCKER_CONFIG}" ]; then
     rm -rf "${PULL_DOCKER_CONFIG}"
   fi
@@ -279,6 +295,18 @@ run_and_curl_task "${TASK_PATH_JOIN}" "${HOST_PORT_JOIN}" "Fn::Join"
 # the token in the operator's keychain, outliving this run. One placeholder
 # `auths` entry (an unresolvable `.invalid` name) keeps it in this file, which
 # cleanup deletes; the check after the run asserts that is where it landed.
+#
+# That fresh config also carries no `currentContext`, so a docker call made
+# under it talks to the `default` context (`/var/run/docker.sock`) while every
+# other call talks to the operator's current one. On a host with no default
+# socket (Docker Desktop's `~/.docker/run/docker.sock`, colima) the arm reds
+# with "docker daemon is not reachable". Pin the daemon once, from the current
+# context, unless the operator already did -- local-start-service does the same.
+if [[ -z "${DOCKER_HOST:-}" ]]; then
+  DOCKER_HOST="$(docker context inspect -f '{{.Endpoints.docker.Host}}')"
+  export DOCKER_HOST
+  echo "[verify] pinned DOCKER_HOST=${DOCKER_HOST} from the current docker context"
+fi
 run_pull_and_curl_task() {
   local task_path="$1"
   local host_port="$2"
@@ -419,6 +447,9 @@ assert_in_logs "TABLE_NAME=${DEPLOYED_TABLE}"
 assert_in_logs "TABLE_ARN=arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${DEPLOYED_TABLE}"
 assert_in_logs "ENDPOINT=local-${REGION}-${DEPLOYED_TABLE}"
 assert_in_logs "JOINED=${DEPLOYED_TABLE}|literal"
+# Issue #6271: a Command element `Ref: MyTable` resolves against state. The
+# pre-fix resolver dropped it, so the container printed an empty `CMD_ARG=`.
+assert_in_logs "CMD_ARG=${DEPLOYED_TABLE}"
 # The generated secret is JSON like {"user":"cdkd","password":"<16char>"}
 # (~38-45 chars); assert a non-trivial DB_SECRET_LEN was injected. Cheap
 # regex: at least two digits, i.e. >= 10 chars resolved.
@@ -448,6 +479,37 @@ if [[ "${LEFTOVER_NETWORKS}" -ne 0 ]]; then
   exit 1
 fi
 echo "[verify]   teardown clean: 0 containers (incl. exited), 0 task networks"
+
+# ─── Issue #6271: an unresolvable Command element refuses the run ─────
+#
+# Without a state source the `Ref: MyTable` element cannot resolve. cdkd used
+# to drop it and run a different command; it must now refuse BEFORE any
+# container starts, naming the container and the element index.
+echo "[verify] step 4c-cmd: Issue #6271 — EnvTaskDef without --from-state refuses"
+set +e
+CMD_REFUSE_OUT="$(${CDKD} local run-task "${TASK_PATH_ENV}" \
+  --detach \
+  --no-pull \
+  --container-host 127.0.0.1 2>&1)"
+CMD_REFUSE_RC=$?
+set -e
+echo "${CMD_REFUSE_OUT}" | tail -8 | sed 's/^/[verify]     /'
+if [ "${CMD_REFUSE_RC}" -eq 0 ]; then
+  echo "[verify] FAIL: run-task without --from-state exited 0 with an unresolvable Command element"
+  exit 1
+fi
+if ! grep -qF "Container 'printer' Command[4]" <<<"${CMD_REFUSE_OUT}"; then
+  echo "[verify] FAIL: refusal did not name Container 'printer' Command[4]"
+  exit 1
+fi
+CMD_REFUSE_CONTAINERS=$(docker ps -a --filter "name=cdkd-local-cdkd-local-run-task-from-state-env-fixture-printer-" --format '{{.ID}}' | wc -l | tr -d ' ')
+if [[ "${CMD_REFUSE_CONTAINERS}" -ne 0 ]]; then
+  echo "[verify] FAIL: the refused run still started ${CMD_REFUSE_CONTAINERS} container(s)"
+  docker ps -a --filter "name=cdkd-local-" --format '{{.ID}}' | xargs -r docker rm -f >/dev/null 2>&1 || true
+  exit 1
+fi
+docker network ls --filter "name=cdkd-local-task-" --format '{{.ID}}' | xargs -r docker network rm >/dev/null 2>&1 || true
+echo "[verify]   refused before any container started"
 
 # ─── Issue #3622: upper-cased AWS_REGION with NO --region ─────────────
 #
@@ -663,8 +725,219 @@ if [[ "${ASSUME_LEFTOVER}" -ne 0 || "${ASSUME_NET_LEFTOVER}" -ne 0 ]]; then
 fi
 echo "[verify]   the AssumeRole failure rendered with its operation, AWS's diagnosis once, and an operation-only Caused by line"
 
+# ---------------------------------------------------------------------------
+# Issue #5756: a Secrets entry whose key `--env-vars` gives is NOT fetched.
+# JsonKeyTaskDef's DB_PASS is the json-key reference step 4d proved refuses
+# when fetched. With `--env-vars` giving DB_PASS, the fetch must be skipped, so
+# the task RUNS and the container sees the override. Before the fix the fetch
+# ran anyway and the run refused exactly as in step 4d.
+# ---------------------------------------------------------------------------
+echo "[verify] step 8: --env-vars giving a Secrets key skips its fetch (#5756)"
+ENV_VARS_5756="$(mktemp)"
+printf '%s\n' '{"jsonkey":{"DB_PASS":"cdkd5756-override-value"}}' >"${ENV_VARS_5756}"
+set +e
+SKIP_OUT="$(${CDKD} local run-task "${TASK_PATH_JSONKEY}" \
+  --from-state \
+  --detach \
+  --no-pull \
+  --container-host 127.0.0.1 \
+  --env-vars "${ENV_VARS_5756}" \
+  --state-bucket "${STATE_BUCKET}" 2>&1)"
+SKIP_RC=$?
+set -e
+rm -f "${ENV_VARS_5756}"
+echo "${SKIP_OUT}" | tail -5
+if [ "${SKIP_RC}" -ne 0 ]; then
+  echo "[verify] FAIL: run-task with --env-vars giving DB_PASS exited rc=${SKIP_RC}; the secret was still fetched"
+  exit 1
+fi
+if grep -qF "not valid JSON" <<<"${SKIP_OUT}"; then
+  echo "[verify] FAIL: the json-key refusal fired - the overridden secret was fetched"
+  exit 1
+fi
+sleep 3
+SKIP_CONTAINER_ID="$(docker ps -a --filter "name=cdkd-local-cdkd-local-run-task-from-state-jsonkey-fixture-jsonkey-" --format '{{.ID}}' | head -n 1)"
+[ -n "${SKIP_CONTAINER_ID}" ] || { echo "[verify] FAIL: jsonkey container not found after the --env-vars run"; exit 1; }
+SKIP_LOGS="$(docker logs "${SKIP_CONTAINER_ID}" 2>&1)"
+echo "${SKIP_LOGS}" | sed 's/^/[verify]     /'
+if ! grep -qxF "DB_PASS_VALUE=cdkd5756-override-value" <<<"${SKIP_LOGS}"; then
+  echo "[verify] FAIL: the container did not receive the --env-vars value for DB_PASS"
+  exit 1
+fi
+# That the override value of a declared secret stays off the `docker run`
+# argv is guarded by the unit suite (ecs-task-runner-runner.test.ts, #5756):
+# `docker inspect` shows the container's own args, never the CLI's argv.
+docker ps -a --filter "name=cdkd-local-" --format '{{.ID}}' | xargs -r docker rm -f >/dev/null 2>&1 || true
+docker network ls --filter "name=cdkd-local-task-" --format '{{.ID}}' | xargs -r docker network rm >/dev/null 2>&1 || true
+echo "[verify]   the overridden secret was not fetched and the container got the --env-vars value"
+
+# ---------------------------------------------------------------------------
+# Issue #5763: `--assume-task-role` credentials reach an SDK in the container.
+# Before the fix the containers got AWS_CONTAINER_CREDENTIALS_RELATIVE_URI=
+# /role/<arn>, which the sidecar answers 404, so `sts get-caller-identity`
+# found no credentials. Now it is /creds and the container runs as the role.
+# ---------------------------------------------------------------------------
+echo "[verify] step 9: --assume-task-role serves the task role at /creds (#5763)"
+ROLE_NAME_5763="$(${CDKD} state resources "${STACK}" --state-bucket "${STATE_BUCKET}" --json \
+  | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{const j=JSON.parse(d);for(const r of j){if(r.logicalId==="RoleTaskDefTaskRole"){console.log(r.physicalId);process.exit(0)}}process.exit(1)})')"
+[ -n "${ROLE_NAME_5763}" ] || { echo "[verify] FAIL: could not read RoleTaskDefTaskRole from state"; exit 1; }
+ROLE_ARN_5763="arn:aws:iam::${ACCOUNT_ID}:role/${ROLE_NAME_5763}"
+# IAM trust propagation is eventually consistent: wait until the caller can
+# assume the role, so a red below is the container's, not IAM's.
+PROPAGATED_5763=0
+for _ in $(seq 1 20); do
+  if aws sts assume-role --role-arn "${ROLE_ARN_5763}" --role-session-name cdkd-5763-probe \
+    --duration-seconds 900 --query 'AssumedRoleUser.Arn' --output text >/dev/null 2>&1; then
+    PROPAGATED_5763=1
+    break
+  fi
+  sleep 3
+done
+[ "${PROPAGATED_5763}" -eq 1 ] || { echo "[verify] FAIL: sts:AssumeRole into ${ROLE_ARN_5763} did not succeed within 60s"; exit 1; }
+set +e
+ROLE_OUT="$(${CDKD} local run-task "${TASK_PATH_ROLE}" \
+  --from-state \
+  --detach \
+  --no-pull \
+  --container-host 127.0.0.1 \
+  --assume-task-role "${ROLE_ARN_5763}" \
+  --state-bucket "${STATE_BUCKET}" 2>&1)"
+ROLE_RC=$?
+set -e
+echo "${ROLE_OUT}" | tail -5
+[ "${ROLE_RC}" -eq 0 ] || { echo "[verify] FAIL: run-task --assume-task-role exited rc=${ROLE_RC}"; exit 1; }
+ROLE_CONTAINER_ID="$(docker ps -a --filter "name=cdkd-local-cdkd-local-run-task-from-state-role-fixture-identity-" --format '{{.ID}}' | head -n 1)"
+[ -n "${ROLE_CONTAINER_ID}" ] || { echo "[verify] FAIL: identity container not found"; exit 1; }
+ROLE_LOGS=""
+for _ in $(seq 1 30); do
+  ROLE_LOGS="$(docker logs "${ROLE_CONTAINER_ID}" 2>&1)"
+  grep -q '^CALLER=' <<<"${ROLE_LOGS}" && break
+  sleep 2
+done
+echo "${ROLE_LOGS}" | sed 's/^/[verify]     /'
+if ! grep -qxF "RELATIVE_URI=/creds" <<<"${ROLE_LOGS}"; then
+  echo "[verify] FAIL: the container's AWS_CONTAINER_CREDENTIALS_RELATIVE_URI is not /creds"
+  exit 1
+fi
+if ! grep -qF "CALLER=arn:aws:sts::${ACCOUNT_ID}:assumed-role/${ROLE_NAME_5763}/" <<<"${ROLE_LOGS}"; then
+  echo "[verify] FAIL: sts get-caller-identity in the container did not run as the task role"
+  exit 1
+fi
+docker ps -a --filter "name=cdkd-local-" --format '{{.ID}}' | xargs -r docker rm -f >/dev/null 2>&1 || true
+docker network ls --filter "name=cdkd-local-task-" --format '{{.ID}}' | xargs -r docker network rm >/dev/null 2>&1 || true
+echo "[verify]   the container ran as the task role through the sidecar's /creds route"
+
+# ---------------------------------------------------------------------------
+# Issue #6189: the BARE `--assume-task-role` with `--from-state` assumes the
+# deployed role. RoleTaskDefTaskRole has no roleName, so it is deployed as
+# `<Stack>-RoleTaskDefTaskRole-<suffix>`. Before the fix the bare flag asked
+# STS for `role/RoleTaskDefTaskRole`, which does not exist, and the run failed
+# with AccessDenied before any container started.
+# ---------------------------------------------------------------------------
+echo "[verify] step 9b: bare --assume-task-role --from-state assumes the deployed role (#6189)"
+set +e
+BARE_OUT="$(${CDKD} local run-task "${TASK_PATH_ROLE}" \
+  --from-state \
+  --detach \
+  --no-pull \
+  --container-host 127.0.0.1 \
+  --assume-task-role \
+  --state-bucket "${STATE_BUCKET}" 2>&1)"
+BARE_RC=$?
+set -e
+echo "${BARE_OUT}" | tail -5
+[ "${BARE_RC}" -eq 0 ] || { echo "[verify] FAIL: bare --assume-task-role --from-state exited rc=${BARE_RC} (#6189)"; exit 1; }
+if grep -qF "assumes a role named" <<<"${BARE_OUT}"; then
+  echo "[verify] FAIL: bare --assume-task-role warned that it fell back to the logical id under --from-state (#6189)"
+  exit 1
+fi
+BARE_CONTAINER_ID="$(docker ps -a --filter "name=cdkd-local-cdkd-local-run-task-from-state-role-fixture-identity-" --format '{{.ID}}' | head -n 1)"
+[ -n "${BARE_CONTAINER_ID}" ] || { echo "[verify] FAIL: identity container not found (#6189)"; exit 1; }
+BARE_LOGS=""
+for _ in $(seq 1 30); do
+  BARE_LOGS="$(docker logs "${BARE_CONTAINER_ID}" 2>&1)"
+  grep -q '^CALLER=' <<<"${BARE_LOGS}" && break
+  sleep 2
+done
+echo "${BARE_LOGS}" | sed 's/^/[verify]     /'
+if ! grep -qF "CALLER=arn:aws:sts::${ACCOUNT_ID}:assumed-role/${ROLE_NAME_5763}/" <<<"${BARE_LOGS}"; then
+  echo "[verify] FAIL: the bare --assume-task-role container did not run as the deployed task role (#6189)"
+  exit 1
+fi
+docker ps -a --filter "name=cdkd-local-" --format '{{.ID}}' | xargs -r docker rm -f >/dev/null 2>&1 || true
+docker network ls --filter "name=cdkd-local-task-" --format '{{.ID}}' | xargs -r docker network rm >/dev/null 2>&1 || true
+echo "[verify]   the bare flag read the deployed role from state"
+
+# ---------------------------------------------------------------------------
+# Issue #5768: `--image-override` on `cdkd local run-task`. Without a state
+# source, NginxTaskDefL2's image (ContainerImage.fromEcrRepository on the
+# same-stack MyRepo) has no URI to pull.
+#   10a: uncovered, the run REFUSES before any container or network exists,
+#        naming the repository and --image-override.
+#   10b: covered by --image-override + --image-context, the task RUNS a local
+#        build whose COPY reaches outside the Dockerfile's directory, and
+#        serves the marker the build baked in.
+# Before the fix 10a's message did not name --image-override and 10b failed
+# on `unknown option '--image-override'`.
+# ---------------------------------------------------------------------------
+echo "[verify] step 10a: an uncovered same-stack ECR image refuses before boot (#5768)"
+set +e
+UNCOVERED_OUT="$(${CDKD} local run-task "${TASK_PATH_JOIN}" \
+  --no-pull \
+  --no-interactive-overrides \
+  --container-host 127.0.0.1 2>&1)"
+UNCOVERED_RC=$?
+set -e
+echo "${UNCOVERED_OUT}" | tail -3
+if [ "${UNCOVERED_RC}" -eq 0 ]; then
+  echo "[verify] FAIL: run-task with an uncovered same-stack ECR image exited 0"
+  exit 1
+fi
+for needle in "references same-stack ECR repository 'MyRepo' via Fn::Join" \
+  "or pass --image-override to build it from a local Dockerfile"; do
+  if ! grep -qF -- "${needle}" <<<"${UNCOVERED_OUT}"; then
+    echo "[verify] FAIL: the refusal did not carry '${needle}'"
+    exit 1
+  fi
+done
+UNCOVERED_LEFTOVER=$(docker ps -a --filter "name=cdkd-local-" --format '{{.ID}}' | wc -l | tr -d ' ')
+UNCOVERED_NET_LEFTOVER=$(docker network ls --filter "name=cdkd-local-task-" --format '{{.ID}}' | wc -l | tr -d ' ')
+if [[ "${UNCOVERED_LEFTOVER}" -ne 0 || "${UNCOVERED_NET_LEFTOVER}" -ne 0 ]]; then
+  echo "[verify] FAIL: ${UNCOVERED_LEFTOVER} container(s) / ${UNCOVERED_NET_LEFTOVER} network(s) left after the refusal"
+  exit 1
+fi
+echo "[verify]   refused before boot, naming the repository and --image-override"
+
+echo "[verify] step 10b: --image-override + --image-context build and run it locally (#5768)"
+OVERRIDE_APP="${TEST_DIR}/override-app"
+OVERRIDE_MARKER="$(tr -d '\n' <"${OVERRIDE_APP}/shared/index.html")"
+[ -n "${OVERRIDE_MARKER}" ] || { echo "[verify] FAIL: override-app/shared/index.html is empty"; exit 1; }
+${CDKD} local run-task "${TASK_PATH_JOIN}" \
+  --detach \
+  --no-pull \
+  --no-interactive-overrides \
+  --container-host 127.0.0.1 \
+  --image-override "${TASK_PATH_JOIN}=${OVERRIDE_APP}/apps/web/Dockerfile" \
+  --image-context "${OVERRIDE_APP}"
+sleep 5
+OVERRIDE_BODY="$(curl -s "http://127.0.0.1:${HOST_PORT_JOIN}/" || true)"
+echo "[verify]   body: ${OVERRIDE_BODY}"
+OVERRIDE_IMAGE_COUNT=$(docker images --format '{{.Repository}}' | grep -c "^${OVERRIDE_IMAGE_PREFIX}" || true)
+docker ps -a --filter "name=cdkd-local-" --format '{{.ID}}' | xargs -r docker rm -f >/dev/null 2>&1 || true
+docker network ls --filter "name=cdkd-local-task-" --format '{{.ID}}' | xargs -r docker network rm >/dev/null 2>&1 || true
+sweep_override_images
+if [ "${OVERRIDE_IMAGE_COUNT}" -lt 1 ]; then
+  echo "[verify] FAIL: no ${OVERRIDE_IMAGE_PREFIX}* image was built - the sweep prefix no longer matches the tag"
+  exit 1
+fi
+if [ "${OVERRIDE_BODY}" != "${OVERRIDE_MARKER}" ]; then
+  echo "[verify] FAIL: the task did not serve the --image-override build (want '${OVERRIDE_MARKER}')"
+  exit 1
+fi
+echo "[verify]   the task ran the local build, its context set by --image-context"
+
 # NOTE: no explicit `cleanup` call here. It ends with `exit "${rc}"`, so calling
 # it would terminate the script before anything after it ran -- the trap is what
 # invokes it, and the state-version sweep lives inside it.
 echo ""
-echo "[verify] All checks passed: --from-state substituted ECR Repository ref (Fn::Sub + Fn::Join), env-var / Ref-secret intrinsics (issue #291), the issue #2189 json-key refusal withheld the secret plaintext, the issue #4857 --assume-task-role failure rendered once with its operation, and zero state versions survived - all against deployed cdkd state."
+echo "[verify] All checks passed: --from-state substituted ECR Repository ref (Fn::Sub + Fn::Join), env-var / Ref-secret intrinsics (issue #291), the issue #2189 json-key refusal withheld the secret plaintext, the issue #4857 --assume-task-role failure rendered once with its operation, the issue #5756 --env-vars override skipped the secret fetch, the issue #5763 task role reached the container via /creds, the issue #5768 --image-override built and ran a same-stack ECR image locally (and its absence refused before boot), and zero state versions survived - all against deployed cdkd state."

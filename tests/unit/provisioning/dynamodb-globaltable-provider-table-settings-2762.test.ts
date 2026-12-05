@@ -77,7 +77,7 @@ vi.mock('@aws-sdk/client-dynamodb', async () => {
     await vi.importActual<typeof import('@aws-sdk/client-dynamodb')>('@aws-sdk/client-dynamodb');
   return {
     ...actual,
-    DynamoDBClient: vi.fn().mockImplementation((cfg: { region?: string } | undefined) => ({
+    DynamoDBClient: vi.fn((cfg: { region?: string } | undefined) => ({
       send: mockSend,
       config: { region: () => Promise.resolve(cfg?.region ?? 'us-east-1') },
     })),
@@ -90,7 +90,7 @@ vi.mock('@aws-sdk/client-application-auto-scaling', async () => {
   >('@aws-sdk/client-application-auto-scaling');
   return {
     ...actual,
-    ApplicationAutoScalingClient: vi.fn().mockImplementation(() => ({
+    ApplicationAutoScalingClient: vi.fn(() => ({
       send: scalingSend,
     })),
   };
@@ -102,7 +102,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: warnSpy,
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -1115,9 +1115,11 @@ describe('update', () => {
         await expect(
           update(replicated(7, { WriteCapacityUnits: 3 }), replicated(7, scaling(3)))
         ).rejects.toThrow(/auto-scaled write side/);
+        // A removed block is refused before the describe, as CloudFormation
+        // refuses it on any PROVISIONED table (go-to-k/cdkd#7538).
         const { WriteProvisionedThroughputSettings: _w, ...absent } = replicated(7, {});
         await expect(update(absent, replicated(7, scaling(3)))).rejects.toThrow(
-          /auto-scaled write side/
+          /cannot be removed from a table that stays PROVISIONED/
         );
         expect(updates()).toEqual([]);
       });
@@ -1366,14 +1368,21 @@ describe('update', () => {
         expect(replicaUpdates().filter((u) => (u as { Update?: Rec }).Update?.['ProvisionedThroughputOverride'])).toEqual([]);
       });
 
-      it('leaves a plain read free of the flat replica read', async () => {
+      // go-to-k/cdkd#7462 reversed #5604's plain-read exclusion: `cdkd drift`
+      // compares each replica's flat read, and a baseline written without it is
+      // completed from the template (`completeCapacityBaseline`).
+      it('a plain read carries the flat replica read too', async () => {
         const read = (await new DynamoDBGlobalTableProvider().readCurrentState(
           TABLE,
           'T',
           RESOURCE_TYPE
         )) as Rec;
         for (const replica of read['Replicas'] as Rec[]) {
-          expect(replica).not.toHaveProperty('ReadProvisionedThroughputSettings');
+          expect(
+            typeof (replica['ReadProvisionedThroughputSettings'] as Rec | undefined)?.[
+              'ReadCapacityUnits'
+            ]
+          ).toBe('number');
         }
       });
     });

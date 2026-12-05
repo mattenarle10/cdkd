@@ -7,7 +7,8 @@ paths:
 # Assets layer
 
 - **file-asset-publisher.ts** / **docker-asset-publisher.ts** — S3 ZIP upload;
-  ECR image build and push.
+  ECR build and push, refused under `--aws-emulator`
+  (`docker-asset-emulator-refusal.ts`).
 - **Three manifest-supplied paths are containment-checked
   ([#3489](https://github.com/go-to-k/cdkd/issues/3489)); the passthroughs
   listed below are WARNED about, never refused (#3497).** Checked:
@@ -37,7 +38,7 @@ paths:
   "no transposable adjacent same-typed pair", not "both twins look alike".
   **That invariant is stated for the RESOLVER BOUNDARY — the functions that
   turn a manifest-supplied string into a real path — and it holds there**:
-  `resolveAssetCodeDirectory` in `src/local/lambda-resolver.ts` carried the
+  `resolveAssetCodeDirectory` in `src/local/lambda-resolver/asset-code.ts` carried the
   same pair on the same decision, for a value that gets bind-mounted, and took
   the whole call into an `AssetCodeResolveOptions` bag
   ([#3549](https://github.com/go-to-k/cdkd/issues/3549)).
@@ -50,13 +51,8 @@ paths:
   primitives the resolvers call, with ~20 call sites between them, so
   converting them is its own change rather than a rider on a resolver's. Do
   not restate the invariant as whole-program until they are done.
-  The surviving `??` fallbacks IN THIS LAYER — two in `buildDockerImage`, one
-  in `AssetPublisher` — all NARROW onto the manifest directory and never open
-  past it. `src/local/` holds two more that feed the same resolvers
-  (`invoke-agentcore-watch-loop.ts`, `lambda-resolver.ts`); they narrow too, so
-  THAT claim holds whole-program and only its COUNT is limited to the files
-  this page governs — the opposite direction from the invariant above, whose
-  claim is whole-program while its enforcement is not.
+  Every `??` fallback feeding these resolvers, here and in `src/local/`,
+  NARROWS onto the manifest directory.
   **The containment arm is the RELATIVE one only** (issue
   [#3532](https://github.com/go-to-k/cdkd/issues/3532)): an ABSOLUTE value is
   honoured and WARNED about when it leaves `assetOutdir`, because
@@ -74,7 +70,7 @@ paths:
   `docs/cli-deploy-safety-assembly-checks.md`, changelog — says so. The nested-stack
   `aws:asset:path` walk keeps REFUSING an absolute value: a different question,
   since CDK always writes a nested template into the outdir.
-  A value NAMING THE OUTDIR ITSELF, by any spelling, is accepted with its own
+  A value NAMING THE OUTDIR ITSELF is accepted with its own
   warning rather than silently — the whole assembly becomes the asset, and the
   local twin's silence does not carry over because this layer's sink is an
   upload. Both resolvers ask `namesTheSameDirectory`, never `===`
@@ -101,6 +97,11 @@ paths:
   Every path judgement there goes through `assemblyPathEscape`
   ([layout-utils.md](layout-utils.md)), which picks the absolute or relative
   arm; a warn-only caller must not re-derive that branch.
+- **legacy-synthesizer-assets.ts** (+ `cdk-toolkit-bucket.ts`) —
+  `LegacyStackSynthesizer` stacks (#6421): an IN-MEMORY manifest from
+  `aws:cdk:asset` metadata, its bucket decided AFTER asset-mode resolution,
+  and the parameters bound as template `Default`s — never
+  `DeployEngineOptions.parameters`, whose presence means a nested child.
 - **asset-storage.ts** — cdkd-owned asset storage (issue
   [#1002](https://github.com/go-to-k/cdkd/issues/1002)). Custom bucket / repo
   names are validated BEFORE any AWS call and carried in the marker; differing
@@ -127,9 +128,8 @@ paths:
   snapshot to `buildStackState`, so state records the CDK-bootstrap values AWS
   holds, so the next deploy emits the corrective UPDATE.
 - **docker-build.ts** — the shared `docker build`, reused by the ECR publish and
-  `src/local/ecs-task-runner.ts`. It streams
-  rather than buffering, sets `BUILDX_NO_DEFAULT_ATTESTATIONS=1`, and keeps
-  build-arg order stable, which is load-bearing for the layer cache. EVERY argv
+  `src/local/ecs-task-runner.ts`. It streams, sets `BUILDX_NO_DEFAULT_ATTESTATIONS=1`, and keeps
+  build-arg order stable (the layer cache). EVERY argv
   it renders goes through
   [docker-argv-redaction.md](docker-argv-redaction.md), since `--build-arg`
   carries user `buildArgs`; the neither-mode error prints FIELD NAMES, not

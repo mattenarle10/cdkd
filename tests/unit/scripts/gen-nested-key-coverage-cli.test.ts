@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
 import { NESTED_KEY_TARGETS, loadReport } from '../../../scripts/gen-nested-key-coverage.ts';
+import { companionFiles } from '../../../scripts/provider-companion-files.ts';
 
 // Kept apart from gen-nested-key-coverage.test.ts so these ~2s spawns run in a
 // worker of their own; vitest's concurrent mode is not an option because the
@@ -33,15 +34,32 @@ describe('the shipped --check command', { timeout: 30_000 }, () => {
     return { status: run.status ?? -1, stderr: run.stderr };
   };
 
-  /** A scratch COPY of the REAL providers tree, with one regression injected. */
-  const regressedTree = (name: string, file: string, edit: (source: string) => string): string => {
+  /**
+   * A scratch COPY of the REAL providers tree, with one regression injected.
+   * A provider split into a companion directory is edited as a whole: the
+   * provider file and every companion file (`companionFiles`). The edited
+   * file (for a whole family, at least one file of it) must change, or the
+   * anchor drifted.
+   */
+  const regressedTree = (
+    name: string,
+    file: string,
+    edit: (source: string) => string,
+    { wholeFamily = false }: { wholeFamily?: boolean } = {}
+  ): string => {
     const dir = join(scratch, name);
     cpSync(PROVIDERS_DIR, dir, { recursive: true });
-    const path = join(dir, file);
-    const before = readFileSync(path, 'utf8');
-    const after = edit(before);
-    expect(after, `the ${name} probe changed nothing — anchor drifted?`).not.toBe(before);
-    writeFileSync(path, after);
+    const paths = [join(dir, file), ...(wholeFamily ? companionFiles(join(dir, file)) : [])];
+    if (wholeFamily) expect(paths.length, `${name}: no companion files found`).toBeGreaterThan(1);
+    let changed = 0;
+    for (const path of paths) {
+      const before = readFileSync(path, 'utf8');
+      const after = edit(before);
+      if (after !== before) changed++;
+      writeFileSync(path, after);
+    }
+    const drifted = `the ${name} probe changed nothing in ${file} — anchor drifted?`;
+    expect(changed, drifted).toBeGreaterThan(0);
     return dir;
   };
 
@@ -78,7 +96,9 @@ describe('the shipped --check command', { timeout: 30_000 }, () => {
 
   for (const { bucket, file, named, edit } of BLOCKING_VERDICT_PROBES) {
     it(`exits 1 naming a real ${bucket} divergence from the seam`, () => {
-      const dir = regressedTree(`providers-${bucket}`, file, edit);
+      // The provider is split into `cloudfront-distribution/`, so the rename
+      // covers the provider file and every companion file, as before the split.
+      const dir = regressedTree(`providers-${bucket}`, file, edit, { wholeFamily: true });
       const { status, stderr } = runCheck(dir);
       expect(status).toBe(1);
       expect(stderr).toContain(
@@ -91,8 +111,13 @@ describe('the shipped --check command', { timeout: 30_000 }, () => {
   it('exits 1 on a collapsed hand-off walk, naming the walk', () => {
     // Renaming the desired-state bag out of `HANDOFF_BAG_PARAM_NAMES` is a real
     // shape of collapse: only the dedicated floor can name the cause.
-    const dir = regressedTree('providers-handoff-collapsed', 'apigatewayv2-provider.ts', (source) =>
-      source.replaceAll(/\bproperties\b/g, 'bag')
+    // The provider is split into `apigatewayv2/`, so the rename covers the
+    // provider file and every companion file: the hand-offs live in the latter.
+    const dir = regressedTree(
+      'providers-handoff-collapsed',
+      'apigatewayv2-provider.ts',
+      (source) => source.replaceAll(/\bproperties\b/g, 'bag'),
+      { wholeFamily: true }
     );
     const { status, stderr } = runCheck(dir);
     expect(status).toBe(1);
@@ -108,13 +133,15 @@ describe('the shipped --check command', { timeout: 30_000 }, () => {
     // removing the seed collapses the walk to zero points and the
     // `minHandoffPoints` floor fires — one legible error. This is the collapse
     // mode that floor exists for, proven on real code.
+    // `convertToSdkFormat` moved to `cloudfront-distribution-provider.ts`'s
+    // companion file; its seed is still the file's first such line.
     const dir = regressedTree(
       'providers-spread-seedless',
-      'cloudfront-distribution-provider.ts',
+      'cloudfront-distribution/convert.ts',
       (source) =>
         source.replace(
-          '    const result = { ...config };\n',
-          '    const result: Record<string, unknown> = {};\n'
+          '  const result = { ...config };\n',
+          '  const result: Record<string, unknown> = {};\n'
         )
     );
     const { status, stderr } = runCheck(dir);
@@ -129,10 +156,11 @@ describe('the shipped --check command', { timeout: 30_000 }, () => {
     // resolve, so `ProxyConfigurationProperties -> properties` stops earning
     // its place and must be reported rather than left as an inert exception —
     // the discipline `NESTED_KEY_ALLOW_LIST` has carried since #1373.
-    const dir = regressedTree('providers-stale-rename', 'ecs-provider.ts', (source) =>
+    // `convertProxyConfiguration` moved to `ecs-provider.ts`'s companion file.
+    const dir = regressedTree('providers-stale-rename', 'ecs/convert-service.ts', (source) =>
       source.replace(
-        "      properties: this.convertEnvironment(\n",
-        "      proxyConfigurationProperties: this.convertEnvironment(\n"
+        '    properties: this.convertEnvironment(\n',
+        '    proxyConfigurationProperties: this.convertEnvironment(\n'
       )
     );
     const { status, stderr } = runCheck(dir);

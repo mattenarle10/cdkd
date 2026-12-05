@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vite-plus/test';
-import { UpdateEventSourceMappingCommand } from '@aws-sdk/client-lambda';
+import { GetEventSourceMappingCommand, UpdateEventSourceMappingCommand } from '@aws-sdk/client-lambda';
 import { prepareRemovalForUpdate } from '../../../src/provisioning/update-removal.js';
 
 // Issue #1160: AWS::Lambda::EventSourceMapping is registered in
@@ -20,7 +20,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -67,7 +67,9 @@ describe('LambdaEventSourceMappingProvider removal audit (issue #1160)', () => {
       Promise.resolve(
         cmd instanceof UpdateEventSourceMappingCommand
           ? { UUID, EventSourceMappingArn: ESM_ARN }
-          : { Tags: {} }
+          : cmd instanceof GetEventSourceMappingCommand
+            ? { State: 'Enabled', Tags: {} }
+            : { Tags: {} }
       )
     );
     provider = new LambdaEventSourceMappingProvider();
@@ -257,19 +259,8 @@ describe('LambdaEventSourceMappingProvider removal audit (issue #1160)', () => {
     ]);
   });
 
-  it.each([
-    [
-      'a Kafka mapping without provisioned mode',
-      KAFKA_ARN,
-      'BisectBatchOnFunctionError is absent from the configuration being restored while the Kafka mapping does not declare ProvisionedPollerConfig',
-    ],
-    [
-      'a source it cannot classify',
-      UNKNOWN_ARN,
-      'BisectBatchOnFunctionError is absent from the configuration being restored, but cdkd cannot tell',
-    ],
-  ])('words a kept Bisect removal on a rollback replay of %s', async (_case, arn, needle) => {
-    const props = { FunctionName: 'fn', EventSourceArn: arn };
+  it('words a kept Bisect removal on a rollback replay of a source it cannot classify', async () => {
+    const props = { FunctionName: 'fn', EventSourceArn: UNKNOWN_ARN };
     await provider.update(
       'L',
       UUID,
@@ -280,9 +271,56 @@ describe('LambdaEventSourceMappingProvider removal audit (issue #1160)', () => {
     );
 
     const lines = warn.mock.calls.map((c) => String(c[0]));
-    expect(lines.filter((l) => l.includes(needle))).toHaveLength(1);
+    expect(
+      lines.filter((l) =>
+        l.includes(
+          'BisectBatchOnFunctionError is absent from the configuration being restored, but cdkd cannot tell'
+        )
+      )
+    ).toHaveLength(1);
     expect(lines.filter((l) => l.includes('removed from the template'))).toEqual([]);
   });
+
+  // go-to-k/cdkd#7727 (measured): a replay that leaves provisioned mode while
+  // the recorded Bisect is true must send `false` beside the poller clear in
+  // one call, the shape Lambda accepts; without it Lambda refuses the call.
+  it.each([
+    ['replayingState', { replayingState: true }],
+    ['desiredFromAwsReadback', { desiredFromAwsReadback: true }],
+  ])(
+    'resets Bisect beside the poller clear on a Kafka restore leaving provisioned mode (%s)',
+    async (_case, context) => {
+      const props = { FunctionName: 'fn', EventSourceArn: KAFKA_ARN };
+      await provider.update(
+        'L',
+        UUID,
+        TYPE,
+        props,
+        {
+          ...props,
+          ProvisionedPollerConfig: { MinimumPollers: 1, MaximumPollers: 2 },
+          BisectBatchOnFunctionError: true,
+          // Lambda refuses Bisect beside retry -1, so a Bisect-on mapping
+          // always holds a finite retry count; leaving provisioned mode with it
+          // kept is refused (#7301), so the restore sends -1 for both.
+          MaximumRetryAttempts: 3,
+          MaximumRecordAgeInSeconds: 3600,
+        },
+        context
+      );
+
+      const input = updateInput();
+      expect(input['BisectBatchOnFunctionError']).toBe(false);
+      expect(input['ProvisionedPollerConfig']).toEqual({});
+      expect(input['MaximumRetryAttempts']).toBe(-1);
+      expect(input['MaximumRecordAgeInSeconds']).toBe(-1);
+      expect(
+        warn.mock.calls
+          .map((c) => String(c[0]))
+          .filter((l) => /Bisect|MaximumRetryAttempts|MaximumRecordAgeInSeconds/.test(l))
+      ).toEqual([]);
+    }
+  );
 
   it('names a kept LoggingConfig / ProvisionedPollerConfig / FunctionResponseTypes / SourceAccessConfigurations off their kinds', async () => {
     const props = { FunctionName: 'fn', EventSourceArn: UNKNOWN_ARN };
@@ -299,7 +337,7 @@ describe('LambdaEventSourceMappingProvider removal audit (issue #1160)', () => {
     const lines = keptLines();
     expect(lines).toHaveLength(1);
     expect(lines[0]).toContain(
-      'properties ParallelizationFactor, TumblingWindowInSeconds, FunctionResponseTypes, SourceAccessConfigurations, LoggingConfig, ProvisionedPollerConfig were removed'
+      'properties ParallelizationFactor, TumblingWindowInSeconds, FunctionResponseTypes, LoggingConfig, ProvisionedPollerConfig were removed'
     );
   });
 
@@ -359,7 +397,9 @@ describe('LambdaEventSourceMappingProvider DocumentDBEventSourceConfig on update
       Promise.resolve(
         cmd instanceof UpdateEventSourceMappingCommand
           ? { UUID, EventSourceMappingArn: ESM_ARN }
-          : { Tags: {} }
+          : cmd instanceof GetEventSourceMappingCommand
+            ? { State: 'Enabled', Tags: {} }
+            : { Tags: {} }
       )
     );
     provider = new LambdaEventSourceMappingProvider();

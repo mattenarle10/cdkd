@@ -1,6 +1,6 @@
+import { usableRecordedName } from '../secret-redaction/recorded-secrecy.js';
 import type { ProvisionedBy } from '../../provisioning/provider-registry.js';
 import { explicitNamePropertyFor } from '../../provisioning/resource-name.js';
-import { SECRET_MASK } from '../secret-redaction.js';
 import { renderNameHeldElsewhere, isPlainName } from './holder.js';
 import { CASE_INSENSITIVE_NAME_TYPES } from './name-keys.js';
 
@@ -26,10 +26,7 @@ export function nameValue(
   bag: Record<string, unknown> | undefined,
   property: string
 ): string | undefined {
-  const value = bag?.[property];
-  if (typeof value !== 'string' || value === '' || value === SECRET_MASK) return undefined;
-  if (value.includes('{{resolve:')) return undefined;
-  return value;
+  return usableRecordedName(bag?.[property]);
 }
 
 /** Does `physicalId` name `desired` (both folded alike)? See the module doc. */
@@ -98,12 +95,16 @@ export function replacementRequestsDifferentName(input: {
  * definition, ECS `CreateCluster` for an ACTIVE cluster — measured — and ELBv2
  * `CreateLoadBalancer` / `CreateTargetGroup` on identical settings, per the
  * API reference) or
- * OVERWRITES it (EventBridge `PutRule`, CloudWatch `PutMetricAlarm`), or the
+ * OVERWRITES it (EventBridge `PutRule`, CloudWatch `PutMetricAlarm`, Lightsail `PutAlarm`), or the
  * provider reads the refusal as success and configures the existing resource
- * (CloudWatch Logs' `ResourceAlreadyExistsException`; S3's
- * `BucketAlreadyOwnedByYou` and the `us-east-1` legacy 200 for a generated
- * bucket name only -- an explicit one is refused by the provider too,
- * go-to-k/cdkd#4684). A replacement renamed onto such a name "succeeds" with
+ * (S3's `BucketAlreadyOwnedByYou` and the `us-east-1` legacy 200 for a
+ * generated bucket name only -- an explicit one is refused by the provider
+ * too, go-to-k/cdkd#4684). `AWS::Logs::LogGroup`'s create REFUSES a taken name
+ * since go-to-k/cdkd#6655, except the holder the generated-name guard
+ * licensed (`licensed-name-holder.ts`): it stays a member so that guard asks
+ * about it (its take-back after a crash depends on it), and so an explicit
+ * name is refused before the create with the `cdkd import` advice. A
+ * replacement renamed onto such a name "succeeds" with
  * someone else's resource, which the deploy then records as its own and a
  * later destroy deletes (go-to-k/cdkd#3937); a plain CREATE under such a name
  * does the same (go-to-k/cdkd#4180). The create cannot tell a fresh
@@ -123,6 +124,7 @@ const NAME_ADOPTING_SDK_CREATE_TYPES: ReadonlySet<string> = new Set([
   'AWS::ElasticLoadBalancingV2::LoadBalancer',
   'AWS::ElasticLoadBalancingV2::TargetGroup',
   'AWS::Events::Rule',
+  'AWS::Lightsail::Alarm',
   'AWS::Logs::LogGroup',
   'AWS::S3::Bucket',
   'AWS::SNS::Topic',
@@ -286,9 +288,10 @@ export function probeErrorMeansNameHeld(resourceType: string, error: unknown): b
  */
 export function renderReplacementNameChange(
   change: ReplacementNameChange,
-  createProps: Record<string, unknown>
+  createProps: Record<string, unknown>,
+  oldResourceType: string
 ): string {
-  if (change.property !== 'EventBusName') return renderNameHeldElsewhere(change);
+  if (change.property !== 'EventBusName') return renderNameHeldElsewhere(change, oldResourceType);
   const name = createProps['Name'];
   const rule =
     typeof name === 'string' && isPlainName(name) ? `rule "${name}"` : 'the rule (by its Name)';
@@ -317,10 +320,10 @@ const DEFAULT_EVENT_BUS = 'default';
 /** An EventBridge bus as a name: an ARN's `event-bus/<name>`, absent as `default`. */
 function eventBusName(value: unknown): string | undefined {
   if (value === undefined) return DEFAULT_EVENT_BUS;
-  if (typeof value !== 'string' || value === '' || value === SECRET_MASK) return undefined;
-  if (value.includes('{{resolve:')) return undefined;
-  const arn = /^arn:[^:]+:events:[^:]*:[^:]*:event-bus\/(.+)$/.exec(value);
-  return arn === null ? value : arn[1];
+  const name = usableRecordedName(value);
+  if (name === undefined) return undefined;
+  const arn = /^arn:[^:]+:events:[^:]*:[^:]*:event-bus\/(.+)$/.exec(name);
+  return arn === null ? name : arn[1];
 }
 
 /**

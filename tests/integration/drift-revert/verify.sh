@@ -24,7 +24,12 @@
 #      bare template name
 #  6f. issue #4081: plain `cdkd drift --json` reports no name drift on those
 #      two records (still template-only, bare names)
-#  6g. issue #4283: delete the Glue database out of band -> drift exits 1 and
+#  6g. issue #6622: a Condition added out of band to an object-form Deny on a
+#      template-only baseline -> drift names it, --revert removes it
+#  6i. issue #7673: turn the table stream off out of band -> --revert turns it
+#      back on under a new ARN and names the event source mapping and the
+#      policy left on the old one; a deploy then moves them
+#  6h. issue #4283: delete the Glue database out of band -> drift exits 1 and
 #      lists it under `deleted`; --revert / --accept refuse it (exit 2)
 #   7. cdkd destroy --force
 #
@@ -92,6 +97,7 @@ fi
 # Its service resolves nothing, but the S3 version-sweep convention keys on the
 # literal, and a sweep costs nothing next to a disclosure that outlives the run.
 . ../s3-versions.sh
+. ../revert-identity.sh
 STATE_PREFIX="$(s3_stack_prefix "${STACK}" "${REGION}")"
 
 # Set to 1 only when step 2's deploy failed acquiring the lock (a peer's, or an
@@ -99,6 +105,27 @@ STATE_PREFIX="$(s3_stack_prefix "${STACK}" "${REGION}")"
 # ${STACK} may be a PEER's, and a destroy from `cleanup` would delete it once
 # the peer releases its lock.
 PEER_HOLDS_STACK=0
+REVERT_WORK=""
+
+# The state logical id of the one resource of <type> whose id starts with <prefix>
+# (an L2 gets a hash suffix; the revert-identity snapshots name exact ids).
+lid_of() { # usage: lid_of <type> <logical-id prefix>
+  ${CLI} state show "${STACK}" --state-bucket "${STATE_BUCKET}" --json \
+    | node -e 'let b="";process.stdin.on("data",c=>b+=c).on("end",()=>{const r=(JSON.parse(b).state??JSON.parse(b)).resources;const ids=Object.keys(r).filter(k=>k.startsWith(process.argv[2])&&r[k].resourceType===process.argv[1]);if(ids.length!==1)throw new Error(`expected one ${process.argv[1]} ${process.argv[2]}, found ${ids.length}`);process.stdout.write(ids[0]);})' "$1" "$2"
+}
+
+# One checked drift --revert: <tag> names the files under ${REVERT_WORK}.
+revert_run() { # usage: revert_run <tag> -> runs `drift --revert -y`, log in ${REVERT_WORK}/revert-<tag>.log; only CAPTURES the rc (REVERT_RUN_RC), the caller asserts it via revert_run_assert AFTER the revert-identity helpers
+  REVERT_RUN_RC=0
+  ${CLI} drift "${STACK}" --revert -y --state-bucket "${STATE_BUCKET}" >"${REVERT_WORK}/revert-$1.log" 2>&1 || REVERT_RUN_RC=$?
+  cat "${REVERT_WORK}/revert-$1.log"
+}
+revert_run_assert() { # usage: revert_run_assert <tag> -> fails unless the last revert_run exited 0
+  if [ "${REVERT_RUN_RC}" -ne 0 ]; then
+    echo "[verify] FAIL: cdkd drift --revert -y exited ${REVERT_RUN_RC} (${1}), expected 0" >&2
+    return 1
+  fi
+}
 
 # Issue #4023: the template names of step 6e's role and managed policy. A
 # revert that re-derives the name (the pre-fix behaviour) creates copies under
@@ -126,7 +153,11 @@ sweep_bare_iam_names() { (
 
 cleanup() {
   rc=$?
-  rm -f "${BOGUS_DRIFT_LOG:-}" "${DEPLOY_LOG:-}" "${STEP4_LOG:-}" "${STEP6E_ERR:-}" "${STEP6F_JSON:-}" "${STEP6G_OUT:-}"
+  if [ -n "${REVERT_WORK:-}" ]; then
+    rm -f "${REVERT_WORK}"/revert-ids-*-before "${REVERT_WORK}"/revert-ids-*-after "${REVERT_WORK}"/revert-*.log
+    rmdir "${REVERT_WORK}" 2>/dev/null
+  fi
+  rm -f "${BOGUS_DRIFT_LOG:-}" "${DEPLOY_LOG:-}" "${STEP4_LOG:-}" "${STEP6E_ERR:-}" "${STEP6F_JSON:-}" "${STEP6G_JSON:-}" "${STEP6H_OUT:-}" "${STEP6I_DEPLOY_LOG:-}"
   if [ "${PEER_HOLDS_STACK}" = 1 ]; then
     echo "[verify] FAIL (exit ${rc}) — destroy and log-group sweep SKIPPED: this run deployed nothing to ${STACK}"
     exit "${rc}"
@@ -251,7 +282,21 @@ if [ "${CONN_BEFORE}" != "${GLUE_CONN_LIVE}" ]; then
 fi
 
 echo "[verify] step 5: cdkd drift --revert -y (expect exit 0)"
-${CLI} drift "${STACK}" --revert -y --state-bucket "${STATE_BUCKET}"
+REVERT_WORK="$(mktemp -d)"
+LID_BUCKET="$(lid_of AWS::S3::Bucket DriftBucket)" || exit 1
+LID_TOPIC="$(lid_of AWS::SNS::Topic DriftTopic)" || exit 1
+LID_ROLE="$(lid_of AWS::IAM::Role DriftRole)" || exit 1
+LID_KEY="$(lid_of AWS::KMS::Key DriftKey)" || exit 1
+LID_LOGGROUP="$(lid_of AWS::Logs::LogGroup DriftLogGroup)" || exit 1
+LID_CLUSTER="$(lid_of AWS::ECS::Cluster DriftCluster)" || exit 1
+LID_GLUE="$(lid_of AWS::Glue::Database DriftGlueDatabase)" || exit 1
+LID_HTTPAPI="$(lid_of AWS::ApiGatewayV2::Api DriftHttpApi)" || exit 1
+LID_HTTPSTAGE="$(lid_of AWS::ApiGatewayV2::Stage DriftHttpStage)" || exit 1
+LID_SSMPARAM="$(lid_of AWS::SSM::Parameter DriftPoliciesParameter)" || exit 1
+revert_identity_snapshot "${REVERT_WORK}/revert-ids-5-before" "${STACK}" "${LID_BUCKET}" "${LID_TOPIC}" "${LID_ROLE}" "${LID_KEY}" "${LID_LOGGROUP}" "${LID_CLUSTER}" "${LID_GLUE}" "${LID_HTTPAPI}" "${LID_HTTPSTAGE}" "${LID_SSMPARAM}" || exit 1
+revert_run 5
+revert_identity_verify "${REVERT_WORK}/revert-ids-5-before" "${REVERT_WORK}/revert-ids-5-after" 10 "${REVERT_WORK}/revert-5.log" || exit 1
+revert_run_assert 5 || exit 1
 
 # Issue #2102: `--revert` overlays the Glue database's whole `DatabaseInput`
 # (its Description drifted), and `Parameters.conn` EMBEDS a token cdkd cannot
@@ -355,7 +400,11 @@ NEW_TAGGING="$(aws s3api get-bucket-tagging --bucket "${BUCKET_NAME}" --region "
   | node -e 'let b="";process.stdin.on("data",c=>b+=c).on("end",()=>{const t=JSON.parse(b).TagSet.filter(e=>e.Key!=="IntegInjected");const o=t.find(e=>e.Key==="Owner");if(!o)throw new Error("template tag Owner missing — the revert-direction assertion would be vacuous");o.Value="DRIFTED-BY-INTEG";t.push({Key:"IntegInjected",Value:"yes"});process.stdout.write(JSON.stringify({TagSet:t}));})')"
 aws s3api put-bucket-tagging --bucket "${BUCKET_NAME}" --region "${REGION}" --tagging "${NEW_TAGGING}"
 
-${CLI} drift "${STACK}" --revert -y --state-bucket "${STATE_BUCKET}"
+LID_6D_BUCKET="$(lid_of AWS::S3::Bucket DriftBucket)" || exit 1
+revert_identity_snapshot "${REVERT_WORK}/revert-ids-6d-before" "${STACK}" "${LID_6D_BUCKET}" || exit 1
+revert_run 6d
+revert_identity_verify "${REVERT_WORK}/revert-ids-6d-before" "${REVERT_WORK}/revert-ids-6d-after" 1 "${REVERT_WORK}/revert-6d.log" || exit 1
+revert_run_assert 6d || exit 1
 
 # Bucket subresources are eventually consistent, so retry briefly. stderr is
 # CAPTURED rather than discarded: an empty tag set legitimately raises
@@ -459,7 +508,12 @@ wait_iam "injected role description" "DRIFTED-BY-INTEG" \
 wait_iam "injected policy default version" "${DRIFTED_VERSION}" \
   aws iam get-policy --policy-arn "${NAMED_POLICY_ARN}" --query Policy.DefaultVersionId --output text
 
-${CLI} drift "${STACK}" --revert -y --state-bucket "${STATE_BUCKET}"
+LID_6E_ROLE="$(lid_of AWS::IAM::Role DriftNamedRole)" || exit 1
+LID_6E_POLICY="$(lid_of AWS::IAM::ManagedPolicy DriftNamedPolicy)" || exit 1
+revert_identity_snapshot "${REVERT_WORK}/revert-ids-6e-before" "${STACK}" "${LID_6E_ROLE}" "${LID_6E_POLICY}" || exit 1
+revert_run 6e
+revert_identity_verify "${REVERT_WORK}/revert-ids-6e-before" "${REVERT_WORK}/revert-ids-6e-after" 2 "${REVERT_WORK}/revert-6e.log" || exit 1
+revert_run_assert 6e || exit 1
 
 STEP6E_ERR="$(mktemp)"
 ROLE_ID_AFTER="$(aws iam get-role --role-name "${NAMED_ROLE}" --query Role.RoleId --output text 2>"${STEP6E_ERR}")" || {
@@ -525,6 +579,211 @@ node -e 'const fs=require("fs");const [s]=JSON.parse(fs.readFileSync(process.arg
 rm -f "${STEP6F_JSON}"
 echo "[verify] step 6f ok: no name drift for the legacy-prefixed role / policy"
 
+# Issue #6622: on a template-only baseline the comparator walked only the
+# template's keys inside an object, so a `Condition` added to an object-form
+# `Statement` -- narrowing a `Deny` -- read clean, and `--revert` merged it back
+# into the document it sent. The baseline is manufactured as in step 6d. Four
+# assertions: clean before the edit (no phantom drift from the wider walk),
+# drift naming `PolicyDocument.Statement.Condition` after it, a live default
+# version without the Condition after `--revert`, and clean again.
+echo "[verify] step 6g: issue #6622 — a Condition added to an object-form Deny is drift and reverts"
+DENY_POLICY_ARN="$(${CLI} state show "${STACK}" --state-bucket "${STATE_BUCKET}" --json \
+  | node -e 'let b="";process.stdin.on("data",c=>b+=c).on("end",()=>{const r=(JSON.parse(b).state??JSON.parse(b)).resources;const ids=Object.keys(r).filter(k=>k.startsWith("DriftDenyPolicy")&&r[k].resourceType==="AWS::IAM::ManagedPolicy");if(ids.length!==1)throw new Error(`expected one DriftDenyPolicy, found ${ids.length}`);const st=r[ids[0]].properties?.PolicyDocument?.Statement;if(st===null||typeof st!=="object"||Array.isArray(st))throw new Error(`DriftDenyPolicy records Statement ${JSON.stringify(st)}, expected one object: the step would be vacuous`);process.stdout.write(r[ids[0]].physicalId);})')"
+STACK="${STACK}" STATE_BUCKET="${STATE_BUCKET}" node strip-observed.ts DriftDenyPolicy AWS::IAM::ManagedPolicy PolicyDocument
+STEP6G_JSON="$(mktemp)"
+# Prints DriftDenyPolicy's verdict and its change paths, comma-joined.
+deny_policy_verdict() {
+  set +e
+  ${CLI} drift "${STACK}" --state-bucket "${STATE_BUCKET}" --json >"${STEP6G_JSON}"
+  local rc=$?
+  set -e
+  case "${rc}" in
+    0 | 1) ;;
+    2)
+      # Another resource's comparison was incomplete; this step's verdict
+      # below still reads DriftDenyPolicy alone, but show why.
+      echo "[verify] NOTE step 6g: cdkd drift --json exited 2 (incomplete elsewhere):" >&2
+      cat "${STEP6G_JSON}" >&2
+      ;;
+    *)
+      echo "[verify] FAIL step 6g: cdkd drift --json exited ${rc}" >&2
+      exit 1
+      ;;
+  esac
+  node -e 'const fs=require("fs");const [s]=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));const all=[...s.drifted.map(d=>({...d,kind:"drifted"})),...s.clean.map(c=>({...c,changes:[],kind:"clean"}))];const hits=all.filter(o=>o.logicalId.startsWith("DriftDenyPolicy")&&o.type==="AWS::IAM::ManagedPolicy");if(hits.length!==1)throw new Error(`expected DriftDenyPolicy compared exactly once, found ${hits.length}: ${JSON.stringify(s)}`);process.stdout.write(hits[0].kind+" "+hits[0].changes.map(c=>c.path).join(","));' \
+    "${STEP6G_JSON}"
+}
+VERDICT="$(deny_policy_verdict)"
+if [ "${VERDICT}" != "clean " ]; then
+  echo "[verify] FAIL step 6g: before the edit DriftDenyPolicy is '${VERDICT}', expected clean" >&2
+  exit 1
+fi
+NARROWED_DOC='{"Version":"2012-10-17","Statement":{"Effect":"Deny","Action":"s3:DeleteBucket","Resource":"arn:aws:s3:::cdkd-drift-revert-placeholder","Condition":{"StringEquals":{"aws:PrincipalTag/cdkd-integ":"exempt"}}}}'
+NARROWED_VERSION="$(aws iam create-policy-version --query PolicyVersion.VersionId --output text --cli-input-json "$(node -e \
+  'process.stdout.write(JSON.stringify({PolicyArn:process.argv[1],PolicyDocument:process.argv[2],SetAsDefault:true}))' \
+  "${DENY_POLICY_ARN}" "${NARROWED_DOC}")")"
+[ -n "${NARROWED_VERSION}" ] || { echo "[verify] FAIL step 6g: create-policy-version returned no VersionId" >&2; exit 1; }
+# IAM reads lag writes: wait until the drift read reports the edit.
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  VERDICT="$(deny_policy_verdict)"
+  [ "${VERDICT}" != "clean " ] && break
+  sleep 2
+done
+if [ "${VERDICT}" != "drifted PolicyDocument.Statement.Condition" ]; then
+  echo "[verify] FAIL step 6g: after adding a Condition DriftDenyPolicy is '${VERDICT}', expected 'drifted PolicyDocument.Statement.Condition'" >&2
+  exit 1
+fi
+
+LID_6G_DENY="$(lid_of AWS::IAM::ManagedPolicy DriftDenyPolicy)" || exit 1
+revert_identity_snapshot "${REVERT_WORK}/revert-ids-6g-before" "${STACK}" "${LID_6G_DENY}" || exit 1
+revert_run 6g
+revert_identity_verify "${REVERT_WORK}/revert-ids-6g-before" "${REVERT_WORK}/revert-ids-6g-after" 1 "${REVERT_WORK}/revert-6g.log" || exit 1
+revert_run_assert 6g || exit 1
+
+DENY_VERSION="${NARROWED_VERSION}"
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  DENY_VERSION="$(aws iam get-policy --policy-arn "${DENY_POLICY_ARN}" --query Policy.DefaultVersionId --output text)"
+  [ "${DENY_VERSION}" != "${NARROWED_VERSION}" ] && break
+  sleep 2
+done
+if [ "${DENY_VERSION}" = "${NARROWED_VERSION}" ]; then
+  echo "[verify] FAIL step 6g: --revert left the narrowed version ${NARROWED_VERSION} as the default" >&2
+  exit 1
+fi
+aws iam get-policy-version --policy-arn "${DENY_POLICY_ARN}" --version-id "${DENY_VERSION}" \
+  --query PolicyVersion.Document --output json \
+  | node -e 'let b="";process.stdin.on("data",c=>b+=c).on("end",()=>{const st=JSON.parse(b).Statement;if(st===null||typeof st!=="object"||Array.isArray(st))throw new Error(`reverted Statement is ${JSON.stringify(st)}, expected the template object`);if("Condition" in st)throw new Error(`--revert kept the Condition: ${JSON.stringify(st)}`);if(st.Effect!=="Deny"||st.Action!=="s3:DeleteBucket")throw new Error(`reverted Statement is not the template Deny: ${JSON.stringify(st)}`);})'
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  VERDICT="$(deny_policy_verdict)"
+  [ "${VERDICT}" = "clean " ] && break
+  sleep 2
+done
+if [ "${VERDICT}" != "clean " ]; then
+  echo "[verify] FAIL step 6g: after --revert DriftDenyPolicy is '${VERDICT}', expected clean" >&2
+  exit 1
+fi
+rm -f "${STEP6G_JSON}"
+echo "[verify] step 6g ok: the added Condition was reported and reverted"
+
+# Issue #7673: turning a table stream back on mints a NEW stream ARN while AWS
+# keeps the old stream disabled. The revert records the new ARN; the event
+# source mapping and the `grantStreamRead` policy are not drifted (AWS holds
+# what their records say), so they stay on the disabled stream until a deploy
+# moves them, and the revert must say so by name. Before the fix it exited 0
+# silently and the next `cdkd drift` was clean. Placed before 6h, which leaves
+# the stack with a deleted resource every later revert refuses.
+echo "[verify] step 6i: issue #7673 — --revert of a disabled stream names the readers left on the old ARN"
+LID_6I_TABLE="$(lid_of AWS::DynamoDB::Table StreamTable)" || exit 1
+LID_6I_ESM="$(lid_of AWS::Lambda::EventSourceMapping StreamFnStreamEsm)" || exit 1
+LID_6I_POLICY="$(lid_of AWS::IAM::Policy StreamFnServiceRoleDefaultPolicy)" || exit 1
+# Prints "<table name> <recorded StreamArn> <recorded mapping EventSourceArn>".
+stream_records_6i() {
+  ${CLI} state show "${STACK}" --state-bucket "${STATE_BUCKET}" --json \
+    | node -e 'let b="";process.stdin.on("data",c=>b+=c).on("end",()=>{const r=(JSON.parse(b).state??JSON.parse(b)).resources;const t=r[process.argv[1]],m=r[process.argv[2]];if(!t||!m)throw new Error(`missing ${process.argv[1]} or ${process.argv[2]} in state`);const v=[t.physicalId,t.attributes?.StreamArn,m.properties?.EventSourceArn];if(v.some(x=>typeof x!=="string"||x===""))throw new Error(`unreadable stream records: ${JSON.stringify(v)}`);process.stdout.write(v.join(" "));})' \
+      "${LID_6I_TABLE}" "${LID_6I_ESM}"
+}
+live_stream_6i() { # usage: live_stream_6i <table>; prints LatestStreamArn and StreamEnabled
+  local out
+  out="$(aws dynamodb describe-table --table-name "$1" \
+    --query '[Table.LatestStreamArn, Table.StreamSpecification.StreamEnabled]' --output text)" || return 1
+  printf '%s' "${out}"
+}
+RECORDS_6I="$(stream_records_6i)" || exit 1
+read -r TABLE_6I STREAM_BEFORE_6I ESM_BEFORE_6I <<<"${RECORDS_6I}"
+LIVE_6I="$(live_stream_6i "${TABLE_6I}")" || { echo "[verify] FAIL step 6i: describe-table ${TABLE_6I} failed" >&2; exit 1; }
+read -r LIVE_ARN_6I LIVE_ENABLED_6I <<<"${LIVE_6I}"
+# Premise: the mapping reads the recorded stream, which is the live one.
+if [ "${ESM_BEFORE_6I}" != "${STREAM_BEFORE_6I}" ] || [ "${LIVE_ARN_6I}" != "${STREAM_BEFORE_6I}" ] || [ "${LIVE_ENABLED_6I}" != "True" ]; then
+  echo "[verify] FAIL step 6i: premise: recorded ${STREAM_BEFORE_6I}, mapping ${ESM_BEFORE_6I}, live ${LIVE_ARN_6I} (enabled ${LIVE_ENABLED_6I})" >&2
+  exit 1
+fi
+aws dynamodb update-table --table-name "${TABLE_6I}" --stream-specification StreamEnabled=false >/dev/null
+aws dynamodb wait table-exists --table-name "${TABLE_6I}"
+LIVE_6I="$(live_stream_6i "${TABLE_6I}")" || { echo "[verify] FAIL step 6i: describe-table ${TABLE_6I} failed" >&2; exit 1; }
+read -r _ LIVE_ENABLED_6I <<<"${LIVE_6I}"
+if [ "${LIVE_ENABLED_6I}" = "True" ]; then
+  echo "[verify] FAIL step 6i: the stream of ${TABLE_6I} is still enabled after update-table" >&2
+  exit 1
+fi
+
+# The table is re-enabled in place, never re-created.
+revert_identity_snapshot "${REVERT_WORK}/revert-ids-6i-before" "${STACK}" "${LID_6I_TABLE}" || exit 1
+revert_run 6i
+revert_identity_verify "${REVERT_WORK}/revert-ids-6i-before" "${REVERT_WORK}/revert-ids-6i-after" 1 "${REVERT_WORK}/revert-6i.log" || exit 1
+revert_run_assert 6i || exit 1
+RECORDS_6I="$(stream_records_6i)" || exit 1
+read -r _ STREAM_AFTER_6I ESM_AFTER_6I <<<"${RECORDS_6I}"
+LIVE_6I="$(live_stream_6i "${TABLE_6I}")" || { echo "[verify] FAIL step 6i: describe-table ${TABLE_6I} failed" >&2; exit 1; }
+read -r LIVE_ARN_6I LIVE_ENABLED_6I <<<"${LIVE_6I}"
+# Non-vacuity: the revert re-enabled the stream under a new ARN and recorded it.
+if [ "${LIVE_ENABLED_6I}" != "True" ] || [ "${STREAM_AFTER_6I}" = "${STREAM_BEFORE_6I}" ] || [ "${STREAM_AFTER_6I}" != "${LIVE_ARN_6I}" ]; then
+  echo "[verify] FAIL step 6i: after --revert the live stream is ${LIVE_ARN_6I} (enabled ${LIVE_ENABLED_6I}), recorded ${STREAM_AFTER_6I}, before ${STREAM_BEFORE_6I}" >&2
+  exit 1
+fi
+if [ "${ESM_AFTER_6I}" != "${STREAM_BEFORE_6I}" ]; then
+  echo "[verify] FAIL step 6i: the mapping record moved to ${ESM_AFTER_6I} although the revert did not move the mapping" >&2
+  exit 1
+fi
+PLAIN_6I="$(sed 's/\x1b\[[0-9;]*m//g' "${REVERT_WORK}/revert-6i.log")"
+# The parsed marker names the table; the sentinel is the line's tail. The
+# sentinel without the marker means the wording drifted: fail loudly.
+WARN_6I="$(grep -F "reverting ${LID_6I_TABLE} gave it a new" <<<"${PLAIN_6I}" || true)"
+if [ -z "${WARN_6I}" ]; then
+  if grep -qF "still reference the one recorded before" <<<"${PLAIN_6I}"; then
+    echo "[verify] FAIL step 6i: the reader warning printed without the 'reverting ${LID_6I_TABLE} gave it a new' head this fixture keys on; update verify.sh for the new wording" >&2
+  else
+    echo "[verify] FAIL step 6i: --revert did not warn about the readers left on the disabled stream" >&2
+  fi
+  exit 1
+fi
+for reader in "${LID_6I_ESM}" "${LID_6I_POLICY}"; do
+  if ! grep -qF "${reader}" <<<"${WARN_6I}"; then
+    echo "[verify] FAIL step 6i: the reader warning does not name ${reader}: ${WARN_6I}" >&2
+    exit 1
+  fi
+done
+if ! grep -qF "cdkd deploy" <<<"${WARN_6I}"; then
+  echo "[verify] FAIL step 6i: the reader warning names no remedy: ${WARN_6I}" >&2
+  exit 1
+fi
+
+# The remedy the warning names moves both readers (the mapping by replacement:
+# its EventSourceArn is create-only). Same env as step 2's deploy.
+STEP6I_DEPLOY_LOG="$(mktemp)"
+set +e
+CDKD_PREFIX_USER_SUPPLIED_NAMES=true ${CLI} deploy "${STACK}" --state-bucket "${STATE_BUCKET}" 2>&1 | tee -i "${STEP6I_DEPLOY_LOG}"
+deploy_rc=${PIPESTATUS[0]}
+set -e
+if [ "${deploy_rc}" -ne 0 ]; then
+  echo "[verify] FAIL step 6i: the repair deploy exited ${deploy_rc}" >&2
+  exit 1
+fi
+RECORDS_6I="$(stream_records_6i)" || exit 1
+read -r _ _ ESM_AFTER_6I <<<"${RECORDS_6I}"
+# Prints "<mapping uuid> <policy name> <policy role>" from state.
+READERS_6I="$(${CLI} state show "${STACK}" --state-bucket "${STATE_BUCKET}" --json \
+  | node -e 'let b="";process.stdin.on("data",c=>b+=c).on("end",()=>{const r=(JSON.parse(b).state??JSON.parse(b)).resources;const m=r[process.argv[1]],p=r[process.argv[2]];const v=[m?.physicalId,p?.properties?.PolicyName,p?.properties?.Roles?.[0]];if(v.some(x=>typeof x!=="string"||x===""))throw new Error(`unreadable reader records: ${JSON.stringify(v)}`);process.stdout.write(v.join(" "));})' \
+    "${LID_6I_ESM}" "${LID_6I_POLICY}")" \
+  || { echo "[verify] FAIL step 6i: could not read the mapping and policy records" >&2; exit 1; }
+read -r ESM_ID_6I POLICY_NAME_6I POLICY_ROLE_6I <<<"${READERS_6I}"
+LIVE_ESM_6I="$(aws lambda get-event-source-mapping --uuid "${ESM_ID_6I}" --query EventSourceArn --output text)" \
+  || { echo "[verify] FAIL step 6i: get-event-source-mapping ${ESM_ID_6I} failed" >&2; exit 1; }
+if [ "${ESM_AFTER_6I}" != "${STREAM_AFTER_6I}" ] || [ "${LIVE_ESM_6I}" != "${STREAM_AFTER_6I}" ]; then
+  echo "[verify] FAIL step 6i: after the deploy the mapping records ${ESM_AFTER_6I} and reads ${LIVE_ESM_6I}, expected ${STREAM_AFTER_6I}" >&2
+  exit 1
+fi
+# The other reader the warning named: the live policy grants the new stream,
+# not the disabled one.
+POLICY_DOC_6I="$(aws iam get-role-policy --role-name "${POLICY_ROLE_6I}" --policy-name "${POLICY_NAME_6I}" \
+  --query PolicyDocument --output json)" \
+  || { echo "[verify] FAIL step 6i: get-role-policy ${POLICY_ROLE_6I}/${POLICY_NAME_6I} failed" >&2; exit 1; }
+if ! grep -qF "${STREAM_AFTER_6I}" <<<"${POLICY_DOC_6I}" || grep -qF "${STREAM_BEFORE_6I}" <<<"${POLICY_DOC_6I}"; then
+  echo "[verify] FAIL step 6i: after the deploy the policy does not grant only the new stream ${STREAM_AFTER_6I}: ${POLICY_DOC_6I}" >&2
+  exit 1
+fi
+rm -f "${STEP6I_DEPLOY_LOG}"
+echo "[verify] step 6i ok: the revert named ${LID_6I_ESM} and ${LID_6I_POLICY}; the deploy moved the mapping and the policy to the new stream"
+
 # Issue #4283: a resource deleted OUTSIDE cdkd is drift. It used to read back
 # as `undefined` and land in `notSupported` ("provider does not support drift
 # detection yet") with exit 0, so a CI gate stayed green over a missing
@@ -533,22 +792,22 @@ echo "[verify] step 6f ok: no name drift for the legacy-prefixed role / policy"
 # and exit 2, and neither recreates it nor drops its state record. Last before
 # the destroy, which tolerates the missing database (the Glue delete is
 # not-found idempotent).
-echo "[verify] step 6g: issue #4283 — a resource deleted out of band is reported as deleted"
+echo "[verify] step 6h: issue #4283 — a resource deleted out of band is reported as deleted"
 aws glue delete-database --name "${GLUE_DB}"
 assert_gone "out-of-band delete of Glue database ${GLUE_DB} did not take" \
   aws glue get-database --name "${GLUE_DB}"
-STEP6G_OUT="$(mktemp)"
+STEP6H_OUT="$(mktemp)"
 set +e
-${CLI} drift "${STACK}" --state-bucket "${STATE_BUCKET}" --json >"${STEP6G_OUT}"
+${CLI} drift "${STACK}" --state-bucket "${STATE_BUCKET}" --json >"${STEP6H_OUT}"
 rc=$?
 set -e
 if [ "${rc}" -ne 1 ]; then
-  echo "[verify] FAIL step 6g: cdkd drift over a deleted resource exited ${rc}, expected 1" >&2
-  cat "${STEP6G_OUT}" >&2
+  echo "[verify] FAIL step 6h: cdkd drift over a deleted resource exited ${rc}, expected 1" >&2
+  cat "${STEP6H_OUT}" >&2
   exit 1
 fi
-node -e 'const fs=require("fs");const [s]=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));const t="AWS::Glue::Database";const del=(s.deleted??[]).filter(o=>o.type===t&&o.logicalId.startsWith("DriftGlueDatabase"));if(del.length!==1)throw new Error(`expected DriftGlueDatabase under deleted, found ${JSON.stringify(s.deleted)}: ${JSON.stringify(s)}`);if(s.notSupported.some(o=>o.type===t))throw new Error(`the deleted Glue database is still reported notSupported: ${JSON.stringify(s.notSupported)}`);console.log(`[verify] step 6g: ${del[0].logicalId} reported deleted`);' \
-  "${STEP6G_OUT}"
+node -e 'const fs=require("fs");const [s]=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));const t="AWS::Glue::Database";const del=(s.deleted??[]).filter(o=>o.type===t&&o.logicalId.startsWith("DriftGlueDatabase"));if(del.length!==1)throw new Error(`expected DriftGlueDatabase under deleted, found ${JSON.stringify(s.deleted)}: ${JSON.stringify(s)}`);if(s.notSupported.some(o=>o.type===t))throw new Error(`the deleted Glue database is still reported notSupported: ${JSON.stringify(s.notSupported)}`);console.log(`[verify] step 6h: ${del[0].logicalId} reported deleted`);' \
+  "${STEP6H_OUT}"
 glue_db_record() { # prints the deleted Glue database's state record, key-sorted
   ${CLI} state show "${STACK}" --state-bucket "${STATE_BUCKET}" --json \
     | node -e 'let b="";process.stdin.on("data",c=>b+=c).on("end",()=>{const r=(JSON.parse(b).state??JSON.parse(b)).resources;const ids=Object.keys(r).filter(id=>id.startsWith("DriftGlueDatabase")&&r[id].resourceType==="AWS::Glue::Database");if(ids.length!==1)throw new Error(`expected one DriftGlueDatabase record, found ${ids.length}`);const sort=(v)=>Array.isArray(v)?v.map(sort):v&&typeof v==="object"?Object.fromEntries(Object.keys(v).sort().map(k=>[k,sort(v[k])])):v;process.stdout.write(JSON.stringify(sort(r[ids[0]])));})'
@@ -556,31 +815,38 @@ glue_db_record() { # prints the deleted Glue database's state record, key-sorted
 GLUE_RECORD_BEFORE="$(glue_db_record)"
 for mode in revert accept; do
   set +e
-  ${CLI} drift "${STACK}" "--${mode}" -y --state-bucket "${STATE_BUCKET}" >"${STEP6G_OUT}" 2>&1
+  ${CLI} drift "${STACK}" "--${mode}" -y --state-bucket "${STATE_BUCKET}" >"${STEP6H_OUT}" 2>&1
   rc=$?
   set -e
-  cat "${STEP6G_OUT}"
+  cat "${STEP6H_OUT}"
+  # No identity snapshot here: the one resource the revert addresses is gone
+  # (the assert_gone below and the record compare after the loop are its
+  # identity proof). The output must still report no replacement, its
+  # "cannot recreate one" refusal aside (go-to-k/cdkd#6639).
+  if [ "${mode}" = revert ]; then
+    revert_output_assert_no_replacement "${STEP6H_OUT}" expect-refusal || exit 1
+  fi
   if [ "${rc}" -ne 2 ]; then
-    echo "[verify] FAIL step 6g: cdkd drift --${mode} over a deleted resource exited ${rc}, expected 2" >&2
+    echo "[verify] FAIL step 6h: cdkd drift --${mode} over a deleted resource exited ${rc}, expected 2" >&2
     exit 1
   fi
-  if ! grep -qE "DriftGlueDatabase[^ ]* \(AWS::Glue::Database\): NOT ${mode}ed" "${STEP6G_OUT}"; then
-    echo "[verify] FAIL step 6g: --${mode} did not refuse the deleted Glue database by name" >&2
+  if ! grep -qE "DriftGlueDatabase[^ ]* \(AWS::Glue::Database\): NOT ${mode}ed" "${STEP6H_OUT}"; then
+    echo "[verify] FAIL step 6h: --${mode} did not refuse the deleted Glue database by name" >&2
     exit 1
   fi
   assert_gone "--${mode} recreated the out-of-band-deleted Glue database ${GLUE_DB}" \
     aws glue get-database --name "${GLUE_DB}"
 done
 if [ "$(glue_db_record)" != "${GLUE_RECORD_BEFORE}" ]; then
-  echo "[verify] FAIL step 6g: --revert / --accept changed the deleted Glue database's state record" >&2
+  echo "[verify] FAIL step 6h: --revert / --accept changed the deleted Glue database's state record" >&2
   exit 1
 fi
 # Both runs released their locks (the refusal path takes none for this
 # resource, and the writes for the other resources release theirs).
 assert_gone "a drift --revert / --accept run left the stack lock behind" \
   aws s3api head-object --bucket "${STATE_BUCKET}" --key "cdkd/${STACK}/${REGION}/lock.json"
-rm -f "${STEP6G_OUT}"
-echo "[verify] step 6g ok: deleted -> exit 1; --revert / --accept refuse it (exit 2) and change nothing"
+rm -f "${STEP6H_OUT}"
+echo "[verify] step 6h ok: deleted -> exit 1; --revert / --accept refuse it (exit 2) and change nothing"
 
 echo "[verify] step 7: cdkd destroy --force"
 ${CLI} destroy "${STACK}" --state-bucket "${STATE_BUCKET}" --force

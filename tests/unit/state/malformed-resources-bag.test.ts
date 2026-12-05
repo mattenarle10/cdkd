@@ -1,11 +1,14 @@
 import { describe, expect, it } from 'vite-plus/test';
 import { PASTE_PAYLOADS, spansThatRun, withPasteDir } from '../utils/paste-harness.js';
+import { importSourceFiles } from '../cli/_import-source.js';
+import { scrubSourcePaths } from '../cli/_scrub-source.js';
 import { SHELL_ACTIVE_WHY, shellQuote } from '../../../src/utils/pasteable-command.js';
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
+import { stateSourceRelPaths } from '../cli/_state-source.js';
 import {
   STATE_RESOURCES_MALFORMED,
   divergentRecordRegionRefusalMessage,
@@ -62,6 +65,7 @@ import {
   refuseMalformedOrphans,
   refuseMalformedOrphanRecords,
   refuseMalformedOrphanRecordsForDestroy,
+  refuseDivergentRecordRegionForDestroy,
   refuseMalformedOrphansForDestroy,
   refuseMalformedOrphansForOrphan,
   refuseMalformedOutputs,
@@ -113,8 +117,101 @@ import { isMarkedNonRetryable } from '../../../src/deployment/retryable-errors.j
 import ts from 'typescript-v6';
 import { CdkdError } from '../../../src/utils/error-handler.js';
 import type { StackState } from '../../../src/types/state.js';
+import { isMalformedBagSourceFile, malformedBagSourceFiles } from './_malformed-resources-bag-source.js';
+import { companionFiles } from '../../../scripts/provider-companion-files.ts';
+import {
+  DEPLOY_FLOW,
+  DEPLOY_FLOW_DIR,
+  readDeployFlowInRunOrder,
+} from '../deployment/_deploy-flow-source.js';
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
+
+/**
+ * `cdkd diff`'s recursive walk is one barrel plus the modules split out of it
+ * under `diff-recursive/`. Every fence below keyed on the barrel's path reads
+ * the WHOLE family (the directory read recursively), concatenated in the order
+ * the declarations had in the one file before the split, which is the order
+ * the dominance fences measure: the load's repairs in `load-state.ts` precede
+ * the reads in `orphan-splice.ts` and `compute-stack-diff.ts`. A module not in
+ * {@link DIFF_RECURSIVE_ORDER} is read after the listed ones, never skipped.
+ */
+const DIFF_RECURSIVE = 'src/cli/commands/diff-recursive.ts';
+const DIFF_RECURSIVE_DIR = 'src/cli/commands/diff-recursive/';
+const DIFF_RECURSIVE_ORDER = [
+  'logger.ts',
+  'types.ts',
+  'refusals.ts',
+  'nested-template.ts',
+  'load-state.ts',
+  'printing.ts',
+  'parameters-conditions.ts',
+  'orphan-splice.ts',
+  'outputs-failure.ts',
+  'noecho-macs.ts',
+  // go-to-k/cdkd#7057: the SSM-name and zone heals moved out of compute-stack-diff.ts.
+  'preview-record-heals.ts',
+  // go-to-k/cdkd#7089: the deploy's --replace-resource plan, run by compute-stack-diff.ts.
+  'replace-resource-preview.ts',
+  'compute-stack-diff.ts',
+  'trust.ts',
+  'child-parameters.ts',
+  // go-to-k/cdkd#7068: what a node prints of a passed mixed secret.
+  'passed-secret-display.ts',
+  // go-to-k/cdkd#7090: that provenance carried across stacks by the preview.
+  'cross-stack-taint.ts',
+  // go-to-k/cdkd#7097: a deleted nested row's subtree masked by its recorded taint.
+  'deleted-subtree-taint.ts',
+  // go-to-k/cdkd#7409: one GET per record for diff.ts's walk.
+  'read-once-backend.ts',
+  'build-tree.ts',
+  'routes.ts',
+  'tree.ts',
+  'json.ts',
+  'render.ts',
+];
+/** The modules under `diff-recursive/`, the directory read recursively. */
+function diffRecursiveModules(): string[] {
+  return readdirSync(join(repoRoot, DIFF_RECURSIVE_DIR), { recursive: true, encoding: 'utf8' })
+    .filter((name) => name.endsWith('.ts'))
+    .map((name) => name.split('\\').join('/'));
+}
+function diffRecursiveFamily(): string[] {
+  const rank = (name: string): number => {
+    const at = DIFF_RECURSIVE_ORDER.indexOf(name);
+    return at === -1 ? DIFF_RECURSIVE_ORDER.length : at;
+  };
+  return [
+    DIFF_RECURSIVE,
+    ...diffRecursiveModules()
+      .sort((a, b) => rank(a) - rank(b) || a.localeCompare(b))
+      .map((name) => `${DIFF_RECURSIVE_DIR}${name}`),
+  ];
+}
+
+describe("the diff-recursive family's read order (go-to-k/cdkd#5835)", () => {
+  it('names exactly the modules on disk, so a renamed or added module fails here by name', () => {
+    expect(diffRecursiveModules().sort()).toEqual([...DIFF_RECURSIVE_ORDER].sort());
+  });
+});
+/** A file of that family stands for the barrel's path, under which it is fenced. */
+function asFencedPath(file: string): string {
+  return file.startsWith(DIFF_RECURSIVE_DIR) ? DIFF_RECURSIVE : file;
+}
+
+/**
+ * The nested-stack provider and every companion file under its directory
+ * (go-to-k/cdkd#5835), comments stripped, for the premises that hold for the
+ * whole provider rather than for one body.
+ */
+function nestedStackProviderFamilyCode(): string {
+  const provider = 'src/provisioning/providers/nested-stack-provider.ts';
+  const companions = companionFiles(join(repoRoot, provider)).map((f) =>
+    f.slice(repoRoot.length + 1)
+  );
+  expect(companions.length, 'the nested-stack companion directory is empty').toBeGreaterThan(0);
+  return [provider, ...companions].map((f) => code(f)).join('\n');
+}
 
 /**
  * Source with comments removed. Every source-shape assertion below reads THIS,
@@ -125,9 +222,367 @@ const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..')
  * not that the code DOES anything.
  */
 function code(relPath: string): string {
+  // `cdkd import` is `import.ts` plus its `import/**/*.ts` modules, so its key
+  // reads the whole set, in FILE order. That is not execution order, so the
+  // guards' place above the hand-off is pinned separately (the
+  // "guards a malformed record before it hands off" fence).
+  if (relPath === IMPORT_COMMAND) return importSourceFiles().map(strippedFile).join('\n');
+  // `cdkd diff`'s walk reads the barrel and every module, in {@link diffRecursiveFamily} order.
+  if (relPath === DIFF_RECURSIVE) return diffRecursiveFamily().map(strippedFile).join('\n');
+  // The engine's deploy flow is `deploy-flow.ts` plus `deploy-flow/**`
+  // (go-to-k/cdkd#5835), read in RUN order: each module spliced in at the
+  // entry's call of it, so a guard-above-anchor check reads the order the
+  // flow runs in.
+  if (relPath === DEPLOY_FLOW) return readDeployFlowInRunOrder(strippedFile);
+  // `cdkd scrub` reads every module, in the order {@link subjectFiles} gives.
+  return subjectFiles(relPath).map(strippedFile).join('\n');
+}
+
+function strippedFile(relPath: string): string {
   return readFileSync(join(repoRoot, relPath), 'utf8')
     .replace(/\/\*[\s\S]*?\*\//g, '')
     .replace(/(^|[^:])\/\/.*$/gm, '$1');
+}
+
+/**
+ * `cdkd scrub` is `scrub.ts` plus every module under `scrub/` (go-to-k/cdkd#5835).
+ * The fences in this file key it as ONE subject, {@link SCRUB}: a path `git grep`
+ * lists under `scrub/` folds onto it ({@link subjectOf}), and reading it reads
+ * every module ({@link subjectFiles}).
+ */
+const SCRUB = 'src/cli/commands/scrub.ts';
+
+/**
+ * `scrubStack` and the two passes it calls, in CALL order. `scrub/stack.ts`
+ * holds every container guard, at the head of `scrubStack`, and the passes run
+ * only below them (pinned in "the scrubStack passes run only below its
+ * guards"). Read LAST and in this order, so a guard-above-anchor check reads
+ * the order the code runs in, and a module that reads a container from
+ * anywhere else sorts ABOVE the guards and so must carry its own.
+ */
+const SCRUB_STACK_FAMILY = [
+  'src/cli/commands/scrub/stack.ts',
+  'src/cli/commands/scrub/stack-resolve.ts',
+  'src/cli/commands/scrub/stack-rewrite.ts',
+] as const;
+
+/**
+ * `cdkd refactor` is `refactor.ts` plus every module under `refactor/`
+ * (go-to-k/cdkd#5835), keyed as ONE subject, {@link REFACTOR}, the same way as
+ * {@link SCRUB}. Its modules are read in {@link REFACTOR_ORDER}, the order the
+ * declarations had in the one file before the split: the planner (whose
+ * container and row guards precede its first orphans read and its first
+ * rename) above the apply, above the command that calls both. A module on disk
+ * that the list does not name fails the "read order" case by name.
+ */
+const REFACTOR = 'src/cli/commands/refactor.ts';
+const REFACTOR_DIR = 'src/cli/commands/refactor/';
+const REFACTOR_ORDER = ['plan.ts', 'apply.ts', 'command.ts'] as const;
+/** The modules under `refactor/`, the directory read recursively. */
+function refactorModules(): string[] {
+  return readdirSync(join(repoRoot, REFACTOR_DIR), { recursive: true, encoding: 'utf8' })
+    .filter((name) => name.endsWith('.ts'))
+    .map((name) => name.split('\\').join('/'));
+}
+
+describe("the refactor family's read order (go-to-k/cdkd#5835)", () => {
+  it('names exactly the modules on disk, so a renamed or added module fails here by name', () => {
+    expect(refactorModules().sort()).toEqual([...REFACTOR_ORDER].sort());
+  });
+});
+
+/**
+ * `cdkd rollback` is `rollback.ts` plus every module under `rollback/`
+ * (go-to-k/cdkd#5835), keyed as ONE subject, {@link ROLLBACK}, the same way as
+ * {@link REFACTOR}. Its modules are read in {@link ROLLBACK_ORDER}, the order
+ * their declarations had in the one file before the split: the label and
+ * option helpers and the region guard above `rollbackCommand`, whose replay
+ * body (`replay.ts`, holding every container and row guard above its first
+ * read and its `saveState`) ran inside it, above the plan preview it calls. A
+ * module on disk that the list does not name fails the "read order" case by
+ * name.
+ */
+const ROLLBACK = 'src/cli/commands/rollback.ts';
+const ROLLBACK_DIR = 'src/cli/commands/rollback/';
+const ROLLBACK_ORDER = [
+  'render.ts',
+  'options.ts',
+  'guards.ts',
+  'command.ts',
+  // go-to-k/cdkd#7421: the record `replay.ts` replays over, split out ahead of its first read.
+  'first-deploy-record.ts',
+  // go-to-k/cdkd#7524: the superseded segments `replay.ts` sets aside before its plan.
+  'superseded-segments.ts',
+  // go-to-k/cdkd#7704: the create-token ledger's let-go and the first deploy's
+  // record removal, which `replay.ts` calls.
+  'ledger-hold.ts',
+  'replay.ts',
+  'deferred-readers.ts',
+  'preview.ts',
+] as const;
+/** The modules under `rollback/`, the directory read recursively. */
+function rollbackModules(): string[] {
+  return readdirSync(join(repoRoot, ROLLBACK_DIR), { recursive: true, encoding: 'utf8' })
+    .filter((name) => name.endsWith('.ts'))
+    .map((name) => name.split('\\').join('/'));
+}
+
+describe("the rollback family's read order (go-to-k/cdkd#5835)", () => {
+  it('names exactly the modules on disk, so a renamed or added module fails here by name', () => {
+    expect(rollbackModules().sort()).toEqual([...ROLLBACK_ORDER].sort());
+  });
+});
+
+/**
+ * The shared destroy runner is `destroy-runner.ts` plus every module under
+ * `destroy-runner/` (go-to-k/cdkd#5835), keyed as ONE subject,
+ * {@link DESTROY_RUNNER}, the same way as {@link ROLLBACK}. Its modules are read
+ * in {@link DESTROY_RUNNER_ORDER} for the presence checks only. No dominance
+ * check reads that join: see {@link DESTROY_RUNNER_RUN}. A module on disk that
+ * the list does not name fails the "read order" case by name.
+ */
+const DESTROY_RUNNER = 'src/cli/commands/destroy-runner.ts';
+const DESTROY_RUNNER_DIR = 'src/cli/commands/destroy-runner/';
+const DESTROY_RUNNER_ORDER = [
+  'types.ts',
+  'helpers.ts',
+  'preflight.ts',
+  'child-records.ts',
+  'emulator-custom-resources.ts',
+  'run.ts',
+  'under-lock.ts',
+  'under-lock-steps.ts',
+  'superseded-schedule.ts',
+  'delete-dag.ts',
+  'delete-resource.ts',
+  'protection-refusal-hint.ts',
+  'state-and-receiver.ts',
+  'ledger-only-creates.ts',
+] as const;
+/** The modules under `destroy-runner/`, the directory read recursively. */
+function destroyRunnerModules(): string[] {
+  return readdirSync(join(repoRoot, DESTROY_RUNNER_DIR), { recursive: true, encoding: 'utf8' })
+    .filter((name) => name.endsWith('.ts'))
+    .map((name) => name.split('\\').join('/'));
+}
+
+describe("the destroy-runner family's read order (go-to-k/cdkd#5835)", () => {
+  it('names exactly the modules on disk, so a renamed or added module fails here by name', () => {
+    expect(destroyRunnerModules().sort()).toEqual([...DESTROY_RUNNER_ORDER].sort());
+  });
+});
+
+/**
+ * `destroyStackInRegion`'s module, the helper module holding its entry
+ * refusals, and the one CALL that runs them (go-to-k/cdkd#5835).
+ *
+ * The destroy runner's DOMINANCE checks never read {@link code}: it joins the
+ * modules in {@link DESTROY_RUNNER_ORDER}, which puts every refusal in
+ * `preflight.ts` above every read in `run.ts` whatever order `run.ts` calls
+ * them in, so a dominance check across that join passes over nothing (review
+ * of the split). They read `run.ts` ALONE through {@link dominanceView}, with the
+ * helper CALL standing for the refusals; that the helper refuses before it
+ * hands control back is pinned on its own body, in `preflight.ts` alone, by
+ * the "entry refusals" describe below.
+ */
+const DESTROY_RUNNER_RUN = `${DESTROY_RUNNER_DIR}run.ts`;
+const DESTROY_RUNNER_PREFLIGHT = `${DESTROY_RUNNER_DIR}preflight.ts`;
+const DESTROY_RUNNER_ENTRY_CALL = 'refuseMalformedRecordAndLoadJournaledOrphans(';
+
+/** One module, comments stripped, with a floor: an empty read passes every bound. */
+function strippedModule(relPath: string): string {
+  const src = strippedFile(relPath);
+  if (src.trim().length === 0) throw new Error(`${relPath} is empty; update DESTROY_RUNNER_ORDER`);
+  return src;
+}
+
+/**
+ * The text and guard spellings a dominance check reads for `file`. Every
+ * subject but the destroy runner reads {@link code} with its own spellings;
+ * the destroy runner reads `run.ts` alone with `runSpellings`, which default
+ * to the entry-helper call (see {@link DESTROY_RUNNER_RUN}).
+ */
+function dominanceView(
+  file: string,
+  spellings: readonly string[],
+  runSpellings: readonly string[] = [DESTROY_RUNNER_ENTRY_CALL]
+): { src: string; spellings: readonly string[] } {
+  if (file !== DESTROY_RUNNER) return { src: code(file), spellings };
+  return { src: strippedModule(DESTROY_RUNNER_RUN), spellings: runSpellings };
+}
+
+describe("destroy-runner's entry refusals, pinned per module (go-to-k/cdkd#5835)", () => {
+  /** The five container / row refusals the helper owes, each on the LOADED record. */
+  const ENTRY_REFUSALS = [
+    'refuseMalformedResourcesForDestroy(state,',
+    'refuseMalformedResourceEntriesForDestroy(state,',
+    'refuseMalformedResourcePropertiesForDestroy(state,',
+    'refuseMalformedOrphansForDestroy(state,',
+    'refuseMalformedOrphanRecordsForDestroy(state,',
+  ];
+
+  it('run.ts calls the entry helper ONCE, above its first read of the record and every later step', () => {
+    const run = strippedModule(DESTROY_RUNNER_RUN);
+    const callAt = run.indexOf(DESTROY_RUNNER_ENTRY_CALL);
+    expect(
+      callAt,
+      `${DESTROY_RUNNER_RUN} no longer calls \`${DESTROY_RUNNER_ENTRY_CALL}\`, so no entry ` +
+        `refusal runs before the destroy reads the record.`
+    ).toBeGreaterThan(-1);
+    // The `import` clause carries no `(`, so a second hit is a second CALL —
+    // and `indexOf` would then speak only for the first.
+    expect(run.indexOf(DESTROY_RUNNER_ENTRY_CALL, callAt + 1), 'a second entry-helper call').toBe(-1);
+    for (const read of [
+      // The record's own containers, each at its first read in this module.
+      'state.resources',
+      'state.orphans',
+      'supersededResourcesOf(',
+      'holdsSupersededResources(',
+      // The steps that act on the record: the empty-stack fast path, the
+      // pre-confirmation listing and the delete under the lock.
+      'destroyEmptyStack(',
+      'announceOrphansAndConfirm(',
+      'destroyStackUnderLock(',
+    ]) {
+      const readAt = run.indexOf(read);
+      expect(
+        readAt,
+        `${DESTROY_RUNNER_RUN} no longer contains \`${read}\`; this anchor is stale.`
+      ).toBeGreaterThan(-1);
+      expect(
+        callAt,
+        `${DESTROY_RUNNER_RUN} reaches \`${read}\` BEFORE it calls the entry refusals, so an ` +
+          `unreadable record is counted or acted on unrefused (go-to-k/cdkd#3161, #3379, #3500).`
+      ).toBeLessThan(readAt);
+    }
+  });
+
+  it('the helper refuses before it reads the record or hands control back', () => {
+    const preflight = strippedModule(DESTROY_RUNNER_PREFLIGHT);
+    const start = preflight.indexOf(`export async function ${DESTROY_RUNNER_ENTRY_CALL}`);
+    expect(start, `${DESTROY_RUNNER_PREFLIGHT} no longer defines the entry helper`).toBeGreaterThan(-1);
+    // The parameter list's closing brace is `}: EntryChecksFrame`, so the first
+    // column-0 `}` on its own line closes the BODY.
+    const end = preflight.indexOf('\n}\n', start);
+    expect(end, 'the entry helper body has no end').toBeGreaterThan(start);
+    const body = preflight.slice(start, end);
+    // Every way control or the record leaves the refusals' reach: an `await`
+    // yields to the caller, a `return` hands back, and a read of either
+    // container acts on what the refusals have not yet passed. `\b` keeps
+    // `Awaited` / `ReturnType` in the signature from matching.
+    const exits = [/\bawait\b/, /\breturn\b/, /state\.orphans/, /state\.resources/].map((re) => {
+      const at = body.search(re);
+      expect(at, `the entry helper body no longer contains ${re}; this bound is stale`).toBeGreaterThan(-1);
+      return at;
+    });
+    const firstExit = Math.min(...exits);
+    for (const refusal of ENTRY_REFUSALS) {
+      const at = body.indexOf(refusal);
+      expect(
+        at,
+        `the entry helper no longer calls \`${refusal}\`, so the record it guards reaches ` +
+          `${DESTROY_RUNNER_RUN} unrefused.`
+      ).toBeGreaterThan(-1);
+      expect(
+        at,
+        `the entry helper calls \`${refusal}\` after it awaits, returns or reads the record.`
+      ).toBeLessThan(firstExit);
+    }
+  });
+});
+
+/** The repo-relative files a fence subject reads: every scrub module for {@link SCRUB}. */
+function subjectFiles(relPath: string): string[] {
+  if (relPath === DESTROY_RUNNER) {
+    const files = [
+      DESTROY_RUNNER,
+      ...DESTROY_RUNNER_ORDER.map((name) => `${DESTROY_RUNNER_DIR}${name}`),
+    ];
+    for (const file of files) {
+      // A per-file floor, for the reason the refactor family's carries.
+      if (readFileSync(join(repoRoot, file), 'utf8').trim().length === 0) {
+        throw new Error(`${file} is empty; update DESTROY_RUNNER_ORDER`);
+      }
+    }
+    return files;
+  }
+  if (relPath === ROLLBACK) {
+    const files = [ROLLBACK, ...ROLLBACK_ORDER.map((name) => `${ROLLBACK_DIR}${name}`)];
+    for (const file of files) {
+      // A per-file floor, for the reason the refactor family's carries.
+      if (readFileSync(join(repoRoot, file), 'utf8').trim().length === 0) {
+        throw new Error(`${file} is empty; update ROLLBACK_ORDER`);
+      }
+    }
+    return files;
+  }
+  if (relPath === REFACTOR) {
+    const files = [REFACTOR, ...REFACTOR_ORDER.map((name) => `${REFACTOR_DIR}${name}`)];
+    for (const file of files) {
+      // A per-file floor: a listed module that is gone or empty would read as
+      // nothing and let every dominance check below pass over it.
+      if (readFileSync(join(repoRoot, file), 'utf8').trim().length === 0) {
+        throw new Error(`${file} is empty; update REFACTOR_ORDER`);
+      }
+    }
+    return files;
+  }
+  if (relPath !== SCRUB) return [relPath];
+  const all = scrubSourcePaths();
+  for (const file of SCRUB_STACK_FAMILY) {
+    if (!all.includes(file)) throw new Error(`${file} is gone; update SCRUB_STACK_FAMILY`);
+  }
+  const family: readonly string[] = SCRUB_STACK_FAMILY;
+  return [...all.filter((file) => !family.includes(file)), ...family];
+}
+
+/**
+ * The fence subject a `git grep` path belongs to: every scrub module is
+ * {@link SCRUB}, every refactor module {@link REFACTOR}, every rollback module
+ * {@link ROLLBACK}, every destroy-runner module {@link DESTROY_RUNNER}.
+ */
+function subjectOf(file: string): string {
+  if (file.startsWith(DESTROY_RUNNER_DIR)) return DESTROY_RUNNER;
+  if (file.startsWith(REFACTOR_DIR)) return REFACTOR;
+  if (file.startsWith(DEPLOY_FLOW_DIR)) return DEPLOY_FLOW;
+  if (file.startsWith(ROLLBACK_DIR)) return ROLLBACK;
+  return file.startsWith('src/cli/commands/scrub/') ? SCRUB : file;
+}
+
+/** A subject's raw text (comments kept), every module joined for {@link SCRUB}. */
+function rawSource(relPath: string): string {
+  if (relPath === DEPLOY_FLOW) return readDeployFlowInRunOrder();
+  return subjectFiles(relPath)
+    .map((file) => readFileSync(join(repoRoot, file), 'utf8'))
+    .join('\n');
+}
+
+/** The key the fences below use for the whole `cdkd import` family. */
+const IMPORT_COMMAND = 'src/cli/commands/import.ts';
+
+/**
+ * {@link code} for every file of the module's family — the re-exporting
+ * `malformed-resources-bag.ts` and its `malformed-resources-bag/` directory —
+ * joined in {@link malformedBagSourceFiles} order. A whole-module scan (a
+ * census, a count) reads this, so a function in any companion file counts.
+ */
+function familyCode(): string {
+  return malformedBagSourceFiles().map(code).join('\n');
+}
+
+/**
+ * {@link code} of the ONE family file that declares `decl`, so a fence slicing
+ * a function's body never runs past the end of its file into a sibling's.
+ * Throws when no file, or more than one, holds it.
+ */
+function familyCodeDeclaring(decl: string): string {
+  const holders = malformedBagSourceFiles()
+    .map(code)
+    .filter((src) => src.includes(decl));
+  if (holders.length !== 1) {
+    throw new Error(`${holders.length} malformed-resources-bag files declare \`${decl}\`; expected exactly 1`);
+  }
+  return holders[0]!;
 }
 
 /**
@@ -330,7 +785,7 @@ describe('unreadableResourceEntries', () => {
     // `typeof bag !== 'boolean' && !hasReadableResources(state)` is caught by
     // nothing at all. Read from comment-stripped source, so the prose above the
     // guard cannot satisfy it.
-    const module = code('src/state/malformed-resources-bag.ts');
+    const module = familyCodeDeclaring('export function unreadableResourceEntries(');
     const fn = module.slice(module.indexOf('export function unreadableResourceEntries'));
     const body = fn.slice(0, fn.indexOf('\n}\n'));
     // UNCONDITIONAL, and that is the part a presence-and-position check misses:
@@ -2929,7 +3384,11 @@ describe('the user-facing text', () => {
     // `[\s\S]*?` span ran past an arm's closing brace and swallowed the next
     // one, which made this fence red for the wrong reason while looking right.
     // `unverifiableReads` appears exactly once per ScrubStackResult literal.
-    const src = code('src/cli/commands/scrub.ts');
+    // `scrubStack`'s head (the repair, the pass calls, the masking boundary)
+    // is `scrub/stack.ts`; every literal it returns AFTER the repair is built
+    // by the two passes it calls between them (go-to-k/cdkd#5835), so their
+    // modules are read whole and the calls are pinned inside the span.
+    const src = code('src/cli/commands/scrub/stack.ts');
     const repairAt = src.indexOf('repairMalformedResourcesForReadOnly(state)');
     expect(repairAt, 'scrub no longer repairs under --dry-run').toBeGreaterThan(-1);
     // A CODE anchor, and specifically the CALL in scrubStack's masking-boundary
@@ -2943,7 +3402,19 @@ describe('the user-facing text', () => {
     expect(endAt, "scrubStack's masking boundary moved; this fence's end anchor is gone").
       toBeGreaterThan(repairAt);
 
-    const body = src.slice(repairAt, endAt);
+    const head = src.slice(repairAt, endAt);
+    for (const pass of ['scrubStackResolvePass(', 'scrubStackRewritePass(']) {
+      expect(
+        head.split(pass).length - 1,
+        `scrubStack no longer calls ${pass} exactly once between the repair and its masking ` +
+          'boundary, so the literals that pass returns are not the ones this fence reads'
+      ).toBe(1);
+    }
+    const body = [
+      head,
+      code('src/cli/commands/scrub/stack-resolve.ts'),
+      code('src/cli/commands/scrub/stack-rewrite.ts'),
+    ].join('\n');
 
     // PER LITERAL, not a union total. B1 was a DISTRIBUTION defect — one arm
     // carried the spread twice and the other zero — so `2 spreads across 2
@@ -3025,7 +3496,7 @@ describe('the user-facing text', () => {
       branch.indexOf('malformedRecords.length > 0'),
       'the finding is raised BELOW `options.fail`, so ScrubNeededError (exit 1, silent) fires ' +
         'first and reports "scrub found a leak" for a record scrub could not read.'
-    ).toBeLessThan(branch.indexOf('if (options.fail)'));
+    ).toBeLessThan(branch.indexOf('if (options.fail'));
 
     // The `outputs` half gets BOTH assertions too (review of
     // go-to-k/cdkd#3206). Its first cut asserted only that the identifier
@@ -3049,12 +3520,12 @@ describe('the user-facing text', () => {
     expect(
       branch.indexOf('malformedOrphanRecords.length > 0'),
       'the orphans finding is raised BELOW `options.fail`, so ScrubNeededError fires first.'
-    ).toBeLessThan(branch.indexOf('if (options.fail)'));
+    ).toBeLessThan(branch.indexOf('if (options.fail'));
     expect(
       branch.indexOf('malformedOutputRecords.length > 0'),
       'the outputs finding is raised BELOW `options.fail`, so ScrubNeededError (exit 1, silent) ' +
         'fires first and reports "scrub found a leak" for outputs scrub could not read.'
-    ).toBeLessThan(branch.indexOf('if (options.fail)'));
+    ).toBeLessThan(branch.indexOf('if (options.fail'));
   });
 });
 
@@ -3074,7 +3545,7 @@ const ORPHAN_READER_FILES = [
   'src/deployment/nested-child-journal.ts',
   // go-to-k/cdkd#4600: the success deploy's foreign-holder scan reads other
   // stacks' rollback-orphan records.
-  'src/deployment/rollback-executor/journaled-orphans.ts',
+  'src/deployment/rollback-executor/journaled-orphans/foreign-holder-scan.ts',
   // go-to-k/cdkd#5201: `cdkd refactor` reads the records to keep their ids out
   // of a rename, and rewrites their references.
   'src/cli/commands/refactor.ts',
@@ -3095,7 +3566,9 @@ describe('the orphans container guard DOMINATES each reader (go-to-k/cdkd#3379)'
    */
   const ANCHORS: Record<string, string> = {
     'src/deployment/deploy-engine/deploy-flow.ts': 'await engine.stateBackend.saveState(',
-    'src/cli/commands/destroy-runner.ts': 'state.orphans ?? []',
+    // `run.ts`'s own count, read against the entry-helper CALL (see
+    // `dominanceView`); the helper's body is pinned separately.
+    'src/cli/commands/destroy-runner.ts': '(state.orphans ?? []).length',
     'src/cli/commands/rollback.ts': 'orphansAfterRollback(',
     'src/cli/commands/scrub.ts': 'state.orphans ?? []',
     'src/cli/commands/import.ts': 'orphansCarriedFrom(',
@@ -3103,7 +3576,7 @@ describe('the orphans container guard DOMINATES each reader (go-to-k/cdkd#3379)'
     // Issue #3754: the nested-child revert saves the child record with the
     // orphans its replay minted.
     'src/deployment/nested-child-journal.ts': 'orphansAfterRollback(',
-    'src/deployment/rollback-executor/journaled-orphans.ts': 'state.orphans ?? []',
+    'src/deployment/rollback-executor/journaled-orphans/foreign-holder-scan.ts': 'state.orphans ?? []',
     'src/cli/commands/refactor.ts': 'Array.isArray(state.orphans)',
   };
   const SPELLINGS = [
@@ -3114,8 +3587,8 @@ describe('the orphans container guard DOMINATES each reader (go-to-k/cdkd#3379)'
   ];
 
   it.each(Object.keys(ANCHORS))('%s guards above its first container read', (file) => {
-    const src = code(file);
-    const positions = SPELLINGS.map((call) => src.indexOf(call)).filter((at) => at > -1);
+    const { src, spellings } = dominanceView(file, SPELLINGS);
+    const positions = spellings.map((call) => src.indexOf(call)).filter((at) => at > -1);
     expect(
       positions.length,
       `${file} contains none of the guard spellings this fence knows about, so it would pass ` +
@@ -3140,55 +3613,149 @@ describe('the orphans container guard DOMINATES each reader (go-to-k/cdkd#3379)'
     // Derived from the tree, never from the list above: a file that starts
     // reading the container and is not anchored fails here. Read from
     // COMMENT-STRIPPED code — `orphan-adoption.ts` and `rollback-executor/types.ts`
-    // name `StackState.orphans` in prose only, and `orphan-rewriter.ts` holds
+    // name `StackState.orphans` in prose only, and `orphan-rewriter/attribute-fetcher.ts` holds
     // an unrelated `this.orphans` field — so a prose mention cannot add a file
     // and, more importantly, cannot excuse one.
-    const listed = spawnSync('git', ['grep', '-l', 'orphans', '--', 'src'], {
-      cwd: repoRoot,
-      encoding: 'utf8',
-    })
-      .stdout.split('\n')
-      .filter(Boolean);
+    const listed = [
+      ...new Set(
+        spawnSync('git', ['grep', '-l', 'orphans', '--', 'src'], {
+          cwd: repoRoot,
+          encoding: 'utf8',
+        })
+          .stdout.split('\n')
+          .filter(Boolean)
+          .map(subjectOf)
+      ),
+    ];
     expect(listed.length, 'the grep stopped matching; this fence is reading nothing').toBeGreaterThan(5);
-    const readers = listed.filter((file) => {
-      if (file === 'src/state/malformed-resources-bag.ts' || file === 'src/types/state.ts') return false;
+    const readers = [...new Set(listed.map(asFencedPath))].filter((file) => {
+      // `src/types/state.ts` declares the container and carries it forward; its
+      // record shapes and helpers live in `src/types/state/` (go-to-k/cdkd#5835).
+      if (
+        isMalformedBagSourceFile(file) ||
+        file === 'src/types/state.ts' ||
+        file.startsWith('src/types/state/')
+      ) {
+        return false;
+      }
       // `diff.ts` receives the already-repaired state from `loadStateOrEmpty`
       // rather than loading one, so its read is dominated by that file's guard.
       if (file === 'src/cli/commands/diff.ts') return false;
-      // `deploy-engine/rollback.ts` (#4200) reads the container only inside
-      // `adoptRollbackOrphans`, reachable only through the deploy flow's
-      // `await adoptRollbackOrphans(` — the ROW anchor below, pinned under the
-      // engine's guard — and `settleJournalAfterSuccess` (#4600), reached only
+      // `deploy-engine/rollback.ts` (#4200; its bodies in `rollback/` since
+      // go-to-k/cdkd#5835) reads the container only inside
+      // `adoptRollbackOrphans` (`rollback/adopt-orphans.ts`), reachable only
+      // through the deploy flow's `await adoptRollbackOrphans(` — the ROW
+      // anchor below, pinned under the engine's guard — and
+      // `settleJournalAfterSuccess` (#4600, `rollback/settle.ts`), reached only
       // from the deploy flow below its guard. Pinned in the next case.
-      if (file === 'src/deployment/deploy-engine/rollback.ts') return false;
-      // The engine host reads the container only in `redactStateForPersist`,
+      if (file === 'src/deployment/deploy-engine/rollback/adopt-orphans.ts') return false;
+      if (file === 'src/deployment/deploy-engine/rollback/settle.ts') return false;
+      // The engine host reads the container only in `redactStateForPersist`
+      // (its body in `deploy-engine/state-persist.ts`, go-to-k/cdkd#5835),
       // and `deploy-engine/execute.ts` only inside `executeDeployment` /
       // `persistStateAfterOutputFailure`, both reached only through the deploy
       // flow's single `executeDeployment(` below its guard. Pinned below.
       if (file === 'src/deployment/deploy-engine.ts') return false;
+      if (file === 'src/deployment/deploy-engine/state-persist.ts') return false;
       if (file === 'src/deployment/deploy-engine/execute.ts') return false;
+      // `executeDeployment`'s failure path, split out of `execute.ts`
+      // (go-to-k/cdkd#5835): read only inside `rollbackFailedDeploy`, whose
+      // only caller is `executeDeployment`'s catch. Pinned below.
+      if (file === 'src/deployment/deploy-engine/execute/rollback-after-failure.ts') return false;
       // `logical-id-rename.ts` is a pure rewrite whose only caller is
       // `cdkd refactor`, which guards the container and its rows first.
       // Pinned below.
       if (file === 'src/state/logical-id-rename.ts') return false;
       return /[A-Za-z]*[Ss]tate\??\.orphans\b|orphansCarriedFrom\(|orphansAfterRollback\(/.test(code(file));
     });
-    expect([...readers].sort()).toEqual(Object.keys(ANCHORS).sort());
+    // A reader inside the `cdkd import` family is anchored under the family's key.
+    const importFamily = new Set(importSourceFiles());
+    const readerKeys = new Set(readers.map((file) => (importFamily.has(file) ? IMPORT_COMMAND : file)));
+    expect([...readerKeys].sort()).toEqual(Object.keys(ANCHORS).sort());
     // ...and the shared population is that same set, so the ROW fence under
     // this one inherits this tree-derived check instead of re-deriving it.
     expect(Object.keys(ANCHORS).sort()).toEqual([...ORPHAN_READER_FILES].sort());
   });
 
+  it('the scrubStack passes run only below its guards', () => {
+    // `code(SCRUB)` reads `scrubStack`'s two passes AFTER `scrub/stack.ts`, as
+    // though their container reads ran below that file's guards. That holds
+    // only while each pass is called exactly once in the whole scrub source,
+    // from `scrub/stack.ts`, below every container guard (go-to-k/cdkd#5835).
+    const all = code(SCRUB);
+    const head = code('src/cli/commands/scrub/stack.ts');
+    const guards = [
+      'repairMalformedResourcesForReadOnly(',
+      'hasReadableResources(',
+      'repairMalformedResourceEntriesForReadOnly(',
+      'repairMalformedOutputsForReadOnly(',
+      'hasReadableOutputs(',
+      'repairMalformedOrphansForReadOnly(',
+      'repairMalformedOrphanRecordsForReadOnly(',
+      'hasReadableOrphans(',
+      'unreadableOrphanRecords(',
+    ];
+    for (const pass of ['scrubStackResolvePass', 'scrubStackRewritePass']) {
+      const calls = all.split(`${pass}(`).length - 1 - (all.split(`function ${pass}(`).length - 1);
+      expect(calls, `${pass} must be called exactly once in the scrub source`).toBe(1);
+      const callAt = head.indexOf(`${pass}(`);
+      expect(callAt, `scrub/stack.ts no longer calls ${pass}`).toBeGreaterThan(-1);
+      for (const guard of guards) {
+        const guardAt = head.indexOf(guard);
+        expect(guardAt, `scrub/stack.ts no longer calls ${guard}`).toBeGreaterThan(-1);
+        expect(guardAt, `scrub/stack.ts calls ${pass} above ${guard}`).toBeLessThan(callAt);
+      }
+    }
+    // ...and `scrubStack`'s own head reads no container above that container's
+    // guards. The dominance loops below take each spelling's FIRST occurrence
+    // in the whole subject, and `scrub/nested.ts`'s `hasReadableResources(`
+    // sorts above `scrub/stack.ts`, so those loops cannot see a read inserted
+    // in `scrub/stack.ts` above its own guard. Checked here, in that file alone.
+    const containerGuards: Record<string, readonly string[]> = {
+      resources: [
+        'repairMalformedResourcesForReadOnly(',
+        'hasReadableResources(',
+        'repairMalformedResourceEntriesForReadOnly(',
+      ],
+      outputs: ['repairMalformedOutputsForReadOnly(', 'hasReadableOutputs('],
+      orphans: [
+        'repairMalformedOrphansForReadOnly(',
+        'repairMalformedOrphanRecordsForReadOnly(',
+        'hasReadableOrphans(',
+        'unreadableOrphanRecords(',
+      ],
+    };
+    const firstRead = (container: string): number =>
+      head.search(new RegExp(`[A-Za-z]*[Ss]tate\\??\\.${container}\\b`));
+    // Non-vacuity: the head does read the resources bag, below its guards.
+    expect(firstRead('resources'), 'scrub/stack.ts no longer reads state.resources').toBeGreaterThan(-1);
+    for (const [container, spellings] of Object.entries(containerGuards)) {
+      const readAt = firstRead(container);
+      if (readAt < 0) continue;
+      for (const guard of spellings) {
+        expect(
+          head.indexOf(guard),
+          `scrub/stack.ts reads state.${container} above ${guard}`
+        ).toBeLessThan(readAt);
+      }
+    }
+  });
+
   it('pins the two exclusions the derivation above makes', () => {
     // `logical-id-rename.ts` is excluded because `refactor.ts`, its only
     // caller, guards both the container and its rows above every call.
-    const renameCallers = spawnSync('git', ['grep', '-l', 'applyLogicalIdRenames(', '--', 'src'], {
-      cwd: repoRoot,
-      encoding: 'utf8',
-    })
-      .stdout.split('\n')
-      .filter(Boolean)
-      .sort();
+    // Every `refactor/` module folds onto `refactor.ts` ({@link subjectOf}).
+    const renameCallers = [
+      ...new Set(
+        spawnSync('git', ['grep', '-l', 'applyLogicalIdRenames(', '--', 'src'], {
+          cwd: repoRoot,
+          encoding: 'utf8',
+        })
+          .stdout.split('\n')
+          .filter(Boolean)
+          .map(subjectOf)
+      ),
+    ].sort();
     expect(renameCallers).toEqual([
       'src/cli/commands/refactor-move.ts',
       'src/cli/commands/refactor.ts',
@@ -3237,18 +3804,25 @@ describe('the orphans container guard DOMINATES each reader (go-to-k/cdkd#3379)'
         "diff-recursive's repair."
     ).not.toContain('getState(');
     // The engine host's only container read is `redactStateForPersist`, which
-    // runs only on a save, and every save follows the deploy flow's guard.
+    // runs only on a save, and every save follows the deploy flow's guard. Its
+    // body lives in `deploy-engine/state-persist.ts` (go-to-k/cdkd#5835), so
+    // the host is read together with that module: a read in EITHER file outside
+    // the body reds below.
     const reads = (text: string): number =>
       text.split(/[A-Za-z]*[Ss]tate\??\.orphans\b|orphansCarriedFrom\(|orphansAfterRollback\(/).length - 1;
-    const engine = code('src/deployment/deploy-engine.ts');
-    const redactAt = engine.indexOf('redactStateForPersist(state: StackState)');
+    const engine = [
+      code('src/deployment/deploy-engine.ts'),
+      code('src/deployment/deploy-engine/state-persist.ts'),
+    ].join('\n');
+    const redactAt = engine.indexOf('redactStateForPersist(this: DeployEngine, state: StackState)');
     expect(redactAt, 'redactStateForPersist moved or was renamed').toBeGreaterThan(-1);
-    const redactBody = engine.slice(redactAt, engine.indexOf('\n  }\n', redactAt));
+    const redactBody = engine.slice(redactAt, engine.indexOf('\n}\n', redactAt));
     expect(reads(engine), 'the engine host no longer reads the container').toBeGreaterThan(0);
     expect(
       reads(engine),
-      'deploy-engine.ts reads the orphans container outside redactStateForPersist, on a path ' +
-        'the deploy-flow anchor does not cover: give it its own ANCHORS entry.'
+      'deploy-engine.ts / deploy-engine/state-persist.ts read the orphans container outside ' +
+        'redactStateForPersist, on a path the deploy-flow anchor does not cover: give it its ' +
+        'own ANCHORS entry.'
     ).toBe(reads(redactBody));
     // `deploy-engine/execute.ts` reads it only in the two methods the deploy
     // flow reaches through ONE call, placed below that flow's guard.
@@ -3279,8 +3853,11 @@ describe('the orphans container guard DOMINATES each reader (go-to-k/cdkd#3379)'
     // ...and every read in that module sits inside those two functions, so a
     // helper added beside them owes its own anchor rather than riding this one.
     const execute = code('src/deployment/deploy-engine/execute.ts');
+    // go-to-k/cdkd#6398: `executeDeployment` binds the nested cleanup queue
+    // and delegates to the unexported `executeDeploymentBody`, which holds
+    // the reads.
     const executeFnBody = (name: string): string => {
-      const at = execute.indexOf(`export async function ${name}(`);
+      const at = execute.indexOf(`async function ${name}(`);
       expect(at, `${name} moved or was renamed`).toBeGreaterThan(-1);
       return execute.slice(at, execute.indexOf('\n}\n', at));
     };
@@ -3289,12 +3866,47 @@ describe('the orphans container guard DOMINATES each reader (go-to-k/cdkd#3379)'
       reads(execute),
       'deploy-engine/execute.ts reads the orphans container outside executeDeployment / ' +
         'persistStateAfterOutputFailure: give that path its own ANCHORS entry.'
-    ).toBe(reads(executeFnBody('executeDeployment')) + reads(executeFnBody('persistStateAfterOutputFailure')));
-    // `deploy-engine/rollback.ts` is excluded because every container read it
-    // holds is inside `adoptRollbackOrphans`, whose only caller is the deploy
-    // flow's ROW-anchored `await adoptRollbackOrphans(`. A read anywhere else in that
-    // module is reachable some other way and owes its own anchor.
-    const rollback = code('src/deployment/deploy-engine/rollback.ts');
+    ).toBe(reads(executeFnBody('executeDeploymentBody')) + reads(executeFnBody('persistStateAfterOutputFailure')));
+    // go-to-k/cdkd#5835: the post-rollback saves moved to
+    // `execute/rollback-after-failure.ts`. Every read there sits inside
+    // `rollbackFailedDeploy`, called once, from inside `executeDeployment`.
+    const failure = code('src/deployment/deploy-engine/execute/rollback-after-failure.ts');
+    const failureAt = failure.indexOf('export async function rollbackFailedDeploy(');
+    expect(failureAt, 'rollbackFailedDeploy moved or was renamed').toBeGreaterThan(-1);
+    const failureBody = failure.slice(failureAt, failure.indexOf('\n}\n', failureAt));
+    expect(reads(failure), 'execute/rollback-after-failure.ts no longer reads the container').toBeGreaterThan(0);
+    expect(
+      reads(failure),
+      'execute/rollback-after-failure.ts reads the orphans container outside rollbackFailedDeploy: ' +
+        'give that path its own ANCHORS entry.'
+    ).toBe(reads(failureBody));
+    const failureCallers = spawnSync('git', ['grep', '-l', '-e', 'rollbackFailedDeploy(', '--', 'src'], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+    })
+      .stdout.split('\n')
+      .filter(Boolean)
+      .sort();
+    expect(failureCallers, 'rollbackFailedDeploy gained a caller').toEqual([
+      'src/deployment/deploy-engine/execute.ts',
+      'src/deployment/deploy-engine/execute/rollback-after-failure.ts',
+    ]);
+    expect(
+      executeFnBody('executeDeploymentBody').split('rollbackFailedDeploy(').length - 1,
+      'executeDeployment no longer calls rollbackFailedDeploy exactly once'
+    ).toBe(1);
+    expect(
+      execute.split('rollbackFailedDeploy(').length - 1,
+      'execute.ts calls rollbackFailedDeploy outside executeDeployment'
+    ).toBe(1);
+    // `deploy-engine/rollback/adopt-orphans.ts` is excluded because every
+    // container read it holds is inside `adoptRollbackOrphans`, whose only
+    // caller is the deploy flow's ROW-anchored `await adoptRollbackOrphans(`.
+    // A read anywhere else in that module is reachable some other way and owes
+    // its own anchor. (Split out of `deploy-engine/rollback.ts`, go-to-k/cdkd#5835;
+    // every other module of the split is not excluded, so a read there reds
+    // the population case above.)
+    const rollback = code('src/deployment/deploy-engine/rollback/adopt-orphans.ts');
     const fnAt = rollback.indexOf('export async function adoptRollbackOrphans(');
     expect(fnAt, 'adoptRollbackOrphans moved or was renamed').toBeGreaterThan(-1);
     const fnEnd = rollback.indexOf('\n}\n', fnAt);
@@ -3303,32 +3915,49 @@ describe('the orphans container guard DOMINATES each reader (go-to-k/cdkd#3379)'
     // go-to-k/cdkd#4600: `settleJournalAfterSuccess` reads the stack's own
     // container (guarded by the deploy flow, its only caller, below) and each
     // nested child's, which it guards itself with `hasReadableOrphans(`.
-    const settleAt = rollback.indexOf('export async function settleJournalAfterSuccess(');
+    const settle = code('src/deployment/deploy-engine/rollback/settle.ts');
+    const settleAt = settle.indexOf('export async function settleJournalAfterSuccess(');
     expect(settleAt, 'settleJournalAfterSuccess moved or was renamed').toBeGreaterThan(-1);
-    const settleBody = rollback.slice(settleAt, rollback.indexOf('\n}\n', settleAt));
+    const settleBody = settle.slice(settleAt, settle.indexOf('\n}\n', settleAt));
     const childRead = settleBody.indexOf('childState?.orphans');
     expect(childRead, 'the nested child read moved').toBeGreaterThan(-1);
     expect(settleBody.indexOf('hasReadableOrphans(childRecord)'), 'the child read lost its guard').toBeGreaterThan(-1);
     expect(settleBody.indexOf('hasReadableOrphans(childRecord)')).toBeLessThan(childRead);
     // The SAME pattern the population derivation matches (`reads` above), so
     // every shape the exclusion hides is counted.
-    expect(reads(rollback), 'deploy-engine/rollback.ts no longer reads the container').toBeGreaterThan(0);
+    expect(reads(rollback), 'deploy-engine/rollback/adopt-orphans.ts no longer reads the container').toBeGreaterThan(0);
+    expect(reads(settle), 'deploy-engine/rollback/settle.ts no longer reads the container').toBeGreaterThan(0);
     expect(
       reads(rollback),
-      'deploy-engine/rollback.ts reads the orphans container outside adoptRollbackOrphans / ' +
-        'settleJournalAfterSuccess, on a path the engine anchor does not cover: give it its own ANCHORS entry.'
-    ).toBe(reads(fnBody) + reads(settleBody));
-    const settleCallers = spawnSync('git', ['grep', '-l', 'settleJournalAfterSuccess(', '--', 'src'], {
-      cwd: repoRoot,
-      encoding: 'utf8',
-    })
-      .stdout.split('\n')
-      .filter(Boolean)
-      .sort();
+      'deploy-engine/rollback/adopt-orphans.ts reads the orphans container outside adoptRollbackOrphans, ' +
+        'on a path the engine anchor does not cover: give it its own ANCHORS entry.'
+    ).toBe(reads(fnBody));
+    expect(
+      reads(settle),
+      'deploy-engine/rollback/settle.ts reads the orphans container outside settleJournalAfterSuccess, ' +
+        'on a path the engine anchor does not cover: give it its own ANCHORS entry.'
+    ).toBe(reads(settleBody));
+    // A `deploy-flow/` module folds onto the flow ({@link subjectOf}), which
+    // reads it in run order (go-to-k/cdkd#5835).
+    const settleCallers = [
+      ...new Set(
+        spawnSync('git', ['grep', '-l', 'settleJournalAfterSuccess(', '--', 'src'], {
+          cwd: repoRoot,
+          encoding: 'utf8',
+        })
+          .stdout.split('\n')
+          .filter(Boolean)
+          .map(subjectOf)
+      ),
+    ].sort();
     expect(settleCallers, 'settleJournalAfterSuccess gained a caller outside the deploy flow').toEqual([
       'src/deployment/deploy-engine/deploy-flow.ts',
-      'src/deployment/deploy-engine/rollback.ts',
+      'src/deployment/deploy-engine/rollback/settle.ts',
     ]);
+    expect(
+      settle.split('settleJournalAfterSuccess(').length - 1,
+      'deploy-engine/rollback/settle.ts calls settleJournalAfterSuccess itself, outside the deploy flow'
+    ).toBe(1);
     expect(flow.indexOf('settleJournalAfterSuccess('), 'the deploy flow lost its success settle').toBeGreaterThan(-1);
     expect(flow.indexOf('refuseMalformedOrphans(')).toBeLessThan(flow.indexOf('settleJournalAfterSuccess('));
     // ...and the premise that its ONLY caller is the engine's ROW-anchored call:
@@ -3343,11 +3972,11 @@ describe('the orphans container guard DOMINATES each reader (go-to-k/cdkd#3379)'
       .sort();
     expect(callers, 'adoptRollbackOrphans gained a caller outside the engine').toEqual([
       'src/deployment/deploy-engine/deploy-flow.ts',
-      'src/deployment/deploy-engine/rollback.ts',
+      'src/deployment/deploy-engine/rollback/adopt-orphans.ts',
     ]);
     expect(
       rollback.split('adoptRollbackOrphans(').length - 1,
-      'deploy-engine/rollback.ts calls adoptRollbackOrphans itself, outside the engine guard'
+      'deploy-engine/rollback/adopt-orphans.ts calls adoptRollbackOrphans itself, outside the engine guard'
     ).toBe(1);
     expect(
       code('src/deployment/deploy-engine/deploy-flow.ts').split('adoptRollbackOrphans(').length - 1,
@@ -3376,8 +4005,10 @@ describe('the orphans ROW guard DOMINATES each row walk (go-to-k/cdkd#3500)', ()
     // measured exception the container fence pins: reachable only from the save
     // path below the guard.
     'src/deployment/deploy-engine/deploy-flow.ts': 'await adoptRollbackOrphans(',
-    // The pre-confirmation listing, the one thing a destroy does with the rows.
-    'src/cli/commands/destroy-runner.ts': 'displaySafe(entry.logicalId)',
+    // The pre-confirmation listing, the one thing a destroy does with the rows:
+    // `run.ts`'s CALL of it, read against the entry-helper call (see
+    // `dominanceView`).
+    'src/cli/commands/destroy-runner.ts': 'announceOrphansAndConfirm(',
     // The merge that keys on each row's `logicalId`.
     'src/cli/commands/rollback.ts': 'orphansAfterRollback(',
     // The spread that copies every row verbatim into the saved record.
@@ -3389,7 +4020,7 @@ describe('the orphans ROW guard DOMINATES each row walk (go-to-k/cdkd#3500)', ()
     // The merge that keys on each row's `logicalId` (issue #3754).
     'src/deployment/nested-child-journal.ts': 'orphansAfterRollback(',
     // The success deploy's scan, which dereferences each row's `state`.
-    'src/deployment/rollback-executor/journaled-orphans.ts': 'state.orphans ?? []',
+    'src/deployment/rollback-executor/journaled-orphans/foreign-holder-scan.ts': 'state.orphans ?? []',
     // The plan's id set, which dereferences each row's `logicalId`.
     'src/cli/commands/refactor.ts': 'Array.isArray(state.orphans)',
   };
@@ -3458,22 +4089,25 @@ describe('the orphans ROW guard DOMINATES each row walk (go-to-k/cdkd#3500)', ()
    * both of its reads.
    */
   const ROW_PER_CALL_ANCHORS: Record<string, ReadonlyArray<readonly [string, string]>> = {
-    'src/cli/commands/destroy-runner.ts': [
-      // The entry read guards the pre-confirmation listing.
-      ['refuseMalformedOrphanRecordsForDestroy(state,', 'displaySafe(entry.logicalId)'],
+    // `preflight.ts` alone. The ENTRY read's guard is no longer a pair here:
+    // it sits in one function and the listing in another, so their text order
+    // says nothing (go-to-k/cdkd#5835). The "entry refusals" describe pins it
+    // at `run.ts`'s call site instead. This pair is one function's body.
+    'src/cli/commands/destroy-runner/preflight.ts': [
       // The under-lock re-read guards the count `stillEmpty` and `deleteState`
       // act on — a DIFFERENT object, which a concurrent writer can supply.
       [
-        // Wrapped since the account context joined its arguments (go-to-k/cdkd#3909).
-        'refuseMalformedOrphanRecordsForDestroy(\n          recheck.state,',
+        // Wrapped since the account context joined its arguments (go-to-k/cdkd#3909),
+        // indented as `destroyEmptyStack`'s body (go-to-k/cdkd#5835).
+        'refuseMalformedOrphanRecordsForDestroy(\n        recheck.state,',
         '(recheck.state.orphans ?? []).length',
       ],
     ],
   };
 
   it.each(Object.keys(ROW_ANCHORS))('%s guards above its first ROW walk', (file) => {
-    const src = code(file);
-    const positions = ROW_SPELLINGS.map((call) => src.indexOf(call)).filter((at) => at > -1);
+    const { src, spellings } = dominanceView(file, ROW_SPELLINGS);
+    const positions = spellings.map((call) => src.indexOf(call)).filter((at) => at > -1);
     expect(
       positions.length,
       `${file} contains none of the ROW guard spellings this fence knows about, so it would ` +
@@ -3509,7 +4143,7 @@ describe('the orphans ROW guard DOMINATES each row walk (go-to-k/cdkd#3500)', ()
   });
 
   it.each(Object.keys(ROW_PER_CALL_ANCHORS))('%s guards each row read separately', (file) => {
-    const src = code(file);
+    const src = strippedModule(file);
     for (const [call, anchor] of ROW_PER_CALL_ANCHORS[file]!) {
       const callAt = src.indexOf(call);
       expect(
@@ -3701,6 +4335,44 @@ describe('the rendered-container warning (issue go-to-k/cdkd#3187)', () => {
  * read-only one repairs — and these cases pin each site to the right side of
  * it.
  */
+/**
+ * `cdkd import` refuses a malformed record in `importCommand`
+ * (`import/command.ts`), then hands off to `runLockedImport`, which reads the
+ * bags and saves. The dominance fences in this file read the import family as
+ * one text in FILE order, which is not execution order, so this pins the
+ * order that matters: every guard call sits in `import/command.ts` above the
+ * hand-off, and in no other module of the family.
+ */
+describe('cdkd import guards a malformed record before it hands off (#5835 split)', () => {
+  const COMMAND = 'src/cli/commands/import/command.ts';
+  const GUARDS = [
+    'refuseMalformedState(',
+    'refuseMalformedResourceEntriesForImport(',
+    'refuseMalformedOutputs(',
+    'refuseMalformedOrphans(',
+    'refuseMalformedOrphanRecords(',
+  ];
+  const offsets = (src: string, needle: string): number[] => {
+    const out: number[] = [];
+    for (let i = src.indexOf(needle); i !== -1; i = src.indexOf(needle, i + 1)) out.push(i);
+    return out;
+  };
+
+  it.each(GUARDS)('%s runs in importCommand, above runLockedImport(', (guard) => {
+    const src = strippedFile(COMMAND);
+    const handoff = offsets(src, 'runLockedImport(');
+    expect(handoff, 'import/command.ts no longer hands off through runLockedImport(').toHaveLength(1);
+    const calls = offsets(src, guard);
+    expect(calls.length, `${guard} is no longer called in ${COMMAND}`).toBeGreaterThan(0);
+    for (const at of calls) {
+      expect(at, `${guard} sits below the runLockedImport hand-off`).toBeLessThan(handoff[0]!);
+    }
+    for (const file of importSourceFiles().filter((f) => f !== COMMAND)) {
+      expect(strippedFile(file).includes(guard), `${guard} is called in ${file}`).toBe(false);
+    }
+  });
+});
+
 describe('write-capable commands refuse; read-only ones repair', () => {
   const REFUSE = [
     'src/cli/commands/scrub.ts',
@@ -3734,8 +4406,8 @@ describe('write-capable commands refuse; read-only ones repair', () => {
    * Every helper in this module that REFUSES on the `resources` container.
    *
    * Derived by grep rather than by recall:
-   *   grep -n "^export function refuseMalformed" \
-   *     src/state/malformed-resources-bag.ts
+   *   grep -rn "^export function refuseMalformed" \
+   *     src/state/malformed-resources-bag/
    * then subtracting the `Outputs`, `ResourceProperties` and `ResourceEntries`
    * families, which the partition case below re-derives so another cannot be
    * added unnoticed.
@@ -3761,7 +4433,7 @@ describe('write-capable commands refuse; read-only ones repair', () => {
    * silently escaping every dominance loop in this file.
    */
   it('every refusal the module exports is classified into exactly one class', () => {
-    const moduleSrc = code('src/state/malformed-resources-bag.ts');
+    const moduleSrc = familyCode();
     const exported = [...moduleSrc.matchAll(/export function (refuseMalformed\w*)\(/g)].map(
       (m) => `${m[1]!}(`
     );
@@ -3865,11 +4537,13 @@ describe('write-capable commands refuse; read-only ones repair', () => {
    * itself read the bag it is being pointed at.
    */
   it('cdkd state orphan reads no resources bag, so the destroy refusal may point at it', () => {
-    const src = code('src/cli/commands/state.ts');
+    // `stateOrphanCommand` moved from `state.ts` into `state/orphan.ts` with the
+    // split (go-to-k/cdkd#5835).
+    const src = code('src/cli/commands/state/orphan.ts');
     const at = src.indexOf('async function stateOrphanCommand');
     expect(at, 'stateOrphanCommand was renamed; this fence is reading nothing').toBeGreaterThan(-1);
-    // Bounded to that function's own body: `state.ts` hosts every `cdkd state`
-    // subcommand, so a whole-file scan would be answered by `state resources`.
+    // Bounded to that function's own body: `state/orphan.ts` also hosts
+    // `state orphan --resource`, which does read the bag.
     const body = src.slice(at, src.indexOf('\nfunction ', at + 1));
     expect(
       body.includes('.resources'),
@@ -3984,8 +4658,11 @@ describe('write-capable commands refuse; read-only ones repair', () => {
       // than every dereference index, so a fence reading a FIXED pair passed
       // over nothing on a file refusing through a third spelling — and
       // go-to-k/cdkd#3161 added two such files.
-      const positions = [...RESOURCES_REFUSAL_SPELLINGS, 'hasReadableResources(']
-        .map((call) => src.indexOf(call))
+      // The destroy runner reads `run.ts` alone against its entry-helper call
+      // (see `dominanceView`).
+      const view = dominanceView(file, [...RESOURCES_REFUSAL_SPELLINGS, 'hasReadableResources(']);
+      const positions = view.spellings
+        .map((call) => view.src.indexOf(call))
         .filter((at) => at > -1);
       expect(
         positions.length,
@@ -3995,7 +4672,7 @@ describe('write-capable commands refuse; read-only ones repair', () => {
       ).toBeGreaterThan(0);
       const refusalAt = Math.max(...positions);
       const derefAt = FIRST_DEREF[file]!;
-      const derefIndex = src.indexOf(derefAt);
+      const derefIndex = view.src.indexOf(derefAt);
       expect(
         derefIndex,
         `${file} no longer contains its first bag dereference \`${derefAt}\`; this fence's ` +
@@ -4072,11 +4749,14 @@ describe('write-capable commands refuse; read-only ones repair', () => {
    * records for this file.
    */
   it('src/provisioning/providers/nested-stack-provider.ts REFUSES a malformed CHILD resources bag', () => {
-    const file = 'src/provisioning/providers/nested-stack-provider.ts';
+    // `delete()`'s body lives in the provider's companion directory
+    // (go-to-k/cdkd#5835); the dominance below is within that one body.
+    const file = 'src/provisioning/providers/nested-stack/delete.ts';
     const src = code(file);
-    // The premise. If it ever writes state directly it belongs in REFUSE.
+    // The premise, over the WHOLE provider family. If it ever writes state
+    // directly it belongs in REFUSE.
     expect(
-      src.includes('saveState('),
+      nestedStackProviderFamilyCode().includes('saveState('),
       `${file} now writes state directly; move it into REFUSE.`
     ).toBe(false);
     expect(
@@ -4179,8 +4859,8 @@ describe('write-capable commands refuse; read-only ones repair', () => {
    * `hasReadableOutputs`, so the VERDICT stays singular.
    *
    * Derived by grep rather than by recall:
-   *   grep -n "^export function refuseMalformed.*Outputs" \
-   *     src/state/malformed-resources-bag.ts
+   *   grep -rn "^export function refuseMalformed.*Outputs" \
+   *     src/state/malformed-resources-bag/
    */
   const REFUSAL_SPELLINGS = [
     'refuseMalformedOutputs(',
@@ -4191,7 +4871,7 @@ describe('write-capable commands refuse; read-only ones repair', () => {
   it('REFUSAL_SPELLINGS names every outputs refusal the module exports', () => {
     // A fence listing spellings goes inert the moment a sixth is added and not
     // listed — the population is derived from the MODULE, never from this list.
-    const moduleSrc = code('src/state/malformed-resources-bag.ts');
+    const moduleSrc = familyCode();
     const exported = [...moduleSrc.matchAll(/export function (refuseMalformed\w*Outputs\w*)\(/g)]
       .map((m) => `${m[1]!}(`)
       .sort();
@@ -4377,8 +5057,12 @@ describe('write-capable commands refuse; read-only ones repair', () => {
       // dereference index, so a fence reading a fixed pair would pass
       // VACUOUSLY on a file refusing through a third spelling. go-to-k/cdkd#3207
       // added exactly such a file.
-      const positions = [...REFUSAL_SPELLINGS, 'hasReadableOutputs(']
-        .map((call) => src.indexOf(call))
+      // The destroy runner's refusal is inline in `run.ts`, read alone with the
+      // same spellings (see `dominanceView`).
+      const outputsSpellings = [...REFUSAL_SPELLINGS, 'hasReadableOutputs('];
+      const view = dominanceView(file, outputsSpellings, outputsSpellings);
+      const positions = view.spellings
+        .map((call) => view.src.indexOf(call))
         .filter((at) => at > -1);
       expect(
         positions.length,
@@ -4387,7 +5071,7 @@ describe('write-capable commands refuse; read-only ones repair', () => {
       ).toBeGreaterThan(0);
       const refusalAt = Math.max(...positions);
       const derefAt = FIRST_OUTPUTS_USE[file]!;
-      const derefIndex = src.indexOf(derefAt);
+      const derefIndex = view.src.indexOf(derefAt);
       expect(
         derefIndex,
         `${file} no longer contains its first outputs use \`${derefAt}\`; this fence's anchor ` +
@@ -4409,12 +5093,14 @@ describe('write-capable commands refuse; read-only ones repair', () => {
    * premise it actually rests on.
    */
   it('src/provisioning/providers/nested-stack-provider.ts REFUSES — its caller persists the result', () => {
-    const file = 'src/provisioning/providers/nested-stack-provider.ts';
+    // `readChildOutputsAsAttributes` lives in the provider's companion
+    // directory (go-to-k/cdkd#5835); the dominance below is within that body.
+    const file = 'src/provisioning/providers/nested-stack/outputs.ts';
     const src = code(file);
-    // The premise: it writes no state itself. If that ever stops being true it
-    // belongs in OUTPUTS_REFUSE with the rest.
+    // The premise, over the WHOLE provider family: it writes no state itself.
+    // If that ever stops being true it belongs in OUTPUTS_REFUSE with the rest.
     expect(
-      src.includes('saveState('),
+      nestedStackProviderFamilyCode().includes('saveState('),
       `${file} now writes state directly; move it into OUTPUTS_REFUSE.`
     ).toBe(false);
     expect(
@@ -4554,7 +5240,20 @@ describe('write-capable commands refuse; read-only ones repair', () => {
    * see the lookups its caller already made.
    */
   it('src/analyzer/outputs-diff.ts admits the stored bag through the SHARED predicate', () => {
-    const src = code('src/analyzer/outputs-diff.ts');
+    // `src/analyzer/outputs-diff.ts` re-exports the modules split out under
+    // `outputs-diff/` (go-to-k/cdkd#5835). Read the directory recursively and
+    // fence the ONE module that declares the function, so the body bound and
+    // the import below are both read from the file the code runs in.
+    const dir = 'src/analyzer/outputs-diff/';
+    const modules = readdirSync(join(repoRoot, dir), { recursive: true, encoding: 'utf8' })
+      .filter((name) => name.endsWith('.ts'))
+      .map((name) => `${dir}${name.split('\\').join('/')}`);
+    expect(modules.length, `${dir} holds no modules`).toBeGreaterThan(0);
+    const declaring = ['src/analyzer/outputs-diff.ts', ...modules].filter((file) =>
+      code(file).includes('export function computeOutputsDiff')
+    );
+    expect(declaring, 'computeOutputsDiff was renamed; this fence reads its body').toHaveLength(1);
+    const src = code(declaring[0]!);
     const at = src.indexOf('export function computeOutputsDiff');
     expect(at, 'computeOutputsDiff was renamed; this fence reads its body').toBeGreaterThan(-1);
     // BOUNDED at the next top-level export, not sliced to EOF. The function is
@@ -4579,8 +5278,8 @@ describe('write-capable commands refuse; read-only ones repair', () => {
     // And through the SHARED predicate, not a second spelling of it beside the
     // one `isReadableBag`'s export note exists to keep singular.
     expect(
-      src.includes(`from '../state/malformed-resources-bag.js'`),
-      `src/analyzer/outputs-diff.ts no longer imports the shared predicate.`
+      /from '(\.\.\/)+state\/malformed-resources-bag\.js'/.test(src),
+      `${declaring[0]} no longer imports the shared predicate.`
     ).toBe(true);
   });
 });
@@ -4622,6 +5321,10 @@ describe('the retried refusals are marked non-retryable (issue #3207)', () => {
     // one unusable row, which is the shape the container arm above cannot reach.
     ['orphan rows', () => refuseMalformedOrphanRecords({ orphans: [5] as unknown as StackState['orphans'] }, 'S', 'us-east-1')],
     ['destroy orphan rows', () => refuseMalformedOrphanRecordsForDestroy({ orphans: [5] as unknown as StackState['orphans'] }, 'S', 'us-east-1')],
+    // Not a container refusal, but a refusal all the same: a destroy over a
+    // resource-bearing record whose body region diverged from its key. Same
+    // persisted-record verdict, so the same marker.
+    ['divergent record region', () => refuseDivergentRecordRegionForDestroy(state({ A: { physicalId: 'p', resourceType: 'T' } }), 'S', 'us-east-1', 'eu-west-1')],
   ] as const;
 
   /**
@@ -4686,19 +5389,27 @@ describe('the retried refusals are marked non-retryable (issue #3207)', () => {
   };
 
   it('every refusal the module exports is either marked or a NAMED exception', () => {
-    const moduleSrc = code('src/state/malformed-resources-bag.ts');
-    const exported = [...moduleSrc.matchAll(/export function (refuseMalformed\w*)\(/g)].map(
+    const moduleSrc = familyCode();
+    // Every `refuse*` export, not only `refuseMalformed*`: the marker is owed by
+    // every refusal the module raises, and `refuseDivergentRecordRegionForDestroy`
+    // is one whose name the narrower pattern misses.
+    const exported = [...moduleSrc.matchAll(/export function (refuse[A-Z]\w*)\(/g)].map(
       (m) => `${m[1]!}(`
     );
-    expect(exported.length, 'the grep stopped matching; this fence is reading nothing').toBe(24);
+    expect(exported.length, 'the grep stopped matching; this fence is reading nothing').toBe(25);
+    expect(exported).toContain('refuseDivergentRecordRegionForDestroy(');
     // A refusal is MARKED when its body reaches `markNonRetryable`. Read from
     // the body rather than from the RETRIED table, so the two instruments stay
     // independent — the table proves the marker is SET at runtime, this proves
     // no export was left out of the table by omission.
     const marked = exported.filter((name) => {
-      const at = moduleSrc.indexOf(`export function ${name.slice(0, -1)}(`);
-      const end = moduleSrc.indexOf('\nexport function ', at + 1);
-      const body = moduleSrc.slice(at, end === -1 ? undefined : end);
+      // The body is sliced from the ONE file declaring it, so the last export
+      // of a companion file cannot borrow the next file's code.
+      const decl = `export function ${name.slice(0, -1)}(`;
+      const fileSrc = familyCodeDeclaring(decl);
+      const at = fileSrc.indexOf(decl);
+      const end = fileSrc.indexOf('\nexport function ', at + 1);
+      const body = fileSrc.slice(at, end === -1 ? undefined : end);
       return body.includes('markNonRetryable(');
     });
     const unmarked = exported.filter((n) => !marked.includes(n));
@@ -4747,7 +5458,15 @@ describe('every repair the module exports is classified and has its read-only ca
    * `mentions` every use, an import specifier included. A file the parser
    * reports a diagnostic on REFUSES rather than contributing nothing.
    */
-  function repairUses(relPath: string): { calls: Set<string>; mentions: Set<string> } {
+  function repairUses(
+    relPath: string,
+    // For the re-exporting `malformed-resources-bag.ts` ONLY: a same-name
+    // `export { repairMalformedX } from './malformed-resources-bag/….js'` is
+    // the module's public surface, not a use. An ALIASED re-export
+    // (`repairMalformedX as y`) is still counted, because its callers would
+    // call `y` and escape REPAIR_CALLERS.
+    { skipSameNameReexports = false }: { skipSameNameReexports?: boolean } = {}
+  ): { calls: Set<string>; mentions: Set<string> } {
     const sf = ts.createSourceFile(
       relPath,
       readFileSync(join(repoRoot, relPath), 'utf8'),
@@ -4775,7 +5494,15 @@ describe('every repair the module exports is classified and has its read-only ca
         const isDeclarationName =
           (ts.isFunctionDeclaration(parent) || ts.isVariableDeclaration(parent)) &&
           parent.name === node;
-        if (!isDeclarationName) {
+        const isSameNameReexport =
+          skipSameNameReexports &&
+          ts.isExportSpecifier(parent) &&
+          parent.propertyName === undefined &&
+          ts.isExportDeclaration(parent.parent.parent) &&
+          parent.parent.parent.moduleSpecifier !== undefined &&
+          ts.isStringLiteral(parent.parent.parent.moduleSpecifier) &&
+          parent.parent.parent.moduleSpecifier.text.startsWith('./malformed-resources-bag/');
+        if (!isDeclarationName && !isSameNameReexport) {
           mentions.add(node.text);
           // `name(…)` and `ns.name(…)` alike: the callee, or the name it ends in.
           const callee =
@@ -4850,41 +5577,45 @@ describe('every repair the module exports is classified and has its read-only ca
 
   /**
    * The files calling each repair, derived from the tree's AST. Every
-   * one of them is READ-ONLY on the path that calls it: `diff-recursive.ts`,
-   * `state.ts` (`state resources` and `state show`'s text modes) and
-   * `s3-local-state-provider.ts` write no `state.json`; `drift.ts` repairs only
-   * outside `--accept` / `--revert`; `scrub.ts` only under `--dry-run`, which
+   * one of them is READ-ONLY on the path that calls it: `diff-recursive/load-state.ts`
+   * and `diff-recursive/orphan-splice.ts`,
+   * `state/resources.ts` and `state/show-containers.ts` (`state resources` and
+   * `state show`'s text modes) and
+   * `s3-local-state-provider.ts` write no `state.json`; `drift/detect.ts` repairs only
+   * outside `--accept` / `--revert`; `scrub/stack.ts` only under `--dry-run`, which
    * the REFUSE loop above pins. A file joining a list is a new caller whose
    * write path has to be checked before it is added here.
    */
   const REPAIR_CALLERS: Record<string, readonly string[]> = {
     repairMalformedResourcesForReadOnly: [
-      'src/cli/commands/diff-recursive.ts',
-      'src/cli/commands/drift.ts',
-      'src/cli/commands/scrub.ts',
-      'src/cli/commands/state.ts',
+      'src/cli/commands/diff-recursive/load-state.ts',
+      'src/cli/commands/drift/detect.ts',
+      'src/cli/commands/scrub/stack.ts',
+      'src/cli/commands/state/resources.ts',
+      'src/cli/commands/state/show-containers.ts',
       'src/local/s3-local-state-provider.ts',
     ],
     repairMalformedOutputsForReadOnly: [
-      'src/cli/commands/diff-recursive.ts',
-      'src/cli/commands/scrub.ts',
+      'src/cli/commands/diff-recursive/load-state.ts',
+      'src/cli/commands/scrub/stack.ts',
       'src/local/s3-local-state-provider.ts',
     ],
     repairMalformedOrphansForReadOnly: [
-      'src/cli/commands/diff-recursive.ts',
-      'src/cli/commands/scrub.ts',
+      'src/cli/commands/diff-recursive/load-state.ts',
+      'src/cli/commands/scrub/stack.ts',
     ],
     // `cdkd diff` does not call it: it keeps the survivors itself through the
     // narrower `isPreviewableOrphanRecord`.
-    repairMalformedOrphanRecordsForReadOnly: ['src/cli/commands/scrub.ts'],
+    repairMalformedOrphanRecordsForReadOnly: ['src/cli/commands/scrub/stack.ts'],
     repairMalformedResourcePropertiesForReadOnly: [
-      'src/cli/commands/diff-recursive.ts',
-      'src/cli/commands/drift.ts',
+      'src/cli/commands/diff-recursive/load-state.ts',
+      'src/cli/commands/diff-recursive/orphan-splice.ts',
+      'src/cli/commands/drift/detect.ts',
     ],
     repairMalformedResourceEntriesForReadOnly: [
-      'src/cli/commands/diff-recursive.ts',
-      'src/cli/commands/drift.ts',
-      'src/cli/commands/scrub.ts',
+      'src/cli/commands/diff-recursive/load-state.ts',
+      'src/cli/commands/drift/detect.ts',
+      'src/cli/commands/scrub/stack.ts',
       'src/local/s3-local-state-provider.ts',
     ],
   };
@@ -4931,15 +5662,25 @@ describe('every repair the module exports is classified and has its read-only ca
     // Callers are read OUTSIDE the module, so an internal use — a call, or a
     // reference called through a local — would let a non-repair export carry a
     // repair to a write path this fence never sees.
-    const uses = repairUses('src/state/malformed-resources-bag.ts');
-    expect(
-      [...uses.mentions].sort(),
-      'the module now uses a repair internally; its callers are no longer only the files ' +
-        'REPAIR_CALLERS names.'
-    ).toEqual([]);
+    // EVERY file of the family: the re-exporting module and each companion.
+    const files = malformedBagSourceFiles();
+    expect(files.length, 'the family listing lost its companion directory').toBeGreaterThanOrEqual(12);
+    for (const file of files) {
+      const uses = repairUses(file, {
+        skipSameNameReexports: file === 'src/state/malformed-resources-bag.ts',
+      });
+      expect(
+        [...uses.mentions].sort(),
+        `${file} now uses a repair internally; its callers are no longer only the files ` +
+          'REPAIR_CALLERS names.'
+      ).toEqual([]);
+    }
+    // Non-vacuity of the re-export exemption: without it the same walk DOES see
+    // the barrel's re-exports, so the exemption is what clears them.
+    expect(repairUses('src/state/malformed-resources-bag.ts').mentions.size).toBeGreaterThan(0);
     // Non-vacuity: the same walk DOES see a use when one exists — a caller
     // file's, read by the identical function.
-    expect(repairUses('src/cli/commands/scrub.ts').calls.has('repairMalformedOrphanRecordsForReadOnly')).toBe(
+    expect(repairUses('src/cli/commands/scrub/stack.ts').calls.has('repairMalformedOrphanRecordsForReadOnly')).toBe(
       true
     );
   });
@@ -6447,10 +7188,10 @@ describe('the cdkd orphan properties refusal (issue go-to-k/cdkd#3318)', () => {
       // rendered message can observe it; kept so a later direct caller inherits
       // it (the reason `dropRecordCommand` records, m5 of go-to-k/cdkd#3363's
       // review). A source fence is the only thing that can hold it in place.
-      const src = code('src/state/malformed-resources-bag.ts');
       // `withheldVerdict` is `identityWithheld` renamed when it began returning
       // the verdict (o2 of go-to-k/cdkd#3973's review); the floors are the same.
       for (const fn of ['function dropRecordCommand(', 'function withheldVerdict(']) {
+        const src = familyCodeDeclaring(fn);
         const at = src.indexOf(fn);
         expect(at, `${fn} was renamed; this fence reads nothing`).toBeGreaterThan(-1);
         const body = src.slice(at, src.indexOf('\n}\n', at));
@@ -6476,6 +7217,7 @@ describe('the cdkd orphan properties refusal (issue go-to-k/cdkd#3318)', () => {
       // against `origin/main`, where all 24 empty/undefined-stack arms render
       // byte-identically — so it reads as covering the guard while covering
       // nothing. That is this PR's own subject, reproduced inside it.
+      const src = familyCodeDeclaring('function orphanInspectClause(');
       const clause = src.slice(
         src.indexOf('function orphanInspectClause('),
         src.indexOf('\n}\n', src.indexOf('function orphanInspectClause('))
@@ -6943,7 +7685,7 @@ describe('the cdkd orphan properties refusal (issue go-to-k/cdkd#3318)', () => {
  * reads below it.
  */
 describe('the properties-container guards dominate their reads (issue go-to-k/cdkd#3191)', () => {
-  const CALCULATOR = 'src/analyzer/diff-calculator.ts';
+  const CALCULATOR = 'src/analyzer/diff-calculator/calculate-diff.ts';
   const DIFF_LOAD = 'src/cli/commands/diff-recursive.ts';
 
   it(`${CALCULATOR} REFUSES, above its first properties read`, () => {
@@ -7249,8 +7991,10 @@ describe('producerRecordKey is injective over (stack, region) — go-to-k/cdkd#3
     // cache) — all five through this module, so one count covers the file.
     ['src/cli/commands/scrub.ts', 5],
     ['src/cli/commands/local-state-loader.ts', 1],
-    ['src/state/s3-state-backend.ts', 2],
-    ['src/cli/commands/state.ts', 1],
+    // `listStacks`, moved out of `s3-state-backend.ts` (go-to-k/cdkd#5835).
+    ['src/state/s3-state-backend/listing.ts', 2],
+    // `state show --json`'s tree key, moved from `state.ts` (go-to-k/cdkd#5835).
+    ['src/cli/commands/state/show.ts', 1],
     ['src/cli/commands/state-list-tree.ts', 1],
     ['src/cli/commands/rollback.ts', 1],
   ];
@@ -7261,7 +8005,7 @@ describe('producerRecordKey is injective over (stack, region) — go-to-k/cdkd#3
     // comparing them by eye is what the first round relied on.
     const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
     for (const [rel, expected] of RECORD_KEY_SITES) {
-      const src = readFileSync(join(root, rel), 'utf-8');
+      const src = rawSource(rel);
       // BOTH exported wrappers count. They are two names over one private
       // encoding, so a site is covered whichever it uses, and counting only
       // one of them would have read `scrub.ts` as 2-of-5 covered.
@@ -7297,7 +8041,7 @@ describe('producerRecordKey is injective over (stack, region) — go-to-k/cdkd#3
     // own; the other two are how a TypeScript source spells one.
     const nulSpellings = [String.fromCharCode(0), String.raw`\u0000`, String.raw`\0`];
     for (const [rel] of RECORD_KEY_SITES) {
-      const src = readFileSync(join(root, rel), 'utf-8');
+      const src = rawSource(rel);
       for (const nul of nulSpellings) {
         // `}<NUL>${` — the tail of one interpolation, the separator, the head
         // of the next. Identifier-agnostic, so renaming `stackName` does not
@@ -7364,7 +8108,7 @@ describe('producerRecordKey is injective over (stack, region) — go-to-k/cdkd#3
         're-spelled here.) See go-to-k/cdkd#3496',
     ],
     ['src/deployment/secret-redaction/cross-stack.ts', 1, 'CROSS_STACK_KEY_SEPARATOR: see the maskedOutputKey row above'],
-    ['src/deployment/secret-redaction/positions.ts', 1, 'UNKNOWN_PART_PLACEHOLDER (a sentinel): see the maskedOutputKey row above'],
+    ['src/deployment/secret-redaction/positions/skeleton.ts', 1, 'UNKNOWN_PART_PLACEHOLDER (a sentinel): see the maskedOutputKey row above'],
     [
       'src/provisioning/providers/idempotency-token.ts',
       2,
@@ -7372,6 +8116,13 @@ describe('producerRecordKey is injective over (stack, region) — go-to-k/cdkd#3
         'identity — and injective since go-to-k/cdkd#3496, because the `key` half is ' +
         'now JSON-encoded and JSON escapes a NUL to text, so no component can carry ' +
         'the separator. The memo key on the same file is encoded',
+    ],
+    [
+      'src/deployment/noecho-value-macs.ts',
+      5,
+      'the KMS MAC MESSAGE (go-to-k/cdkd#6146): domain separation inside a MAC input, ' +
+        'never a record key or a lookup. A stack name, region, instance id or parameter ' +
+        'name cannot carry a NUL; the value is the last part, so no part can shift into another',
     ],
   ];
 
@@ -7428,11 +8179,11 @@ describe('producerRecordKey is injective over (stack, region) — go-to-k/cdkd#3
         // outcome for one needle of six, not a failure of the sweep.
         continue;
       }
-      for (const f of out.split('\n').filter(Boolean)) listed.add(f);
+      for (const f of out.split('\n').filter(Boolean)) listed.add(subjectOf(f));
     }
     const counts = new Map<string, number>();
     for (const rel of listed) {
-      const src = readFileSync(join(root, rel), 'utf-8');
+      const src = rawSource(rel);
       let n = 0;
       for (const needle of needles) n += src.split(needle).length - 1;
       counts.set(rel, n);
@@ -7518,31 +8269,47 @@ describe('producerRecordKey is injective over (stack, region) — go-to-k/cdkd#3
   const TEMPLATE_KEY_EXPRESSIONS: ReadonlyArray<readonly [string, number, string]> = [
     // --- arm A: a template literal passed straight to .get/.set/.has/.add ---
     [
-      'src/cli/commands/drift.ts',
+      'src/deployment/intrinsic-resolver/getatt-refusals.ts',
+      2,
+      '`${resourceType}.${attributeName}` membership in the closed, hand-measured ' +
+        'PHYSICAL_ID_ATTRIBUTES / CFN_REJECTED_GETATT_ATTRIBUTES sets (go-to-k/cdkd#6242); ' +
+        'injective, since a resource type holds no `.`, and only a membership test, never ' +
+        'a key anything is stored under',
+    ],
+    [
+      'src/cli/commands/drift/revert-merge.ts',
       2,
       'sets of RENDERED report paths; nothing is SERVED by these, they only ' +
         'deduplicate what is printed',
     ],
     [
+      'src/provisioning/undeclared-properties.ts',
+      1,
+      '`${resourceType}:${key}` membership in the --prefer-sdk-route set, the ' +
+        'same lookup property-coverage.ts makes (go-to-k/cdkd#7573): it decides ' +
+        'whether a key is refused, never a key anything is stored or served under',
+    ],
+    [
       'src/provisioning/property-coverage.ts',
-      3,
+      4,
       '`${resourceType}:${property}` membership in the ' +
         '--allow-unsupported-properties set; the property half comes from the ' +
-        'GENERATED drop table, a closed set, or (the unrecognized-key arm) is a ' +
+        'GENERATED drop table or the value-routed table, closed sets, or (the unrecognized-key arm) is a ' +
         'template key tested against the same user-supplied set -- a lookup ' +
         'that decides a route, never a key anything is stored or served under',
     ],
     [
-      'src/provisioning/provider-registry.ts',
-      3,
-      ':842 / :893 are the closed-set membership test above. :1049 is NOT -- its ' +
+      'src/provisioning/provider-registry/report.ts',
+      4,
+      'Three are the closed-set membership test above (the drop table, the ' +
+        'value-routed table, the inert-preference list). The unrecognized-key one is NOT -- its ' +
         'property half is `findUnrecognizedProperties`, i.e. TEMPLATE-declared names, ' +
         'an open set. What holds there is the other half: a collision needs a ' +
         'REGISTERED resourceType that is a `:`-delimited proper prefix of another, ' +
         'and no registered type is a prefix of a registered type',
     ],
     [
-      'src/provisioning/providers/sns-topic-provider.ts',
+      'src/provisioning/providers/sns-topic/shared.ts',
       1,
       '`${protocol}${suffix}`; `normalizeDeliveryStatusProtocol` returns a closed set ' +
         'or the loop continues, and the suffixes are three literals',
@@ -7552,6 +8319,13 @@ describe('producerRecordKey is injective over (stack, region) — go-to-k/cdkd#3
       'src/cli/upload-cfn-template.ts',
       1,
       'an S3 OBJECT key being written, not a key anything is looked up by',
+    ],
+    [
+      'src/cli/commands/destroy-runner/child-records.ts',
+      1,
+      '`${parentStackName}~${logicalId}`: the nested child state-key NAME the provider ' +
+        'derives the same way (`deriveChildStackName`); a logical id is alphanumeric, so ' +
+        'it cannot hold `~` and the split is unambiguous (go-to-k/cdkd#6396)',
     ],
     [
       'src/deployment/intrinsic-resolver/getatt-construct-compute.ts',
@@ -7702,7 +8476,10 @@ describe('a file hosting BOTH a read-only view and a writer refuses per FLOW', (
   }
 
   it('src/cli/commands/state.ts — refresh-observed refuses both shapes before it reads either', () => {
-    const src = code('src/cli/commands/state.ts');
+    // The command module and every module split out of it under `state/`
+    // (go-to-k/cdkd#5835), read as one source like `drift/` below.
+    const src = stateSourceRelPaths().map(code).join('\n');
+    expect(src, 'the state sources were not read').toContain('function createStateCommand(');
     const body = flow(src, 'async function refreshObservedForStack(');
 
     // The premise: this flow is the file's writer. If it stops persisting, the
@@ -7814,7 +8591,16 @@ describe('a file hosting BOTH a read-only view and a writer refuses per FLOW', (
   });
 
   it('src/cli/commands/drift.ts — the mode decides, and the decision is made beside the flags', () => {
-    const src = code('src/cli/commands/drift.ts');
+    // The command module and every module split out of it under `drift/`.
+    const src = [
+      'src/cli/commands/drift.ts',
+      ...readdirSync(join(repoRoot, 'src/cli/commands/drift'), { recursive: true, encoding: 'utf8' })
+        .filter((f) => f.endsWith('.ts'))
+        .sort()
+        .map((f) => `src/cli/commands/drift/${f}`),
+    ]
+      .map(code)
+      .join('\n');
     const body = flow(src, 'async function runDriftForStack(');
 
     // Both arms present in the one flow: this is the file where the module's
@@ -7891,6 +8677,13 @@ describe('a file hosting BOTH a read-only view and a writer refuses per FLOW', (
         occurrences(body, call),
         `${call} appears more than once in runDriftForStack, so one copy runs in BOTH modes`
       ).toBe(1);
+      // ...and once in the whole drift family: the per-resource comparison
+      // (`compareDriftReadback`) and every other helper live in sibling
+      // modules the `runDriftForStack` flow does not include.
+      expect(
+        occurrences(src, call),
+        `${call} appears outside runDriftForStack's own arm in the drift modules`
+      ).toBe(1);
     }
 
     // The decision itself, pinned where it is MADE. `--accept` / `--revert` are
@@ -7936,9 +8729,14 @@ describe('a file hosting BOTH a read-only view and a writer refuses per FLOW', (
       body.includes('saveState('),
       'runDriftForStack now writes state, so its REPAIR arm can launder a malformed record.'
     ).toBe(false);
-    // ...and the two saves that do exist are still the ones this reasoning is
-    // about, so the count above keeps its subject.
-    expect(src.match(/saveState\(/g) ?? []).toHaveLength(2);
+    // ...and the saves that do exist are still the ones this reasoning is
+    // about, so the count above keeps its subject: the two writers', plus
+    // `--revert`'s write-ahead of its secret attestations (go-to-k/cdkd#6824),
+    // which spreads the same refused bag and is called from `runRevert` alone.
+    expect(src.match(/saveState\(/g) ?? []).toHaveLength(3);
+    expect(flow(src, 'async function writeAheadRevertAttestations(')).toContain('saveState(');
+    expect(src.match(/writeAheadRevertAttestations\(/g) ?? []).toHaveLength(2);
+    expect(flow(src, 'async function runRevert(')).toContain('writeAheadRevertAttestations(');
     // ...and each one is INSIDE its own writer. A count alone permits moving a
     // save up into `driftCommand` ahead of the detection-only gate, where a
     // read-only run reaches it after the repair arm has already emptied the bag.
@@ -8251,15 +9049,24 @@ describe("an empty identifier is ABSENT, not <unrenderable> (go-to-k/cdkd#3520)"
     );
   });
 
-  it('the enumeration above is every exported builder that takes an identifier', () => {
+  it('the enumeration above is every exported builder that takes an identifier', async () => {
     // Derived from the source so a builder added later joins it or fails here.
     // Matches on the PARAMETER NAME rather than on its type, because the type
     // is what let two of them hide: `string`, `string | undefined` and
     // `region?: string` all accept `''` identically.
-    const src = readFileSync(join(repoRoot, 'src/state/malformed-resources-bag.ts'), 'utf8');
+    //
+    // Every file of the family is read, but only the MODULE's exports count:
+    // a companion file exports its helpers to its siblings
+    // (`stackClause`, `inspectClause`, ...), and those are not builders the
+    // module offers.
+    const src = malformedBagSourceFiles()
+      .map((file) => readFileSync(join(repoRoot, file), 'utf8'))
+      .join('\n');
+    const publicNames = new Set(Object.keys(await import('../../../src/state/malformed-resources-bag.js')));
     const taking = [...src.matchAll(/export function (\w+)\(([^)]*)\)/gs)]
       .filter(([, , params]) => /(raw)?\w*([Ss]tackName|[Rr]egion)\??:/.test(params!))
-      .map(([, name]) => name!);
+      .map(([, name]) => name!)
+      .filter((name) => publicNames.has(name));
     expect(taking.length, 'the derivation matched nothing').toBeGreaterThan(0);
     // These RENDER NOTHING — they pass their identifiers to a builder above
     // and throw. Named rather than pattern-matched: a `refuseMalformed` prefix
@@ -8430,12 +9237,15 @@ describe('the inspect command explains a withheld value before its label (go-to-
     // DERIVED per CALL from the comment-stripped module, so a new call fails
     // here until the clause with the SAME arguments sits right before it — a
     // count would pass one call without it beside a stray spelling.
-    const src = readFileSync(
-      new URL('../../../src/state/malformed-resources-bag.ts', import.meta.url),
-      'utf8'
-    )
-      .replace(/\/\*[\s\S]*?\*\//g, '')
-      .replace(/^\s*\/\/.*$/gm, '');
+    // Every file of the family, each stripped on its own, so a call in any
+    // companion module is derived.
+    const src = malformedBagSourceFiles()
+      .map((file) =>
+        readFileSync(join(repoRoot, file), 'utf8')
+          .replace(/\/\*[\s\S]*?\*\//g, '')
+          .replace(/^\s*\/\/.*$/gm, '')
+      )
+      .join('\n');
     // Every CALL EXPRESSION in the module, whatever declares it (a function,
     // an arrow const, a branch): the definition itself is the only
     // `inspectCommand(` that is not a call.

@@ -48,11 +48,11 @@ vi.mock('../../../src/provisioning/register-providers.js', () => ({
 }));
 
 const replayProvider = {
-  delete: vi.fn().mockResolvedValue(undefined),
-  update: vi.fn().mockResolvedValue({ physicalId: 'p' }),
+  delete: vi.fn(async () => undefined),
+  update: vi.fn(async () => ({ physicalId: 'p' })),
 };
 vi.mock('../../../src/provisioning/provider-registry.js', () => ({
-  ProviderRegistry: vi.fn().mockImplementation(() => ({
+  ProviderRegistry: vi.fn(() => ({
     getProviderFor: () => ({ provider: replayProvider }),
     setCustomResourceResponseBucket: vi.fn(),
   })),
@@ -67,7 +67,7 @@ vi.mock('../../../src/cli/commands/deployment-events-run.js', () => ({
 // contained by per-file isolation today, but a real cross-test hazard the twin
 // already declines to take.
 vi.mock('../../../src/utils/aws-clients.js', () => ({
-  AwsClients: vi.fn().mockImplementation(() => ({ destroy: vi.fn() })),
+  AwsClients: vi.fn(() => ({ destroy: vi.fn() })),
   setAwsClients: vi.fn(),
   runWithStackAwsClients: (_c: unknown, fn: () => unknown) => fn(),
   getAwsClients: vi.fn(() => ({})),
@@ -132,6 +132,9 @@ function installSetup(
       claimRegistryMarker: vi.fn().mockResolvedValue('claimed'),
       listStacks: vi.fn().mockResolvedValue([{ stackName: STACK, region: REGION }]),
       listRawKeys: vi.fn().mockResolvedValue([]),
+      // go-to-k/cdkd#7523: a retried save finds this process's own write.
+      readOwnStateWrite: vi.fn().mockResolvedValue({ kind: 'own', etag: 'etag-own' }),
+      stackRef: vi.fn((stack: string, region: string) => `${stack} (${region})`),
       getState: vi.fn().mockResolvedValue({ state: { resources: {}, outputs: {} }, etag: 'e' }),
       loadRollbackJournal: vi.fn().mockResolvedValue(null),
       purgeRollbackJournalVersions: vi.fn().mockResolvedValue(undefined),
@@ -194,6 +197,9 @@ function installReplayableSetup(
       claimRegistryMarker: vi.fn().mockResolvedValue('claimed'),
       listStacks: vi.fn().mockResolvedValue([{ stackName: STACK, region: REGION }]),
       listRawKeys: vi.fn().mockResolvedValue([]),
+      // go-to-k/cdkd#7523: a retried save finds this process's own write.
+      readOwnStateWrite: vi.fn().mockResolvedValue({ kind: 'own', etag: 'etag-own' }),
+      stackRef: vi.fn((stack: string, region: string) => `${stack} (${region})`),
       getState: vi.fn().mockResolvedValue({
         state: {
           version: 8,

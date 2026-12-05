@@ -74,6 +74,7 @@ function armGlobalTable(_physicalId: string, bag: Bag): void {
     destinations.set(String(kinesis['StreamArn']), kinesis['ApproximateCreationDateTimePrecision']);
   }
   const policies = new Map<string, string>();
+  const insightsApplied = new Map<string, { enabled: boolean; mode: unknown }>();
   const scalingIds = [
     `table/${TABLE}`,
     ...gsis.map((g) => `table/${TABLE}/index/${String(g['IndexName'])}`),
@@ -162,6 +163,32 @@ function armGlobalTable(_physicalId: string, bag: Bag): void {
       const policy = policies.get(String(input['ResourceArn']));
       return policy === undefined ? {} : { Policy: policy };
     },
+    // The wait after each Contributor Insights write reads the status that
+    // write left (#7132); a table or index never written reads DISABLED.
+    UpdateContributorInsightsCommand: (input) => {
+      insightsApplied.set(String(input['IndexName'] ?? ''), {
+        enabled: input['ContributorInsightsAction'] === 'ENABLE',
+        mode: input['ContributorInsightsMode'],
+      });
+      return {};
+    },
+    DescribeContributorInsightsCommand: (input) => {
+      const index = input['IndexName'];
+      // Never written: what the last deploy (this bag) left.
+      const spec = rec(
+        index === undefined
+          ? local['ContributorInsightsSpecification']
+          : localGsi(index)['ContributorInsightsSpecification']
+      );
+      const live = insightsApplied.get(String(index ?? '')) ?? {
+        enabled: spec['Enabled'] === true,
+        mode: spec['Mode'],
+      };
+      return {
+        ContributorInsightsStatus: live.enabled ? 'ENABLED' : 'DISABLED',
+        ...(live.enabled && live.mode !== undefined && { ContributorInsightsMode: live.mode }),
+      };
+    },
     EnableKinesisStreamingDestinationCommand: (input) => {
       destinations.set(
         String(input['StreamArn']),
@@ -188,7 +215,7 @@ function armGlobalTable(_physicalId: string, bag: Bag): void {
       })),
     }),
     // The live tags are what the previous deploy left on the deploy-region
-    // replica. Only readCurrentState reads them (dynamodb-globaltable-provider.ts:7775):
+    // replica. Only readCurrentState reads them (dynamodb-globaltable/read.ts):
     // create and update diff the recorded Tags, so no write path depends on it.
     ListTagsOfResourceCommand: () => ({ Tags: (local['Tags'] as unknown[] | undefined) ?? [] }),
     // Every target the provider asks after is registered with its policy: a
@@ -516,30 +543,46 @@ function keySilent(bag: Bag): Record<string, string> {
   ]);
 }
 
-const BILLING_DEFAULT = `an absent BillingMode is PAY_PER_REQUEST on create and update (${S}:741-745, requireConfigString's default), the declared value; CFn unmeasured`;
+const BILLING_DEFAULT = `an absent BillingMode is PAY_PER_REQUEST on create (requireConfigString's default), the declared value, and an update keeps the live mode (go-to-k/cdkd#7538)`;
+const BILLING_KEPT = `a removed BillingMode keeps the live mode, as CloudFormation keeps a PROVISIONED table PROVISIONED (CloudFormation A/B, go-to-k/cdkd#7538, billing-removal.ts)`;
 const STREAM_FORCED = `a table with more than one replica needs a NEW_AND_OLD_IMAGES stream, so create() enables it without the block and update() cannot turn it off (go-to-k/cdkd#1723, ${S}:999-1030)`;
 const STREAM_VIEW_DEFAULT = `an absent StreamViewType is NEW_AND_OLD_IMAGES (${S}:952-993), the declared value`;
 const GSI_READ_SHADOWED = `the index-level read throughput is only the fallback of the deploy-region replica's own GlobalSecondaryIndexes entry, which this bag declares and which wins (${S}:10612-10618, 10770-10772, 10856); CFn precedence unmeasured`;
-const GSI_SHAPE_WARNED = `a changed index KeySchema / Projection is warned about ("recreate the index") with no call (${S}:5632-5644); CFn unmeasured`;
+const GSI_SHAPE_WARNED = `the varied index KeySchema / Projection is refused before any call like its removal (CloudFormation fails it, go-to-k/cdkd#7743), so the vary sees no wire`;
+const GSI_SHAPE_REFUSED: Throw = {
+  why: `a same-named index whose KeySchema or Projection changed is refused before any call, as CloudFormation fails it ("Cannot update a GSI's KeySchema or Projection", go-to-k/cdkd#7743)`,
+  says: /KeySchema or Projection changed, which DynamoDB cannot modify on an existing index/,
+};
+const TTL_NAME_REFUSED: Throw = {
+  why: `TTL enabled with no AttributeName is refused before any call, as CloudFormation fails it ("You must specify an attribute name when enabling time to live", measured, go-to-k/cdkd#7743)`,
+  says: /enables TimeToLive without an AttributeName/,
+};
 const SEED = `SeedCapacity is the initial capacity of a PAY_PER_REQUEST -> PROVISIONED switch only; a create starts at MinCapacity, as CloudFormation does (live-measured, go-to-k/cdkd#1427 / #1435, ${S}:10528-10557), and RegisterScalableTarget has no seed member`;
 const LSI_VARY = `the varied LocalSecondaryIndexes entry is refused like its removal (${S}:3566-3578), so the vary sees no wire`;
 const SSE_KEY_PASS = `the table's customer managed key goes through the replica-key pass on a table with cross-region replicas (measured, ${S}:4664-4676), which sends nothing while the declared key is the live one; SSEEnabled / SSEType with that key only re-spell the same encryption (an absent SSEEnabled is true, an absent SSEType with SSEEnabled is KMS, ${S}:9506-9520)`;
 
-const WRITE_SCALING_REMOVED: Throw = {
-  why: `a table with a cross-region replica keeps an auto-scaled write side: DynamoDB refuses every replica update without it (measured, go-to-k/cdkd#5604)`,
-  says: /needs an auto-scaled write side/,
+const REPLICA_READ_REMOVED: Throw = {
+  why: `a replica of a PROVISIONED table must keep its read capacity (the block removed, or emptied of ReadCapacityUnits / ReadCapacityAutoScalingSettings): CloudFormation fails the removal ("You must specify ReadCapacityUnits or ReadCapacityAutoScalingSettings for each global table replica", measured on the deploy-region and a cross-region replica, go-to-k/cdkd#7749), so it is refused before any call`,
+  says: /ReadProvisionedThroughputSettings no longer declares a read capacity, but every replica of a PROVISIONED table must declare its read capacity/,
+};
+const WRITE_SETTINGS_REMOVED: Throw = {
+  why: `a table that stays PROVISIONED needs its write auto-scaling: CloudFormation refuses the removal ("You must specify write AutoScale settings", CloudFormation A/B, go-to-k/cdkd#7538), so it is refused before any call (billing-removal.ts)`,
+  says: /cannot be removed from a table that stays PROVISIONED/,
 };
 const PROVISIONED_THROWS: Record<string, Throw> = {
   ...keyThrows(PROVISIONED_BAG),
   ...pick(PROVISIONED_BAG, [
-    [REMOVE, /^WriteProvisionedThroughputSettings(\.WriteCapacityAutoScalingSettings)?$/, WRITE_SCALING_REMOVED],
+    [REMOVE, /^WriteProvisionedThroughputSettings(\.WriteCapacityAutoScalingSettings)?$/, WRITE_SETTINGS_REMOVED],
     [UPD, /^LocalSecondaryIndexes(\..*)?$/, LSI_REFUSED],
+    [REMOVE, /^Replicas\.\d+\.ReadProvisionedThroughputSettings(\.(ReadCapacityUnits|ReadCapacityAutoScalingSettings))?$/, REPLICA_READ_REMOVED],
     [/^(create|update-remove)$/, /^Replicas\.0\.KinesisStreamSpecification\.StreamArn$/, {
       why: `a replica Kinesis destination without its StreamArn is refused before any call (${RS}:105)`,
       says: /KinesisStreamSpecification\.StreamArn is required/,
     }],
     [/^(create|update-add|update-remove)$/, /^Replicas\.0\.Tags\.\d+\.(Key|Value)$/, REPLICA_TAGS_REFUSED],
     [/^update-add$/, /^Replicas\.0\.Region$/, NO_KEY_FOR_REPLICA],
+    [UPD, /^GlobalSecondaryIndexes\.0\.(KeySchema|Projection)(\..*)?$/, GSI_SHAPE_REFUSED],
+    [/^(create|update-remove)$/, /^TimeToLiveSpecification\.AttributeName$/, TTL_NAME_REFUSED],
   ]),
 };
 const PROVISIONED_SILENT: Record<string, string> = {
@@ -547,6 +590,7 @@ const PROVISIONED_SILENT: Record<string, string> = {
   ...pick(PROVISIONED_BAG, [
     [VARY_ON_UPDATE, /^LocalSecondaryIndexes\./, LSI_VARY],
     [/^(create|create-vary|update-vary)$/, /SeedCapacity$/, SEED],
+    [REMOVE, /^BillingMode$/, BILLING_KEPT],
     [ANY, /^GlobalSecondaryIndexes\.0\.ReadProvisionedThroughputSettings/, GSI_READ_SHADOWED],
     [/^create$/, /^SSESpecification\.SSEEnabled$/, `an absent SSEEnabled is true (${S}:9514), the declared value`],
     [/^update-add$/, /^SSESpecification\.(SSEEnabled|SSEType)$/, SSE_KEY_PASS],
@@ -555,7 +599,6 @@ const PROVISIONED_SILENT: Record<string, string> = {
     [REMOVE, /^StreamSpecification$/, STREAM_FORCED],
     [/^create$/, /^StreamSpecification\.StreamViewType$/, STREAM_VIEW_DEFAULT],
     [/^create$/, /^TimeToLiveSpecification\.Enabled$/, `Enabled is required by the CloudFormation schema; an absent one reads as true (dynamodb-ttl.ts:30-36), so the reduced create sends the same enable`],
-    [REMOVE, /^TimeToLiveSpecification\.AttributeName$/, `a TTL declared enabled with no AttributeName has nothing UpdateTimeToLive can name (dynamodb-ttl.ts:72-76); CFn unmeasured`],
     [VARY_ON_UPDATE, /^GlobalSecondaryIndexes\.0\.(KeySchema|Projection)\./, GSI_SHAPE_WARNED],
   ]),
 };
@@ -575,6 +618,7 @@ const ON_DEMAND_THROWS: Record<string, Throw> = {
       why: `a replica stream tag without its Key or Value is refused before any call (${RS}, readStreamTags; go-to-k/cdkd#5489)`,
       says: /ReplicaStreamSpecification\.Tags must be a list of tags/,
     }],
+    [UPD, /^GlobalSecondaryIndexes\.0\.(KeySchema|Projection)(\..*)?$/, GSI_SHAPE_REFUSED],
   ]),
 };
 const ON_DEMAND_SILENT: Record<string, string> = {
@@ -665,6 +709,7 @@ const TABLE_LEVEL_PROVISIONED_SILENT: Record<string, string> = {
   ...pick(TABLE_LEVEL_PROVISIONED_BAG, [
     [/vary$/, /^Replicas\.0\.GlobalTableSettingsReplicationMode$/, MODE_VARY],
     [UPD, /^Replicas\.0\.Region$/, NO_REGION_ENTRY],
+    [REMOVE, /^BillingMode$/, BILLING_KEPT],
     [REMOVE, /^ReadProvisionedThroughputSettings\.ReadCapacityUnits$/, `the block stays declared with no capacity to read, so nothing is sent; the whole block's removal is refused`],
     [REMOVE, /^WriteProvisionedThroughputSettings(\..*)?$/, WRITE_CAPACITY_REMOVED],
     [VARY_ON_UPDATE, /^Replicas\.0\.Region$/, `the varied Region reads as a region added to a literal write side, refused before any call (go-to-k/cdkd#5604), so the vary sees no wire`],
@@ -673,12 +718,17 @@ const TABLE_LEVEL_PROVISIONED_SILENT: Record<string, string> = {
 
 const LOCAL_REPLICA_READ_THROWS: Record<string, Throw> = {
   ...keyThrows(LOCAL_REPLICA_READ_BAG),
+  ...pick(LOCAL_REPLICA_READ_BAG, [
+    [REMOVE, /^WriteProvisionedThroughputSettings(\.WriteCapacityAutoScalingSettings)?$/, WRITE_SETTINGS_REMOVED],
+    [REMOVE, /^Replicas\.0\.ReadProvisionedThroughputSettings(\.ReadCapacityUnits)?$/, REPLICA_READ_REMOVED],
+  ]),
 };
 const LOCAL_REPLICA_READ_SILENT: Record<string, string> = {
   ...keySilent(LOCAL_REPLICA_READ_BAG),
   ...pick(LOCAL_REPLICA_READ_BAG, [
     [/^(create|create-vary|update-vary)$/, /SeedCapacity$/, SEED],
-    [REMOVE, /^Replicas(\.0(\.ReadProvisionedThroughputSettings(\.ReadCapacityUnits)?|\.Region)?)?$/, LOCAL_READ_REMOVED],
+    [REMOVE, /^BillingMode$/, BILLING_KEPT],
+    [REMOVE, /^Replicas(\.0(\.Region)?)?$/, LOCAL_READ_REMOVED],
   ]),
 };
 

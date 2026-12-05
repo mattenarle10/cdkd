@@ -12,7 +12,7 @@ const { mockSend, childLogger } = vi.hoisted(() => ({
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn(),
+    child: vi.fn((): unknown => childLogger),
   },
 }));
 
@@ -29,14 +29,12 @@ vi.mock('@aws-sdk/client-dynamodb', async (importOriginal) => {
   const { getAwsClients } = await import('../../../src/utils/aws-clients.js');
   return {
     ...actual,
-    DynamoDBClient: vi.fn().mockImplementation((cfg: { region?: string } | undefined) =>
-      cfg?.region === 'us-east-1' ? getAwsClients().dynamoDB : new actual.DynamoDBClient(cfg ?? {})
-    ),
+    DynamoDBClient: vi.fn((cfg: { region?: string } | undefined) =>
+      cfg?.region === 'us-east-1' ? getAwsClients().dynamoDB : new actual.DynamoDBClient(cfg ?? {})),
   };
 });
 
 vi.mock('../../../src/utils/logger.js', () => {
-  childLogger.child.mockReturnValue(childLogger);
   return {
     getLogger: () => ({
       child: () => childLogger,
@@ -103,7 +101,6 @@ describe('AWS::DynamoDB::Table SSESpecification removal (go-to-k/cdkd#5412)', ()
   beforeEach(() => {
     mockSend.mockReset();
     vi.clearAllMocks();
-    childLogger.child.mockReturnValue(childLogger);
     provider = new DynamoDBTableProvider();
   });
 
@@ -461,6 +458,27 @@ describe('AWS::DynamoDB::Table SSESpecification removal (go-to-k/cdkd#5412)', ()
         LIVE_CMK,
         true,
         { Enabled: true, SSEType: 'KMS', KMSMasterKeyId: 'alias/k' },
+      ],
+      // go-to-k/cdkd#7744: SSEType dropped beside the kept key is KMS still,
+      // as CloudFormation keeps it (measured with an alias): no call.
+      [
+        'SSEType dropped beside a kept alias key',
+        { SSEEnabled: true, KMSMasterKeyId: 'alias/aws/dynamodb' },
+        { SSEEnabled: true, SSEType: 'KMS', KMSMasterKeyId: 'alias/aws/dynamodb' },
+        LIVE_CMK,
+        true,
+        undefined,
+      ],
+      [
+        // A real key change is still sent as declared. CloudFormation sends
+        // `{ Enabled: true }` alone and keeps the old key (CloudTrail); the
+        // choice is open on go-to-k/cdkd#7753.
+        'SSEType dropped while the key changes sends the key',
+        { SSEEnabled: true, KMSMasterKeyId: 'alias/other' },
+        { SSEEnabled: true, SSEType: 'KMS', KMSMasterKeyId: 'alias/aws/dynamodb' },
+        LIVE_CMK,
+        true,
+        { Enabled: true, KMSMasterKeyId: 'alias/other' },
       ],
     ])('%s', (_name, desired, previous, live, described, expected) => {
       expect(

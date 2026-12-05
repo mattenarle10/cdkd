@@ -39,7 +39,7 @@ vi.mock('@aws-sdk/client-route-53', async () => {
   const actual = await vi.importActual('@aws-sdk/client-route-53');
   return {
     ...actual,
-    Route53Client: vi.fn().mockImplementation(() => ({
+    Route53Client: vi.fn(() => ({
       send: mockSend,
       config: { region: () => Promise.resolve('us-east-1') },
     })),
@@ -74,7 +74,7 @@ vi.mock('@aws-sdk/client-sts', async () => {
   const actual = await vi.importActual('@aws-sdk/client-sts');
   return {
     ...actual,
-    STSClient: vi.fn().mockImplementation(() => ({ send: stsMockSend, destroy: vi.fn() })),
+    STSClient: vi.fn(() => ({ send: stsMockSend, destroy: vi.fn() })),
   };
 });
 
@@ -83,7 +83,7 @@ const childLogger = {
   info: vi.fn(),
   warn: vi.fn(),
   error: vi.fn(),
-  child: vi.fn().mockReturnThis(),
+  child: vi.fn(function (this: unknown) { return this; }),
 };
 
 vi.mock('../../../src/utils/logger.js', () => ({
@@ -449,8 +449,17 @@ describe('Route53Provider hosted-zone import attributes (issue #1875)', () => {
     it('NEGATIVE CONTROL: the pre-fix empty attribute set still throws', async () => {
       // Pins the mechanism the fix removes rather than trusting that the
       // assertions above could only pass for the right reason.
-      await expect(resolver.resolve(OUTPUT, contextFor({}))).rejects.toThrow(
-        /Fn::Join's second argument must be a list/
+      // go-to-k/cdkd#6242: with no NameServers recorded, the GetAtt is now
+      // refused (a CFn read-only attribute is never served as the physical id)
+      // before Fn::Join sees the physical id; either failure keeps this a
+      // negative control. A rejection means 'ZE2E' is never served.
+      const outcome = await resolver.resolve(OUTPUT, contextFor({})).then(
+        (value: unknown) => ({ served: value }),
+        (e: unknown) => e
+      );
+      expect(outcome).toBeInstanceOf(Error);
+      expect((outcome as Error).message).toMatch(
+        /Cannot resolve Fn::GetAtt \[Zone, NameServers\]/
       );
     });
   });

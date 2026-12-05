@@ -988,14 +988,18 @@ describe('rollback-executor logs cannot forge a line from a planted journal (#30
     };
     const update = helper('updateWithRollbackRetry');
     const create = helper('createWithRollbackRetry');
-    // update: the single `withRetry(` takes `safe(logicalId)` as its label.
-    expect(update).toMatch(/withRetry\(\s*(\/\/[^\n]*\n\s*)*\(\) =>[^]*?\),\s*(\/\/[^\n]*\n\s*)*safe\(logicalId\),/);
-    expect(update).not.toMatch(/\n\s*logicalId,\n/);
-    // create: rendered once into `shownId`, and BOTH loops take it.
-    expect(create).toContain('const shownId = safe(logicalId);');
-    expect((create.match(/\bshownId\b/g) ?? []).length).toBe(3);
+    // Each helper renders the label once into `shownId`, and BOTH of its loops
+    // take it (go-to-k/cdkd#6843 gave the update helper its outer loop, and its
+    // settle-wait line a fourth use).
+    for (const [body, uses] of [
+      [update, 4],
+      [create, 3],
+    ] as const) {
+      expect(body).toContain('const shownId = safe(logicalId);');
+      expect((body.match(/\bshownId\b/g) ?? []).length).toBe(uses);
+      expect(body).not.toMatch(/\n\s*logicalId,\n/);
+    }
     expect(create).not.toMatch(/withRetry\(create, logicalId/);
-    expect(create).not.toMatch(/\n\s*logicalId,\n/);
     // callers: the raw id (the third argument), never a pre-rendered one.
     const lineStart = (at: number): string => src.slice(src.lastIndexOf('\n', at - 1) + 1, at);
     const calls = [...src.matchAll(/\b(create|update)WithRollbackRetry\(/g)].filter(
@@ -1004,7 +1008,8 @@ describe('rollback-executor logs cannot forge a line from a planted journal (#30
         // a comment spelling the call (with its paren) is not a call site
         !/^\s*(\/\/|\*|\/\*)/.test(lineStart(m.index!))
     );
-    expect(calls).toHaveLength(4);
+    // go-to-k/cdkd#6958: the failed-op re-create of a deleted delete-first link is the fifth.
+    expect(calls).toHaveLength(5);
     for (const m of calls) {
       let depth = 1;
       let k = m.index! + m[0].length;
@@ -1066,12 +1071,17 @@ describe('rollback-executor logs cannot forge a line from a planted journal (#30
     // their labelled `To orphan it:` remedy stays a line of its own on the
     // terminal (M1 of the go-to-k/cdkd#3764 review) while every line of it is
     // still sanitized. Both call sites, and both arms, are pinned by shape.
-    expect((src.match(wrapped) ?? []).length).toBe(1);
+    // Two more since go-to-k/cdkd#6120: the delete of an id a rollback
+    // `update()` moved off, and the state save after it settles.
+    expect((src.match(wrapped) ?? []).length).toBe(3);
     // Since issue #4037 both call sites reach it through `maskedFailureText`,
-    // and so does the inline-policy put-back's failure line (go-to-k/cdkd#4408)
-    // and a deferred new-resource delete's (go-to-k/cdkd#5064).
-    expect((src.match(/^\s+(?:rollbackError|revertError),\n\s+mask\n\s+\)/gm) ?? []).length).toBe(2);
-    expect((src.match(/maskedFailureText\(\n/g) ?? []).length).toBe(4);
+    // via `rollbackFailedLine` since go-to-k/cdkd#7635, and so does the
+    // inline-policy put-back's failure line (go-to-k/cdkd#4408) and a deferred
+    // new-resource delete's (go-to-k/cdkd#5064).
+    expect(
+      (src.match(/rollbackFailedLine\('(?:failed-op )?', op, (?:rollbackError|revertError), mask\)/g) ?? []).length
+    ).toBe(2);
+    expect((src.match(/(?<!function )maskedFailureText\(\n/g) ?? []).length).toBe(3);
     expect(src).toContain('const text = rollbackFailureText(error);');
     expect(src).toContain('return displaySafe(describeAwsFailure(error).detail);');
     expect(src).toContain('.map((line) => displaySafe(line))');
@@ -1088,7 +1098,9 @@ describe('rollback-executor logs cannot forge a line from a planted journal (#30
     // A seventh since go-to-k/cdkd#5096: a same-id parent whose reversal would
     // take a recorded child with it.
     // An eighth: a same-id re-create whose record cannot say it was reversed.
-    expect((src.match(/ownRemedyError\(\s*markNonRetryable\(\s*new CdkdError\(/g) ?? []).length).toBe(8);
+    // A ninth since go-to-k/cdkd#6393: a live survivor that is not the stack's.
+    // A tenth since go-to-k/cdkd#6621: a bucket modified or re-created, undecidable.
+    expect((src.match(/ownRemedyError\(\s*markNonRetryable\(\s*new CdkdError\(/g) ?? []).length).toBe(10);
     expect(src).not.toMatch(/OWN_REMEDY_LINE_CODES|\.has\(error\.code\)/);
     // `msg` used to be classified RAW and rendered wrapped. Since issue #3208
     // it is not classified at all: the collision decision moved to the ERROR
@@ -1235,7 +1247,9 @@ describe('rollback-executor logs cannot forge a line from a planted journal (#30
     // go-to-k/cdkd#2631's unproven-survivor refusal.
     // Seven since go-to-k/cdkd#5096's same-id parent refusal.
     // Eight since its undecidable-reversal refusal.
-    expect((src.match(/\borphanRemedy\(op\.logicalId, /g) ?? []).length).toBe(8);
+    // go-to-k/cdkd#6393: the foreign-survivor refusal is the ninth.
+    // go-to-k/cdkd#6621: the modified-survivor refusal is the tenth.
+    expect((src.match(/\borphanRemedy\(op\.logicalId, /g) ?? []).length).toBe(10);
     // The fence sees its input: the wrapped form must be present in numbers.
     // Lowered from 40 by go-to-k/cdkd#4214, which moved the refusal renders
     // beside a command onto describing helpers.
@@ -1263,15 +1277,24 @@ describe('rollback-executor logs cannot forge a line from a planted journal (#30
       .filter(([i]) => /logger\.(info|warn|error|debug)\(/.test(statementAround(lines, i)))
       .map(([i, l]) => `${familyLocation(i + 1)}: ${l.trim()}`);
     expect(bareOnLog).toEqual([]);
-    // And the fence sees its input: the bare form exists -- the `stateClause`
-    // argument to `retainedSurvivorMessages`, which wraps its warn copy itself.
-    expect(lines.filter((l) => /\$\{prev\.physicalId\}/.test(l)).length).toBeGreaterThanOrEqual(1);
+    // And the fence sees its input: the id interpolated into the `stateClause`
+    // argument to `retainedSurvivorMessages`, which wraps its warn copy itself
+    // (shown through `displayPhysicalId` since go-to-k/cdkd#6716).
+    expect(
+      lines.filter((l) => /\$\{displayPhysicalId\(prev\.resourceType, prev\.physicalId\)\}/.test(l))
+        .length
+    ).toBeGreaterThanOrEqual(1);
     // The thrown collision message -- the one carrying the pasted `--orphan`
     // remedy -- names both physical ids only when plain, describing them
     // otherwise (go-to-k/cdkd#4214), never through the denylist. Masked first
     // (issue #4037), so the test reads the MASKED id.
-    expect(src).toContain('const oldShown = refusalPhysicalId(mask(prev.physicalId));');
-    expect(src).toContain('const newShown = refusalPhysicalId(mask(current.physicalId));');
+    // A secret id is shown by its display form first (go-to-k/cdkd#6716).
+    expect(src).toContain(
+      'const oldShown = refusalPhysicalId(\n          mask(String(displayPhysicalId(prev.resourceType, prev.physicalId)))'
+    );
+    expect(src).toContain(
+      'const newShown = refusalPhysicalId(\n          mask(String(displayPhysicalId(current.resourceType, current.physicalId)))'
+    );
     expect(src).toContain('(${oldShown}) collided with the');
     expect(src).toContain('(${newShown}), and');
     // And the helper's warn half wraps its parameters.

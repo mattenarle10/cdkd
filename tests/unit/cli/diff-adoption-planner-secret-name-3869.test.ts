@@ -24,19 +24,24 @@ vi.mock('../../../src/utils/logger.js', () => ({
 }));
 const mockSynthesize = vi.hoisted(() => vi.fn());
 vi.mock('../../../src/synthesis/synthesizer.js', () => ({
-  Synthesizer: vi.fn().mockImplementation(() => ({
+  Synthesizer: vi.fn(() => ({
     synthesize: mockSynthesize,
     expandMacrosForStacks: vi.fn(async () => undefined),
   })),
   synthesisStatusMessage: (_app: unknown, msg: string) => msg,
 }));
 vi.mock('../../../src/cli/config-loader.js', () => ({
+  // No cdk.json "tags" (go-to-k/cdkd#6886).
+  loadCdkJson: vi.fn(() => null),
   resolveApp: vi.fn(() => 'node app.ts'),
   resolveStateBucketWithDefault: vi.fn(async () => 'test-bucket'),
+  resolveUpdatePolicy: vi.fn(() => undefined),
+  // The default naming (go-to-k/cdkd#7316).
+  resolveSkipPrefix: vi.fn(() => true),
   resolveUseCdkBootstrapAssets: vi.fn(() => false),
 }));
 vi.mock('../../../src/utils/aws-clients.js', () => ({
-  AwsClients: vi.fn().mockImplementation((opts?: { region?: string }) => ({
+  AwsClients: vi.fn((opts?: { region?: string }) => ({
     s3: {},
     configuredRegion: opts?.region,
     destroy: vi.fn(),
@@ -49,7 +54,7 @@ vi.mock('../../../src/utils/role-arn.js', () => ({
   applyRoleArnIfSet: vi.fn(async () => undefined),
 }));
 vi.mock('../../../src/state/s3-state-backend.js', () => ({
-  S3StateBackend: vi.fn().mockImplementation(() => ({
+  S3StateBackend: vi.fn(() => ({
     destroyClient: vi.fn(),
     getState: vi.fn(async () =>
       stateForDiff.value ? { state: stateForDiff.value, etag: 'fake' } : null
@@ -63,7 +68,7 @@ vi.mock('../../../src/provisioning/register-providers.js', () => ({
   registerAllProviders: vi.fn(),
 }));
 vi.mock('../../../src/provisioning/provider-registry.js', () => ({
-  ProviderRegistry: vi.fn().mockImplementation(() => ({
+  ProviderRegistry: vi.fn(() => ({
     getProvider: vi.fn(),
     getProviderFor: vi.fn(() => ({
       provisionedBy: 'sdk',

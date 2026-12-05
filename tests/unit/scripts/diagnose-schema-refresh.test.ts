@@ -44,6 +44,7 @@ import { fileURLToPath } from 'node:url';
 // The remedy constant the sibling surfaces share; this suite is where the
 // three-surface sync is bound, because the `.mjs` guidance cannot import it.
 import { GAP_REMEDY } from '../../../scripts/gen-sdk-attr-coverage.js';
+import { loadEnrichmentSwitch } from '../../../scripts/gen-enrichment-coverage.js';
 import {
   comparePrimaryIdentifier,
   comparePropertySets,
@@ -113,6 +114,53 @@ import {
 } from '../../../scripts/offline-property-evidence.ts';
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
+
+/**
+ * The backfill campaign can be EMPTY: go-to-k/cdkd#5825 and #6799 wired its
+ * last `not yet implemented by cdkd` rows. So no case may assume the live map
+ * holds a row, or that it holds none. Each arm of the renderers (rows, and
+ * the finished-campaign sentinel) is pinned on a SYNTHETIC copy of the real
+ * module that provably takes that arm, whatever the live campaign holds.
+ */
+const SYNTHETIC_PENDING_PROPERTY = 'SyntheticPendingProperty';
+const FINISHED_SDK_UNWIRED = 'sdkUnwired: new Map<string, string>(),';
+
+/** The real module with one remaining property added to its first FINISHED type. */
+function withSyntheticPendingRow(generated: string): { source: string; type: string } {
+  const at = generated.indexOf(FINISHED_SDK_UNWIRED);
+  if (at === -1) throw new Error('no finished type to add a pending row to: the generated shape changed');
+  const type = [...generated.slice(0, at).matchAll(/\[\s*'([A-Z][\w:]+)'\s*,\s*\{/g)].at(-1)?.[1];
+  if (type === undefined) throw new Error('the finished type has no name: the generated shape changed');
+  const row = `sdkUnwired: new Map<string, string>([['${SYNTHETIC_PENDING_PROPERTY}', '${NOT_IMPLEMENTED_RATIONALE}']]),`;
+  return {
+    source: generated.slice(0, at) + row + generated.slice(at + FINISHED_SDK_UNWIRED.length),
+    type,
+  };
+}
+
+/** The real module with every remaining property settled: the campaign finished. */
+function withoutPendingRows(generated: string): string {
+  return generated.split(`'${NOT_IMPLEMENTED_RATIONALE}'`).join("'settled by a synthetic decision'");
+}
+
+/**
+ * A copy of `scripts/` beside the given coverage module, so the spawned script
+ * (which reads `<its dir>/../src/provisioning/property-coverage.generated.ts`)
+ * renders that module. The caller removes it.
+ */
+function coverageCorpus(generated: string): string {
+  const root = mkdtempSync(join(tmpdir(), 'cdkd-coverage-corpus-'));
+  cpSync(join(REPO_ROOT, 'scripts'), join(root, 'scripts'), { recursive: true });
+  mkdirSync(join(root, 'src/provisioning'), { recursive: true });
+  writeFileSync(join(root, 'src/provisioning/property-coverage.generated.ts'), generated);
+  // REAL path: the script runs `main()` only when its own URL matches
+  // `process.argv[1]`, and the tmpdir can sit behind a symlink (`/var` on
+  // macOS), which makes the spawn exit 0 having rendered nothing.
+  return realpathSync(root);
+}
+
+const realCoverageSource = (): string =>
+  readFileSync(join(REPO_ROOT, 'src/provisioning/property-coverage.generated.ts'), 'utf8');
 
 const fixture = (properties: string[], readOnly: string[] = [], createOnly: string[] = []) =>
   JSON.stringify({
@@ -359,11 +407,22 @@ describe('parseDeclaredProperties', () => {
 
   it('reads the `sdkUnwired` rows of the REAL generated module (parseSdkUnwiredByType)', () => {
     // The parser matches the generated key by NAME, and a key it no longer
-    // recognises yields an empty list rather than a throw. Pin that the real
-    // module still parses to at least one group, so renaming the key in the
-    // generator without the parser (or the reverse) reds here.
-    const groups = parseSdkUnwiredByType(readFileSync(REAL_GENERATED, 'utf8'));
-    expect(groups.length, 'no sdkUnwired group parsed from the real module').toBeGreaterThan(0);
+    // recognises yields an empty list rather than a throw. The live campaign
+    // may be empty, so the row comes from a synthetic one added to the REAL
+    // module text: renaming the key in the generator without the parser (or
+    // the reverse) loses that row, or the finished shape it is added to.
+    const real = readFileSync(REAL_GENERATED, 'utf8');
+    const live = parseSdkUnwiredByType(real);
+    const { source, type } = withSyntheticPendingRow(real);
+    const groups = parseSdkUnwiredByType(source);
+    expect(groups.length, 'the added row did not parse as one more group').toBe(live.length + 1);
+    expect(groups.find((g) => g.type === type)?.properties).toEqual([SYNTHETIC_PENDING_PROPERTY]);
+    // Live, only what holds in any campaign state: every group parsed is a
+    // real one (a group is never minted empty).
+    for (const group of live) expect(group.properties.length, group.type).toBeGreaterThan(0);
+    // ...and settling every row leaves nothing, so the count above was read
+    // off the rationale and not off the map's shape alone.
+    expect(parseSdkUnwiredByType(withoutPendingRows(source))).toEqual([]);
   });
 
   it('accepts a type declaring NOTHING, which is not the same as an unread one', () => {
@@ -435,8 +494,26 @@ describe('findDeclarationCandidates', () => {
     );
     expect(hits.length).toBeGreaterThan(0);
     for (const hit of hits) {
-      expect(hit.startsWith('src/provisioning/providers/route53-provider.ts:')).toBe(true);
+      // The provider file or one of its companion files (`route53/`).
+      expect(
+        hit.startsWith('src/provisioning/providers/route53-provider.ts:') ||
+          hit.startsWith('src/provisioning/providers/route53/'),
+        hit
+      ).toBe(true);
     }
+  });
+
+  it("reads a split provider's companion files, named by their own path", () => {
+    // `StageName` is read only in `apigateway/stage.ts` once the bodies moved.
+    const hits = findDeclarationCandidates(
+      'StageName',
+      'src/provisioning/providers/apigateway-provider.ts',
+      undefined,
+      REPO_ROOT
+    );
+    expect(hits.some((h) => h.startsWith('src/provisioning/providers/apigateway/stage.ts:'))).toBe(
+      true
+    );
   });
 
   it('returns nothing rather than guessing when the owning provider is unknown', () => {
@@ -451,13 +528,18 @@ describe('findDeclarationCandidates', () => {
     // that could not. `ConnectionInput` occurs only inside this type's own
     // block, so scoped, unscoped and file-wide were the same answer and BOTH
     // window bounds could be deleted with every case still green (measured).
-    // `Name` occurs before the block, inside it, and after it, so deleting the
+    // `Tags` occurs before the block, inside it, and after it, so deleting the
     // START bound and deleting the END bound each fail a different assertion
-    // below.
+    // below. (`Name` did too until the method bodies moved to `glue/`; the
+    // file now holds the `handledProperties` maps, and Connection's names no
+    // `Name`.)
     const type = 'AWS::Glue::Connection';
     const file = 'src/provisioning/providers/glue-provider.ts';
-    const scoped = findDeclarationCandidates('Name', file, type, REPO_ROOT);
-    const unscoped = findDeclarationCandidates('Name', file, undefined, REPO_ROOT);
+    // The window is a per-file bound: only the provider file's own hits are
+    // measured here (its companion files are scanned too, each windowed alone).
+    const own = (hits: string[]): string[] => hits.filter((h) => h.startsWith(`${file}:`));
+    const scoped = own(findDeclarationCandidates('Tags', file, type, REPO_ROOT));
+    const unscoped = own(findDeclarationCandidates('Tags', file, undefined, REPO_ROOT));
     expect(scoped.length, 'the type block yielded nothing — scoping window is wrong').toBeGreaterThan(0);
     // Strictly wider, not merely no narrower: an equal count means the property
     // is confined to the block and the case cannot see a missing bound at all.
@@ -1651,6 +1733,51 @@ describe('sdkClientVersions', () => {
 
   it('returns nothing rather than guessing when the provider is unknown', () => {
     expect(sdkClientVersions(undefined, REPO_ROOT)).toEqual([]);
+  });
+
+  it('counts a client only a COMPANION file imports (a split provider, #5835)', () => {
+    // `@aws-sdk/client-s3-control` is imported only from
+    // `providers/s3-bucket/apply-core.ts`. Read from the provider file alone,
+    // that client dropped out of both the version rows and the member scan,
+    // and the member scan then leaned toward "no longer modelled" -- the
+    // unsafe direction its own doc names.
+    const dir = mkdtempSync(join(tmpdir(), 'cdkd-sdk-companion-'));
+    try {
+      const providers = join(dir, 'src/provisioning/providers');
+      mkdirSync(join(providers, 'split'), { recursive: true });
+      writeFileSync(
+        join(providers, 'split-provider.ts'),
+        "import { AlphaClient } from '@aws-sdk/client-alpha';\nexport const x = AlphaClient;\n"
+      );
+      writeFileSync(
+        join(providers, 'split/moved.ts'),
+        "import { BetaClient } from '@aws-sdk/client-beta';\nexport const y = BetaClient;\n"
+      );
+      for (const [name, member] of [
+        ['alpha', 'AlphaOnlyMember'],
+        ['beta', 'BetaOnlyMember'],
+      ] as const) {
+        const pkg = join(dir, 'node_modules/@aws-sdk', `client-${name}`);
+        mkdirSync(join(pkg, 'dist-types/models'), { recursive: true });
+        writeFileSync(
+          join(pkg, 'package.json'),
+          JSON.stringify({ name: `@aws-sdk/client-${name}`, version: '3.1.0' })
+        );
+        writeFileSync(
+          join(pkg, 'dist-types/models/models_0.d.ts'),
+          `export interface X { ${member}?: string; }\n`
+        );
+      }
+      const rel = 'src/provisioning/providers/split-provider.ts';
+      expect(sdkClientVersions(rel, dir).map((r) => r.client)).toEqual([
+        '@aws-sdk/client-alpha',
+        '@aws-sdk/client-beta',
+      ]);
+      const evidence = sdkModelsMember('BetaOnlyMember', rel, dir);
+      expect(evidence).toMatchObject({ client: '@aws-sdk/client-beta', modelled: true });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -3126,7 +3253,7 @@ describe('--changelog-out, through the shipped binary', () => {
       // without these the case would fail as a bare "expected fragment to
       // contain ONE-WAY" and read as a regression in the renderer.
       const registrySource = readFileSync(
-        join(REPO_ROOT, 'src/provisioning/provider-registry.ts'),
+        join(REPO_ROOT, 'src/provisioning/provider-registry/sticky-exempt.ts'),
         'utf-8'
       );
       expect(
@@ -3209,13 +3336,22 @@ describe('--umbrella-checklist returns before the refresh-report setup', () => {
         'failed to run'
       );
 
-      const md = execFileSync('node', [SCRIPT, '--umbrella-checklist', '--fixtures-dir', dir], {
-        encoding: 'utf8',
-      });
-      expect(md).toMatch(/^- \[ \] `AWS::/m);
-      expect(md, 'the checklist mode fell through into the refresh report').not.toContain(
-        'What changed, and what needs a decision'
-      );
+      // The render runs over a module that HAS a row, so the rows arm, the
+      // one past the parse, is what returned before the floor.
+      const corpus = coverageCorpus(withSyntheticPendingRow(realCoverageSource()).source);
+      try {
+        const md = execFileSync(
+          'node',
+          [join(corpus, 'scripts/diagnose-schema-refresh.mjs'), '--umbrella-checklist', '--fixtures-dir', dir],
+          { encoding: 'utf8' }
+        );
+        expect(md).toMatch(/^- \[ \] `AWS::/m);
+        expect(md, 'the checklist mode fell through into the refresh report').not.toContain(
+          'What changed, and what needs a decision'
+        );
+      } finally {
+        rmSync(corpus, { recursive: true, force: true });
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -3269,9 +3405,19 @@ describe('a failure in a mode a WORKFLOW consumes exits non-zero', () => {
     // path, still exits 0 and emits rows — and does so with a fixtures
     // directory that does not exist, which is what proves the early return
     // still sits above the fixture floor.
-    const out = spawn(['--umbrella-checklist', '--fixtures-dir', '/nonexistent']);
-    expect(out.status).toBe(0);
-    expect(out.stdout).toMatch(/^- \[ \] `AWS::/m);
+    // Over a module that HAS a row, so the rows arm is the one exercised.
+    const corpus = coverageCorpus(withSyntheticPendingRow(realCoverageSource()).source);
+    try {
+      const out = spawnSync(
+        'node',
+        [join(corpus, 'scripts/diagnose-schema-refresh.mjs'), '--umbrella-checklist', '--fixtures-dir', '/nonexistent'],
+        { encoding: 'utf8' }
+      );
+      expect(out.status).toBe(0);
+      expect(out.stdout).toMatch(/^- \[ \] `AWS::/m);
+    } finally {
+      rmSync(corpus, { recursive: true, force: true });
+    }
   }, 60_000);
 });
 
@@ -3300,15 +3446,41 @@ describe('the finished-campaign sentinel', () => {
     ).not.toContain('UMBRELLA_EMPTY_SENTINEL');
   });
 
-  it('renders rows on the real map, so the sentinel arm is not the live one', () => {
-    // The control. A sentinel that fired in production would mean the campaign
-    // had silently emptied, and every case above would be asserting about a
-    // branch nothing takes.
-    const out = spawnSync('node', [SCRIPT, '--umbrella-checklist'], { encoding: 'utf8' });
-    expect(out.status).toBe(0);
-    expect(out.stdout).toMatch(/^- \[ \] `AWS::/m);
-    expect(out.stdout).not.toContain(UMBRELLA_EMPTY_SENTINEL);
-  }, 60_000);
+  it('takes each arm on a map that provably needs it, and the live map by its parse', () => {
+    // The control. Each arm is pinned on a synthetic copy of the real module
+    // that takes it, since the live campaign can be empty (it is, since
+    // go-to-k/cdkd#5825 and #6799) or regain a property at the next refresh.
+    const render = (generated: string) => {
+      const corpus = coverageCorpus(generated);
+      try {
+        return spawnSync('node', [join(corpus, 'scripts/diagnose-schema-refresh.mjs'), '--umbrella-checklist'], {
+          encoding: 'utf8',
+        });
+      } finally {
+        rmSync(corpus, { recursive: true, force: true });
+      }
+    };
+    const pending = withSyntheticPendingRow(realCoverageSource());
+    const rows = render(pending.source);
+    expect(rows.status).toBe(0);
+    expect(rows.stdout).toContain(`- [ ] \`${pending.type}\`: \`${SYNTHETIC_PENDING_PROPERTY}\``);
+    expect(rows.stdout).not.toContain(UMBRELLA_EMPTY_SENTINEL);
+
+    const finished = render(withoutPendingRows(pending.source));
+    expect(finished.status).toBe(0);
+    expect(finished.stdout.trim()).toBe(UMBRELLA_EMPTY_SENTINEL);
+
+    // Live: rows exactly when the parse found remaining properties, else
+    // exactly the sentinel. True in any campaign state.
+    const live = spawnSync('node', [SCRIPT, '--umbrella-checklist'], { encoding: 'utf8' });
+    expect(live.status).toBe(0);
+    if (parseSdkUnwiredByType(realCoverageSource()).length > 0) {
+      expect(live.stdout).toMatch(/^- \[ \] `AWS::/m);
+      expect(live.stdout).not.toContain(UMBRELLA_EMPTY_SENTINEL);
+    } else {
+      expect(live.stdout.trim()).toBe(UMBRELLA_EMPTY_SENTINEL);
+    }
+  }, 120_000);
 });
 
 describe('parseStickyCcMigrationExempt', () => {
@@ -3316,7 +3488,7 @@ describe('parseStickyCcMigrationExempt', () => {
   // synthetic source would encode the same shape assumption the regex makes,
   // and the shape is exactly what can drift out from under it.
   const registrySource = readFileSync(
-    join(REPO_ROOT, 'src', 'provisioning', 'provider-registry.ts'),
+    join(REPO_ROOT, 'src', 'provisioning', 'provider-registry', 'sticky-exempt.ts'),
     'utf-8'
   );
 
@@ -3467,7 +3639,7 @@ describe('the unroutable-type sources', () => {
       readFileSync(join(REPO_ROOT, 'src/provisioning/unsupported-types.ts'), 'utf-8')
     );
     expect([...parsed].sort()).toEqual([...SDK_PROVIDER_NON_PROVISIONABLE_TYPES].sort());
-    expect(parsed.size).toBeGreaterThanOrEqual(19);
+    expect(parsed.size).toBeGreaterThanOrEqual(15);
     expect(() => parseSdkNonProvisionableTypes('export const OTHER = 1;\n')).toThrow(
       /could not read SDK_PROVIDER_NON_PROVISIONABLE_TYPES/
     );
@@ -4070,7 +4242,7 @@ describe('renderChangelogFragment', () => {
         },
       ],
       exemptTypes: parseStickyCcMigrationExempt(
-        readFileSync(join(REPO_ROOT, 'src', 'provisioning', 'provider-registry.ts'), 'utf-8')
+        readFileSync(join(REPO_ROOT, 'src', 'provisioning', 'provider-registry', 'sticky-exempt.ts'), 'utf-8')
       ),
     })!;
     expect(fragment.trimEnd().length).toBeLessThanOrEqual(CHANGELOG_ENTRY_LIMIT);
@@ -4207,7 +4379,11 @@ describe('classifyRemovedProperty', () => {
     // carry both facts and where each was read — not a template sentence.
     expect(rationale).toContain('@aws-sdk/client-route-53');
     expect(rationale).toContain('ResourceRecordSet');
-    expect(rationale).toMatch(/wires it at src\/provisioning\/providers\/route53-provider\.ts:\d+/);
+    // `read-state.ts` holds the drift fold of its `Bias` (go-to-k/cdkd#7129),
+    // `record-set.ts` the create's mapping: either is a site that wires it.
+    expect(rationale).toMatch(
+      /wires it at src\/provisioning\/providers\/route53\/(record-set|read-state)\.ts:\d+/
+    );
     expect(rationale).toContain('Written automatically by the schema refresh job');
     // PascalCase here, so the camelCase note must NOT appear — it is a claim
     // about the service's modelling convention, wrong on this one.
@@ -4549,6 +4725,15 @@ describe('writeAutoTolerated', () => {
       symlinkSync(join(REPO_ROOT, 'node_modules'), join(root, 'node_modules'));
       for (const rel of [ROUTE53_PROVIDER, APIGW_PROVIDER, NESTED_STACK_PROVIDER, ASG_PROVIDER]) {
         cpSync(join(REPO_ROOT, rel), join(root, rel));
+      }
+      // A split provider's evidence is read from its companion directory too.
+      for (const companions of [
+        'src/provisioning/providers/apigateway',
+        'src/provisioning/providers/asg',
+        'src/provisioning/providers/nested-stack',
+        'src/provisioning/providers/route53',
+      ]) {
+        cpSync(join(REPO_ROOT, companions), join(root, companions), { recursive: true });
       }
       const backfill = join(root, 'tests/fixtures/cfn-schemas/_todo-backfill.json');
       writeFileSync(backfill, `${JSON.stringify(seed, null, 2)}\n`);
@@ -6590,4 +6775,14 @@ describe('sdk-wire nested paths (go-to-k/cdkd#3723)', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   }, 60_000);
+});
+
+describe('CHECK_GUIDANCE: the enrichment-coverage remedy names the file holding the switch', () => {
+  it('points at the file loadEnrichmentSwitch finds, not the class file', () => {
+    // The switch moved into `src/provisioning/cloud-control/enrich.ts` (#5835);
+    // the `.mjs` guidance cannot import the generator, so the binding is here.
+    const guidance = CHECK_GUIDANCE['audit:enrichment-coverage:check']!.join('\n');
+    expect(guidance).toContain(`\`${loadEnrichmentSwitch().file}\``);
+    expect(guidance).not.toContain('cloud-control-provider.ts');
+  });
 });

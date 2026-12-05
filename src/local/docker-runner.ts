@@ -1,4 +1,11 @@
-import { execFile, spawn } from 'node:child_process';
+import {
+  LOOPBACK_FORWARDER_IMAGE,
+  awsEmulatorSqsHostBlocks,
+  noImplicitEcrPullArgs,
+  repointLocalSqsQueueUrlsInEnv,
+  sqsEmulatorOriginOf,
+} from 'cdk-local/internal';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createServer } from 'node:net';
 import { promisify } from 'node:util';
 import {
@@ -15,6 +22,13 @@ import {
 } from '../utils/docker-cmd.js';
 import { displayIdent, safeMsg } from '../utils/display-safe.js';
 import { getLogger, isStdoutReservedForPayload } from '../utils/logger.js';
+import {
+  applyLocalAwsWiring,
+  attachLocalLoopbackForwarder,
+  getActiveWorkloadAwsWiring,
+  loopbackPortsFor,
+  prepareLocalLoopbackForwarder,
+} from './local-aws-wiring.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -115,8 +129,8 @@ export interface DockerRunOptions {
    * `ImageConfig.EntryPoint`). When set, only the first entry is passed
    * to docker as `--entrypoint` (docker accepts a single binary there);
    * the remaining entries are pre-pended to `cmd` as positional args.
-   * Most container Lambdas leave EntryPoint unset so `/lambda-entrypoint.sh`
-   * stays in charge of dispatching to RIE.
+   * The Lambda paths set it to the mounted RIE (`src/local/rie-mount.ts`,
+   * issue #6018), or to `ImageConfig.EntryPoint` when no RIE is mounted.
    */
   entryPoint?: string[];
   /** `--workdir <dir>` for container Lambdas (PR 5, `ImageConfig.WorkingDirectory`). */
@@ -154,6 +168,19 @@ export interface DockerRunOptions {
    */
   tmpfs?: { target: string; sizeMb: number };
   /**
+   * Variables set AFTER the active `--aws-emulator` wiring, which would
+   * otherwise scrub or replace them. The custom-resource runtime's local
+   * Lambda / Step Functions endpoint (`AWS_ENDPOINT_URL_LAMBDA` /
+   * `AWS_ENDPOINT_URL_SFN`, go-to-k/cdkd#6213) is the one user.
+   */
+  envAfterWiring?: Record<string, string>;
+  /**
+   * Host loopback ports the container's loopback forwarder serves in
+   * addition to the wiring's own, for an `envAfterWiring` endpoint on
+   * `127.0.0.1:<port>`. Ignored without an active wiring.
+   */
+  extraLoopbackPorts?: readonly number[];
+  /**
    * Extra `--add-host <host>:<ip>` mappings written into the
    * container's `/etc/hosts`. Used by `cdkd local start-api`'s
    * WebSocket support (#462) to add
@@ -174,7 +201,7 @@ export interface DockerRunOptions {
  * NOT necessarily to stdout: on a command holding a payload reservation --
  * which `cdkd local invoke` and `cdkd local invoke-agentcore` both do, and
  * both reach this function -- the child's fd 1 is redirected to stderr by
- * `spawnForeground` (`src/utils/docker-cmd.ts`, issue
+ * `spawnForeground` (`src/utils/docker-cmd/spawn.ts`, issue
  * [#2410](https://github.com/go-to-k/cdkd/issues/2410)), so the progress
  * lands there instead. Do not build on the fd-1 assumption; that is the one
  * this file's own leak was made of. In the default compact mode the call is
@@ -240,6 +267,103 @@ export async function pullImage(image: string, skipPull: boolean): Promise<void>
  *     is cleaned up on any error path including SIGINT.
  */
 export async function runDetached(opts: DockerRunOptions): Promise<string> {
+  // The process-wide AWS wiring (endpoint forwarding, CA bundle, default-chain
+  // credentials, `--aws-emulator`; `local-aws-wiring.ts`) applies to every
+  // workload container started here. No wiring is active outside the
+  // `cdkd local` commands, so their callers' argv is unchanged.
+  const wiring = getActiveWorkloadAwsWiring();
+  if (!wiring) {
+    return runDetachedContainer(
+      opts.envAfterWiring === undefined
+        ? opts
+        : { ...opts, env: { ...opts.env, ...opts.envAfterWiring } }
+    );
+  }
+  const wired = await applyLocalAwsWiring(
+    wiring,
+    opts.env,
+    opts.extraMounts ?? [],
+    opts.mounts.map((m) => m.containerPath)
+  );
+  // On the host network no sidecar runs (the workload's loopback is the
+  // host's, shared by every workload): full emulator mode then sends SQS
+  // straight to the emulator, as before the SQS sidecar (cdkd#6178).
+  if (
+    opts.network === 'host' &&
+    wiring.sidecar?.passthrough &&
+    wired.env['AWS_ENDPOINT_URL_SQS'] === wiring.sidecar.endpoint
+  ) {
+    delete wired.env['AWS_ENDPOINT_URL_SQS'];
+    // The env's queue URLs were pointed at the sidecar (go-to-k/cdk-local#947):
+    // point them at the emulator, where SQS now goes.
+    const emulator = sqsEmulatorOriginOf(wired.env);
+    if (emulator) repointLocalSqsQueueUrlsInEnv(wired.env, wiring.sidecar.endpoint, emulator);
+  }
+  const finalEnv = { ...wired.env, ...opts.envAfterWiring };
+  // Under --aws-emulator, the real SQS hosts are unreachable from a container
+  // whose SQS goes to the emulator, so a queue URL the workload reads at run
+  // time (SSM, Secrets Manager, an event) fails closed instead of reaching
+  // real SQS (go-to-k/cdkd#6257, go-to-k/cdk-local#947). Empty for a container
+  // whose SQS is excepted to real AWS.
+  const sqsBlocks = awsEmulatorSqsHostBlocks(finalEnv, wiring);
+  const wiredOpts: DockerRunOptions = {
+    ...opts,
+    env: finalEnv,
+    extraMounts: wired.extraMounts,
+    ...(opts.sensitiveEnvKeys !== undefined && {
+      sensitiveEnvKeys: callerSecretKeysAfterWiring(opts, wiring.env, wired.env),
+    }),
+    ...(sqsBlocks.length > 0 && { extraHosts: [...(opts.extraHosts ?? []), ...sqsBlocks] }),
+  };
+  // The extra ports go LAST: under `--aws-emulator` the forwarder's health
+  // probe goes to the first port, which must be the emulator's.
+  const ports = [
+    ...new Set([
+      ...loopbackPortsFor(wiring, wired.env, opts.network),
+      // On the host network `127.0.0.1` is the host's: nothing to forward.
+      ...(opts.network === 'host' ? [] : (opts.extraLoopbackPorts ?? [])),
+    ]),
+  ];
+  // Pull the forwarder image BEFORE the workload starts, so the forwarder is
+  // up within moments of the workload's own start.
+  if (ports.length > 0) await prepareLocalLoopbackForwarder(wiring);
+  const id = await runDetachedContainer(wiredOpts);
+  // Returns once the forwarder is READY, so a Lambda invoke issued after this
+  // reaches the endpoint on its first call.
+  await attachLocalLoopbackForwarder(id, ports);
+  return id;
+}
+
+/**
+ * The caller's sensitive keys that still carry the CALLER's value once the
+ * wiring has run (go-to-k/cdkd#6248). Under `--aws-emulator` the wiring forces
+ * its own entries (the CA trust variables, the endpoints) over the caller's:
+ * a key whose final value is the wiring's own, replacing a different caller
+ * value, holds no caller secret any more, so it goes on the argv like any
+ * wiring entry. Kept sensitive, a docker-client name among them (CDK's
+ * BucketDeployment handler sets `AWS_CA_BUNDLE`) was dropped with a "Rename
+ * the env var" warning the user cannot act on. A key the wiring leaves alone
+ * keeps its mark, so a caller value that collides still warns; the
+ * always-sensitive credential set is re-added by `runDetachedContainer`.
+ */
+function callerSecretKeysAfterWiring(
+  opts: DockerRunOptions,
+  wiringEnv: Readonly<Record<string, string>>,
+  wiredEnv: Readonly<Record<string, string>>
+): Set<string> {
+  const keys = new Set<string>();
+  for (const k of opts.sensitiveEnvKeys ?? []) {
+    const wiringOwned =
+      Object.hasOwn(wiringEnv, k) &&
+      wiredEnv[k] === wiringEnv[k] &&
+      opts.env[k] !== wiredEnv[k] &&
+      opts.envAfterWiring?.[k] === undefined;
+    if (!wiringOwned) keys.add(k);
+  }
+  return keys;
+}
+
+async function runDetachedContainer(opts: DockerRunOptions): Promise<string> {
   const args: string[] = ['run', '-d', '--rm'];
 
   if (opts.name) {
@@ -327,7 +451,9 @@ export async function runDetached(opts: DockerRunOptions): Promise<string> {
     entryPointTail = opts.entryPoint.slice(1);
   }
 
-  args.push(opts.image, ...entryPointTail, ...opts.cmd);
+  // ECR images are pulled or cache-verified by `pullEcrImage` beforehand; the
+  // daemon must never pull one itself with the host's credentials (#6187).
+  args.push(...noImplicitEcrPullArgs(opts.image), opts.image, ...entryPointTail, ...opts.cmd);
 
   const logger = getLogger().child('docker');
   // ONE verdict about this argv, on both channels. This line used to run a
@@ -386,7 +512,7 @@ export async function runDetached(opts: DockerRunOptions): Promise<string> {
  *
  * The container's STDOUT follows the payload reservation
  * ({@link isStdoutReservedForPayload}), decided per chunk, the same way
- * `spawnStreaming` in `src/utils/docker-cmd.ts` routes its live mirror
+ * `spawnStreaming` in `src/utils/docker-cmd/spawn.ts` routes its live mirror
  * (issue #2419). On `cdkd local invoke` / `local invoke-agentcore`, which
  * reserve stdout for the response, the Lambda RIE puts `START` / `END` /
  * `REPORT` and every handler log line — `console.error` included — on the
@@ -578,6 +704,136 @@ export async function removeContainer(containerId: string): Promise<void> {
     logger.debug(`Removed container ${containerId}`);
   } catch (error) {
     logger.debug(`docker rm -f ${containerId} failed: ${describeDockerFailure(error, args)}`);
+  }
+}
+
+/**
+ * `docker rm -f` for `ids`, SYNCHRONOUSLY: for a `process.on('exit')`
+ * teardown, where no promise settles. Best-effort; errors are logged at debug.
+ */
+export function removeContainersSync(ids: readonly string[]): void {
+  if (ids.length === 0) return;
+  const args = ['rm', '-f', ...ids];
+  try {
+    execFileSync(getDockerCmd(), args, { stdio: 'ignore', timeout: 10_000 });
+  } catch (error) {
+    getLogger()
+      .child('docker')
+      .debug(`docker rm -f failed: ${describeDockerFailure(error, args)}`);
+  }
+}
+
+/** Whether `image` is in the local Docker image cache (`docker image inspect`). */
+export async function imageInLocalCache(image: string): Promise<boolean> {
+  const args = ['image', 'inspect', '--format', '{{.Id}}', image];
+  try {
+    await execFileAsync(getDockerCmd(), args);
+    return true;
+  } catch (error) {
+    getLogger()
+      .child('docker')
+      .debug(`${image} is not in the local cache: ${describeDockerFailure(error, args)}`);
+    return false;
+  }
+}
+
+/**
+ * The script of {@link startNamespacePortForwarder}: listen on
+ * `127.0.0.1:<argv[1]>` and pipe each connection to `127.0.0.1:<argv[2]>`.
+ * Bytes pass through untouched, so TLS stays end to end.
+ */
+export const NAMESPACE_PORT_FORWARDER_SCRIPT =
+  "const net=require('net');const [l,t]=process.argv.slice(1).map(Number);" +
+  // Each connection goes on in its own address family: one that came in on
+  // `::1` (an `https://[::1]:<port>` emulator) is piped to `[::1]:<target>`.
+  'const h=(c)=>{const u=net.connect(t,c.localAddress);c.pipe(u);u.pipe(c);' +
+  "u.on('error',()=>c.destroy());c.on('error',()=>u.destroy());};" +
+  // `::1` too, ignoring an error: a namespace without IPv6 still forwards IPv4.
+  "const s6=net.createServer(h);s6.on('error',()=>{});s6.listen(l,'::1');" +
+  "net.createServer(h).listen(l,'127.0.0.1',()=>console.log('ready'));";
+
+/**
+ * Forward `127.0.0.1:<listenPort>` to `127.0.0.1:<targetPort>` inside
+ * `containerId`'s network namespace, from a sidecar on the loopback
+ * forwarder's image, and wait until it listens. Returns the sidecar's id,
+ * which the caller removes ({@link removeContainer}). The `--aws-emulator`
+ * custom-resource runtime uses it to give CDK's Node.js handlers, which PUT
+ * their response to port 443, a way to the emulator's port
+ * (go-to-k/cdkd#6206).
+ */
+export async function startNamespacePortForwarder(
+  containerId: string,
+  listenPort: number,
+  targetPort: number,
+  readyTimeoutMs = 15_000,
+  /** A name the caller can `docker rm -f` before this resolves (an exit mid-start). */
+  name?: string
+): Promise<string> {
+  const args = [
+    'run',
+    '-d',
+    '--rm',
+    ...(name !== undefined ? ['--name', name] : []),
+    '--network',
+    `container:${containerId}`,
+    '--entrypoint',
+    'node',
+    LOOPBACK_FORWARDER_IMAGE,
+    '-e',
+    NAMESPACE_PORT_FORWARDER_SCRIPT,
+    String(listenPort),
+    String(targetPort),
+  ];
+  let sidecarId: string;
+  try {
+    sidecarId = (await execFileAsync(getDockerCmd(), args)).stdout.trim();
+  } catch (error) {
+    throw new Error(`Port forwarder failed to start: ${describeDockerFailure(error, args)}`);
+  }
+  const deadline = Date.now() + readyTimeoutMs;
+  const logArgs = ['logs', sidecarId];
+  for (;;) {
+    try {
+      if ((await execFileAsync(getDockerCmd(), logArgs)).stdout.includes('ready')) return sidecarId;
+    } catch (error) {
+      getLogger()
+        .child('docker')
+        .debug(`docker logs ${sidecarId} failed: ${describeDockerFailure(error, logArgs)}`);
+    }
+    if (Date.now() > deadline) {
+      await removeContainer(sidecarId);
+      throw new Error(
+        `Port forwarder ${listenPort} -> ${targetPort} did not listen within ${readyTimeoutMs}ms`
+      );
+    }
+    await new Promise((resolveSleep) => setTimeout(resolveSleep, 200));
+  }
+}
+
+/**
+ * The default bridge network's gateway (`172.17.0.1` by default): where a
+ * container's `host.docker.internal` (`host-gateway`) lands on Linux. Only an
+ * IPv4 address is returned; anything else is `undefined`.
+ */
+export async function dockerBridgeGateway(): Promise<string | undefined> {
+  const args = [
+    'network',
+    'inspect',
+    'bridge',
+    '--format',
+    '{{range .IPAM.Config}}{{.Gateway}} {{end}}',
+  ];
+  try {
+    const { stdout } = await execFileAsync(getDockerCmd(), args);
+    return stdout
+      .trim()
+      .split(/\s+/)
+      .find((a) => /^(\d{1,3}\.){3}\d{1,3}$/.test(a));
+  } catch (error) {
+    getLogger()
+      .child('docker')
+      .debug(`docker network inspect failed: ${describeDockerFailure(error, args)}`);
+    return undefined;
   }
 }
 

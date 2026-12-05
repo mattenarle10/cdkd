@@ -1,11 +1,15 @@
-import { findDestructiveChanges } from '../analyzer/destructive-changes.js';
+import {
+  findDestructiveChanges,
+  orphanedLogicalIds,
+  pendingOldCopyDeletes,
+} from '../analyzer/destructive-changes.js';
 import {
   findRefactorHints,
   hintSidesOf,
   rollbackOrphanIds,
   withMovedTo,
 } from '../analyzer/refactor-hints.js';
-import { diffSecurity } from '../analyzer/security-diff.js';
+import { diffSecurity, type SecurityDiff } from '../analyzer/security-diff.js';
 import type { CloudFormationTemplate } from '../types/resource.js';
 import type { ResourceChange, ResourceState, StackState } from '../types/state.js';
 import { safeMsg } from '../utils/display-safe.js';
@@ -36,7 +40,10 @@ const NESTED_STACK_TYPE = 'AWS::CloudFormation::Stack';
  *   nested row's CREATE or DELETE is still asked here — a deleted child runs no
  *   engine to ask.
  *
- * A nested child asks from inside its parent row's provider call, so the row's
+ * A nested child asks from inside its parent row's provider call; until it has,
+ * the parent starts none of the rows that row does not wait on
+ * (`execute/nested-approval-hold.ts`, go-to-k/cdkd#7312), so a declined child
+ * leaves them untouched. The row's
  * deadline (and every one enclosing it) is paused while the question is open.
  * One that already expired before the question (the child's own load and diff
  * outlived it) refuses without asking: the parent has failed, so a "yes"
@@ -54,10 +61,26 @@ export async function requireDeploymentApproval(args: {
   records: Readonly<Record<string, ResourceState>>;
   /** The record's rollback-orphan entries: their ids get no refactor hint (go-to-k/cdkd#5203). */
   orphans?: StackState['orphans'];
+  /**
+   * go-to-k/cdkd#7235: the record's old copies an earlier deploy left, which
+   * this deploy deletes, so `destructive` and `any-change` ask about them.
+   */
+  supersededResources?: StackState['supersededResources'];
   template: CloudFormationTemplate;
   recreateTargetIds?: Iterable<string> | undefined;
   /** Hides secrets in the `broadening` table (`diffSecurity`); built only at that level. */
   secretMask?: (() => (text: string) => string) | undefined;
+  /**
+   * The `broadening` table as shown, given how it is computed and the changes
+   * asked about: go-to-k/cdkd#7050 withholds one printing a value read from a
+   * sub-floor-marked parameter. Its verdict is kept.
+   */
+  securityShown?:
+    | ((
+        compute: () => Promise<SecurityDiff>,
+        changes: ResourceChange[]
+      ) => () => Promise<SecurityDiff>)
+    | undefined;
 }): Promise<boolean> {
   const level = args.options.requireApproval ?? 'never';
   const approve = args.options.approveDeployment;
@@ -69,27 +92,36 @@ export async function requireDeploymentApproval(args: {
   const changes = [...args.changes].filter(
     (c) => c.changeType !== 'NO_CHANGE' && !isNoEchoPromotionOnly(c)
   );
-  const destructiveChanges = findDestructiveChanges(
-    args.stackName,
-    changes,
-    args.records,
-    args.template,
-    new Set(args.recreateTargetIds ?? [])
-  );
+  const oldCopies = pendingOldCopyDeletes(args.stackName, {
+    supersededResources: args.supersededResources,
+    resources: args.records,
+  });
+  const destructiveChanges = [
+    ...findDestructiveChanges(
+      args.stackName,
+      changes,
+      args.records,
+      args.template,
+      new Set(args.recreateTargetIds ?? [])
+    ),
+    ...oldCopies,
+  ];
   const onlyNestedUpdates = changes.every(
     (c) => c.changeType === 'UPDATE' && c.resourceType === NESTED_STACK_TYPE
   );
   // A diff that cannot be computed fails the deploy before anything changes
   // (a gate that cannot decide must not pass), and no retry computes it again.
+  const compute = (): Promise<SecurityDiff> =>
+    diffSecurity({
+      stackName: args.stackName,
+      changes,
+      records: args.records,
+      template: args.template,
+      secretMask: args.secretMask,
+    });
   const security =
     level === 'broadening'
-      ? await diffSecurity({
-          stackName: args.stackName,
-          changes,
-          records: args.records,
-          template: args.template,
-          secretMask: args.secretMask,
-        }).catch((error: unknown) => {
+      ? await (args.securityShown?.(compute, changes) ?? compute)().catch((error: unknown) => {
           throw error instanceof Error ? markNonRetryable(error) : error;
         })
       : undefined;
@@ -98,7 +130,7 @@ export async function requireDeploymentApproval(args: {
       ? destructiveChanges.length > 0
       : level === 'broadening'
         ? security?.broadening === true
-        : changes.length > 0 && !onlyNestedUpdates;
+        : (changes.length > 0 && !onlyNestedUpdates) || oldCopies.length > 0;
   if (!ask) return false;
 
   // go-to-k/cdkd#5203: a removal `cdkd refactor` would keep as a rename in
@@ -115,7 +147,7 @@ export async function requireDeploymentApproval(args: {
               id: 'self',
               stackName: args.stackName,
               env: '',
-              ...hintSidesOf(changes, rollbackOrphanIds(args.orphans)),
+              ...hintSidesOf(changes, args.template, rollbackOrphanIds(args.orphans), args.records),
             },
           ]).get('self')
         )
@@ -123,6 +155,9 @@ export async function requireDeploymentApproval(args: {
 
   const count = (type: ResourceChange['changeType']): number =>
     changes.filter((c) => c.changeType === type).length;
+  // go-to-k/cdkd#7005: a removal the recorded `DeletionPolicy` keeps is
+  // orphaned, not deleted.
+  const orphan = orphanedLogicalIds(destructiveChanges).size;
   // Already timed out: a "yes" could not take effect, so do not ask.
   if (enclosingDeadlineExpired()) throw approvalAfterTimeout(args.stackName);
   let approved: boolean;
@@ -131,7 +166,12 @@ export async function requireDeploymentApproval(args: {
       approve({
         stackName: args.stackName,
         level,
-        counts: { create: count('CREATE'), update: count('UPDATE'), delete: count('DELETE') },
+        counts: {
+          create: count('CREATE'),
+          update: count('UPDATE'),
+          delete: count('DELETE') - orphan,
+          ...(orphan > 0 && { orphan }),
+        },
         destructiveChanges: shownChanges,
         ...(security !== undefined && { securityChanges: security.rendered }),
       })
@@ -259,6 +299,51 @@ function approvalAfterTimeout(stackName: string): Error {
       'DEPLOY_APPROVAL_AFTER_TIMEOUT'
     )
   );
+}
+
+/**
+ * go-to-k/cdkd#7235: `--require-approval=destructive` / `any-change` for a
+ * deploy with no resource change that still deletes the old copies an earlier
+ * deploy left (`supersededResources`). Asked before the no-change path
+ * retries their deletes; `broadening` never asks, as nothing is granted.
+ * Resolves `true` once approved, so that path asks nothing more: under
+ * `any-change`, `outputsChange` names the Outputs change in the same question.
+ */
+export async function requireOldCopiesApproval(args: {
+  options: Pick<DeployEngineOptions, 'requireApproval' | 'approveDeployment'>;
+  stackName: string;
+  state: Pick<StackState, 'supersededResources' | 'resources'>;
+  outputsChange?: boolean;
+}): Promise<boolean> {
+  const level = args.options.requireApproval;
+  const approve = args.options.approveDeployment;
+  if ((level !== 'destructive' && level !== 'any-change') || approve === undefined) return false;
+  const oldCopies = pendingOldCopyDeletes(args.stackName, args.state);
+  if (oldCopies.length === 0) return false;
+  if (enclosingDeadlineExpired()) throw approvalAfterTimeout(args.stackName);
+  let approved: boolean;
+  try {
+    approved = await whileEnclosingDeadlinesPaused(() =>
+      approve({
+        stackName: args.stackName,
+        level,
+        counts: { create: 0, update: 0, delete: 0 },
+        destructiveChanges: oldCopies,
+        ...(level === 'any-change' &&
+          args.outputsChange === true && { outputsOnly: true as const }),
+      })
+    );
+  } catch (error) {
+    throw error instanceof Error ? markNonRetryable(error) : error;
+  }
+  if (!approved) {
+    throw markNonRetryable(
+      new DeploymentNotApprovedError(
+        safeMsg`Deployment of stack ${args.stackName} was not approved (--require-approval=${level}). Nothing was changed.`
+      )
+    );
+  }
+  return true;
 }
 
 /**

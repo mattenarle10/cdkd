@@ -17,7 +17,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -46,6 +46,10 @@ describe('LambdaFunctionProvider.readCurrentState', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    // The secondary setting reads (recursion, concurrency, ...) answer empty
+    // unless a test says otherwise: a failed one now fails the whole read
+    // (go-to-k/cdkd#6759).
+    mockSend.mockResolvedValue({});
     provider = new LambdaFunctionProvider();
   });
 

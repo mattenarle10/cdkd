@@ -35,6 +35,16 @@
 #   4i (issue #2056): the same invoke under --role-arn <the step-4e role>, which
 #      cannot read the secret (a negative control proves the denial first): both
 #      values still resolve, as the caller.
+#   3/4/4e (issue #6307): EchoBucketHandler's PARAM_VALUE is
+#      `ssm.StringParameter.valueForStringParameter` of the producer's
+#      parameter, a `Ref` to an SSM-typed template parameter. Dropped without
+#      --from-state; resolved under it (step 4), and under --role-arn too
+#      (step 4e), where the read runs as the caller: the role has no SSM grant.
+#   3/4 (issue #6336): STACK_NAME_SUB (`${AWS::StackName}-sub`) is dropped
+#      without --from-state and is "${STACK}-sub" under it.
+#   4j (issue #6325): the region only in the AWS profile (no AWS_REGION): the
+#      env-agnostic stack's ${AWS::Region} / ${AWS::Partition} /
+#      ${AWS::URLSuffix} env values take the state record's region.
 #   5. cdkd destroy --force (consumer, then producer; the secret is force-deleted)
 #
 # Run via `/run-integ local-invoke-from-state` (recommended) or directly:
@@ -58,6 +68,9 @@ CDKD_INTEG_RUN_ID="${CDKD_INTEG_RUN_ID:-$(date +%s)-$$}"
 export CDKD_INTEG_RUN_ID
 SECRET_PLAINTEXT="itest-2056-${CDKD_INTEG_RUN_ID}"
 EXPORT_NAME="CdkdLocalInvokeFromStateSecretPassword"
+# Issue #6307's SSM parameter; the name and value match lib/shared.ts.
+SSM_PARAMETER_NAME="/cdkd-local-invoke-from-state-6307/param"
+SSM_PARAMETER_VALUE="itest-6307-${CDKD_INTEG_RUN_ID}"
 SECRET_ERR=""
 OVERRIDE_FILE=""
 IMAGE="public.ecr.aws/lambda/nodejs:20"
@@ -143,6 +156,7 @@ cleanup() {
     # Belt and braces for the #2056 secret: no 7-day recovery window left behind.
     aws secretsmanager delete-secret --secret-id "${SECRET_NAME}" \
       --force-delete-without-recovery --region "${REGION}" >/dev/null 2>&1 || true
+    aws ssm delete-parameter --name "${SSM_PARAMETER_NAME}" --region "${REGION}" >/dev/null 2>&1 || true
   fi
   rm -f "${SECRET_ERR:-}" "${OVERRIDE_FILE:-}"
   sweep_stack_lambda_log_groups "${STACK}" "${REGION}"
@@ -220,6 +234,14 @@ grep -q '"accountTag":"unset"' <<<"${RESULT_PR1}" || {
   echo "[verify] FAIL: expected ACCOUNT_TAG to be dropped without --from-state, got: ${RESULT_PR1}"
   exit 1
 }
+grep -q '"stackNameSub":"unset"' <<<"${RESULT_PR1}" || {
+  echo "[verify] FAIL: expected STACK_NAME_SUB to be dropped without --from-state, got: ${RESULT_PR1}"
+  exit 1
+}
+grep -q '"paramValue":"unset"' <<<"${RESULT_PR1}" || {
+  echo "[verify] FAIL: expected PARAM_VALUE to be dropped without --from-state, got: ${RESULT_PR1}"
+  exit 1
+}
 
 echo "[verify] step 4: cdkd local invoke --from-state — expect BUCKET_NAME=${DEPLOYED_BUCKET}"
 RESULT_PR2=$(invoke_with_retry "${STACK}/EchoBucketHandler" --from-state --no-pull --state-bucket "${STATE_BUCKET}")
@@ -234,6 +256,16 @@ grep -q '"staticValue":"always-the-same"' <<<"${RESULT_PR2}" || {
 }
 grep -q "\"accountTag\":\"acct-${ACCOUNT_ID}\"" <<<"${RESULT_PR2}" || {
   echo "[verify] FAIL: expected ACCOUNT_TAG=acct-${ACCOUNT_ID} under --from-state, got: ${RESULT_PR2}"
+  exit 1
+}
+# Issue #6336: `${AWS::StackName}` is the deployed stack name.
+grep -qF "\"stackNameSub\":\"${STACK}-sub\"" <<<"${RESULT_PR2}" || {
+  echo "[verify] FAIL: expected STACK_NAME_SUB=${STACK}-sub under --from-state (#6336), got: ${RESULT_PR2}"
+  exit 1
+}
+# Issue #6307: the `Ref` to the SSM-typed parameter, read from SSM.
+grep -qF "\"paramValue\":\"${SSM_PARAMETER_VALUE}\"" <<<"${RESULT_PR2}" || {
+  echo "[verify] FAIL: expected PARAM_VALUE=${SSM_PARAMETER_VALUE} under --from-state (#6307), got: ${RESULT_PR2}"
   exit 1
 }
 
@@ -328,6 +360,13 @@ grep -q "\"bucketName\":\"${DEPLOYED_BUCKET}\"" <<<"${RESULT_ROLE}" || {
 }
 grep -q "\"accountTag\":\"acct-${ACCOUNT_ID}\"" <<<"${RESULT_ROLE}" || {
   echo "[verify] FAIL: expected ACCOUNT_TAG=acct-${ACCOUNT_ID} under --from-state --role-arn, got: ${RESULT_ROLE}"
+  exit 1
+}
+# Issue #6307: the SSM read runs as the CALLER, never the role, whose policy
+# grants nothing on SSM (lib/local-invoke-from-state-stack.ts; the denial is
+# proven by the step-4i control below).
+grep -qF "\"paramValue\":\"${SSM_PARAMETER_VALUE}\"" <<<"${RESULT_ROLE}" || {
+  echo "[verify] FAIL: expected PARAM_VALUE=${SSM_PARAMETER_VALUE} under --from-state --role-arn (#6307), got: ${RESULT_ROLE}"
   exit 1
 }
 
@@ -449,7 +488,7 @@ grep -q '"importedSecret":"local-override-2056"' <<<"${RESULT_SECRET_OVR}" || {
 # Negative control for 4i: the role really cannot touch the secret, so 4i
 # resolving it proves the lookup did not run as the role. DescribeSecret, not a
 # value read: the probe needs the denial, never the plaintext.
-echo "[verify] step 4i-control: <LocalReadRole> is denied on the secret"
+echo "[verify] step 4i-control: <LocalReadRole> is denied on the secret (and on the #6307 SSM parameter)"
 ROLE_CREDS="$(aws sts assume-role --role-arn "${READ_ROLE_ARN}" --role-session-name cdkd-2056-control \
   --query 'Credentials.[AccessKeyId,SecretAccessKey,SessionToken]' --output text)"
 read -r CTL_AKID CTL_SECRET CTL_TOKEN <<< "${ROLE_CREDS}"
@@ -466,6 +505,21 @@ if control_err="$(
 fi
 grep -q 'AccessDenied' <<<"${control_err}" || {
   echo "[verify] FAIL: the 4i control failed for a reason other than AccessDenied: ${control_err}"
+  exit 1
+}
+# Issue #6307's control for step 4e: the role cannot read the SSM parameter
+# either, so PARAM_VALUE resolving under --role-arn proved the read ran as the
+# caller.
+if control_err="$(
+  unset AWS_PROFILE
+  export AWS_ACCESS_KEY_ID="${CTL_AKID}" AWS_SECRET_ACCESS_KEY="${CTL_SECRET}" AWS_SESSION_TOKEN="${CTL_TOKEN}"
+  aws ssm get-parameters --names "${SSM_PARAMETER_NAME}" --region "${REGION}" 2>&1 >/dev/null
+)"; then
+  echo "[verify] FAIL: the 4e role CAN read ${SSM_PARAMETER_NAME}, so 4e would not tell the caller from the role"
+  exit 1
+fi
+grep -q 'AccessDenied' <<<"${control_err}" || {
+  echo "[verify] FAIL: the #6307 control failed for a reason other than AccessDenied: ${control_err}"
   exit 1
 }
 unset ROLE_CREDS CTL_AKID CTL_SECRET CTL_TOKEN
@@ -489,6 +543,63 @@ grep -qF "\"importedSecret\":\"${SECRET_PLAINTEXT}\"" <<<"${RESULT_SECRET_ROLE}"
   exit 1
 }
 rm -f "${SECRET_ERR}"
+
+# Step 4j (issue #6325): the region lives ONLY in the AWS profile. The stack is
+# env-agnostic, so ${AWS::Region} / ${AWS::Partition} / ${AWS::URLSuffix} must
+# come from the state record's region, not be dropped. Simulated as in
+# profile-region-default: the caller's credentials are exported, and a temp
+# AWS_CONFIG_FILE's `[default]` carries only `region = ${REGION}`. A subshell,
+# so nothing leaks into step 5.
+echo "[verify] step 4j: --from-state with the region only in the profile (no AWS_REGION) — expect REGION_VALUE=${REGION}"
+PARTITION="$(aws sts get-caller-identity --query Arn --output text | cut -d: -f2)"
+URL_SUFFIX="amazonaws.com"
+case "${REGION}" in cn-*) URL_SUFFIX="amazonaws.com.cn" ;; esac
+PROFILE_DIR="$(mktemp -d)"
+PROFILE_ERR="${PROFILE_DIR}/stderr"
+RESULT_PROFILE="$(
+  creds="$(aws configure export-credentials --format env)" || {
+    echo "[verify] FAIL: aws configure export-credentials failed" >&2
+    exit 1
+  }
+  eval "${creds}"
+  printf '[default]\nregion = %s\n' "${REGION}" >"${PROFILE_DIR}/config"
+  : >"${PROFILE_DIR}/no-credentials"
+  unset AWS_REGION AWS_DEFAULT_REGION AWS_PROFILE
+  export AWS_CONFIG_FILE="${PROFILE_DIR}/config"
+  export AWS_SHARED_CREDENTIALS_FILE="${PROFILE_DIR}/no-credentials"
+  [ "$(aws configure get region)" = "${REGION}" ] || {
+    echo "[verify] FAIL: the simulated profile does not resolve ${REGION}" >&2
+    exit 1
+  }
+  ${CLI} local invoke "${STACK}/EchoBucketHandler" --from-state --no-pull \
+    --state-bucket "${STATE_BUCKET}" 2>"${PROFILE_ERR}" | tail -1
+)" || {
+  echo "[verify] FAIL: step 4j invoke failed; stderr tail:"
+  tail -20 "${PROFILE_ERR}"
+  exit 1
+}
+echo "[verify]   response: ${RESULT_PROFILE}"
+grep -qF "\"bucketName\":\"${DEPLOYED_BUCKET}\"" <<<"${RESULT_PROFILE}" || {
+  echo "[verify] FAIL: step 4j did not read the state record (BUCKET_NAME), got: ${RESULT_PROFILE}"
+  exit 1
+}
+grep -qF "\"regionValue\":\"${REGION}\"" <<<"${RESULT_PROFILE}" || {
+  echo "[verify] FAIL: REGION_VALUE (Ref AWS::Region) was not ${REGION} with a profile-only region (#6325), got: ${RESULT_PROFILE}"
+  exit 1
+}
+grep -qF "\"partitionArn\":\"arn:${PARTITION}:s3:::${DEPLOYED_BUCKET}\"" <<<"${RESULT_PROFILE}" || {
+  echo "[verify] FAIL: PARTITION_ARN (\${AWS::Partition}) was dropped with a profile-only region (#6325), got: ${RESULT_PROFILE}"
+  exit 1
+}
+grep -qF "\"suffixHost\":\"s3.${URL_SUFFIX}\"" <<<"${RESULT_PROFILE}" || {
+  echo "[verify] FAIL: SUFFIX_HOST (\${AWS::URLSuffix}) was dropped with a profile-only region (#6325), got: ${RESULT_PROFILE}"
+  exit 1
+}
+if grep -qF 'could not determine the target region' "${PROFILE_ERR}"; then
+  echo "[verify] FAIL: step 4j still warned that the region could not be determined (#6325)"
+  exit 1
+fi
+rm -rf "${PROFILE_DIR}"
 
 echo "[verify] step 5: cdkd destroy --force (consumer, then producer)"
 ${CLI} destroy "${STACK}" --state-bucket "${STATE_BUCKET}" --force
@@ -518,6 +629,10 @@ s3_purge_key_versions "${STATE_BUCKET}" "${INDEX_KEY}" noncurrent || true
 s3_assert_versions_swept "${STATE_BUCKET}" "${STATE_PREFIX}" "local-invoke-from-state consumer state teardown"
 s3_assert_versions_swept "${STATE_BUCKET}" "${PRODUCER_STATE_PREFIX}" "local-invoke-from-state producer state teardown"
 
+# Issue #6307's parameter goes with the producer.
+assert_gone "SSM parameter ${SSM_PARAMETER_NAME} survived destroy" \
+  aws ssm get-parameter --name "${SSM_PARAMETER_NAME}" --region "${REGION}"
+
 # The step-4e role can read the state bucket and is assumable account-wide, so
 # a leaked copy is a standing grant: assert it is gone rather than trusting rc.
 assert_gone "LocalReadRole ${READ_ROLE_NAME} survived destroy" \
@@ -527,4 +642,5 @@ echo ""
 echo "[verify] All checks passed: --from-state substituted BUCKET_NAME with the deployed bucket name,"
 echo "[verify] an upper-cased --stack-region still read the ${REGION} state record (#1836),"
 echo "[verify] --from-state --role-arn resolved \${AWS::AccountId} as the state reader (#3230),"
-echo "[verify] and a secret-bearing cross-stack output reached the container resolved, off the argv (#2056)."
+echo "[verify] a secret-bearing cross-stack output reached the container resolved, off the argv (#2056),"
+echo "[verify] and a Ref to an SSM-typed parameter resolved from SSM, as the caller (#6307)."

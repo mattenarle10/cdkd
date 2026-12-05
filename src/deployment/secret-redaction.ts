@@ -153,6 +153,11 @@ export {
 } from './secret-redaction/cross-stack.js';
 export {
   recordNestedStackParameterExpressions,
+  nestedStackRowTagSpellingOf,
+  carriesInheritedRedaction,
+  carriesSubFloorEvidence,
+  containsCarriedSubFloorText,
+  isCarriedSubFloorText,
   inheritNestedStackParameterAssociations,
   inheritedParameterExpression,
   inheritedRenderedToken,
@@ -179,8 +184,17 @@ export {
   spelledKeysOf,
   DYNAMIC_REFERENCE_TOKEN_SCAN,
   dynamicReferenceTokens,
+  secretRerenderPairs,
+  keepTemplateLiteralLeaves,
+  staticTemplateText,
 } from './secret-redaction/redact-path.js';
 export { spanNamesResolvableService } from './secret-redaction/anchors.js';
+export {
+  recordedLiteralsAt,
+  holdsRecordedLiteral,
+  restoreRecordedLiterals,
+  keepRecordedLiteralLeaves,
+} from './secret-redaction/recorded-literals.js';
 export { liveMatchesUnresolvedTokenFrame } from './secret-redaction/unresolved-token-frame.js';
 export {
   type ScrubGenerationClaims,
@@ -191,6 +205,7 @@ export {
   type RedactionProvenance,
   redactForState,
 } from './secret-redaction/context.js';
+export { noEchoOutputsComparison } from './secret-redaction/noecho-outputs-comparison.js';
 export {
   type NoEchoCoordinate,
   type NoEchoPositionSources,
@@ -210,12 +225,35 @@ export {
   passedNoEchoParametersOf,
   canonicalCoordinates,
   noEchoLeavesOf,
+  isStaleNoEchoLeaf,
+  isWhollyMask,
   isMarkedCoordinate,
   witnessNormalize,
   noEchoComparison,
-  noEchoOutputsComparison,
   PREVIOUS_NOECHO_VALUE,
 } from './secret-redaction/noecho-leaves.js';
+export {
+  withOffTemplateEchoesMasked,
+  maskOffTemplateEchoes,
+  observedMaskedLeavesOf,
+  withoutObservedMaskedLeaves,
+  type OffTemplateEchoRecord,
+  type OffTemplateEchoInput,
+} from './secret-redaction/off-template-echo.js';
+export type { PriorSecretRecord } from './secret-redaction/removed-secret-keys.js';
+export {
+  withSecretAttributeKeysDropped,
+  templateGetAttNamesOf,
+} from './secret-redaction/secret-attribute-keys.js';
+export { wholeNoEchoEchoTest } from './secret-redaction/whole-noecho-echo.js';
+export {
+  storedRecordFinisher,
+  storedNoEchoInputsKnown,
+} from './secret-redaction/stored-record-finish.js';
+export {
+  withStoredReferencePositionsMasked,
+  storedReferenceLeavesPutBack,
+} from './secret-redaction/stored-reference-positions.js';
 export {
   maskSecretsInText,
   maskRecordedSecretsInText,

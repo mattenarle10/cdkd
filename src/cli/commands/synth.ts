@@ -5,9 +5,8 @@ import {
   appOptions,
   commonOptions,
   contextOptions,
-  deprecatedRegionOption,
+  regionOption,
   parseContextOptions,
-  warnIfDeprecatedRegion,
 } from '../options.js';
 import { getLogger, reserveStdoutForPayload } from '../../utils/logger.js';
 import { describeStack, matchStacks, renderNoStackMatch } from '../stack-matcher.js';
@@ -20,6 +19,7 @@ import {
   synthesisStatusMessage,
   type SynthesisOptions,
 } from '../../synthesis/synthesizer.js';
+import { refuseFailedLookups } from '../../synthesis/failed-lookups.js';
 import { AssemblyReader } from '../../synthesis/assembly-reader.js';
 import { processStackMessages } from '../../synthesis/stack-messages.js';
 import { resolveApp } from '../config-loader.js';
@@ -51,7 +51,7 @@ export function countDeployableResources(template: CloudFormationTemplate): numb
  *
  * `stackName` is the assembly manifest's own `properties.stackName`, falling
  * back to the artifact id, so it is chosen by whoever wrote the assembly — and
- * this is the ONE place cdkd turns such a string into a path it WRITES. A
+ * here cdkd turns such a string into a path it WRITES. A
  * `../../../..`-bearing name would put attacker-chosen JSON outside the output
  * directory, clobbering whatever `<name>.template.json` it can reach.
  *
@@ -113,6 +113,7 @@ export async function synthCommand(
     profile?: string;
     roleArn?: string;
     context?: string[];
+    lookups?: boolean;
     strict?: boolean;
     ignoreErrors?: boolean;
   }
@@ -149,10 +150,6 @@ export async function synthCommand(
   // before, and `2>&1` restores the old single-stream view.
   reserveStdoutForPayload();
 
-  // PR 5: --region is deprecated on non-bootstrap commands. Warn but keep
-  // the rest of the pipeline working as before.
-  warnIfDeprecatedRegion(options);
-
   // Resolve --role-arn / CDKD_ROLE_ARN before any AWS call.
   // Issue #2065 - fold `--region` ONCE, at the boundary, so no raw spelling
   // reaches an SDK client, an ARN segment or a state key. Rationale (and why
@@ -185,6 +182,8 @@ export async function synthCommand(
     ...(options.region && { region: options.region }),
     ...(options.profile && { profile: options.profile }),
     ...(Object.keys(context).length > 0 && { context }),
+    ...(options.lookups !== undefined && { lookups: options.lookups }),
+    failedLookupsCheckedByCaller: true,
   };
 
   const result = await synthesizer.synthesize(synthOptions);
@@ -217,6 +216,10 @@ export async function synthCommand(
     strict: options.strict === true,
     ignoreErrors: options.ignoreErrors === true,
   });
+  // A failed lookup no stack carries as an annotation (a construct reading the
+  // context itself) is invisible to the check above: refuse it here, whatever
+  // the selection (go-to-k/cdkd#5807).
+  refuseFailedLookups([], allStacks, result.failedLookups);
 
   // Print the template to stdout when the SELECTION is one stack — not when
   // the assembly happens to hold one. That distinction is the whole of
@@ -298,9 +301,7 @@ export function createSynthCommand(): Command {
     cmd.addOption(opt)
   );
 
-  // --region is deprecated for synth (PR 5). Accepted for backward
-  // compatibility; warning emitted at runtime via warnIfDeprecatedRegion.
-  cmd.addOption(deprecatedRegionOption);
+  cmd.addOption(regionOption);
 
   return cmd;
 }

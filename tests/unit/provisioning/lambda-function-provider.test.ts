@@ -37,7 +37,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: mockLoggerWarn,
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -286,6 +286,11 @@ describe('LambdaFunctionProvider', () => {
   // (backfilled by go-to-k/cdkd#5637), which leaves Lambda with no SDK-unwired property:
   // those fixtures now use ApiGatewayV2 `Body`.
   describe('native config properties (issue #609)', () => {
+    // The secondary setting reads a test does not queue answer empty: a
+    // failed one now fails the whole read (go-to-k/cdkd#6759).
+    beforeEach(() => {
+      mockLambdaSend.mockResolvedValue({});
+    });
     it('passes all six native config fields to CreateFunction (KmsKeyArn -> KMSKeyArn)', async () => {
       mockLambdaSend.mockResolvedValueOnce({
         FunctionName: 'fn-cfg',
@@ -493,7 +498,7 @@ describe('LambdaFunctionProvider', () => {
       // A sub-field dropped from a KEPT ImageConfig block is whole-object
       // REPLACE on UpdateFunctionConfiguration, and CloudFormation reaches the
       // same end state (live A/B 2026-08-11 — see the ImageConfig comment in
-      // lambda-function-provider.ts). So the provider must NOT synthesize
+      // lambda-function/update.ts). So the provider must NOT synthesize
       // per-sub-field clear values: the new block goes out as-is, and AWS
       // clears whatever it omits.
       mockLambdaSend
@@ -981,16 +986,15 @@ describe('LambdaFunctionProvider', () => {
       });
     });
 
-    it('update(): removing RecursiveLoop (Allow -> undefined) does NOT call PutFunctionRecursionConfig (no AWS reset sentinel)', async () => {
-      // PutFunctionRecursionConfig has no "clear / restore default"
-      // operation — `RecursiveLoop` accepts only `Allow` / `Terminate`,
-      // and absence from the API means "no change". So a template that
-      // drops the prop after previously setting it leaves AWS at the
-      // last-set value. This asymmetry diverges from the provider's
-      // `clearOnUpdateRemoval` pattern but matches the AWS API contract.
-      mockLambdaSend.mockResolvedValueOnce({
-        Configuration: { FunctionArn: 'arn', FunctionName: 'fn' },
-      });
+    it('update(): removing RecursiveLoop (Allow -> undefined) resets it to Terminate (#6996)', async () => {
+      // CloudFormation resets a removed RecursiveLoop to its default,
+      // `Terminate` (measured on a CFn A/B stack), turning recursive-loop
+      // detection back on. The `removalDefaults` declaration injects it.
+      mockLambdaSend
+        .mockResolvedValueOnce({}) // PutFunctionRecursionConfig
+        .mockResolvedValueOnce({
+          Configuration: { FunctionArn: 'arn', FunctionName: 'fn' },
+        });
 
       await provider.update(
         'RlFn',
@@ -1003,7 +1007,36 @@ describe('LambdaFunctionProvider', () => {
       const putCalls = mockLambdaSend.mock.calls.filter(
         (c) => c[0] instanceof PutFunctionRecursionConfigCommand
       );
+      expect(putCalls).toHaveLength(1);
+      expect((putCalls[0]![0] as PutFunctionRecursionConfigCommand).input).toEqual({
+        FunctionName: 'fn',
+        RecursiveLoop: 'Terminate',
+      });
+    });
+
+    it('update(): removing RecursiveLoop that was already Terminate sends nothing', async () => {
+      mockLambdaSend.mockResolvedValueOnce({
+        Configuration: { FunctionArn: 'arn', FunctionName: 'fn' },
+      });
+
+      await provider.update(
+        'RlFn',
+        'fn',
+        'AWS::Lambda::Function',
+        {},
+        { RecursiveLoop: 'Terminate' }
+      );
+
+      const putCalls = mockLambdaSend.mock.calls.filter(
+        (c) => c[0] instanceof PutFunctionRecursionConfigCommand
+      );
       expect(putCalls).toHaveLength(0);
+    });
+
+    it('declares RecursiveLoop: Terminate as its removal default (#6996)', () => {
+      expect(provider.removalDefaults.get('AWS::Lambda::Function')?.get('RecursiveLoop')).toBe(
+        'Terminate'
+      );
     });
 
     it('update(): unchanged RecursiveLoop produces zero PutFunctionRecursionConfig calls', async () => {

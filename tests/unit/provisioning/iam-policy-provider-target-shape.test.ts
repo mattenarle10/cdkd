@@ -11,11 +11,22 @@ import { describe, it, expect, vi, beforeEach } from 'vite-plus/test';
 
 const mockSend = vi.fn();
 
-vi.mock('../../../src/utils/aws-clients.js', () => ({
+// go-to-k/cdkd#7432: the create's held-name read finds no inline policy of
+// that name, ahead of this file's sequenced answers.
+vi.mock('../../../src/utils/aws-clients.js', async () => {
+  const { NoSuchEntityException } = await import('@aws-sdk/client-iam');
+  return {
   getAwsClients: () => ({
-    iam: { send: mockSend, config: { region: () => Promise.resolve('us-east-1') } },
+    iam: {
+      send: (command: { constructor: { name: string } }): unknown =>
+        /^Get(Role|Group|User)PolicyCommand$/.test(command.constructor.name)
+          ? Promise.reject(new NoSuchEntityException({ message: 'not found', $metadata: {} }))
+          : mockSend(command),
+      config: { region: () => Promise.resolve('us-east-1') },
+    },
   }),
-}));
+};
+});
 
 vi.mock('../../../src/utils/logger.js', () => {
   const childLogger = {
@@ -23,7 +34,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -61,7 +72,7 @@ const orphanRoute = (renamed: boolean): string =>
     ? ', and since this change renames the policy, also remove the OLD-named inline policy ' +
       'from every principal that holds it (the re-created record names only the new one)'
     : '') +
-  ", then drop this record with 'cdkd orphan <constructPath>' so the next deploy re-attaches " +
+  ", then drop this record with cdkd orphan '<constructPath>' so the next deploy re-attaches " +
   'it from the template (an attachment left in place across the orphan is no longer tracked ' +
   'by cdkd). A later update proceeds only while the template spells the same reference and ' +
   'PolicyName, so a changed reference, a rename or a mask is refused this way again';
@@ -456,8 +467,9 @@ describe('IAMPolicyProvider.update removes the OLD-named policy on a rename (go-
   it.each([
     ['upper to lower', 'MyPolicy', 'mypolicy'],
     ['lower to upper', 'mypolicy', 'MyPolicy'],
-  ])('a case-only rename (%s) removes nothing from a retained principal', async (_what, from, to) => {
-    // Measured: IAM inline policy names are case-insensitive on one principal.
+  ])('a case-only rename (%s) deletes the old spelling from a retained principal BEFORE the put, as CloudFormation does (go-to-k/cdkd#6874)', async (_what, from, to) => {
+    // Measured: IAM inline policy names are case-insensitive on one principal,
+    // and a put alone keeps the first spelling; CFn sends delete-then-put.
     await new IAMPolicyProvider().update(
       'P',
       from,
@@ -465,19 +477,26 @@ describe('IAMPolicyProvider.update removes the OLD-named policy on a rename (go-
       { PolicyName: to, PolicyDocument: DOC, Roles: ['kept'] },
       { PolicyName: from, PolicyDocument: DOC, Roles: ['kept', 'gone'] }
     );
-    expect(inputs()).toEqual([put('Role', 'kept', to), del('Role', 'gone', from)]);
+    expect(inputs()).toEqual([
+      del('Role', 'kept', from),
+      put('Role', 'kept', to),
+      del('Role', 'gone', from),
+    ]);
   });
 
-  it('a case-only rename, spelled out, removes nothing from a retained principal (IAM names are case-insensitive)', async () => {
+  it('a case-only rename, spelled out: a retained principal is re-put in the new spelling, never left without it; a leaver loses it', async () => {
     await new IAMPolicyProvider().update(
       'P',
       'MyPolicy',
       TYPE,
-      { PolicyName: 'mypolicy', PolicyDocument: DOC, Roles: ['kept'] },
+      { PolicyName: 'mypolicy', PolicyDocument: DOC, Roles: ['kept', 'added'] },
       { PolicyName: 'MyPolicy', PolicyDocument: DOC, Roles: ['kept', 'gone'] }
     );
     expect(inputs()).toEqual([
+      del('Role', 'kept', 'MyPolicy'),
       put('Role', 'kept', 'mypolicy'),
+      // A principal new to the list never held the old spelling: put only.
+      put('Role', 'added', 'mypolicy'),
       // A leaving principal still loses the name it holds.
       del('Role', 'gone', 'MyPolicy'),
     ]);

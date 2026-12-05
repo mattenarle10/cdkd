@@ -14,14 +14,17 @@ import {
   hasReplayMayCollide,
   isAmbiguousOutcomeError,
   isIamPropagationError,
+  isResourcePolicyPrincipalError,
   markReplayMayCollide,
   isNameCooldownError,
   isTransientServerError,
   isMarkedNonRetryable,
   isRetryableTransientError,
+  markNonRetryable,
   retryClassificationText,
 } from './retryable-errors.js';
 import { displaySafe, safeMsg, UNRENDERABLE } from '../utils/display-safe.js';
+import { cdkdRemedy, proseQuoted } from '../utils/pasteable-command.js';
 import {
   carryCreatedBeforeFailure,
   hasCreatedBeforeFailure,
@@ -31,6 +34,7 @@ import {
   RETRY_AUXILIARY_OWNER,
 } from '../provisioning/auxiliary-failure.js';
 import { describeAwsFailure } from '../utils/aws-failure-text.js';
+import { isAmbiguousSocketError } from './retryable-errors/transient.js';
 
 export interface RetryLogger {
   debug(message: string): void;
@@ -142,7 +146,7 @@ export const IAM_PROPAGATION_MAX_RETRIES = 26;
  * sites, so state the compounding rather than implying there is none.** Three
  * call sites wrap a DEFAULT-schedule `withRetry` inside their own outer loop
  * (`deploy-engine/replacement.ts`'s `--replace` fallback,
- * `deploy-engine/update-replace.ts`'s named replacement, and
+ * `deploy-engine/update-replace/recreate.ts`'s named replacement, and
  * `rollback-executor/replay-reverse-replacement.ts`'s reverse-replacement). The inner loop is the one
  * this grid changes, and the outer one re-enters it per attempt, so the
  * product grows with it: total sleep on a cooldown at those sites measures
@@ -237,6 +241,16 @@ export interface WithRetryOptions {
    * use.
    */
   isRetryable?: (classificationText: string, error: unknown) => boolean;
+  /**
+   * go-to-k/cdkd#7141: also retry an AMBIGUOUS SOCKET error
+   * (`isAmbiguousSocketError`: a reset, a broken pipe or a client-side timeout
+   * after the send), within the same budget. Set ONLY around a create its
+   * provider declared idempotent (`ResourceProvider.idempotentCreateTypes`), a
+   * put of the whole document whose replay converges on what a landed attempt
+   * did. Every other call leaves it unset: a create that may have landed is
+   * not made twice. Not a schedule knob, so it keeps the default schedule.
+   */
+  replayAmbiguousSocketError?: boolean;
 }
 
 const defaultSleep = (ms: number): Promise<void> =>
@@ -355,6 +369,9 @@ export async function withRetry<T>(
   // the raw AWS error with nothing printed, which is exactly the silence issue
   // #2018 existed to remove for the propagation class. Reporting only.
   let serverErrorRetries = 0;
+  // go-to-k/cdkd#7141: retries spent replaying an ambiguous socket error on an
+  // idempotent create, so a give-up after them says cdkd retried. Reporting only.
+  let socketReplayRetries = 0;
   // Issue #3972: latches once an attempt failed with an AUXILIARY-marked error
   // (`markAuxiliaryFailure`) and never clears. That attempt's main create had
   // SUCCEEDED, and a provider that does not retire what it materialized leaves
@@ -379,8 +396,8 @@ export async function withRetry<T>(
   //
   // Issue #3978: an attempt that ended AMBIGUOUS (`isAmbiguousOutcomeError`: a
   // non-throttle 5xx, a Cloud Control handler failing mid-create, or a socket
-  // reset / timeout after the send -- that last arm reaches no replay today,
-  // since no classifier here retries a socket error) arms the
+  // reset / timeout after the send -- that last arm is replayed only for a
+  // caller passing `replayAmbiguousSocketError`, an idempotent create) arms the
   // same latch. Its main create may have SUCCEEDED server-side, so the replay
   // can collide with the resource that very request made -- the #3972 outcome
   // with no auxiliary call involved. An SDK-level throttle does not arm it:
@@ -491,7 +508,7 @@ export async function withRetry<T>(
       if (replayMadeAnother) {
         try {
           opts.logger?.warn?.(
-            safeMsg`${shownId}: not retrying - a retried create made another resource instead of resuming the one an earlier attempt left behind, and only the latest is recorded for \`cdkd rollback --revert-failed\`. Find the earlier one and delete it by hand`
+            safeMsg`${shownId}: not retrying - a retried create made another resource instead of resuming the one an earlier attempt left behind, and only the latest is recorded for ${proseQuoted(cdkdRemedy('cdkd rollback', '--revert-failed'), '`')}. Find the earlier one and delete it by hand`
           );
         } catch {
           // ignore -- the error below is what matters
@@ -499,9 +516,11 @@ export async function withRetry<T>(
         throw settle(error);
       }
 
-      const retryable = opts.isRetryable
-        ? opts.isRetryable(classifyText, error)
-        : isRetryableTransientError(error, classifyText);
+      const retryable =
+        (opts.isRetryable
+          ? opts.isRetryable(classifyText, error)
+          : isRetryableTransientError(error, classifyText)) ||
+        (opts.replayAmbiguousSocketError === true && isAmbiguousSocketError(error));
       const propagation = defaultSchedule && isIamPropagationError(classifyText);
       if (propagation) {
         sawPropagation = true;
@@ -533,7 +552,12 @@ export async function withRetry<T>(
         //
         // Gated on having actually retried, so the overwhelmingly common case
         // (a non-propagation error failing fast on attempt 0) prints nothing.
-        if (propagationRetries > 0 || serverErrorRetries > 0 || nameCooldownRetries > 0) {
+        if (
+          propagationRetries > 0 ||
+          serverErrorRetries > 0 ||
+          nameCooldownRetries > 0 ||
+          socketReplayRetries > 0
+        ) {
           // Whether the BUDGET ran out is a property of the loop's own exit
           // condition, NOT of the retry count. Keying it on
           // `propagationRetries >= IAM_PROPAGATION_MAX_RETRIES` was wrong in
@@ -626,6 +650,12 @@ export async function withRetry<T>(
             spent.push(
               `${serverErrorRetries} transient server-error ` +
                 `${serverErrorRetries === 1 ? 'retry' : 'retries'} (HTTP 5xx)`
+            );
+          }
+          if (socketReplayRetries > 0) {
+            spent.push(
+              `${socketReplayRetries} socket-reset ` +
+                `${socketReplayRetries === 1 ? 'retry' : 'retries'} of an idempotent create`
             );
           }
           const summary = (): string =>
@@ -734,6 +764,8 @@ export async function withRetry<T>(
         // `initialDelayMs` but no classifier, so the default one ran and this
         // arm is the class it just classified.
         serverErrorRetries++;
+      } else if (opts.replayAmbiguousSocketError === true && isAmbiguousSocketError(error)) {
+        socketReplayRetries++;
       }
     }
   }
@@ -765,4 +797,39 @@ function retryErrorClass(error: unknown): string {
     (part): part is string => part !== undefined
   );
   return parts.length > 0 ? `${name} (${parts.join(', ')})` : name;
+}
+
+/**
+ * Retry a resource-policy write a provider makes AFTER its main create call
+ * (issue #7428) while AWS refuses a principal IAM has not propagated yet.
+ *
+ * Only that refusal ({@link isResourcePolicyPrincipalError}) is retried, on the
+ * dense IAM-propagation grid, so an access denial still fails on the first
+ * attempt. When the grid runs out the refusal is reported with a `warn` and
+ * rethrown marked non-retryable: the engine's own retry matches the same
+ * wording, and replaying the whole create() would collide with the resource
+ * this attempt made, hiding the refusal behind an "already exists".
+ */
+export async function withResourcePolicyPrincipalRetry<T>(
+  op: () => Promise<T>,
+  logicalId: string,
+  opts: Pick<WithRetryOptions, 'logger' | 'isInterrupted' | 'onInterrupted' | 'sleep'>
+): Promise<T> {
+  try {
+    return await withRetry(op, logicalId, {
+      ...opts,
+      isRetryable: (classificationText) => isResourcePolicyPrincipalError(classificationText),
+      maxRetries: IAM_PROPAGATION_MAX_RETRIES,
+      initialDelayMs: IAM_PROPAGATION_INITIAL_DELAY_MS,
+      maxDelayMs: IAM_PROPAGATION_MAX_DELAY_MS,
+    });
+  } catch (error) {
+    if (error instanceof Error && isResourcePolicyPrincipalError(retryClassificationText(error))) {
+      opts.logger?.warn?.(
+        safeMsg`${logicalId}: AWS still refused a principal in the resource policy after ${IAM_PROPAGATION_MAX_RETRIES} retries; giving up`
+      );
+      throw markNonRetryable(error);
+    }
+    throw error;
+  }
 }

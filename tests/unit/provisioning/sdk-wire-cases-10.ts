@@ -240,6 +240,16 @@ const CLUSTER_TOP: Bag = fresh({
     UtilizationPerformanceIndex: 50,
   },
   AutoTerminationPolicy: { IdleTimeout: 3600 },
+  MonitoringConfiguration: {
+    CloudWatchLogConfiguration: {
+      Enabled: true,
+      LogGroupName: '/aws/emr/cluster',
+      LogStreamNamePrefix: 'prefix',
+      EncryptionKeyArn: KMS,
+      LogTypes: { STEP_LOGS: ['stdout', 'stderr'] },
+    },
+  },
+  SessionEnabled: true,
   Tags: TAG_LIST,
 });
 
@@ -313,7 +323,9 @@ const CLUSTER_CASE: TypeCase = {
         'update-vary:Instances.UnhealthyNodeReplacement':
           "the vary probe's base drops all of Instances, a replacing change refused before any call; the 'unhealthy node replacement' bag varies it alone",
         'update-remove:StepConcurrencyLevel':
-          'left in place on removal: ModifyCluster keeps a setting it is not sent, and CloudFormation keeps it too (CFn A/B, emr-cluster-provider.ts:136-144)',
+          'left in place on removal: ModifyCluster keeps a setting it is not sent, and CloudFormation keeps it too (CFn A/B, LEFT_IN_PLACE_ON_REMOVAL in emr-cluster/shared.ts)',
+        'update-remove:VisibleToAllUsers':
+          'kept on removal: CloudFormation keeps the live value, so update() sends no SetVisibleToAllUsers (CFn A/B on go-to-k/cdkd#7506, keptVisibleToAllUsersWarning in emr-cluster/shared.ts)',
       },
       expectedRemovalThrows: {
         ...TAG_THROWS(ALL_DIRECTIONS, 2),
@@ -359,13 +371,18 @@ const FLEET_ID = 'if-1';
  * AddInstanceFleet answers the fleet id, and ListInstanceFleets answers that
  * fleet RUNNING with the capacities the last AddInstanceFleet /
  * ModifyInstanceFleet sent provisioned, so the capacity wait
- * (`waitForFleetReady`) settles on its first poll in either direction.
+ * (`waitForFleetReady`) settles on its first poll in either direction. Its
+ * live TARGETS start at the bag's (1 / 2) and follow what was sent: update()
+ * reads them for a capacity the desired side lacks (go-to-k/cdkd#7506), as
+ * AWS always reports both.
  */
 function armFleet(): void {
   let provisioned = { onDemand: 0, spot: 0 };
+  let targets = { onDemand: 1, spot: 2 };
   const sent = (fleet: unknown): Record<string, unknown> => {
     const f = (fleet ?? {}) as { TargetOnDemandCapacity?: number; TargetSpotCapacity?: number };
     provisioned = { onDemand: f.TargetOnDemandCapacity ?? 0, spot: f.TargetSpotCapacity ?? 0 };
+    targets = provisioned;
     return {};
   };
   setOutputOverrides({
@@ -378,6 +395,8 @@ function armFleet(): void {
           Status: { State: 'RUNNING' },
           ProvisionedOnDemandCapacity: provisioned.onDemand,
           ProvisionedSpotCapacity: provisioned.spot,
+          TargetOnDemandCapacity: targets.onDemand,
+          TargetSpotCapacity: targets.spot,
         },
       ],
     }),
@@ -407,12 +426,17 @@ const FLEET_CASE: TypeCase = {
       expectedSilent: Object.fromEntries(
         ['InstanceTypeConfigs', 'ResizeSpecifications'].map((key) => [
           `update-remove:${key}`,
-          'left in place on removal: ModifyInstanceFleet keeps a field it is not sent, and CloudFormation keeps it too (CFn A/B, emr-instance-fleet-config-provider.ts:93-106)',
-        ])
+          'left in place on removal: ModifyInstanceFleet keeps a field it is not sent, and CloudFormation keeps it too (CFn A/B, emr-instance-fleet-config/shared.ts:48-61)',
+        ]).concat(
+          ['TargetOnDemandCapacity', 'TargetSpotCapacity'].map((key) => [
+            `update-remove:${key}`,
+            'kept on removal: CloudFormation keeps the live target, so a removal alone sends no ModifyInstanceFleet (CFn A/B on go-to-k/cdkd#7506, CAPACITIES in emr-instance-fleet-config/shared.ts)',
+          ])
+        )
       ),
       expectedRemovalThrows: {
         'create:ClusterId': REQUIRED(
-          'ClusterId is required: create() refuses a fleet without its cluster before any call (emr-instance-fleet-config-provider.ts:373-380)',
+          'ClusterId is required: create() refuses a fleet without its cluster before any call (emr-instance-fleet-config/create.ts:44-51)',
           /is missing ClusterId/
         ),
       },
@@ -427,24 +451,42 @@ const GROUP_ID = 'ig-1';
 /**
  * AddInstanceGroups answers the group id, and ListInstanceGroups answers that
  * group RUNNING with the count the last AddInstanceGroups /
- * ModifyInstanceGroups sent running, so the wait (`waitForGroupReady`)
- * settles on its first poll.
+ * ModifyInstanceGroups sent running and a sent policy ATTACHED, so the waits
+ * (`waitForGroupReady`, `waitForAutoScalingPolicySettled`) settle on their
+ * first poll.
  */
 function armGroup(): void {
   let running = 0;
+  let policy = false;
   const sent = (groups: unknown): Record<string, unknown> => {
     running = ((groups as { InstanceCount?: number }[] | undefined)?.[0]?.InstanceCount ?? 0);
     return {};
   };
   setOutputOverrides({
-    AddInstanceGroupsCommand: (input) => ({
-      ...sent(input['InstanceGroups']),
-      InstanceGroupIds: [GROUP_ID],
-    }),
+    AddInstanceGroupsCommand: (input) => {
+      policy =
+        (input['InstanceGroups'] as { AutoScalingPolicy?: unknown }[] | undefined)?.[0]
+          ?.AutoScalingPolicy !== undefined;
+      return { ...sent(input['InstanceGroups']), InstanceGroupIds: [GROUP_ID] };
+    },
     ModifyInstanceGroupsCommand: (input) => sent(input['InstanceGroups']),
+    PutAutoScalingPolicyCommand: () => {
+      policy = true;
+      return {};
+    },
+    RemoveAutoScalingPolicyCommand: () => {
+      policy = false;
+      return {};
+    },
     ListInstanceGroupsCommand: () => ({
       InstanceGroups: [
-        { Id: GROUP_ID, Status: { State: 'RUNNING' }, RunningInstanceCount: running },
+        {
+          Id: GROUP_ID,
+          Status: { State: 'RUNNING' },
+          RunningInstanceCount: running,
+          // The policy wait after a Put (go-to-k/cdkd#7132) settles at once.
+          ...(policy && { AutoScalingPolicy: { Status: { State: 'ATTACHED' } } }),
+        },
       ],
     }),
   });
@@ -489,7 +531,7 @@ function armProxy(): void {
 
 const PROXY_REQUIRED = (key: string, line: number, says: RegExp): Throw =>
   REQUIRED(
-    `${key} is required: create() refuses a proxy without it before any call (rds-dbproxy-provider.ts:${line})`,
+    `${key} is required: create() refuses a proxy without it before any call (rds-dbproxy/create.ts:${line})`,
     says
   );
 
@@ -565,28 +607,28 @@ const PROXY_CASE: TypeCase = {
         ...Object.fromEntries(
           ['DebugLogging', 'IdleClientTimeout', 'RequireTLS', 'VpcSecurityGroupIds'].map((key) => [
             `update-remove:${key}`,
-            'left in place on removal: ModifyDBProxy keeps a setting it is not sent, and CloudFormation keeps it too (CFn A/B, rds-dbproxy-provider.ts:68-101)',
+            'left in place on removal: ModifyDBProxy keeps a setting it is not sent, and CloudFormation keeps it too (CFn A/B, rds-dbproxy/shared.ts:4-37)',
           ])
         ),
         'update-remove:RoleArn':
-          'RoleArn is required, so no deployable template removes it: create() refuses a proxy without it (rds-dbproxy-provider.ts:301-308), and update() sends only a declared value (:540-550)',
+          'RoleArn is required, so no deployable template removes it: create() refuses a proxy without it (rds-dbproxy/create.ts:63-70), and update() sends only a declared value (rds-dbproxy/update.ts:161-171)',
         'update-remove:DefaultAuthScheme':
-          'left in place on removal: ModifyDBProxy keeps a setting it is not sent, and the update warns (RETAINED_ON_REMOVAL, rds-dbproxy-provider.ts:68-101; go-to-k/cdkd#2762)',
+          'left in place on removal: ModifyDBProxy keeps a setting it is not sent, and the update warns (RETAINED_ON_REMOVAL, rds-dbproxy/shared.ts:4-37; go-to-k/cdkd#2762)',
       },
       expectedRemovalThrows: {
-        'create:EngineFamily': PROXY_REQUIRED('EngineFamily', 285, /EngineFamily is required/),
+        'create:EngineFamily': PROXY_REQUIRED('EngineFamily', 47, /EngineFamily is required/),
         'create:Auth': REQUIRED(
-          'Auth is required while DefaultAuthScheme is NONE (this bag) or unset: create() refuses a proxy without it before any call (rds-dbproxy-provider.ts:293-300)',
+          'Auth is required while DefaultAuthScheme is NONE (this bag) or unset: create() refuses a proxy without it before any call (rds-dbproxy/create.ts:55-62)',
           /Auth \(at least one entry\) is required/
         ),
-        'create:RoleArn': PROXY_REQUIRED('RoleArn', 301, /RoleArn is required/),
+        'create:RoleArn': PROXY_REQUIRED('RoleArn', 63, /RoleArn is required/),
         'create:VpcSubnetIds': PROXY_REQUIRED(
           'VpcSubnetIds',
-          309,
+          71,
           /VpcSubnetIds \(at least one\) is required/
         ),
         'update-remove:Auth': REQUIRED(
-          'an Auth removal is refused before any call: AWS requires Auth while DefaultAuthScheme is NONE or unset, and CloudFormation fails the same update (CFn A/B, rds-dbproxy-provider.ts:103-159, 439-458)',
+          'an Auth removal is refused before any call: AWS requires Auth while DefaultAuthScheme is NONE or unset, and CloudFormation fails the same update (CFn A/B, rds-dbproxy/shared.ts:39-95, rds-dbproxy/update.ts:60-79)',
           /Auth was removed from the template/
         ),
         ...RDS_TAG_KEY_THROWS,
@@ -617,7 +659,7 @@ function armEndpoint(): void {
 /**
  * The schema lists no create-only `TargetRole`, but `ModifyDBProxyEndpoint`
  * takes no such member: the engine's replacement rules replace on a change
- * (src/analyzer/replacement-rules.ts:790-799), and `update()` refuses one
+ * (src/analyzer/replacement-rules/rules.ts:525-537), and `update()` refuses one
  * before any call as defence in depth (rds-dbproxy-endpoint-provider.ts:336-357).
  */
 const TARGET_ROLE_REFUSED = REQUIRED(
@@ -660,6 +702,8 @@ const ENDPOINT_CASE: TypeCase = {
       },
       expectedSilent: {
         'update-vary:TargetRole': TARGET_ROLE_REFUSED.why,
+        'update-remove:VpcSecurityGroupIds':
+          'kept on removal: CloudFormation keeps the live security groups when VpcSecurityGroupIds is removed (real CloudFormation A/B, go-to-k/cdkd#7506), so update() sends nothing; only a rollback revert puts back the observed list (rds-dbproxy/endpoint-security-groups.ts)',
       },
       expectedRemovalThrows: {
         'create:DBProxyName': REQUIRED(
@@ -684,9 +728,37 @@ const TARGET_GROUP_ARN = `arn:aws:rds:us-east-1:${ACCOUNT}:target-group:prx-tg-1
 
 /** DescribeDBProxyTargetGroups answers the default group's ARN, which create records. */
 function armTargetGroup(): void {
+  const registered = { clusters: new Set<string>(), instances: new Set<string>() };
   setOutputOverrides({
     DescribeDBProxyTargetGroupsCommand: () => ({
       TargetGroups: [{ TargetGroupArn: TARGET_GROUP_ARN, TargetGroupName: 'default' }],
+    }),
+    // go-to-k/cdkd#7132: each target RegisterDBProxyTargets named reads
+    // AVAILABLE, as it does once the proxy health-checks it (a cluster
+    // through its member instance rows).
+    RegisterDBProxyTargetsCommand: (input) => {
+      for (const id of (input['DBClusterIdentifiers'] as string[] | undefined) ?? []) {
+        registered.clusters.add(id);
+      }
+      for (const id of (input['DBInstanceIdentifiers'] as string[] | undefined) ?? []) {
+        registered.instances.add(id);
+      }
+      return {};
+    },
+    DescribeDBProxyTargetsCommand: () => ({
+      Targets: [
+        ...[...registered.clusters].map((id) => ({
+          Type: 'RDS_INSTANCE',
+          RdsResourceId: `${id}-member`,
+          TrackedClusterId: id,
+          TargetHealth: { State: 'AVAILABLE' },
+        })),
+        ...[...registered.instances].map((id) => ({
+          Type: 'RDS_INSTANCE',
+          RdsResourceId: id,
+          TargetHealth: { State: 'AVAILABLE' },
+        })),
+      ],
     }),
   });
 }
@@ -737,12 +809,13 @@ const TARGET_GROUP_CASE: TypeCase = {
       },
       expectedSilent: {
         // The declared value is the one cdkd sends for an absent name
-        // (rds-dbproxy-targetgroup-provider.ts:256-261).
+        // (rds-dbproxy-targetgroup/create.ts:37-42).
         'create:TargetGroupName': DECLARED_DEFAULT,
+        'update-remove:ConnectionPoolConfigurationInfo': `kept on removal: CloudFormation keeps the live pool settings when the template removes the block (real CloudFormation A/B, go-to-k/cdkd#7538), so update() sends nothing; only a rollback revert puts back the observed block (rds-dbproxy-targetgroup/pool-config.ts)`,
       },
       expectedRemovalThrows: {
         'create:DBProxyName': REQUIRED(
-          'DBProxyName is required: create() refuses a target group without its proxy before any call (rds-dbproxy-targetgroup-provider.ts:248-255)',
+          'DBProxyName is required: create() refuses a target group without its proxy before any call (rds-dbproxy-targetgroup/create.ts:29-36)',
           /DBProxyName is required/
         ),
         ...RDS_TAG_KEY_THROWS,

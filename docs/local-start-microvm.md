@@ -89,6 +89,7 @@ Nothing is deployed. The code comes from the asset staged in `cdk.out`.
 | `--env-vars <file>` | — | JSON environment overrides, keyed by the image's logical ID or construct path. |
 | `--timeout <ms>` | `60000` | Deadline of a hook with no `TimeoutInSeconds` of its own. |
 | `--assume-role <arn>` | off | Run the containers under this role. |
+| `--emulate-role-via <arn>` | — | Role to emulate the role through when its assume is refused. See [When the role does not trust you](local-emulation.md#when-the-role-does-not-trust-you). |
 | `--from-state` | off | Resolve the image's environment from cdkd's S3 state. |
 | `--from-cfn-stack [name]` | off | Resolve it from a deployed CloudFormation stack. |
 
@@ -254,10 +255,10 @@ an error quoting its last output.
 
 | Code | Meaning |
 | --- | --- |
-| `0` | Stopped by `SIGTERM`, or every MicroVM was terminated through the control endpoint. |
+| `0` | Every MicroVM was terminated through the control endpoint. |
 | `1` | An error. |
 | `130` | Stopped by {kbd:ctrl+c}, or the picker was cancelled. |
-| `143` | A second `SIGTERM` while a `docker run` was still in flight. |
+| `143` | Stopped by `SIGTERM`. |
 
 An error here is a target that does not exist, a synthesis failure, code that
 is not a staged asset, a build failure, a hook that failed or timed out, or a

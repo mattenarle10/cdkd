@@ -9,6 +9,7 @@ import {
   ResourceNotFoundException,
 } from '@aws-sdk/client-kinesis';
 import { getLogger } from '../../utils/logger.js';
+import { deployReplaceCommand } from '../../utils/pasteable-command.js';
 import { describeAwsFailure } from '../../utils/aws-failure-text.js';
 import {
   CdkdError,
@@ -43,6 +44,7 @@ import {
   type MaskerFn,
 } from '../masked-retry-logger.js';
 import { markNotGone } from '../not-gone.js';
+import { waitForGoneAfterDelete } from '../delete-gone-wait.js';
 import {
   wrapMaskedAwsError,
   markRedactedCause,
@@ -50,6 +52,14 @@ import {
 } from '../../deployment/retryable-errors.js';
 import { markCreatedBeforeFailure } from '../auxiliary-failure.js';
 import { reportCreatedResource } from '../created-resource-sink.js';
+
+/**
+ * Poll cadence and cap for the post-delete gone-wait (issue #7420). The
+ * DELETING window measured 3-4 s (us-east-1), so the cap is headroom, well
+ * under the 30-min per-resource deadline.
+ */
+const CONSUMER_DELETE_POLL_INTERVAL_MS = 1_000;
+const CONSUMER_DELETE_MAX_WAIT_MS = 5 * 60 * 1000;
 
 /**
  * The stream ARN and consumer name a consumer ARN carries
@@ -180,12 +190,27 @@ export class KinesisStreamConsumerProvider implements ResourceProvider {
    * `CREATING` to `ACTIVE` (matches CFn behavior). 1s polling interval
    * is faster than the CC API exponential backoff used to be.
    */
-  async create(
+  /** `create()`'s pre-flight, run before a destroy-then-create replacement's delete (go-to-k/cdkd#7627). */
+  refuseCreate(
     logicalId: string,
     resourceType: string,
     properties: Record<string, unknown>,
     context?: CreateContext
-  ): Promise<ResourceCreateResult> {
+  ): void {
+    this.createPreflight(logicalId, resourceType, properties, context);
+  }
+
+  /**
+   * `create()`'s pre-flight: every check it makes on the bag before any AWS
+   * call. It makes no call, so a destroy-then-create replacement runs it
+   * before deregistering the old consumer (`refuseCreate`, go-to-k/cdkd#7627).
+   */
+  private createPreflight(
+    logicalId: string,
+    resourceType: string,
+    properties: Record<string, unknown>,
+    _context?: CreateContext
+  ): { tagList: CfnTagEntry[]; consumerName: string; streamArn: string } {
     // go-to-k/cdkd#3994: a malformed Tags is refused before any call.
     const tagList = refuseMalformedDesiredTags(properties['Tags'], resourceType, logicalId);
     const consumerName = properties['ConsumerName'] as string | undefined;
@@ -205,6 +230,21 @@ export class KinesisStreamConsumerProvider implements ResourceProvider {
         logicalId
       );
     }
+    return { tagList, consumerName, streamArn };
+  }
+
+  async create(
+    logicalId: string,
+    resourceType: string,
+    properties: Record<string, unknown>,
+    context?: CreateContext
+  ): Promise<ResourceCreateResult> {
+    const { tagList, consumerName, streamArn } = this.createPreflight(
+      logicalId,
+      resourceType,
+      properties,
+      context
+    );
 
     this.logger.debug(`Registering Kinesis stream consumer ${logicalId}: ${consumerName}`);
 
@@ -379,7 +419,7 @@ export class KinesisStreamConsumerProvider implements ResourceProvider {
       throw new ResourceUpdateNotSupportedError(
         resourceType,
         logicalId,
-        'AWS::Kinesis::StreamConsumer ConsumerName / StreamARN are immutable on AWS — there is no UpdateStreamConsumer API; every change registers a new consumer (RegisterStreamConsumer). Re-deploy with cdkd deploy --replace, or destroy + redeploy.'
+        `AWS::Kinesis::StreamConsumer ConsumerName / StreamARN are immutable on AWS — there is no UpdateStreamConsumer API; every change registers a new consumer (RegisterStreamConsumer). Re-deploy with ${deployReplaceCommand()}, or destroy + redeploy.`
       );
     }
 
@@ -393,8 +433,10 @@ export class KinesisStreamConsumerProvider implements ResourceProvider {
       maskSecrets
     );
 
-    // Re-fetch attributes for the result.
-    let attrs: Record<string, unknown> = {};
+    // Re-fetch attributes for the result. Left undefined when the read fails:
+    // a returned map REPLACES the record, so `{}` would erase every attribute
+    // create recorded (go-to-k/cdkd#7009).
+    let attrs: Record<string, unknown> | undefined;
     try {
       const resp = await this.getClient().send(
         new DescribeStreamConsumerCommand({ ConsumerARN: physicalId })
@@ -424,18 +466,20 @@ export class KinesisStreamConsumerProvider implements ResourceProvider {
     return {
       physicalId,
       wasReplaced: false,
-      attributes: attrs,
+      ...(attrs !== undefined && { attributes: attrs }),
     };
   }
 
   /**
    * Deregister a Kinesis stream consumer.
    *
-   * Per CFn semantics, DELETE returns once `DeregisterStreamConsumer`
-   * returns — AWS handles eventual disappearance asynchronously, but
-   * cdkd does not need to poll for that. `ResourceNotFoundException`
-   * is treated as idempotent success (subject to the standard region
-   * verification for delete idempotency).
+   * The consumer stays `DELETING` for 3-4 s after `DeregisterStreamConsumer`
+   * returns and keeps its NAME on the stream meanwhile: a register of that
+   * name is refused with the `already exists` text a live consumer gets.
+   * CloudFormation reports the delete complete only once it is gone, so
+   * cdkd waits too (issue #7420). `ResourceNotFoundException` is treated as
+   * idempotent success (subject to the standard region verification for
+   * delete idempotency).
    */
   async delete(
     logicalId: string,
@@ -447,7 +491,6 @@ export class KinesisStreamConsumerProvider implements ResourceProvider {
     this.logger.debug(`Deregistering Kinesis stream consumer ${logicalId}: ${physicalId}`);
     try {
       await this.getClient().send(new DeregisterStreamConsumerCommand({ ConsumerARN: physicalId }));
-      this.logger.debug(`Successfully deregistered Kinesis stream consumer ${logicalId}`);
     } catch (error) {
       if (error instanceof ResourceNotFoundException) {
         const clientRegion = await this.getClient().config.region();
@@ -480,6 +523,30 @@ export class KinesisStreamConsumerProvider implements ResourceProvider {
       throw error instanceof Error && error.name.includes('NotFound')
         ? markNotGone(thrown)
         : thrown;
+    }
+
+    // Outside the try: with no `failedStatus` passed, the wait never throws.
+    await waitForGoneAfterDelete({
+      what: `Kinesis stream consumer ${physicalId}`,
+      resourceType,
+      describe: () => this.readConsumerStatusForDelete(physicalId),
+      logger: this.logger,
+      pollIntervalMs: CONSUMER_DELETE_POLL_INTERVAL_MS,
+      maxWaitMs: CONSUMER_DELETE_MAX_WAIT_MS,
+    });
+    this.logger.debug(`Successfully deregistered Kinesis stream consumer ${logicalId}`);
+  }
+
+  /** The consumer's status for the gone-wait, or `undefined` once it is gone. */
+  private async readConsumerStatusForDelete(consumerArn: string): Promise<string | undefined> {
+    try {
+      const response = await this.getClient().send(
+        new DescribeStreamConsumerCommand({ ConsumerARN: consumerArn })
+      );
+      return response.ConsumerDescription?.ConsumerStatus ?? 'UNKNOWN';
+    } catch (error) {
+      if (error instanceof ResourceNotFoundException) return undefined;
+      throw error;
     }
   }
 
@@ -555,7 +622,9 @@ export class KinesisStreamConsumerProvider implements ResourceProvider {
 
     // Tags via ListTagsForResource(ResourceARN=consumerArn). Always-emit
     // `[]` placeholder so a console-side tag add fires drift on the v3
-    // observed-properties baseline.
+    // observed-properties baseline. A failed read throws rather than emitting
+    // that `[]` (go-to-k/cdkd#6759): "could not read" must not read as "has
+    // no tags", so the run reports the consumer not compared.
     try {
       const tagsResp = await this.getClient().send(
         new ListTagsForResourceCommand({ ResourceARN: physicalId })
@@ -563,11 +632,7 @@ export class KinesisStreamConsumerProvider implements ResourceProvider {
       result['Tags'] = normalizeAwsTagsToCfn(tagsResp.Tags);
     } catch (err) {
       if (err instanceof ResourceNotFoundException) return RESOURCE_NOT_FOUND;
-      // Best-effort: log and emit empty placeholder.
-      this.logger.debug(
-        `ListTagsForResource(${physicalId}) failed: ${describeAwsFailure(err).detail}`
-      );
-      result['Tags'] = [];
+      throw err;
     }
 
     return result;

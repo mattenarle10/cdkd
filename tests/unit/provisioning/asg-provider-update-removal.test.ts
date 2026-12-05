@@ -21,7 +21,7 @@ vi.mock('@aws-sdk/client-ec2', async () => {
   const actual = await vi.importActual<typeof import('@aws-sdk/client-ec2')>('@aws-sdk/client-ec2');
   return {
     ...actual,
-    EC2Client: vi.fn().mockImplementation(() => ({
+    EC2Client: vi.fn(() => ({
       send: mockEc2Send,
       config: { region: () => Promise.resolve('us-east-1') },
     })),
@@ -35,7 +35,7 @@ vi.mock('@aws-sdk/client-auto-scaling', async () => {
     );
   return {
     ...actual,
-    AutoScalingClient: vi.fn().mockImplementation(() => ({
+    AutoScalingClient: vi.fn(() => ({
       send: mockSend,
       config: { region: () => Promise.resolve('us-east-1') },
     })),
@@ -48,7 +48,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -451,7 +451,7 @@ describe('ASGProvider update — removal reset to CFn defaults (issue #1160)', (
 
   // Issue #1225 — sub-field removal inside a KEPT config object (the #1160
   // bug class one level down). These pins record the DELIBERATE pass-through
-  // classification (see the comment block in asg-provider.ts update()):
+  // classification (see the comment block in asg/update.ts update()):
   // a kept-but-partial object goes to AWS verbatim, never normalized.
   it('passes a kept-but-partial InstanceMaintenancePolicy through verbatim (AWS loud-rejects — CFn parity, issue #1225)', async () => {
     const provider = new ASGProvider();

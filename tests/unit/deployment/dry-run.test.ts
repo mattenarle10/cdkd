@@ -27,7 +27,7 @@ vi.mock('../../../src/utils/logger.js', () => ({
 
 // Mock IntrinsicFunctionResolver - resolve returns properties as-is, others are no-ops
 vi.mock('../../../src/deployment/intrinsic-function-resolver.js', () => ({
-  IntrinsicFunctionResolver: vi.fn().mockImplementation(() => ({
+  IntrinsicFunctionResolver: vi.fn(() => ({
     getPhysicalIdFallbackCount: vi.fn().mockReturnValue(0),
     resetPhysicalIdFallbackCount: vi.fn(),
     resolve: vi.fn().mockImplementation((props: unknown) => Promise.resolve(props)),
@@ -323,6 +323,46 @@ describe('DeployEngine - Dry Run Mode', () => {
       // Provider should NOT be called
       expect(mockProvider.create).not.toHaveBeenCalled();
       expect(mockProvider.update).not.toHaveBeenCalled();
+      expect(mockProvider.delete).not.toHaveBeenCalled();
+    });
+
+    // go-to-k/cdkd#7005: a removal its recorded `DeletionPolicy` keeps is not
+    // a delete, as the real run's summary reports it.
+    it('does not count a removal the recorded DeletionPolicy keeps as deleted', async () => {
+      mockStateBackend.getState.mockResolvedValue({
+        state: {
+          version: 5,
+          stackName,
+          resources: {
+            MyBucket: {
+              physicalId: 'existing-physical-id',
+              resourceType: 'AWS::S3::Bucket',
+              properties: { BucketName: 'my-bucket' },
+              deletionPolicy: 'Retain',
+            },
+          },
+          outputs: {},
+          lastModified: Date.now(),
+        } satisfies StackState,
+        etag: 'etag-123',
+      });
+      mockDiffCalculator.calculateDiff.mockResolvedValue(
+        new Map<string, ResourceChange>([
+          [
+            'MyBucket',
+            {
+              logicalId: 'MyBucket',
+              changeType: 'DELETE',
+              resourceType: 'AWS::S3::Bucket',
+              currentProperties: { BucketName: 'my-bucket' },
+            },
+          ],
+        ])
+      );
+
+      const result = await createDryRunEngine().deploy(stackName, template);
+
+      expect(result.deleted).toBe(0);
       expect(mockProvider.delete).not.toHaveBeenCalled();
     });
   });

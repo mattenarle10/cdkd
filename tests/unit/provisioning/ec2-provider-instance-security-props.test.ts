@@ -30,7 +30,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -181,10 +181,29 @@ describe('EC2Provider updateInstance security props (#609)', () => {
   beforeEach(() => {
     mockSend.mockReset();
     provider = new EC2Provider();
-    // update() always ends with a DescribeInstances attribute refresh.
+    // update() always ends with a DescribeInstances attribute refresh. It
+    // reads the monitoring / metadata options the last call settled on, which
+    // the #7132 waits read back.
+    let monitoring = 'disabled';
+    let metadata: Record<string, unknown> = {};
     mockSend.mockImplementation((cmd) => {
+      if (cmd instanceof MonitorInstancesCommand) monitoring = 'enabled';
+      if (cmd instanceof UnmonitorInstancesCommand) monitoring = 'disabled';
+      if (cmd instanceof ModifyInstanceMetadataOptionsCommand) metadata = { ...cmd.input };
       if (cmd?.constructor?.name === 'DescribeInstancesCommand') {
-        return Promise.resolve({ Reservations: [{ Instances: [{ InstanceId: 'i-1' }] }] });
+        return Promise.resolve({
+          Reservations: [
+            {
+              Instances: [
+                {
+                  InstanceId: 'i-1',
+                  Monitoring: { State: monitoring },
+                  MetadataOptions: { ...metadata, State: 'applied' },
+                },
+              ],
+            },
+          ],
+        });
       }
       return Promise.resolve({});
     });
@@ -212,27 +231,6 @@ describe('EC2Provider updateInstance security props (#609)', () => {
       InstanceId: 'i-1',
       DisableApiTermination: { Value: true },
     });
-  });
-
-  it('does NOT issue ModifyInstanceAttribute for an EbsOptimized flip (routed to replacement)', async () => {
-    // EbsOptimized can only be changed on a STOPPED instance; cdkd routes the
-    // change to replacement via the ReplacementRulesRegistry instead of an
-    // in-place ModifyInstanceAttribute (which would 'IncorrectInstanceState'
-    // on a running instance). So update() must NOT touch EbsOptimized.
-    await provider.update(
-      'Web',
-      'i-1',
-      'AWS::EC2::Instance',
-      { ImageId: 'ami-1', EbsOptimized: true },
-      { ImageId: 'ami-1', EbsOptimized: false }
-    );
-    const cmds = mutatingCommands();
-    const ebsModify = cmds.filter(
-      (c) =>
-        c instanceof ModifyInstanceAttributeCommand &&
-        (c.input as { EbsOptimized?: unknown }).EbsOptimized !== undefined
-    );
-    expect(ebsModify).toHaveLength(0);
   });
 
   it('issues MonitorInstances when Monitoring flips on, UnmonitorInstances when off', async () => {
@@ -304,15 +302,15 @@ describe('EC2Provider updateInstance security props (#609)', () => {
 });
 
 describe('AWS::EC2::Instance replacement rules (#609)', () => {
-  it('routes EbsOptimized to replacement but keeps the other 4 security props in-place', async () => {
+  // EbsOptimized is in place too (a stop and a start, go-to-k/cdkd#7023;
+  // ec2-provider-instance-ebs-optimized-7023.test.ts).
+  it('keeps all five security props in-place', async () => {
     const { ReplacementRulesRegistry } = await import(
       '../../../src/analyzer/replacement-rules.js'
     );
     const registry = new ReplacementRulesRegistry();
-    expect(registry.requiresReplacement('AWS::EC2::Instance', 'EbsOptimized', false, true)).toBe(
-      true
-    );
     for (const prop of [
+      'EbsOptimized',
       'DisableApiTermination',
       'Monitoring',
       'MetadataOptions',

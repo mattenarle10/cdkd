@@ -4,7 +4,7 @@
  * queue's live policy is the attempted document. SetQueueAttributes replaces
  * a policy, so any other content is a later writer's: left, and named.
  */
-import { describe, it, expect, vi, beforeEach } from 'vite-plus/test';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vite-plus/test';
 
 const mockSend = vi.fn();
 const mockRegion = vi.fn(() => Promise.resolve('us-east-1'));
@@ -21,7 +21,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -44,6 +44,7 @@ import {
 } from '../../../src/provisioning/providers/sqs-queue-policy-provider.js';
 import { ProvisioningError } from '../../../src/utils/error-handler.js';
 import { getLogger } from '../../../src/utils/logger.js';
+import { setAwsEndpointOverrideSource } from '../../../src/utils/aws-client-defaults.js';
 
 const warn = getLogger().child('SQSQueuePolicyProvider').warn as ReturnType<typeof vi.fn>;
 const warnings = (): string => warn.mock.calls.map((c) => String(c[0])).join('\n');
@@ -229,6 +230,32 @@ describe('SQSQueuePolicyProvider: a failed create orphan is cleared by content (
     expect(cleared()).toEqual([Q1]);
   });
 
+  // go-to-k/cdkd#6854: the root ARN is the client partition's. SQS refuses a
+  // root ARN of another partition (InvalidAttributeValue, measured us-east-1,
+  // 2026-11-23), so an attempt naming one never is what the queue holds.
+  const QCN = 'https://sqs.cn-north-1.amazonaws.com.cn/123456789012/queue-cn';
+  const QLEGACY = 'https://cn-north-1.queue.amazonaws.com.cn/123456789012/queue-cn';
+  const QBARE = 'https://queue.amazonaws.com/123456789012/queue-1';
+  it.each([
+    ['us-east-1', Q1, 'arn:aws-cn:iam::123456789012:root', 'arn:aws:iam::123456789012:root', false],
+    ['us-east-1', Q1, '123456789012', 'arn:aws-cn:iam::123456789012:root', false],
+    ['us-east-1', Q1, '123456789012', 'arn:aws:iam::123456789012:root', true],
+    // The queue URL's region decides, not the client's.
+    ['us-east-1', QCN, '123456789012', 'arn:aws-cn:iam::123456789012:root', true],
+    ['us-east-1', QCN, '123456789012', 'arn:aws:iam::123456789012:root', false],
+    ['us-east-1', QLEGACY, '123456789012', 'arn:aws-cn:iam::123456789012:root', true],
+    // A URL naming no region falls back to the client's.
+    ['cn-north-1', QBARE, '123456789012', 'arn:aws-cn:iam::123456789012:root', true],
+    ['cn-north-1', QBARE, '123456789012', 'arn:aws:iam::123456789012:root', false],
+  ])('client in %s, queue %s: attempted principal %s against stored %s clears: %s (go-to-k/cdkd#6854)', async (region, queue, sentPrincipal, storedPrincipal, clears) => {
+    mockRegion.mockImplementation(() => Promise.resolve(region));
+    const statement = (aws: string) => ({ Sid: 'P', Effect: 'Allow', Principal: { AWS: aws }, Action: 'sqs:SendMessage' });
+    routeAws({ [queue]: JSON.stringify({ Version: '2012-10-17', Statement: [statement(storedPrincipal)] }) });
+    const result = await orphanDelete(queue, { PolicyDocument: { Version: '2012-10-17', Statement: [statement(sentPrincipal)] } });
+    expect(cleared()).toEqual(clears ? [queue] : []);
+    expect(result).toEqual(clears ? undefined : { outcome: 'deleted', leftInPlace: QUEUE_POLICY_MISMATCH_LEFT_REASON });
+  });
+
   it.each([
     ['a reference', '{{resolve:ssm-secure:p}}'],
     ['the state mask', '***'],
@@ -326,5 +353,41 @@ describe('SQSQueuePolicyProvider: a failed create orphan is cleared by content (
       expectedRegion: 'us-east-1',
     });
     expect(cleared()).toEqual([Q1, Q2]);
+  });
+});
+
+describe('SQSQueuePolicyProvider: under --aws-emulator the queue holds the document as sent (go-to-k/cdkd#6574)', () => {
+  const SSL_DENY = {
+    Effect: 'Deny',
+    Principal: { AWS: '*' },
+    Action: 'sqs:*',
+    Condition: { Bool: { 'aws:SecureTransport': 'false' } },
+  };
+  const WITH_DENY = { Version: '2012-10-17', Statement: [SSL_DENY, { Sid: 'Failed', Effect: 'Allow' }] };
+
+  beforeEach(() => {
+    mockSend.mockReset();
+    mockRegion.mockImplementation(() => Promise.resolve('us-east-1'));
+    setAwsEndpointOverrideSource(() => ({ endpoint: 'https://127.0.0.1:9297' }));
+  });
+  afterEach(() => setAwsEndpointOverrideSource(undefined));
+
+  it('a failed create orphan is cleared when the queue holds the attempted document without its enforceSSL Deny', async () => {
+    routeAws({ [Q1]: DOC_LIVE });
+    await expect(orphanDelete(Q1, { Queues: [Q1], PolicyDocument: WITH_DENY })).resolves.toBeUndefined();
+    expect(cleared()).toEqual([Q1]);
+  });
+
+  it('an update clears a dropped queue holding the previous document without its enforceSSL Deny', async () => {
+    routeAws({ [Q2]: DOC_LIVE });
+    await new SQSQueuePolicyProvider().update(
+      'P',
+      Q1,
+      TYPE,
+      { Queues: [Q1], PolicyDocument: WITH_DENY },
+      { Queues: [Q1, Q2], PolicyDocument: WITH_DENY },
+      { expectedRegion: 'us-east-1' }
+    );
+    expect(cleared()).toContain(Q2);
   });
 });

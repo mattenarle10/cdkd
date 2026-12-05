@@ -60,7 +60,7 @@ vi.mock('@aws-sdk/client-dynamodb', async () => {
   );
   return {
     ...actual,
-    DynamoDBClient: vi.fn().mockImplementation((cfg: { region?: string } | undefined) => ({
+    DynamoDBClient: vi.fn((cfg: { region?: string } | undefined) => ({
       send: mockSend,
       config: { region: () => Promise.resolve(cfg?.region ?? 'us-east-1') },
     })),
@@ -74,7 +74,7 @@ vi.mock('@aws-sdk/client-application-auto-scaling', async () => {
     );
   return {
     ...actual,
-    ApplicationAutoScalingClient: vi.fn().mockImplementation(() => ({
+    ApplicationAutoScalingClient: vi.fn(() => ({
       send: mockAutoScalingSend,
     })),
   };
@@ -100,7 +100,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: infoSpy,
     warn: warnSpy,
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -475,8 +475,11 @@ describe('DynamoDBGlobalTableProvider masked log sinks (issue #2177)', () => {
 
     it('the deregister line names a short secret table masked', async () => {
       fakeDynamo(TINY);
+      // A flip to on-demand tears the write target down (an emptied block on a
+      // table that stays PROVISIONED is refused, go-to-k/cdkd#7538).
       const desired = autoscaledProps(TINY);
-      desired['WriteProvisionedThroughputSettings'] = {};
+      desired['BillingMode'] = 'PAY_PER_REQUEST';
+      delete desired['WriteProvisionedThroughputSettings'];
       await provider.update('Gt', TINY, RESOURCE_TYPE, desired, autoscaledProps(TINY), {
         maskSecrets: createSecretMasker(bagOf(TINY)),
       });

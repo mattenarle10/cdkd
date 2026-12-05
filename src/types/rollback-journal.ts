@@ -62,6 +62,9 @@ export type RollbackSegmentReason =
  * segment's ops are relative to the state that existed before that segment's
  * deploy, so newest-first sequential replay composes with no merge logic).
  */
+/** go-to-k/cdkd#7746: logical id -> { moved-from id: moved-to id }. */
+export type RestoredMoves = Record<string, Record<string, string>>;
+
 export interface RollbackJournalSegment {
   /**
    * The `deployments` runId of the failed deploy, taken from the engine's
@@ -121,6 +124,22 @@ export interface RollbackJournalSegment {
    */
   previousCrossStackReads?: Pick<StackState, 'imports' | 'outputReads'>;
   /**
+   * go-to-k/cdkd#6314, `nested-pending-parent` segments only: the
+   * `dependencies` of each record no op of the child deploy rewrote but whose
+   * list its success refresh trimmed (removals only), as they were before. A
+   * failed parent's revert puts them back, so a child reverted to the old
+   * template keeps that template's ordering. ADDITIVE, no bump.
+   */
+  previousDependencies?: Record<string, string[]>;
+  /**
+   * go-to-k/cdkd#6314, `nested-pending-parent` segments only: the full list
+   * the child's template derives for each record whose saved list lacks some
+   * of it (the child's refresh only drops ids). The ROOT's success writes
+   * them onto the child's records, once no parent can revert the child any
+   * more. ADDITIVE, no bump.
+   */
+  templateDependencies?: Record<string, string[]>;
+  /**
    * go-to-k/cdkd#4402: logical ids whose failed attempts — in this segment and
    * every older one — a NEWER segment superseded before it was removed. The
    * removed segment's completed ops were what told `priorAttemptsInJournal`
@@ -131,6 +150,15 @@ export interface RollbackJournalSegment {
    * ADDITIVE, no `journalVersion` bump: an older binary ignores it.
    */
   supersededLogicalIds?: string[];
+  /**
+   * go-to-k/cdkd#7746: the physical ids (and ARNs) a NEWER segment's `cdkd
+   * rollback` replay moved, by the logical id whose reversal moved them
+   * (from -> to), carried here in the same write that popped that segment. A
+   * re-run of this segment starts its moves from these, so a record that
+   * replay put back still reads as this segment's copy after an interrupt.
+   * ADDITIVE, no `journalVersion` bump: an older binary ignores it.
+   */
+  restoredMoves?: RestoredMoves;
   /**
    * go-to-k/cdkd#4523: the resources `cdkd import` adopted AFTER this segment
    * was recorded — the logical id, the physical id the import wrote, and the
@@ -345,7 +373,7 @@ function refuseMalformedOperation(shownStack: string, where: string, op: unknown
   }
   // The NESTED records (issue #3149), each TYPE-when-present rather than
   // required: `previousState` is forwarded verbatim from the state record
-  // (`deploy-engine.ts`'s `currentState.resources[logicalId]`), which
+  // (`deploy-engine/execute.ts`'s and `deploy-engine/execute/provision-node.ts`'s `currentState.resources[logicalId]`), which
   // `parseStateBody` deliberately does not validate, so requiring a field to
   // be PRESENT here would turn a state-side tolerance into a journal-side
   // refusal of a journal cdkd itself wrote.
@@ -432,6 +460,11 @@ function refuseMalformedOperation(shownStack: string, where: string, op: unknown
   if (o['wasReplaced'] !== undefined && typeof o['wasReplaced'] !== 'boolean') {
     fail('wasReplaced', o['wasReplaced'], 'a boolean when present');
   }
+  // go-to-k/cdkd#6120: COMPUTED from the provider's answer; it picks the
+  // in-place revert arm over the reverse-replacement one.
+  if (o['oldPhysicalIdLeftForCleanup'] !== undefined && o['oldPhysicalIdLeftForCleanup'] !== true) {
+    fail('oldPhysicalIdLeftForCleanup', o['oldPhysicalIdLeftForCleanup'], 'true when present');
+  }
   // go-to-k/cdkd#5064 phase 2: COMPUTED by the engine on a replacement; a
   // rollback raises the restored record's high-water mark to it, so anything
   // but a non-negative integer would be written into state.
@@ -457,9 +490,21 @@ function refuseMalformedOperation(shownStack: string, where: string, op: unknown
   // read of the old resource instead of the re-create.
   if (
     o['oldResourceMaySurvive'] !== undefined &&
-    !(['kept', 'unconfirmed'] as unknown[]).includes(o['oldResourceMaySurvive'])
+    !(['kept', 'unconfirmed', 'deferred'] as unknown[]).includes(o['oldResourceMaySurvive'])
   ) {
-    fail('oldResourceMaySurvive', o['oldResourceMaySurvive'], 'kept or unconfirmed when present');
+    fail(
+      'oldResourceMaySurvive',
+      o['oldResourceMaySurvive'],
+      'kept, unconfirmed or deferred when present'
+    );
+  }
+  // go-to-k/cdkd#6621: COMPUTED by the engine; the rollback compares it to a
+  // live read, so a non-string would refuse every re-adopt.
+  if (
+    o['oldResourceIdentity'] !== undefined &&
+    !(typeof o['oldResourceIdentity'] === 'string' && o['oldResourceIdentity'] !== '')
+  ) {
+    fail('oldResourceIdentity', o['oldResourceIdentity'], 'a non-empty string when present');
   }
   // go-to-k/cdkd#1710: both COMPUTED by the deploy engine and both select a
   // `--revert-failed` delete arm for a resource no state record holds, so a
@@ -540,6 +585,33 @@ function refuseMalformedOperation(shownStack: string, where: string, op: unknown
         shownStack,
         `${where}.createdIdentifierUnique is only valid on a Cloud Control CREATE carrying physicalIdRecoveredFromError.`
       );
+    }
+  }
+  // go-to-k/cdkd#7367: COMPUTED by the deploy engine on a CREATE AWS refused
+  // for a taken name. Advice only, but it says nothing was created, so it is
+  // refused anywhere a resource may have been made.
+  const nameTaken: unknown = o['nameTakenAtCreate'];
+  const heldBy: unknown = o['nameHeldBy'];
+  if (nameTaken !== undefined) {
+    if (nameTaken !== true) fail('nameTakenAtCreate', nameTaken, 'true when present');
+    if (
+      o['changeType'] !== 'CREATE' ||
+      o['physicalId'] !== undefined ||
+      o['physicalIdRecoveredFromError'] !== undefined ||
+      o['pendingCloudControlRequest'] !== undefined
+    ) {
+      refuseMalformed(
+        shownStack,
+        `${where}.nameTakenAtCreate is only valid on a CREATE with no physicalId.`
+      );
+    }
+  }
+  if (heldBy !== undefined) {
+    if (typeof heldBy !== 'string' || heldBy === '') {
+      fail('nameHeldBy', heldBy, 'a non-empty string when present');
+    }
+    if (nameTaken === undefined) {
+      refuseMalformed(shownStack, `${where}.nameHeldBy is only valid beside nameTakenAtCreate.`);
     }
   }
   if (
@@ -736,6 +808,30 @@ export function parseRollbackJournal(bodyString: string, stackName: string): Rol
         `segments[${s}].supersededLogicalIds must be an array of strings when present.`
       );
     }
+    // go-to-k/cdkd#7746: a malformed map would move a reader onto a wrong id.
+    const moves = seg['restoredMoves'];
+    if (
+      moves !== undefined &&
+      (moves === null ||
+        typeof moves !== 'object' ||
+        Array.isArray(moves) ||
+        !Object.entries(moves).every(
+          ([logicalId, pairs]: [string, unknown]) =>
+            safeMoveKey(logicalId) &&
+            pairs !== null &&
+            typeof pairs === 'object' &&
+            !Array.isArray(pairs) &&
+            Object.entries(pairs).every(
+              ([from, to]: [string, unknown]) =>
+                safeMoveKey(from) && typeof to === 'string' && to !== ''
+            )
+        ))
+    ) {
+      refuseMalformed(
+        shownStack,
+        `segments[${s}].restoredMoves must map logical ids to {from: to} string maps when present.`
+      );
+    }
     // go-to-k/cdkd#4523: a malformed mark would leave nothing alone, and the
     // replay would delete what was imported, so it is refused like the above.
     if (
@@ -808,6 +904,25 @@ export function parseRollbackJournal(bodyString: string, stackName: string): Rol
         });
       }
     }
+    // go-to-k/cdkd#6314: both are written into a child's state.json.
+    for (const field of ['previousDependencies', 'templateDependencies']) {
+      const lists: unknown = seg[field];
+      if (
+        lists !== undefined &&
+        (typeof lists !== 'object' ||
+          lists === null ||
+          Array.isArray(lists) ||
+          !Object.values(lists).every(
+            (list: unknown) =>
+              Array.isArray(list) && list.every((id: unknown) => typeof id === 'string')
+          ))
+      ) {
+        refuseMalformed(
+          shownStack,
+          `segments[${s}].${field} must map logical ids to string arrays when present.`
+        );
+      }
+    }
     const prevOut: unknown = seg['previousOutputs'];
     if (prevOut !== undefined) {
       const outputs: unknown =
@@ -838,4 +953,13 @@ export function parseRollbackJournal(bodyString: string, stackName: string): Rol
     region: j.region ?? '',
     segments: j.segments,
   };
+}
+
+/**
+ * go-to-k/cdkd#7746: a `restoredMoves` key: non-empty, and never `__proto__`
+ * (the slot `JSON.parse` would set on a plain object). `constructor` and
+ * `prototype` are ids cdkd may write, and the merge reads them through Maps.
+ */
+function safeMoveKey(key: string): boolean {
+  return key !== '' && key !== '__proto__';
 }

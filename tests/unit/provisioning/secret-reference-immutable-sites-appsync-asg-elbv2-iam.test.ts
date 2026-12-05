@@ -28,7 +28,7 @@ function sdkClientMock(clientName: string) {
     const orig = (await importOriginal()) as Record<string, unknown>;
     return {
       ...orig,
-      [clientName]: vi.fn().mockImplementation(() => ({
+      [clientName]: vi.fn(() => ({
         send: mockSend,
         config: { region: () => Promise.resolve('us-east-1') },
       })),
@@ -63,8 +63,7 @@ vi.mock('../../../src/provisioning/create-only-properties.js', async () => {
 });
 
 vi.mock('../../../src/utils/logger.js', () => {
-  const child = { debug: debugSpy, info: vi.fn(), warn: warnSpy, error: vi.fn(), child: vi.fn() };
-  child.child = vi.fn().mockReturnValue(child);
+  const child = { debug: debugSpy, info: vi.fn(), warn: warnSpy, error: vi.fn(), child: vi.fn((): unknown => child) };
   return { getLogger: () => child };
 });
 
@@ -267,10 +266,9 @@ function run(
 
 beforeEach(() => {
   vi.clearAllMocks();
-  // A reset, not only a clear: a clear keeps a `mockRejectedValueOnce` queue a
-  // case left unconsumed, which would leak into the next case. Only the
-  // per-case fakes: a global reset would also wipe the mocked SDK client
-  // constructors' implementations.
+  // Explicit resets of the per-case fakes, redundant with `mockReset: true` in
+  // vite.config.ts, which resets every mock before each test (the mocked SDK
+  // client constructors are `vi.fn(impl)`, which the reset restores).
   mockSend.mockReset();
   mockGetAccountInfo.mockReset();
   fakeAws();

@@ -16,30 +16,46 @@
  * `/properties/Foo/Bar` strips to `Foo` — re-adding the whole containing
  * property is sufficient and matches terraform-provider-awscc's approach of
  * clearing write-only attribute paths in the prior state so the patch
- * generator always emits `add` ops for them). An unchanged key whose value
- * holds a create-only path overlapping a write-only one is the exception
- * ({@link getTopLevelKeysHoldingUnreadableCreateOnly}, go-to-k/cdkd#4416).
+ * generator always emits `add` ops for them). Two kinds of UNCHANGED key are
+ * the exception: one whose value holds a create-only path overlapping a
+ * write-only one ({@link getTopLevelKeysHoldingUnreadableCreateOnly},
+ * go-to-k/cdkd#4416), and one the type's handler keeps without it and acts on
+ * when it is re-sent ({@link getWriteOnlyKeysKeptWhenOmitted},
+ * go-to-k/cdkd#6709).
  *
  * Only SUCCESSFUL lookups are cached per resource type for the process
  * (deploy) lifetime — `cloudformation:DescribeType` is throttled per-account,
  * and the schema cannot change mid-deploy. A FAILED lookup (missing IAM
- * permission, transient throttle / 5xx) is logged as a warning and resolves
- * to an empty set WITHOUT poisoning the cache, so the caller gracefully falls
- * back to the minimal patch for THIS update while a later update of the same
- * type retries `DescribeType`. Caching failures would let a single transient
- * throttle on the first CC-routed UPDATE silently disable write-only
- * re-inclusion for every CC-routed type for the rest of the deploy —
- * reintroducing the exact hard-fail this module fixes. No regression for
- * callers permanently without the `cloudformation:DescribeType` permission:
- * each update simply re-warns and re-falls-back.
+ * permission, throttle past the retry budget / 5xx) is logged as a warning and
+ * resolves cdkd's committed registry snapshot (`write-only-snapshot.generated.ts`,
+ * go-to-k/cdkd#7253) WITHOUT poisoning the cache, so a later update of the same
+ * type retries `DescribeType` and the live answer wins once it returns. A
+ * failed lookup never reads as "none": that dropped write-only values (#1236,
+ * #7253: an EventBridge connection's update refused for its missing password,
+ * a rotation schedule's `RotateImmediatelyOnUpdate` defaulted). A type the
+ * snapshot does not carry REJECTS with {@link WriteOnlyLookupUnresolvedError},
+ * and the update is refused before any Cloud Control call. A caller without
+ * `cloudformation:DescribeType` therefore keeps updating every type the public
+ * registry holds.
  */
 
-import { describeTypeWithThrottleRetry, hasNoRegistrySchema } from './describe-type.js';
+import { isDeepStrictEqual } from 'node:util';
+import {
+  describeTypeWithThrottleRetry,
+  hasNoRegistrySchema,
+  isAwsEmulatorRegistryMiss,
+  reportAwsEmulatorRegistryMiss,
+} from './describe-type.js';
 import { parseCreateOnlyPropertyPointers } from './create-only-paths.js';
+import {
+  UNREADABLE_CREATE_ONLY_PATHS_SNAPSHOT,
+  WRITE_ONLY_PATHS_SNAPSHOT,
+} from './write-only-snapshot.generated.js';
 import { describeAwsFailure } from '../utils/aws-failure-text.js';
 import { getLogger } from '../utils/logger.js';
 import { parseJsonNamingNoBody } from '../utils/json-parse-failure.js';
-import { safeMsg } from '../utils/display-safe.js';
+import { displaySafe, safeMsg } from '../utils/display-safe.js';
+import { maskCallerIdentity } from './cloud-control/caller-identity.js';
 
 /**
  * Per-type cache of SUCCESSFUL lookups only. The value is the in-flight (or
@@ -65,21 +81,67 @@ const settledWriteOnlyProperties = new Map<string, ReadonlySet<string>>();
 const settledUnreadableCreateOnlyPaths = new Map<string, ReadonlyArray<readonly string[]>>();
 
 /**
+ * Per settled success, every write-only path as segments under `properties`
+ * (`*` for an array element), for {@link getSettledWriteOnlyPropertyPaths}.
+ */
+const settledWriteOnlyPaths = new Map<string, ReadonlyArray<readonly string[]>>();
+
+/**
  * Clear the per-type cache. Test-only helper.
  */
 export function clearWriteOnlyPropertiesCache(): void {
   writeOnlyPropertiesCache.clear();
+  emulatorRegistryMissTypes.clear();
   settledWriteOnlyProperties.clear();
   settledUnreadableCreateOnlyPaths.clear();
+  settledWriteOnlyPaths.clear();
+}
+
+/**
+ * A failed write-only lookup of a type cdkd's committed snapshot does not
+ * carry (go-to-k/cdkd#7253): which properties AWS never reads back is unknown,
+ * so no update can be built that keeps them. `detail` is the lookup's cause.
+ */
+export class WriteOnlyLookupUnresolvedError extends Error {
+  readonly resourceType: string;
+  readonly detail: string;
+
+  constructor(resourceType: string, detail: string) {
+    super(
+      `cdkd could not resolve the write-only properties of ${resourceType}: ` +
+        `cloudformation:DescribeType failed (${detail}), and cdkd's committed registry ` +
+        `schema snapshot does not carry the type`
+    );
+    this.name = 'WriteOnlyLookupUnresolvedError';
+    this.resourceType = resourceType;
+    this.detail = detail;
+    // Compiled to ES5-style classes, `instanceof` needs the prototype restored.
+    Object.setPrototypeOf(this, WriteOnlyLookupUnresolvedError.prototype);
+  }
+}
+
+/**
+ * The TOP-LEVEL write-only names cdkd's committed registry snapshot holds for
+ * `resourceType` (go-to-k/cdkd#7253), or `undefined` when it does not carry
+ * the type. The answer for a FAILED live lookup only: it is never cached as
+ * one, so the live schema wins whenever it can be read.
+ */
+export function getSnapshotTopLevelWriteOnlyProperties(
+  resourceType: string
+): ReadonlySet<string> | undefined {
+  const paths = WRITE_ONLY_PATHS_SNAPSHOT.get(resourceType);
+  return paths === undefined ? undefined : new Set(paths.map((path) => path[0]!));
 }
 
 /**
  * Resolve the TOP-LEVEL write-only property names for a resource type.
  *
- * Never throws: a DescribeType failure logs a warning and resolves to an
- * empty set (graceful fallback to the minimal patch). Only SUCCESSFUL
- * lookups are cached per resource type for the process lifetime; a failed
- * lookup is NOT cached, so a later call for the same type retries
+ * A DescribeType failure logs a warning and resolves the committed snapshot's
+ * answer ({@link getSnapshotTopLevelWriteOnlyProperties}); a type the snapshot
+ * does not carry REJECTS with {@link WriteOnlyLookupUnresolvedError}. An AWS
+ * Emulator registry miss resolves to an empty set (#6249). Only SUCCESSFUL
+ * live lookups are cached per resource type for the process lifetime; a
+ * failed lookup is NOT cached, so a later call for the same type retries
  * DescribeType (a transient throttle must not poison the deploy).
  */
 export function getTopLevelWriteOnlyProperties(resourceType: string): Promise<ReadonlySet<string>> {
@@ -104,19 +166,29 @@ export function getTopLevelWriteOnlyProperties(resourceType: string): Promise<Re
     })
     .catch((error) => {
       // The lookup failed: drop the in-flight entry so a later call retries,
-      // warn (once per failure), and fall back to an empty set for this call.
+      // and answer this call from the committed snapshot (go-to-k/cdkd#7253).
       writeOnlyPropertiesCache.delete(resourceType);
-      const message = describeAwsFailure(error).detail;
+      // Under --aws-emulator a type the emulator's registry lacks is no
+      // permission problem: one info line per run, not a warning per type (#6249).
+      if (isAwsEmulatorRegistryMiss(error)) {
+        reportAwsEmulatorRegistryMiss(resourceType, 'updates use a minimal patch');
+        return new Set<string>();
+      }
+      // Masked: a denial quotes the caller's ARN and account, and the refusal's
+      // message is printed and persisted (go-to-k/cdkd#2319).
+      const message = maskCallerIdentity(displaySafe(describeAwsFailure(error).detail));
+      const snapshot = getSnapshotTopLevelWriteOnlyProperties(resourceType);
+      if (snapshot === undefined) throw new WriteOnlyLookupUnresolvedError(resourceType, message);
       getLogger()
         .child('WriteOnlyProperties')
         .warn(
           `Failed to resolve write-only properties for ${resourceType} via ` +
-            `cloudformation:DescribeType (${message}). Falling back to a minimal ` +
-            `update patch — write-only properties (if any) may be dropped by the ` +
-            `Cloud Control read-modify-write update. Grant cloudformation:DescribeType ` +
-            `to enable write-only property re-inclusion.`
+            `cloudformation:DescribeType (${message}). Using cdkd's committed registry ` +
+            `schema snapshot instead` +
+            (snapshot.size > 0 ? ` (${[...snapshot].join(', ')})` : ` (none)`) +
+            `. Grant cloudformation:DescribeType to read the live schema.`
         );
-      return new Set<string>();
+      return snapshot;
     });
   writeOnlyPropertiesCache.set(resourceType, entry);
   return entry;
@@ -144,9 +216,23 @@ export async function tryGetTopLevelWriteOnlyProperties(
       writeOnlyPropertiesCache.set(resourceType, Promise.resolve(result));
     }
     return result;
-  } catch {
+  } catch (error) {
+    if (isAwsEmulatorRegistryMiss(error)) emulatorRegistryMissTypes.add(resourceType);
     return undefined;
   }
+}
+
+/**
+ * Types whose {@link tryGetTopLevelWriteOnlyProperties} lookup failed because
+ * the AWS Emulator's registry lacks them (go-to-k/cdkd#6249): no permission
+ * remedy applies, and the Cloud Control update reads that miss as "none".
+ * Never set against real AWS.
+ */
+const emulatorRegistryMissTypes = new Set<string>();
+
+/** Whether a failed write-only lookup of `resourceType` was an emulator registry miss. */
+export function isWriteOnlyEmulatorRegistryMissType(resourceType: string): boolean {
+  return emulatorRegistryMissTypes.has(resourceType);
 }
 
 /**
@@ -208,6 +294,7 @@ async function fetchTopLevelWriteOnlyProperties(
   }
 
   settledUnreadableCreateOnlyPaths.set(resourceType, unreadableCreateOnlyPaths);
+  settledWriteOnlyPaths.set(resourceType, paths);
   logger.debug(
     `Resolved ${result.size} top-level write-only properties for ${resourceType}` +
       (result.size > 0 ? `: ${[...result].join(', ')}` : '')
@@ -233,17 +320,383 @@ async function fetchTopLevelWriteOnlyProperties(
  * what keeps it.
  *
  * Read from the schema {@link getTopLevelWriteOnlyProperties} fetched, so call
- * it after that lookup resolved; a failed lookup yields an empty set.
+ * it after that lookup resolved; until one settles, from the committed
+ * snapshot that lookup's failure answered from (go-to-k/cdkd#7253).
  */
 export function getTopLevelKeysHoldingUnreadableCreateOnly(
   resourceType: string,
   properties: Record<string, unknown>
 ): ReadonlySet<string> {
   const result = new Set<string>();
-  for (const path of settledUnreadableCreateOnlyPaths.get(resourceType) ?? []) {
+  const paths =
+    settledUnreadableCreateOnlyPaths.get(resourceType) ??
+    UNREADABLE_CREATE_ONLY_PATHS_SNAPSHOT.get(resourceType) ??
+    [];
+  for (const path of paths) {
     if (holdsValueAt(properties, path)) result.add(path[0]!);
   }
   return result;
+}
+
+/**
+ * go-to-k/cdkd#6709: write-only top-level keys the type's update handler keeps
+ * when a patch omits them, and ACTS ON when a patch re-sends them unchanged.
+ * `AWS::Lambda::Function` `Code`: a patch without it left the code in place,
+ * while one re-adding the same value made the handler call
+ * `UpdateFunctionCode` (measured on a container image on Lambda Managed
+ * Instances and on an inline zip). A CloudFormation stack update changing only
+ * `FunctionScalingConfig` on the Managed Instances image function made no such
+ * call, so leaving the key out in that case serves parity and speed alike.
+ *
+ * Each key maps to the sibling keys it must still TRAVEL WITH: a change to one
+ * of those re-adds the unchanged key as before. `Architectures` is a parameter
+ * of Lambda's `UpdateFunctionCode`, not of `UpdateFunctionConfiguration`: a
+ * Cloud Control patch changing it without `Code` fails with Lambda's 400
+ * "Please provide a source for function code", while the same patch with
+ * `Code` re-added succeeds (measured on an inline zip function, x86_64 ->
+ * arm64, go-to-k/cdkd#6709).
+ *
+ * go-to-k/cdkd#6788 measured the rest the same way (us-east-1, CloudTrail per
+ * update): a patch changing only an unrelated property (usually `Tags`)
+ * succeeded and kept the value, while the same patch re-adding the unchanged
+ * key either made the handler call the API noted beside the entry or made the
+ * update fail. A sibling listed beside one of them was NOT measured: it names
+ * a property the service may need with the key (an API that takes both
+ * together, or one that decides how the key applies), so a change to it keeps
+ * today's re-send.
+ *
+ * Require handler measurements before adding an entry, or before dropping a
+ * sibling. Readback omits write-only values, so omitting them from a Cloud
+ * Control patch can lose them (go-to-k/cdkd#809).
+ */
+const WRITE_ONLY_KEYS_KEPT_WHEN_OMITTED: ReadonlyMap<
+  string,
+  ReadonlyMap<string, readonly string[]>
+> = new Map<string, ReadonlyMap<string, readonly string[]>>([
+  ['AWS::Lambda::Function', new Map([['Code', ['Architectures']]])],
+  // Re-send called UpdateBroker + UpdateUser + RebootBroker (196 s vs 1 s).
+  // Beside the other write-only keys re-added: 6 s, broker unchanged, vs 209 s.
+  [
+    'AWS::AmazonMQ::Broker',
+    new Map([
+      ['Users', []],
+      ['Configuration', []],
+      ['EngineVersion', []],
+    ]),
+  ],
+  // Re-send called UpdateAppAuthorization.
+  ['AWS::AppFabric::AppAuthorization', new Map([['Credential', []]])],
+  // Re-send FAILED on a Fargate environment ("parameters can't be updated for
+  // Fargate compute environment"). An infrastructure update, which these two
+  // govern on EC2, comes only from a `ComputeResources` change. That key is
+  // itself write-only, so while declared it keeps both re-sent, except on a
+  // Fargate environment ({@link KEPT_WHATEVER_SIBLING_CHANGED}).
+  [
+    'AWS::Batch::ComputeEnvironment',
+    new Map([
+      ['ReplaceComputeEnvironment', ['ComputeResources']],
+      ['UpdatePolicy', ['ComputeResources']],
+    ]),
+  ],
+  // Re-send called UpdateApiKeyCredentialProvider and wrote a new Secrets
+  // Manager secret version.
+  [
+    'AWS::BedrockAgentCore::ApiKeyCredentialProvider',
+    new Map([['ApiKey', ['ApiKeySecretConfig', 'ApiKeySecretSource']]]),
+  ],
+  // Re-send called UpdateOauth2CredentialProvider and wrote a new secret version.
+  ['AWS::BedrockAgentCore::OAuth2CredentialProvider', new Map([['Oauth2ProviderConfigInput', []]])],
+  // Re-send FAILED: the read model holds `Definition`, and the handler refuses
+  // both ("only one of Definition, DefinitionString or DefinitionS3Location").
+  ['AWS::Bedrock::Flow', new Map([['DefinitionString', ['DefinitionSubstitutions']]])],
+  // Re-send FAILED ("is not updatable with parameters provided").
+  ['AWS::CloudFront::KeyValueStore', new Map([['ImportSource', []]])],
+  // Re-send FAILED ("Password cannot be updated.").
+  ['AWS::Connect::User', new Map([['Password', []]])],
+  // Re-send called ModifyEndpoint. Beside the other write-only keys re-added,
+  // mysql and sqlserver endpoints updated and stayed active without it.
+  ['AWS::DMS::Endpoint', new Map([['Password', []]])],
+  // Re-send rewrote the location's managed secret (Secrets Manager UpdateSecret).
+  [
+    'AWS::DataSync::LocationAzureBlob',
+    new Map([
+      [
+        'AzureBlobSasConfiguration',
+        ['AzureBlobAuthenticationType', 'CmkSecretConfig', 'CustomSecretConfig'],
+      ],
+    ]),
+  ],
+  // Re-send called UpdateCluster (37 s vs 2 s).
+  ['AWS::DocDBElastic::Cluster', new Map([['AdminUserPassword', []]])],
+  // Re-send called ModifyVpnTunnelOptions per tunnel (427 s vs 2 s).
+  ['AWS::EC2::VPNConnection', new Map([['VpnTunnelOptionsSpecifications', []]])],
+  // Re-send called ModifyReplicationGroup with the token (67 s vs 35 s).
+  // Beside the other write-only keys re-added (their own ModifyReplicationGroup),
+  // it only adds `authToken`; omitted, AuthTokenLastModifiedDate stayed.
+  ['AWS::ElastiCache::ReplicationGroup', new Map([['AuthToken', []]])],
+  // Re-send called ModifyUser.
+  [
+    'AWS::ElastiCache::User',
+    new Map([['Passwords', ['AuthenticationMode', 'NoPasswordRequired']]]),
+  ],
+  // Re-send ran an extra configuration deployment. A configuration template
+  // or platform change may reapply settings the options override.
+  [
+    'AWS::ElasticBeanstalk::Environment',
+    new Map([['OptionSettings', ['TemplateName', 'PlatformArn']]]),
+  ],
+  // Re-send called UpdateStorageVirtualMachine.
+  ['AWS::FSx::StorageVirtualMachine', new Map([['SvmAdminPassword', []]])],
+  // Re-send called UpdateApplication: a running Flink application restarted
+  // and took a snapshot (138-156 s vs 3 s); a Zeppelin one FAILED. Each
+  // travels with the other: `RunConfiguration` sent alone FAILED (the handler
+  // sent the read model's checkpoint values), and `ApplicationConfiguration`
+  // sent alone restarted without the declared restore settings
+  // (go-to-k/cdkd#6821).
+  [
+    'AWS::KinesisAnalyticsV2::Application',
+    new Map([
+      [
+        'ApplicationConfiguration',
+        ['RunConfiguration', 'RuntimeEnvironment', 'ServiceExecutionRole'],
+      ],
+      [
+        'RunConfiguration',
+        ['ApplicationConfiguration', 'RuntimeEnvironment', 'ServiceExecutionRole'],
+      ],
+    ]),
+  ],
+  // Re-send called UpdateUser.
+  ['AWS::MemoryDB::User', new Map([['AuthenticationMode', []]])],
+  // Re-send called ModifyCluster with the password (407 s vs 8 s).
+  ['AWS::Redshift::Cluster', new Map([['MasterUserPassword', ['ManageMasterPassword']]])],
+  // Re-send made UpdateNamespace re-set the admin password. UpdateNamespace
+  // takes `adminUsername` and `adminUserPassword` together.
+  [
+    'AWS::RedshiftServerless::Namespace',
+    new Map([['AdminUserPassword', ['AdminUsername', 'ManageAdminPassword']]]),
+  ],
+  // Re-send called UpdateFirewallDomains (REPLACE).
+  ['AWS::Route53Resolver::FirewallDomainList', new Map([['Domains', ['DomainFileUrl']]])],
+  // Re-send FAILED: the read model holds `RoutingConfiguration` ("Specify
+  // exactly one of 'RoutingConfiguration' or 'DeploymentPreference'").
+  ['AWS::StepFunctions::StateMachineAlias', new Map([['DeploymentPreference', []]])],
+  // Re-send called the canary Lambda's UpdateFunctionCode. Beside the other
+  // write-only keys re-added: 25 s, code layer and CodeSha256 unchanged.
+  ['AWS::Synthetics::Canary', new Map([['Code', ['RuntimeVersion']]])],
+]);
+
+/**
+ * Types whose row's keys stay out while UNCHANGED whatever sibling changed,
+ * when both sides pass the check. A Fargate (`FARGATE` / `FARGATE_SPOT`) Batch
+ * compute environment refused either key beside a `ComputeResources` change
+ * too, and it has no infrastructure update for them to govern
+ * (go-to-k/cdkd#6822).
+ */
+const KEPT_WHATEVER_SIBLING_CHANGED: ReadonlyMap<
+  string,
+  (properties: Record<string, unknown>) => boolean
+> = new Map([['AWS::Batch::ComputeEnvironment', isFargateComputeEnvironment]]);
+
+function isFargateComputeEnvironment(properties: Record<string, unknown>): boolean {
+  const resources = properties['ComputeResources'];
+  if (typeof resources !== 'object' || resources === null) return false;
+  const type = (resources as Record<string, unknown>)['Type'];
+  return type === 'FARGATE' || type === 'FARGATE_SPOT';
+}
+
+/**
+ * Keys of {@link WRITE_ONLY_KEYS_KEPT_WHEN_OMITTED} whose handler refuses ANY
+ * value on update, changed or not (go-to-k/cdkd#6820): a Connect user's
+ * `Password` fails with "Password cannot be updated." whether re-sent or
+ * changed (measured, us-east-1). State keeps a secret-derived one as its
+ * `{{resolve:...}}` expression while the desired bag holds the resolved value,
+ * so the two never compare equal; `CloudControlProvider.update` reads a
+ * difference in secret references alone as unchanged for these keys, so a
+ * rotated secret (same reference) is not re-sent, as CloudFormation sends
+ * nothing for an unchanged template. A RE-POINTED reference is told apart one
+ * layer up: the deploy engine compares the as-written values and refuses it
+ * before any call ({@link movedReferencesRefusedOnUpdate}). A path without that
+ * comparison (a rollback replay, `drift --revert`) keeps the omission.
+ * Listing a key not also in `WRITE_ONLY_KEYS_KEPT_WHEN_OMITTED` is inert.
+ */
+const WRITE_ONLY_KEYS_REFUSED_ON_UPDATE: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ['AWS::Connect::User', new Set(['Password'])],
+]);
+
+/** Whether the handler of `resourceType` refuses `key` on every update. */
+export function isWriteOnlyKeyRefusedOnUpdate(resourceType: string, key: string): boolean {
+  return WRITE_ONLY_KEYS_REFUSED_ON_UPDATE.get(resourceType)?.has(key) === true;
+}
+
+/** `<type>:<key>` pairs refused on update but not kept when omitted (inert rows). */
+export function refusedOnUpdateKeysNotKeptWhenOmitted(): string[] {
+  return [...WRITE_ONLY_KEYS_REFUSED_ON_UPDATE].flatMap(([type, keys]) =>
+    [...keys]
+      .filter((key) => WRITE_ONLY_KEYS_KEPT_WHEN_OMITTED.get(type)?.has(key) !== true)
+      .map((key) => `${type}:${key}`)
+  );
+}
+
+/**
+ * The keys of {@link WRITE_ONLY_KEYS_REFUSED_ON_UPDATE} whose AS-WRITTEN value
+ * (the `{{resolve:...}}` spelling state records) differs between the template
+ * and the record while either side holds a dynamic reference: the template
+ * points at another secret, which no update can apply and which
+ * `CloudControlProvider.update` would otherwise leave out silently (the record
+ * would name the new secret while AWS keeps the old password). A changed
+ * literal is not returned: it is sent, and AWS refuses it visibly. Nor is a key
+ * absent from either side.
+ */
+export function movedReferencesRefusedOnUpdate(
+  resourceType: string,
+  desiredAsWritten: Record<string, unknown>,
+  recordedAsWritten: Record<string, unknown>
+): string[] {
+  const keys = WRITE_ONLY_KEYS_REFUSED_ON_UPDATE.get(resourceType);
+  if (keys === undefined) return [];
+  const holdsReference = (value: unknown): boolean =>
+    JSON.stringify(value)?.includes('{{resolve:') === true;
+  return [...keys].filter((key) => {
+    const desired = desiredAsWritten[key];
+    const recorded = recordedAsWritten[key];
+    if (desired === undefined || recorded === undefined) return false;
+    if (isDeepStrictEqual(desired, recorded)) return false;
+    return holdsReference(desired) || holdsReference(recorded);
+  });
+}
+
+/**
+ * The write-only top-level keys of `resourceType` that
+ * `CloudControlProvider.update` must not re-add while UNCHANGED
+ * (go-to-k/cdkd#6709, go-to-k/cdkd#6788). A changed one is still re-added:
+ * that is the update.
+ * A key is left out of the result when a sibling it travels with differs
+ * between the two sides, so the caller re-adds it for that update. So is a
+ * key whose sibling is itself write-only and declared in `properties`
+ * (`writeOnly`, the type's top-level write-only keys) and not itself in the
+ * result: the caller re-adds that sibling, and the sibling sent without the
+ * key is a patch no one measured (go-to-k/cdkd#6788). A type in
+ * {@link KEPT_WHATEVER_SIBLING_CHANGED} whose two sides pass its check names
+ * its whole row (go-to-k/cdkd#6822).
+ */
+export function getWriteOnlyKeysKeptWhenOmitted(
+  resourceType: string,
+  properties: Record<string, unknown>,
+  previousProperties: Record<string, unknown>,
+  writeOnly: ReadonlySet<string> = new Set()
+): ReadonlySet<string> {
+  return keptWhenOmitted(
+    resourceType,
+    properties,
+    previousProperties,
+    (k) => !isDeepStrictEqual(properties[k], previousProperties[k]),
+    writeOnly
+  );
+}
+
+/**
+ * {@link getWriteOnlyKeysKeptWhenOmitted} for `cdkd drift --revert`
+ * (go-to-k/cdkd#7239), whose update goes from the readback, which holds no
+ * write-only key, so `CloudControlProvider.update` cannot see such a key as
+ * unchanged: the revert leaves these keys out of what it re-sends instead.
+ * `declared` is the record's template side, `awsProperties` the readback, and
+ * `changedKeys` the top-level keys the revert writes (its drifted ones): only
+ * those count as changed, as the revert sends the readback elsewhere, and a
+ * changed key is never in the result (that is the update, as on a deploy).
+ * A Fargate Batch compute environment refused `ReplaceComputeEnvironment`
+ * beside a `ComputeResources` revert and alone (measured, us-east-1).
+ */
+export function getWriteOnlyKeysKeptWhenOmittedOnRevert(
+  resourceType: string,
+  declared: Record<string, unknown>,
+  awsProperties: Record<string, unknown>,
+  changedKeys: ReadonlySet<string>,
+  writeOnly: ReadonlySet<string>
+): ReadonlySet<string> {
+  const kept = keptWhenOmitted(
+    resourceType,
+    declared,
+    awsProperties,
+    (k) => changedKeys.has(k),
+    writeOnly
+  );
+  return new Set([...kept].filter((key) => !changedKeys.has(key)));
+}
+
+/**
+ * The one rule behind both callers. `properties` is the side the update sends
+ * (its declared write-only siblings are re-added), and both sides go through a
+ * {@link KEPT_WHATEVER_SIBLING_CHANGED} check.
+ */
+function keptWhenOmitted(
+  resourceType: string,
+  properties: Record<string, unknown>,
+  previousProperties: Record<string, unknown>,
+  siblingChanged: (key: string) => boolean,
+  writeOnly: ReadonlySet<string>
+): ReadonlySet<string> {
+  const row = WRITE_ONLY_KEYS_KEPT_WHEN_OMITTED.get(resourceType);
+  if (row === undefined) return new Set();
+  const keptWhateverChanged = KEPT_WHATEVER_SIBLING_CHANGED.get(resourceType);
+  if (keptWhateverChanged?.(properties) && keptWhateverChanged(previousProperties)) {
+    return new Set(row.keys());
+  }
+  const result = new Set<string>();
+  for (const [key, travelsWith] of row) {
+    if (!travelsWith.some(siblingChanged)) {
+      result.add(key);
+    }
+  }
+  // Dropping a key re-adds it, which can re-add a key that travels with it.
+  let dropped = true;
+  while (dropped) {
+    dropped = false;
+    for (const key of result) {
+      const reAddedSibling = row
+        .get(key)!
+        .some((k) => writeOnly.has(k) && properties[k] !== undefined && !result.has(k));
+      if (reAddedSibling) {
+        result.delete(key);
+        dropped = true;
+      }
+    }
+  }
+  return result;
+}
+
+/**
+ * Every key {@link getWriteOnlyKeysKeptWhenOmitted} can return for
+ * `resourceType`, whatever its siblings: the keys whose `{{resolve:...}}`
+ * tokens carry a send attestation and are written ahead of a rotated send
+ * (go-to-k/cdkd#6824). Not a key refused on update
+ * ({@link isWriteOnlyKeyRefusedOnUpdate}): a rotated value there is never
+ * sent, so no write could attest the version AWS holds.
+ */
+export function writeOnlyKeysKeptWhenOmittedCandidates(resourceType: string): ReadonlySet<string> {
+  return new Set(
+    [...(WRITE_ONLY_KEYS_KEPT_WHEN_OMITTED.get(resourceType)?.keys() ?? [])].filter(
+      (key) => !isWriteOnlyKeyRefusedOnUpdate(resourceType, key)
+    )
+  );
+}
+
+/**
+ * Every write-only path of `resourceType` as segments under `properties` (`*`
+ * for an array element), from the schema {@link getTopLevelWriteOnlyProperties}
+ * or {@link tryGetTopLevelWriteOnlyProperties} fetched: call it after that
+ * lookup resolved. Until one settles, the committed snapshot's paths, which a
+ * failed lookup answers from (go-to-k/cdkd#7253); `[]` when neither has the
+ * type. Keyed by type only, like every cache here: a type's registry schema is
+ * taken to be the same in every region, so the paths are whichever region's
+ * lookup settled first.
+ */
+export function getSettledWriteOnlyPropertyPaths(
+  resourceType: string
+): ReadonlyArray<readonly string[]> {
+  return (
+    settledWriteOnlyPaths.get(resourceType) ?? WRITE_ONLY_PATHS_SNAPSHOT.get(resourceType) ?? []
+  );
 }
 
 /** A value is present at `path` under `node`; `*` stands for every array element. */

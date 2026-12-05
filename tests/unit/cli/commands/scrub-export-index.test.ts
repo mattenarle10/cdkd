@@ -42,14 +42,14 @@ const synthStacks = vi.hoisted(() => [] as unknown[]);
 const commandStateBackend = vi.hoisted(() => ({
   prefix: 'cdkd',
   getState: vi.fn(),
-  saveState: vi.fn().mockResolvedValue('etag-2'),
-  purgeNoncurrentVersions: vi.fn().mockResolvedValue(undefined),
+  saveState: vi.fn(async (..._args: unknown[]) => 'etag-2'),
+  purgeNoncurrentVersions: vi.fn(async (_keys: string[]): Promise<void> => undefined),
   // The nested-record listing (go-to-k/cdkd#2252): no `<stack>~` records here.
-  listStacks: vi.fn().mockResolvedValue([]),
+  listStacks: vi.fn(async (): Promise<unknown[]> => []),
 }));
 
 vi.mock('../../../../src/synthesis/synthesizer.js', () => ({
-  Synthesizer: vi.fn().mockImplementation(() => ({
+  Synthesizer: vi.fn(() => ({
     synthesize: vi.fn().mockImplementation(() => Promise.resolve({ stacks: synthStacks })),
     expandMacrosForStacks: vi.fn().mockResolvedValue(undefined),
   })),
@@ -60,15 +60,15 @@ vi.mock('../../../../src/cli/config-loader.js', () => ({
   resolveStateBucketWithDefault: () => Promise.resolve('cdkd-state-bucket'),
 }));
 vi.mock('../../../../src/utils/aws-clients.js', () => ({
-  AwsClients: vi.fn().mockImplementation(() => ({ s3: {} })),
+  AwsClients: vi.fn(() => ({ s3: {} })),
   setAwsClients: vi.fn(),
 }));
 vi.mock('../../../../src/utils/role-arn.js', () => ({ applyRoleArnIfSet: vi.fn() }));
 vi.mock('../../../../src/state/s3-state-backend.js', () => ({
-  S3StateBackend: vi.fn().mockImplementation(() => commandStateBackend),
+  S3StateBackend: vi.fn(() => commandStateBackend),
 }));
 vi.mock('../../../../src/state/lock-manager.js', () => ({
-  LockManager: vi.fn().mockImplementation(() => ({
+  LockManager: vi.fn(() => ({
     acquireLockWithRetry: vi.fn().mockResolvedValue(undefined),
     releaseLock: vi.fn().mockResolvedValue(undefined),
   })),
@@ -118,9 +118,7 @@ const indexFake = vi.hoisted(() => ({
 }));
 
 vi.mock('../../../../src/state/export-index-store.js', () => ({
-  ExportIndexStore: vi
-    .fn()
-    .mockImplementation((...args: unknown[]) => {
+  ExportIndexStore: vi.fn((...args: unknown[]) => {
       const region = args[3] as string;
       indexFake.ctorRegions.push(region);
       indexFake.ctorArgs.push(args);
@@ -178,7 +176,7 @@ vi.mock('../../../../src/deployment/intrinsic-function-resolver.js', async () =>
   >('../../../../src/deployment/intrinsic-function-resolver.js');
   return {
     ...actual,
-    IntrinsicFunctionResolver: vi.fn().mockImplementation(() => ({
+    IntrinsicFunctionResolver: vi.fn(() => ({
       resolveParameters: vi.fn().mockResolvedValue({}),
       evaluateConditions: vi.fn().mockResolvedValue({}),
       resolve: vi
@@ -842,6 +840,82 @@ describe('cdkd scrub converges the exports index after state.json (issue #2667)'
     expect(logLines()).toContain('nothing would be written for it');
   });
 
+  it('hands the run account flags to every stack it scrubs (go-to-k/cdkd#4159)', async () => {
+    // `scrubCommand` builds the recovery context and its per-stack loop hands
+    // it to `scrubStack` (go-to-k/cdkd#5835): a malformed record's pasteable
+    // command names the RESOLVED bucket and the run's prefix.
+    synthStacks.push(makeStackInfo('MyStack'));
+    commandStateBackend.getState.mockResolvedValue({
+      state: { ...makeState('MyStack', 'us-east-1', false), outputs: 'abc' as never },
+      etag: 'etag-1',
+    });
+    indexFake.regions.set('us-east-1', slot());
+
+    await scrubCommand([], commandOptions({ dryRun: true, statePrefix: 'team-a' })).catch(
+      () => undefined
+    );
+
+    expect(logLines()).toContain(
+      'cdkd state show MyStack --stack-region us-east-1 --json --state-bucket cdkd-state-bucket --state-prefix team-a'
+    );
+  });
+
+  it('reads a region-less consumer ref in the RUN region and builds the index on the RESOLVED bucket', async () => {
+    // Two values `scrubCommand` hands its per-stack loop (go-to-k/cdkd#5835):
+    // the run region, which a dropped key's reader check falls back to for a
+    // listing ref with no region, and the resolved state bucket, which the
+    // exports index store is built on.
+    synthStacks.push(makeStackInfo('MyStack'));
+    const producer = makeState('MyStack', 'us-east-1', false);
+    // An unnamed key no pass rewrites: dropped, so its readers are checked.
+    producer.outputs = { ...producer.outputs, Retired: 'a-public-value' };
+    commandStateBackend.getState.mockImplementation((name: string, stateRegion: string) =>
+      Promise.resolve(
+        name === 'MyStack'
+          ? { state: producer, etag: 'etag-1' }
+          : name === 'Consumer'
+            ? {
+                state: {
+                  version: 9,
+                  region: stateRegion,
+                  stackName: 'Consumer',
+                  resources: {},
+                  outputs: {},
+                  lastModified: 0,
+                },
+                etag: 'etag-c',
+              }
+            : null
+      )
+    );
+    commandStateBackend.listStacks.mockResolvedValue([{ stackName: 'Consumer' }]);
+    // An owned entry the record holds no key for: counted ABSENT by the loop
+    // and summarised by the closing report, a third hand-off.
+    indexFake.regions.set(
+      'us-east-1',
+      slot({ entries: new Map([['Ghost', entry('a-public-value', 'MyStack', 'us-east-1')]]) })
+    );
+    try {
+      await scrubCommand([], commandOptions());
+    } finally {
+      commandStateBackend.listStacks.mockResolvedValue([]);
+    }
+
+    const producerRegion = commandStateBackend.getState.mock.calls.find(
+      (c: unknown[]) => c[0] === 'MyStack'
+    )?.[1];
+    expect(producerRegion).toBe('us-east-1');
+    expect(
+      commandStateBackend.getState.mock.calls
+        .filter((c: unknown[]) => c[0] === 'Consumer')
+        .map((c: unknown[]) => c[1])
+    ).toEqual([producerRegion]);
+    expect(indexFake.ctorArgs.map((args) => args[1])).toEqual(['cdkd-state-bucket']);
+    expect(logLines()).toContain(
+      '1 exports index entry is published by a scrubbed stack under a name its state.outputs does not carry'
+    );
+  });
+
   describe('names the stack and the export inside their own boundaries (go-to-k/cdkd#3638)', () => {
     // The stack name comes from the assembly and the export name is an
     // outputs-bag key: both are chosen by whoever wrote the app, and both used
@@ -1489,7 +1563,7 @@ describe('cdkd scrub - dropping an undeclared output key, end to end (go-to-k/cd
   });
   afterEach(() => {
     commandStateBackend.getState.mockReset();
-    commandStateBackend.listStacks.mockReset().mockResolvedValue([]);
+    commandStateBackend.listStacks.mockReset();
   });
 
   /** A scrubbed record plus one undeclared alias whose name embeds its own value. */

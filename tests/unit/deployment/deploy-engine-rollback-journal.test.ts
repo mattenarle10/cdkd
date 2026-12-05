@@ -5,6 +5,11 @@ import {
   settleJournalAfterCleanRollback,
 } from '../../../src/deployment/deploy-engine/rollback.js';
 import { getLogger } from '../../../src/utils/logger.js';
+import { buildProgram } from '../../../src/cli/program.js';
+import {
+  setPasteableRunFlags,
+  setPasteableVerbFlags,
+} from '../../../src/utils/pasteable-run-context.js';
 import {
   withSkipPrefix,
   withStackScope,
@@ -18,9 +23,17 @@ import {
 } from '../../../src/provisioning/created-resource-sink.js';
 import { classifyFailedOp } from '../../../src/deployment/rollback-executor.js';
 import { markWaitAbandoned } from '../../../src/provisioning/wait-abandoned.js';
-import { ProvisioningError } from '../../../src/utils/error-handler.js';
+import { ProvisioningError, ResourceTimeoutError } from '../../../src/utils/error-handler.js';
+
+// go-to-k/cdkd#6969: a template-removal DELETE that merely fails is kept and the
+// deploy completes, so a case needing a JOURNALED failed DELETE fails it the way
+// that still fails the deploy: its own --resource-timeout fired.
+const deleteDeadline = (logicalId: string, type: string): ResourceTimeoutError =>
+  new ResourceTimeoutError(logicalId, type, 'us-east-1', 1_000, 'DELETE', 1_000);
 import { RESOURCE_NOT_FOUND, type CloudFormationTemplate } from '../../../src/types/resource.js';
 import type { ResourceChange, ResourceState, StackState } from '../../../src/types/state.js';
+import type { FailedOperation } from '../../../src/deployment/rollback-executor.js';
+import { parseRollbackJournal } from '../../../src/types/rollback-journal.js';
 import { ccAlreadyExistsError } from '../_aws-sdk-error.js';
 
 // No real AWS client: the create-only DescribeType prefetch reads the
@@ -57,7 +70,7 @@ vi.mock('../../../src/utils/logger.js', () => {
 });
 
 vi.mock('../../../src/deployment/intrinsic-function-resolver.js', () => ({
-  IntrinsicFunctionResolver: vi.fn().mockImplementation(() => ({
+  IntrinsicFunctionResolver: vi.fn(() => ({
     getPhysicalIdFallbackCount: vi.fn().mockReturnValue(0),
     resetPhysicalIdFallbackCount: vi.fn(),
     resolve: vi.fn().mockImplementation((props: unknown) => Promise.resolve(props)),
@@ -116,11 +129,13 @@ describe('DeployEngine — rollback journal (issue #1183)', () => {
     crossPrefixHolder?: (stackName: string) => Promise<unknown>;
     /** Extra `DeployEngine` options (go-to-k/cdkd#4690: `replace`). */
     engineOptions?: Record<string, unknown>;
+    /** The error a `failOn` create rejects with (go-to-k/cdkd#7367). */
+    failWith?: (logicalId: string) => Error;
   }) {
     const provider = {
       create: vi.fn().mockImplementation((logicalId: string) =>
         opts.failOn?.has(logicalId)
-          ? Promise.reject(new Error(`create failed: ${logicalId}`))
+          ? Promise.reject(opts.failWith?.(logicalId) ?? new Error(`create failed: ${logicalId}`))
           : Promise.resolve({ physicalId: `phys-${logicalId}`, attributes: {} })
       ),
       update: vi.fn().mockResolvedValue({ physicalId: 'phys-x', wasReplaced: false }),
@@ -156,6 +171,9 @@ describe('DeployEngine — rollback journal (issue #1183)', () => {
         opts.currentEtag === undefined ? null : { state: currentState, etag: opts.currentEtag }
       ),
       saveState: vi.fn().mockResolvedValue('etag-1'),
+      // go-to-k/cdkd#7523: a retried save finds this process's own write.
+      readOwnStateWrite: vi.fn().mockResolvedValue({ kind: 'own', etag: 'etag-own' }),
+      stackRef: vi.fn((stack: string, region: string) => `${stack} (${region})`),
       stackInstanceIdForFirstWrite: vi
         .fn()
         .mockResolvedValue('00000000-0000-4000-8000-000000000000'),
@@ -358,8 +376,580 @@ describe('DeployEngine — rollback journal (issue #1183)', () => {
     expect(retained.reason).toBe('auto-rollback-clean');
     expect(retained.operations).toEqual([]);
     expect(retained.failedOperations.map((o: { logicalId: string }) => o.logicalId)).toEqual(['B']);
+    // go-to-k/cdkd#6204: B's failed CREATE recorded no physical id, which the
+    // revert can only skip, so no `--revert-failed` command is printed; the
+    // revert's own manual check is named instead.
     const infos = (getLogger().info as ReturnType<typeof vi.fn>).mock.calls.map((c) => String(c[0]));
-    expect(infos.some((m) => m.includes('pre-failure record was kept'))).toBe(true);
+    const warns = (getLogger().warn as ReturnType<typeof vi.fn>).mock.calls.map((c) => String(c[0]));
+    expect(infos.some((m) => m.includes('pre-failure record was kept'))).toBe(false);
+    expect([...infos, ...warns].some((m) => m.includes('Revert it with:'))).toBe(false);
+    expect(warns).toContain(
+      "B (AWS::S3::Bucket): the failed CREATE recorded no physical id, so 'cdkd rollback --revert-failed' " +
+        'cannot address it — if it was partially created in AWS, delete it manually.'
+    );
+  });
+
+  // go-to-k/cdkd#7367: a construct rename keeps an explicit name under a new
+  // logical id, and DynamoDB refuses the create natively. Nothing was created,
+  // so the journaled op records that verdict and the holder, and the settle
+  // says so instead of advising a manual delete of the stack's own table.
+  const renamedTableExpectedAdvice =
+    'TableB (AWS::DynamoDB::Table): AWS refused its create because another resource already holds its name, ' +
+    'so nothing was created and there is nothing of it to revert or delete. ' +
+    "This stack's TableA holds that name — a construct moved or renamed keeps its explicit name under a new " +
+    "logical id. Do not delete or import that resource: it is already this stack's. Keep the construct's " +
+    'old logical id, or give the new resource another name.';
+
+  // go-to-k/cdkd#7367 review (N6), through the engine's own wiring: a sibling
+  // holder this deploy left an unsettled mark on (seeded while the deploy
+  // runs, as a failed update of it would) is no holder. The case below,
+  // without the mark, is the control.
+  it('a create refused for a name a sibling with an unsettled mark holds journals no nameHeldBy', async () => {
+    const tableChange = {
+      logicalId: 'TableB',
+      changeType: 'CREATE',
+      resourceType: 'AWS::DynamoDB::Table',
+      desiredProperties: { TableName: 'my-named-table' },
+      propertyChanges: [],
+    } as unknown as ResourceChange;
+    let engineRef: { unsettledMarks: Map<string, Set<string>> } | undefined;
+    const engine = buildEngine({
+      changes: new Map([['TableB', tableChange]]),
+      deps: { TableB: [] },
+      failOn: new Set(['TableB']),
+      failWith: (logicalId) => {
+        engineRef!.unsettledMarks.set('TableA', new Set(['TableName']));
+        return new ProvisioningError(
+          `Failed to create DynamoDB table ${logicalId}: ResourceInUseException. AWS reports that it already exists.`,
+          'AWS::DynamoDB::Table',
+          logicalId,
+          undefined,
+          Object.assign(new Error('Table already exists: my-named-table'), {
+            name: 'ResourceInUseException',
+            $metadata: { httpStatusCode: 400 },
+          })
+        );
+      },
+      currentEtag: 'e0',
+      currentResources: {
+        TableA: {
+          physicalId: 'my-named-table',
+          resourceType: 'AWS::DynamoDB::Table',
+          properties: { TableName: 'my-named-table' },
+          attributes: {},
+          dependencies: [],
+        } as ResourceState,
+      },
+    });
+    engineRef = engine as unknown as { unsettledMarks: Map<string, Set<string>> };
+    await expect(engine.deploy(stackName, template)).rejects.toThrow();
+    const failed = journal.appendRollbackJournalSegment.mock.calls
+      .map((c) => c[2])
+      .flatMap((seg: { failedOperations: FailedOperation[] }) => seg.failedOperations)
+      .filter((op: FailedOperation) => op.logicalId === 'TableB');
+    expect(failed.length).toBeGreaterThan(0);
+    for (const op of failed) {
+      expect(op.nameTakenAtCreate).toBe(true);
+      expect(op).not.toHaveProperty('nameHeldBy');
+    }
+  });
+
+  // go-to-k/cdkd#7367 review (N6), the in-flight and started-unsettled arms:
+  // the name holder TableA has an UPDATE of its own in this deploy, still
+  // running (a) or already failed (b) when TableB's create is refused. Its
+  // record may no longer say what AWS holds, so it is no holder.
+  function siblingUpdateEngine(update: () => Promise<unknown>, createDelayMs: number) {
+    const tableB = {
+      logicalId: 'TableB',
+      changeType: 'CREATE',
+      resourceType: 'AWS::DynamoDB::Table',
+      desiredProperties: { TableName: 'my-named-table' },
+      propertyChanges: [],
+    } as unknown as ResourceChange;
+    const tableA = {
+      logicalId: 'TableA',
+      changeType: 'UPDATE',
+      resourceType: 'AWS::DynamoDB::Table',
+      desiredProperties: { TableName: 'my-named-table', BillingMode: 'PAY_PER_REQUEST' },
+      currentProperties: { TableName: 'my-named-table' },
+      propertyChanges: [{ path: 'BillingMode', requiresReplacement: false }],
+    } as unknown as ResourceChange;
+    const engine = buildEngine({
+      changes: new Map([
+        ['TableA', tableA],
+        ['TableB', tableB],
+      ]),
+      deps: { TableA: [], TableB: [] },
+      noRollback: true,
+      currentEtag: 'e0',
+      currentResources: {
+        TableA: {
+          physicalId: 'my-named-table',
+          resourceType: 'AWS::DynamoDB::Table',
+          properties: { TableName: 'my-named-table' },
+          attributes: {},
+          dependencies: [],
+        } as ResourceState,
+      },
+    });
+    const provider = (
+      engine as unknown as {
+        providerRegistry: {
+          getProviderFor: () => { provider: { create: ReturnType<typeof vi.fn>; update: ReturnType<typeof vi.fn> } };
+        };
+      }
+    ).providerRegistry.getProviderFor().provider;
+    provider.update.mockImplementation(update);
+    provider.create.mockImplementation(
+      (logicalId: string) =>
+        new Promise((_resolve, reject) =>
+          setTimeout(
+            () =>
+              reject(
+                new ProvisioningError(
+                  `Failed to create DynamoDB table ${logicalId}: ResourceInUseException. AWS reports that it already exists.`,
+                  'AWS::DynamoDB::Table',
+                  logicalId,
+                  undefined,
+                  Object.assign(new Error('Table already exists: my-named-table'), {
+                    name: 'ResourceInUseException',
+                    $metadata: { httpStatusCode: 400 },
+                  })
+                )
+              ),
+            createDelayMs
+          )
+        )
+    );
+    return engine;
+  }
+
+  async function journaledTableB(engine: DeployEngine): Promise<FailedOperation[]> {
+    await expect(engine.deploy(stackName, template)).rejects.toThrow();
+    return journal.appendRollbackJournalSegment.mock.calls
+      .map((c) => c[2])
+      .flatMap((seg: { failedOperations: FailedOperation[] }) => seg.failedOperations)
+      .filter((op: FailedOperation) => op.logicalId === 'TableB');
+  }
+
+  it("(a) a holder whose own UPDATE is still in flight when the create is refused is no holder", async () => {
+    const engine = siblingUpdateEngine(
+      () => new Promise((resolve) => setTimeout(() => resolve({ physicalId: 'my-named-table', wasReplaced: false }), 200)),
+      0
+    );
+    const failed = await journaledTableB(engine);
+    expect(failed.length).toBeGreaterThan(0);
+    for (const op of failed) {
+      expect(op.nameTakenAtCreate).toBe(true);
+      expect(op).not.toHaveProperty('nameHeldBy');
+    }
+  });
+
+  it('(b) a holder whose own UPDATE started and failed before the refusal is no holder', async () => {
+    const engine = siblingUpdateEngine(() => Promise.reject(new Error('update failed: TableA')), 100);
+    const failed = await journaledTableB(engine);
+    expect(failed.length).toBeGreaterThan(0);
+    for (const op of failed) {
+      expect(op.nameTakenAtCreate).toBe(true);
+      expect(op).not.toHaveProperty('nameHeldBy');
+    }
+  });
+
+  it('a create AWS refused for a name the stack\'s own record holds journals the verdict and names the holder', async () => {
+    const tableChange = {
+      logicalId: 'TableB',
+      changeType: 'CREATE',
+      resourceType: 'AWS::DynamoDB::Table',
+      desiredProperties: { TableName: 'my-named-table' },
+      propertyChanges: [],
+    } as unknown as ResourceChange;
+    const collision = (logicalId: string): Error => {
+      const aws = Object.assign(new Error('Table already exists: my-named-table'), {
+        name: 'ResourceInUseException',
+        $metadata: { httpStatusCode: 400 },
+      });
+      return new ProvisioningError(
+        `Failed to create DynamoDB table ${logicalId}: ResourceInUseException. AWS reports that it already exists.`,
+        'AWS::DynamoDB::Table',
+        logicalId,
+        undefined,
+        aws
+      );
+    };
+    const engine = buildEngine({
+      changes: new Map([['TableB', tableChange]]),
+      deps: { TableB: [] },
+      failOn: new Set(['TableB']),
+      failWith: collision,
+      currentEtag: 'e0',
+      currentResources: {
+        TableA: {
+          physicalId: 'my-named-table',
+          resourceType: 'AWS::DynamoDB::Table',
+          properties: { TableName: 'my-named-table' },
+          attributes: {},
+          dependencies: [],
+        } as ResourceState,
+      },
+    });
+    await expect(engine.deploy(stackName, template)).rejects.toThrow();
+    const segments = journal.appendRollbackJournalSegment.mock.calls.map((c) => c[2]);
+    const failed = segments.flatMap((seg: { failedOperations: FailedOperation[] }) => seg.failedOperations);
+    expect(failed.length).toBeGreaterThan(0);
+    for (const op of failed) {
+      expect(op).toMatchObject({ logicalId: 'TableB', nameTakenAtCreate: true, nameHeldBy: 'TableA' });
+    }
+    const warns = (getLogger().warn as ReturnType<typeof vi.fn>).mock.calls.map((c) => String(c[0]));
+    const advice = warns.filter((m) => m.startsWith('TableB (AWS::DynamoDB::Table):'));
+    expect(advice).toEqual([
+      'TableB (AWS::DynamoDB::Table): AWS refused its create because another resource already holds its name, ' +
+        'so nothing was created and there is nothing of it to revert or delete. ' +
+        "This stack's TableA holds that name — a construct moved or renamed keeps its explicit name under a new " +
+        "logical id. Do not delete or import that resource: it is already this stack's. Keep the construct's " +
+        'old logical id, or give the new resource another name.',
+    ]);
+    expect(warns.join('\n')).not.toContain('partially created');
+  });
+
+  // go-to-k/cdkd#6106: an UPDATE that failed because its resource was deleted
+  // outside cdkd is no `--revert-failed` target: the revert's update fails the
+  // same way and the journal asks for a re-run forever.
+  describe('a failed UPDATE of a resource deleted outside cdkd (go-to-k/cdkd#6106)', () => {
+    const updateChange = (logicalId: string): ResourceChange =>
+      ({
+        logicalId,
+        changeType: 'UPDATE',
+        resourceType: 'AWS::SQS::Queue',
+        desiredProperties: { p: 'new' },
+        currentProperties: { p: 'old' },
+        propertyChanges: [{ path: 'p', requiresReplacement: false }],
+      }) as unknown as ResourceChange;
+    const record = (logicalId: string): ResourceState => ({
+      physicalId: `phys-${logicalId}-old`,
+      resourceType: 'AWS::SQS::Queue',
+      properties: { p: 'old' },
+      attributes: {},
+      dependencies: [],
+    });
+    type Read = (physicalId: string) => Promise<unknown>;
+    function failingUpdateEngine(read: Read | undefined, failing: string[] = ['B']) {
+      const changes = new Map<string, ResourceChange>([['A', makeChange('A')]]);
+      const currentResources: Record<string, ResourceState> = {};
+      for (const id of failing) {
+        changes.set(id, updateChange(id));
+        currentResources[id] = record(id);
+      }
+      const engine = buildEngine({
+        changes,
+        deps: Object.fromEntries([...changes.keys()].map((id) => [id, []])),
+        noRollback: false,
+        currentEtag: 'e0',
+        currentResources,
+      });
+      const provider = (
+        engine as unknown as {
+          providerRegistry: {
+            getProviderFor: () => {
+              provider: { update: ReturnType<typeof vi.fn>; readCurrentState?: unknown };
+            };
+          };
+        }
+      ).providerRegistry.getProviderFor().provider;
+      provider.update.mockRejectedValue(new Error('QueueDoesNotExist'));
+      if (read !== undefined) provider.readCurrentState = vi.fn(read);
+      return { engine, provider };
+    }
+    const gone: Read = (id) =>
+      Promise.resolve(id.endsWith('-old') ? RESOURCE_NOT_FOUND : { p: 'old' });
+    const logged = (level: 'info' | 'warn') =>
+      (getLogger()[level] as ReturnType<typeof vi.fn>).mock.calls.map((c) => String(c[0]));
+
+    // go-to-k/cdkd#6118: a refused UPDATE (a stateful-replacement pre-flight
+    // refusal) is still journaled, but nothing was applied, so no
+    // `--revert-failed` remedy is printed for it.
+    it('a refused UPDATE keeps its journal record but prints no --revert-failed remedy (#6118)', async () => {
+      const { engine, provider } = failingUpdateEngine(undefined);
+      provider.update.mockRejectedValue(
+        markRefusedBeforeApplying(new Error('B requires replacement but it is stateful'))
+      );
+      await expect(engine.deploy(stackName, template)).rejects.toThrow();
+
+      expect(journal.appendRollbackJournalSegment).toHaveBeenCalledTimes(2);
+      const retained = journal.appendRollbackJournalSegment.mock.calls[1]![2];
+      expect(retained.failedOperations.map((o: { logicalId: string }) => o.logicalId)).toEqual(['B']);
+      expect(logged('info').some((m) => m.includes('--revert-failed'))).toBe(false);
+    });
+
+    it('a refused UPDATE beside a non-refused one still prints the remedy (mixed set)', async () => {
+      const { engine, provider } = failingUpdateEngine(undefined, ['B', 'C']);
+      provider.update.mockImplementation((id: string) =>
+        Promise.reject(
+          id === 'B' ? markRefusedBeforeApplying(new Error('B refused')) : new Error('C failed')
+        )
+      );
+      await expect(engine.deploy(stackName, template)).rejects.toThrow();
+      expect(logged('info').some((m) => m.includes('--revert-failed'))).toBe(true);
+    });
+
+    // go-to-k/cdkd#6204: the revert plans a failed DELETE as
+    // `skip-failed-noop`, so a DELETE-only kept set prints no command.
+    it('a removal whose delete times out is kept after success: no journal, no remedy (go-to-k/cdkd#7209)', async () => {
+      const engine = buildEngine({
+        changes: new Map<string, ResourceChange>([
+          ['A', makeChange('A')],
+          ['B', { logicalId: 'B', changeType: 'DELETE', resourceType: 'AWS::SQS::Queue' } as ResourceChange],
+        ]),
+        deps: { A: [], B: [] },
+        noRollback: false,
+        currentEtag: 'e0',
+        currentResources: { B: record('B') },
+      });
+      const provider = (
+        engine as unknown as {
+          providerRegistry: { getProviderFor: () => { provider: { delete: ReturnType<typeof vi.fn> } } };
+        }
+      ).providerRegistry.getProviderFor().provider;
+      provider.delete.mockImplementation((logicalId: string) =>
+        logicalId === 'B' ? Promise.reject(deleteDeadline('B', 'AWS::SQS::Queue')) : Promise.resolve(undefined)
+      );
+      const result = await engine.deploy(stackName, template);
+
+      expect(result.deleteSkipped).toBe(1);
+      expect(journal.appendRollbackJournalSegment).not.toHaveBeenCalled();
+      expect([...logged('info'), ...logged('warn')].some((m) => m.includes('--revert-failed'))).toBe(false);
+    });
+
+    // go-to-k/cdkd#6204: a skip-only failed CREATE beside an UPDATE the revert
+    // can act on still gets the command (the revert warns about the CREATE).
+    it('a failed no-id CREATE beside a failed UPDATE still prints the remedy (mixed set, #6204)', async () => {
+      const engine = buildEngine({
+        changes: new Map<string, ResourceChange>([
+          ['A', makeChange('A')],
+          ['B', makeChange('B')],
+          ['C', updateChange('C')],
+        ]),
+        deps: { A: [], B: [], C: [] },
+        failOn: new Set(['B']),
+        noRollback: false,
+        currentEtag: 'e0',
+        currentResources: { C: record('C') },
+      });
+      const provider = (
+        engine as unknown as {
+          providerRegistry: { getProviderFor: () => { provider: { update: ReturnType<typeof vi.fn> } } };
+        }
+      ).providerRegistry.getProviderFor().provider;
+      provider.update.mockRejectedValue(new Error('C failed'));
+      await expect(engine.deploy(stackName, template)).rejects.toThrow();
+
+      const retained = journal.appendRollbackJournalSegment.mock.calls.at(-1)![2];
+      const failed = retained.failedOperations as Array<{ logicalId: string; attemptedProperties?: unknown }>;
+      expect(failed.map((o) => o.logicalId).sort()).toEqual(['B', 'C']);
+      expect(failed.find((o) => o.logicalId === 'C')!.attemptedProperties).toBeDefined();
+      expect(logged('info').some((m) => m.includes(`Revert it with: cdkd rollback ${stackName} --revert-failed`))).toBe(true);
+      expect(logged('warn').some((m) => m.includes('recorded no physical id'))).toBe(false);
+    });
+
+    it('control: a non-refused failed UPDATE still prints the --revert-failed remedy', async () => {
+      const { engine } = failingUpdateEngine(undefined);
+      await expect(engine.deploy(stackName, template)).rejects.toThrow();
+      expect(logged('info').some((m) => m.includes('--revert-failed'))).toBe(true);
+    });
+
+    it('names the resource as deleted outside cdkd and keeps no failed-only segment', async () => {
+      const { engine, provider } = failingUpdateEngine(gone);
+      await expect(engine.deploy(stackName, template)).rejects.toThrow();
+
+      expect(provider.readCurrentState).toHaveBeenCalledWith(
+        'phys-B-old',
+        'B',
+        'AWS::SQS::Queue',
+        { p: 'old' }
+      );
+      expect(journal.popRollbackJournalSegment).toHaveBeenCalledWith(stackName, 'us-east-1');
+      // Only the auto-rollback-started segment: nothing is re-recorded.
+      expect(journal.appendRollbackJournalSegment).toHaveBeenCalledOnce();
+      const warns = logged('warn');
+      const note = warns.find((m) => m.includes('deleted outside cdkd'));
+      expect(note).toContain('B (AWS::SQS::Queue): AWS reports this resource no longer exists');
+      expect(note).toContain('no rollback record is kept for it');
+      expect(note).toContain('remove it from the CDK app and deploy');
+      expect([...logged('info'), ...warns].some((m) => m.includes('--revert-failed'))).toBe(false);
+    });
+
+    it('re-records only the ops whose resource still exists', async () => {
+      const { engine } = failingUpdateEngine(
+        (id) => Promise.resolve(id === 'phys-B-old' ? RESOURCE_NOT_FOUND : { p: 'old' }),
+        ['B', 'C']
+      );
+      await expect(engine.deploy(stackName, template)).rejects.toThrow();
+
+      expect(journal.appendRollbackJournalSegment).toHaveBeenCalledTimes(2);
+      const retained = journal.appendRollbackJournalSegment.mock.calls[1]![2];
+      expect(retained.failedOperations.map((o: { logicalId: string }) => o.logicalId)).toEqual(['C']);
+      expect(logged('warn').filter((m) => m.includes('deleted outside cdkd'))).toHaveLength(1);
+      expect(logged('info').some((m) => m.includes('--revert-failed'))).toBe(true);
+    });
+
+    // Only AWS's own not-found answer counts: every other outcome keeps the
+    // record, as before the fix.
+    it.each([
+      ['the read returns properties', () => Promise.resolve({ p: 'old' })],
+      ['the read throws', () => Promise.reject(new Error('AccessDenied'))],
+      ['the read answers nothing', () => Promise.resolve(undefined)],
+    ] as const)('keeps the failed-only segment when %s', async (_label, read) => {
+      const { engine } = failingUpdateEngine(read);
+      await expect(engine.deploy(stackName, template)).rejects.toThrow();
+
+      expect(journal.appendRollbackJournalSegment).toHaveBeenCalledTimes(2);
+      const retained = journal.appendRollbackJournalSegment.mock.calls[1]![2];
+      expect(retained.failedOperations.map((o: { logicalId: string }) => o.logicalId)).toEqual(['B']);
+      expect(logged('warn').some((m) => m.includes('deleted outside cdkd'))).toBe(false);
+      expect(logged('info').some((m) => m.includes('--revert-failed'))).toBe(true);
+    });
+
+    // A rollback that SKIPPED an op keeps the full segment; the gone op is
+    // named there too, and the `--revert-failed` line is not printed for it.
+    it.each([
+      ['only the gone op remains', true, false],
+      ['an op whose resource exists remains too', false, true],
+    ] as const)(
+      'a partial rollback where %s',
+      async (_label, onlyGone, expectHint) => {
+        const aChange = {
+          logicalId: 'A',
+          changeType: 'UPDATE',
+          resourceType: 'AWS::S3::Bucket',
+          desiredProperties: { p: 'new' },
+          currentProperties: {},
+          propertyChanges: [{ path: 'p', requiresReplacement: false }],
+        } as unknown as ResourceChange;
+        const changes = new Map<string, ResourceChange>([
+          ['A', aChange],
+          ['B', updateChange('B')],
+          ['C', updateChange('C')],
+        ]);
+        const engine = buildEngine({
+          changes,
+          // A completes before B and C fail.
+          deps: { A: [], B: ['A'], C: ['A'] },
+          noRollback: false,
+          currentEtag: 'e0',
+          currentResources: {
+            A: { ...record('A'), resourceType: 'AWS::S3::Bucket', properties: {} },
+            B: record('B'),
+            C: record('C'),
+          },
+        });
+        // A's revert is skipped (no `properties` bag, issue #3203).
+        (engine as unknown as { options: Record<string, unknown> }).options['onCurrentStateLoaded'] =
+          async (_stack: string, state: StackState | undefined) => {
+            delete (state!.resources['A'] as { properties?: unknown }).properties;
+          };
+        const provider = (
+          engine as unknown as {
+            providerRegistry: {
+              getProviderFor: () => {
+                provider: { update: ReturnType<typeof vi.fn>; readCurrentState?: unknown };
+              };
+            };
+          }
+        ).providerRegistry.getProviderFor().provider;
+        provider.update.mockImplementation((logicalId: string) =>
+          logicalId === 'A'
+            ? Promise.resolve({ physicalId: 'phys-A-old', wasReplaced: false })
+            : Promise.reject(new Error('QueueDoesNotExist'))
+        );
+        provider.readCurrentState = vi.fn((id: string) =>
+          Promise.resolve(id === 'phys-B-old' || (onlyGone && id === 'phys-C-old') ? RESOURCE_NOT_FOUND : {})
+        );
+
+        await expect(engine.deploy(stackName, template)).rejects.toThrow();
+
+        expect(journal.popRollbackJournalSegment).not.toHaveBeenCalled();
+        const warns = logged('warn');
+        expect(warns.some((m) => m.includes('could not revert 1 operation(s)'))).toBe(true);
+        const notes = warns.filter((m) => m.includes('deleted outside cdkd'));
+        expect(notes.map((m) => m.split(' ')[0])).toEqual(onlyGone ? ['B', 'C'] : ['B']);
+        expect(notes[0]).toContain("'cdkd rollback --revert-failed' drops its record.");
+        expect(warns.some((m) => m.includes('Revert it with:'))).toBe(expectHint);
+      }
+    );
+
+    // go-to-k/cdkd#6118: the partial-rollback warning names `--revert-failed`
+    // only when a kept op may have applied something.
+    it.each([
+      ['every failed op was refused before applying', true, false],
+      ['one failed op was not refused', false, true],
+    ] as const)(
+      'a partial rollback where %s (#6118)',
+      async (_label, allRefused, expectHint) => {
+        const changes = new Map<string, ResourceChange>([
+          [
+            'A',
+            {
+              logicalId: 'A',
+              changeType: 'UPDATE',
+              resourceType: 'AWS::S3::Bucket',
+              desiredProperties: { p: 'new' },
+              currentProperties: {},
+              propertyChanges: [{ path: 'p', requiresReplacement: false }],
+            } as unknown as ResourceChange,
+          ],
+          ['B', updateChange('B')],
+          ['C', updateChange('C')],
+        ]);
+        const engine = buildEngine({
+          changes,
+          deps: { A: [], B: ['A'], C: ['A'] },
+          noRollback: false,
+          currentEtag: 'e0',
+          currentResources: {
+            A: { ...record('A'), resourceType: 'AWS::S3::Bucket', properties: {} },
+            B: record('B'),
+            C: record('C'),
+          },
+        });
+        // A's revert is skipped (no `properties` bag, issue #3203).
+        (engine as unknown as { options: Record<string, unknown> }).options['onCurrentStateLoaded'] =
+          async (_stack: string, state: StackState | undefined) => {
+            delete (state!.resources['A'] as { properties?: unknown }).properties;
+          };
+        const provider = (
+          engine as unknown as {
+            providerRegistry: {
+              getProviderFor: () => {
+                provider: { update: ReturnType<typeof vi.fn>; readCurrentState?: unknown };
+              };
+            };
+          }
+        ).providerRegistry.getProviderFor().provider;
+        provider.update.mockImplementation((logicalId: string) =>
+          logicalId === 'A'
+            ? Promise.resolve({ physicalId: 'phys-A-old', wasReplaced: false })
+            : Promise.reject(
+                allRefused || logicalId === 'B'
+                  ? markRefusedBeforeApplying(new Error(`${logicalId} refused`))
+                  : new Error(`${logicalId} failed`)
+              )
+        );
+        provider.readCurrentState = vi.fn(() => Promise.resolve({}));
+
+        await expect(engine.deploy(stackName, template)).rejects.toThrow();
+
+        const warns = logged('warn');
+        expect(warns.some((m) => m.includes('could not revert 1 operation(s)'))).toBe(true);
+        expect(warns.some((m) => m.includes('Revert it with:'))).toBe(expectHint);
+      }
+    );
+
+    it('keeps the failed-only segment when the provider has no read path', async () => {
+      const { engine } = failingUpdateEngine(undefined);
+      await expect(engine.deploy(stackName, template)).rejects.toThrow();
+
+      expect(journal.appendRollbackJournalSegment).toHaveBeenCalledTimes(2);
+      expect(logged('info').some((m) => m.includes('--revert-failed'))).toBe(true);
+    });
   });
 
   it('clean auto-rollback whose failed-only re-write FAILS claims no kept record', async () => {
@@ -400,40 +990,60 @@ describe('DeployEngine — rollback journal (issue #1183)', () => {
   // segment recording it must survive the automatic rollback, as a failed one
   // does. D1 is deleted (a completed DELETE, which no rollback can undo), then
   // D2's delete fails.
-  it('auto-rollback that SKIPS an op keeps the full segment and says so', async () => {
-    const changes = new Map<string, ResourceChange>([
-      ['D1', { logicalId: 'D1', changeType: 'DELETE', resourceType: 'AWS::S3::Bucket', propertyChanges: [] } as unknown as ResourceChange],
-      ['D2', { logicalId: 'D2', changeType: 'DELETE', resourceType: 'AWS::S3::Bucket', propertyChanges: [] } as unknown as ResourceChange],
-    ]);
-    const record = (id: string, dependencies: string[]): ResourceState => ({
-      physicalId: `phys-${id}`,
+  /**
+   * A's UPDATE completes over a record with no `properties` bag, so its
+   * revert is skipped (issue #3203); B's CREATE fails. go-to-k/cdkd#7209: a
+   * removal's DELETE never precedes a failure any more, so it is no vehicle.
+   */
+  function skippedRevertEngine(
+    extra: Map<string, ResourceChange> = new Map(),
+    failWith?: (logicalId: string) => Error
+  ): DeployEngine {
+    const aChange = {
+      logicalId: 'A',
+      changeType: 'UPDATE',
+      resourceType: 'AWS::S3::Bucket',
+      desiredProperties: { p: 'new' },
+      currentProperties: {},
+      propertyChanges: [{ path: 'p', requiresReplacement: false }],
+    } as unknown as ResourceChange;
+    const prevA = {
+      physicalId: 'phys-A',
       resourceType: 'AWS::S3::Bucket',
       properties: {},
       attributes: {},
-      dependencies,
-    });
+      dependencies: [],
+    } as unknown as ResourceState;
     const engine = buildEngine({
-      changes,
-      deps: {},
+      changes: new Map([['A', aChange], ['B', makeChange('B')], ...extra]),
+      deps: { A: [], B: ['A', ...extra.keys()] },
+      failOn: new Set(['B']),
+      ...(failWith !== undefined && { failWith }),
       noRollback: false,
       currentEtag: 'e0',
-      // D1 depends on D2, so D1 is deleted FIRST and completes before D2 fails.
-      currentResources: { D1: record('D1', ['D2']), D2: record('D2', []) },
+      currentResources: { A: prevA },
     });
+    (engine as unknown as { options: Record<string, unknown> }).options['onCurrentStateLoaded'] =
+      async (_stack: string, state: StackState | undefined) => {
+        delete (state!.resources['A'] as { properties?: unknown }).properties;
+      };
     const provider = (
       engine as unknown as {
-        providerRegistry: { getProviderFor: () => { provider: { delete: ReturnType<typeof vi.fn> } } };
+        providerRegistry: { getProviderFor: () => { provider: { update: ReturnType<typeof vi.fn> } } };
       }
     ).providerRegistry.getProviderFor().provider;
-    provider.delete.mockImplementation((logicalId: string) =>
-      logicalId === 'D2' ? Promise.reject(new Error('delete failed: D2')) : Promise.resolve(undefined)
-    );
+    provider.update.mockResolvedValue({ physicalId: 'phys-A', wasReplaced: false });
+    return engine;
+  }
+
+  it('auto-rollback that SKIPS an op keeps the full segment and says so', async () => {
+    const engine = skippedRevertEngine();
 
     await expect(engine.deploy(stackName, template)).rejects.toThrow();
 
     const started = journal.appendRollbackJournalSegment.mock.calls[0]![2];
     expect(started.reason).toBe('auto-rollback-started');
-    expect(started.operations.map((o: { logicalId: string }) => o.logicalId)).toEqual(['D1']);
+    expect(started.operations.map((o: { logicalId: string }) => o.logicalId)).toEqual(['A']);
     // Not settled: no pop, no failed-only re-record.
     expect(journal.popRollbackJournalSegment).not.toHaveBeenCalled();
     expect(journal.appendRollbackJournalSegment).toHaveBeenCalledOnce();
@@ -441,54 +1051,59 @@ describe('DeployEngine — rollback journal (issue #1183)', () => {
     const warns = (getLogger().warn as ReturnType<typeof vi.fn>).mock.calls.map((c) => String(c[0]));
     expect(warns.some((m) => m.includes('could not revert 1 operation(s)'))).toBe(true);
     expect(warns.some((m) => m.includes('The rollback journal keeps them.'))).toBe(true);
-    // The failed op is a DELETE: nothing for `--revert-failed` to act on.
-    expect(warns.some((m) => m.includes('--revert-failed'))).toBe(false);
+  });
+
+  // go-to-k/cdkd#7367: the note printed AFTER a rollback that skipped a
+  // completed op (`rollback-after-failure.ts`) reads the same rule: a create
+  // AWS refused for a taken name with no holder of the stack's own asks to
+  // confirm the holder, never "if it was partially created".
+  it('a partial auto-rollback names a name-taken failed CREATE with the name-taken advice', async () => {
+    const engine = skippedRevertEngine(new Map(), (logicalId) =>
+      new ProvisioningError(
+        `Failed to create ${logicalId}: AWS reports that it already exists.`,
+        'AWS::S3::Bucket',
+        logicalId,
+        undefined,
+        Object.assign(new Error('Bucket already exists'), {
+          name: 'ResourceConflictException',
+          $metadata: { httpStatusCode: 409 },
+        })
+      )
+    );
+    await expect(engine.deploy(stackName, template)).rejects.toThrow();
+    const warns = (getLogger().warn as ReturnType<typeof vi.fn>).mock.calls.map((c) => String(c[0]));
+    expect(warns.some((m) => m.includes('could not revert 1 operation(s)'))).toBe(true);
+    expect(warns.filter((m) => m.startsWith('B (AWS::S3::Bucket):'))).toEqual([
+      'B (AWS::S3::Bucket): AWS refused its create because another resource already holds its name, and cdkd ' +
+        'recorded no resource for it; the holder may still be one an earlier attempt of this create made ' +
+        'before its response was lost, so confirm who holds the name before deleting it.',
+    ]);
+    expect(warns.join('\n')).not.toContain('partially created');
   });
 
   it('auto-rollback that both FAILS and SKIPS an op keeps the segment without the skip warning', async () => {
     // The failure already keeps the segment and has its own lines; the skip
-    // warning is for the case the failure count no longer covers.
-    const changes = new Map<string, ResourceChange>([
-      ['A', makeChange('A')],
-      ['D1', { logicalId: 'D1', changeType: 'DELETE', resourceType: 'AWS::S3::Bucket', propertyChanges: [] } as unknown as ResourceChange],
-      ['D2', { logicalId: 'D2', changeType: 'DELETE', resourceType: 'AWS::S3::Bucket', propertyChanges: [] } as unknown as ResourceChange],
-    ]);
-    const record = (id: string, dependencies: string[]): ResourceState => ({
-      physicalId: `phys-${id}`,
-      resourceType: 'AWS::S3::Bucket',
-      properties: {},
-      attributes: {},
-      dependencies,
-    });
-    const engine = buildEngine({
-      changes,
-      deps: { A: [] },
-      noRollback: false,
-      currentEtag: 'e0',
-      currentResources: { D1: record('D1', ['D2']), D2: record('D2', []) },
-    });
+    // warning is for the case the failure count no longer covers. C is
+    // created before B fails, and the rollback's delete of C fails.
+    const engine = skippedRevertEngine(new Map([['C', makeChange('C')]]));
     const provider = (
       engine as unknown as {
         providerRegistry: { getProviderFor: () => { provider: { delete: ReturnType<typeof vi.fn> } } };
       }
     ).providerRegistry.getProviderFor().provider;
-    // D2's deploy-time delete fails; the rollback's delete of A (the created
-    // resource) fails too, while D1's completed DELETE is skipped.
     provider.delete.mockImplementation((logicalId: string) =>
-      logicalId === 'D2' || logicalId === 'A'
-        ? Promise.reject(new Error(`delete failed: ${logicalId}`))
-        : Promise.resolve(undefined)
+      logicalId === 'C' ? Promise.reject(new Error(`delete failed: ${logicalId}`)) : Promise.resolve(undefined)
     );
 
     await expect(engine.deploy(stackName, template)).rejects.toThrow();
 
     const started = journal.appendRollbackJournalSegment.mock.calls[0]![2];
-    expect(started.operations.map((o: { logicalId: string }) => o.logicalId).sort()).toEqual(['A', 'D1']);
+    expect(started.operations.map((o: { logicalId: string }) => o.logicalId).sort()).toEqual(['A', 'C']);
     expect(journal.popRollbackJournalSegment).not.toHaveBeenCalled();
     const warns = (getLogger().warn as ReturnType<typeof vi.fn>).mock.calls.map((c) => String(c[0]));
-    // The run reached both outcomes: A's rollback failed and D1 was skipped.
-    expect(warns.some((m) => m.includes('Rollback failed for A'))).toBe(true);
-    expect(warns.some((m) => m.includes('Cannot restore deleted resource D1'))).toBe(true);
+    // The run reached both outcomes: C's rollback failed and A was skipped.
+    expect(warns.some((m) => m.includes('Rollback failed for C'))).toBe(true);
+    expect(warns.some((m) => m.includes('Cannot restore A — its recorded previous state has no `properties` bag'))).toBe(true);
     expect(warns.some((m) => m.includes('could not revert'))).toBe(false);
   });
 
@@ -557,7 +1172,10 @@ describe('DeployEngine — rollback journal (issue #1183)', () => {
     if (nested) {
       expect(hint).toBeUndefined();
     } else {
-      expect(hint).toContain(`Revert it with: cdkd rollback ${stackName} --revert-failed`);
+      // go-to-k/cdkd#6204: B's CREATE recorded no physical id, so the revert
+      // could only skip it; the manual check is named, not the command.
+      expect(warns.some((m) => m.includes('Revert it with:'))).toBe(false);
+      expect(hint).toContain('B (AWS::S3::Bucket): the failed CREATE recorded no physical id');
     }
   });
 
@@ -631,7 +1249,14 @@ describe('DeployEngine — rollback journal (issue #1183)', () => {
     expect(journal.deleteRollbackJournal).not.toHaveBeenCalled();
   });
 
-  it('next deploy prints the --revert-failed note for a failed-only journal (issue #1208)', async () => {
+  // go-to-k/cdkd#6204: a failed CREATE that recorded no physical id is only
+  // skipped by `--revert-failed`, so the next deploy names no revert for it.
+  it.each<[string, Record<string, unknown>, boolean]>([
+    ['a failed CREATE that recorded a physical id (issue #1208)', { physicalId: 'phys-B' }, true],
+    ['a failed CREATE that recorded no physical id (#6204)', {}, false],
+    ['a failed CREATE with a name generation but no physical id (#6204)', { nameGeneration: 1 }, false],
+    ['a failed DELETE (#6204)', { changeType: 'DELETE', physicalId: 'phys-B' }, false],
+  ])('next deploy after a failed-only journal of %s', async (_label, extra, expectNote) => {
     const changes = new Map([['A', makeChange('A')]]);
     const engine = buildEngine({ changes, deps: { A: [] }, currentEtag: 'e0' });
     journal.loadRollbackJournal.mockResolvedValue({
@@ -644,14 +1269,39 @@ describe('DeployEngine — rollback journal (issue #1183)', () => {
           reason: 'auto-rollback-clean',
           initialDeploy: false,
           operations: [],
-          failedOperations: [{ logicalId: 'B', changeType: 'CREATE', resourceType: 'AWS::S3::Bucket' }],
+          failedOperations: [
+            { logicalId: 'B', changeType: 'CREATE', resourceType: 'AWS::S3::Bucket', ...extra },
+          ],
         },
       ],
     });
     await engine.deploy(stackName, template);
     const infoCalls = vi.mocked(getLogger().info).mock.calls.map((c) => String(c[0]));
-    expect(infoCalls.some((m) => m.includes('--revert-failed'))).toBe(true);
-    expect(infoCalls.some((m) => m.includes('automatically rolled back'))).toBe(true);
+    expect(infoCalls.some((m) => m.includes('--revert-failed'))).toBe(expectNote);
+    expect(infoCalls.some((m) => m.includes('automatically rolled back'))).toBe(expectNote);
+  });
+
+  it('next deploy prints no revert note for a failed-only journal of refused UPDATEs (#6118)', async () => {
+    const changes = new Map([['A', makeChange('A')]]);
+    const engine = buildEngine({ changes, deps: { A: [] }, currentEtag: 'e0' });
+    journal.loadRollbackJournal.mockResolvedValue({
+      journalVersion: 1,
+      stackName,
+      region: 'us-east-1',
+      segments: [
+        {
+          timestamp: 1,
+          reason: 'auto-rollback-clean',
+          initialDeploy: false,
+          operations: [],
+          failedOperations: [{ logicalId: 'B', changeType: 'UPDATE', resourceType: 'AWS::S3::Bucket' }],
+        },
+      ],
+    });
+    await engine.deploy(stackName, template);
+    const infoCalls = vi.mocked(getLogger().info).mock.calls.map((c) => String(c[0]));
+    expect(infoCalls.some((m) => m.includes('--revert-failed'))).toBe(false);
+    expect(infoCalls.some((m) => m.includes('automatically rolled back'))).toBe(false);
   });
 
   // go-to-k/cdkd#3252: the next deploy settles a journaled abandoned Cloud
@@ -889,6 +1539,27 @@ describe('DeployEngine — rollback journal (issue #1183)', () => {
         // Offered only because its id was proven unique: deletable.
         createdIdentifierUnique: true,
       });
+    });
+
+    it('a journaled bag holding the mask is never resumed, even where the CREATE would send the same text (#7061)', async () => {
+      // The mask stands for a secret the earlier CREATE sent; the bag cannot say
+      // which, so it is compared with nothing and the made resource is orphaned.
+      // Two guards answer this: the resume callback's own mask test
+      // (journal-at-start) and, before it, the identifier-uniqueness proof's
+      // refusal of a secret-bearing bag (cc-pending-requests). This pins the
+      // outcome; neither guard alone is discriminated here.
+      const { engine, provider } = resumingEngine({ p: '***' });
+      const changes = new Map([
+        ['B', { ...makeChange('B'), desiredProperties: { p: '***' } } as ResourceChange],
+      ]);
+      (
+        engine as unknown as { diffCalculator: { calculateDiff: ReturnType<typeof vi.fn> } }
+      ).diffCalculator.calculateDiff.mockResolvedValue(changes);
+      await engine
+        .deploy(stackName, { Resources: { B: { Type: 'AWS::S3::Bucket', Properties: { p: '***' } } } })
+        .catch(() => undefined);
+      expect(provider.resumeCreatedResource).not.toHaveBeenCalled();
+      expect(provider.create).toHaveBeenCalled();
     });
 
     it('a resource that is gone is created as usual, and its request is dropped, not orphaned', async () => {
@@ -1625,6 +2296,47 @@ describe('DeployEngine — rollback journal (issue #1183)', () => {
       );
       expect(op.physicalIdRecoveredFromError).toBe(true);
       expect(op.pendingCloudControlRequest).toBeUndefined();
+    });
+
+    // go-to-k/cdkd#7367: "name taken, nothing created" rides only on a CREATE
+    // that recorded no resource. A collision whose provider also proved a
+    // created id, or whose Cloud Control wait was abandoned, journals none.
+    const collisionOf = (logicalId: string): ProvisioningError =>
+      new ProvisioningError(
+        `Failed to create ${logicalId}: AWS reports that it already exists.`,
+        'AWS::S3::Bucket',
+        logicalId,
+        undefined,
+        Object.assign(new Error('Bucket already exists'), {
+          name: 'ResourceConflictException',
+          $metadata: { httpStatusCode: 409 },
+        })
+      );
+
+    it('a name collision journals nameTakenAtCreate, and the engine-written op round-trips the journal parser (go-to-k/cdkd#7367)', async () => {
+      const op = await journaledB(collisionOf('B'));
+      expect(op.nameTakenAtCreate).toBe(true);
+      const body = JSON.stringify({
+        journalVersion: 1,
+        stackName,
+        region: 'us-east-1',
+        segments: [{ timestamp: 1, reason: 'deploy-failed', initialDeploy: false, operations: [], failedOperations: [op] }],
+      });
+      expect(parseRollbackJournal(body, stackName).segments[0]!.failedOperations![0]).toMatchObject({
+        logicalId: 'B',
+        nameTakenAtCreate: true,
+      });
+    });
+
+    it('a name collision that also proved a created id, or abandoned its Cloud Control wait, journals no nameTakenAtCreate (go-to-k/cdkd#7367)', async () => {
+      const created = await journaledB(markCreatedBeforeFailure(collisionOf('B'), 'B', 'AWS::S3::Bucket', 'b-1'));
+      expect(created.physicalIdRecoveredFromError).toBe(true);
+      expect(created).not.toHaveProperty('nameTakenAtCreate');
+      const pending = await journaledB(
+        markWaitAbandoned(collisionOf('B'), { requestToken: 'tok-7367', operation: 'CREATE' })
+      );
+      expect(pending.pendingCloudControlRequest?.requestToken).toBe('tok-7367');
+      expect(pending).not.toHaveProperty('nameTakenAtCreate');
     });
 
     it('a template with no DeletionPolicy journals none beside the token, and an odd token is not journaled', async () => {
@@ -2725,6 +3437,7 @@ describe('DeployEngine — rollback journal (issue #1183)', () => {
         inPlace?: boolean;
         prevType?: string;
         prevPhysicalId?: string;
+        prevAttributes?: Record<string, unknown>;
         engineOptions?: Record<string, unknown>;
       } = {}
     ) {
@@ -2747,6 +3460,7 @@ describe('DeployEngine — rollback journal (issue #1183)', () => {
           B: {
             ...prevB(opts.prevType ?? type),
             ...(opts.prevPhysicalId !== undefined && { physicalId: opts.prevPhysicalId }),
+            ...(opts.prevAttributes !== undefined && { attributes: opts.prevAttributes }),
           },
         },
         ...(opts.engineOptions && { engineOptions: opts.engineOptions }),
@@ -2808,12 +3522,16 @@ describe('DeployEngine — rollback journal (issue #1183)', () => {
     // is not.
     describe('a replacement whose old-resource delete outlives the deadline (go-to-k/cdkd#5511)', () => {
       const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+      // An IAM inline policy type: `canRecordSuperseded` refuses it, so the old
+      // delete stays INLINE, under the row's deadline, rather than waiting for
+      // the cleanup phase (go-to-k/cdkd#6374).
+      const TYPE = 'AWS::IAM::Policy';
 
       function replacementPastDeadline(oldDelete: () => Promise<void>) {
         const change = {
           logicalId: 'B',
           changeType: 'UPDATE',
-          resourceType: 'AWS::SQS::Queue',
+          resourceType: TYPE,
           desiredProperties: { p: 'new' },
           propertyChanges: [{ path: 'p', oldValue: 'old', newValue: 'new', requiresReplacement: true }],
         } as unknown as ResourceChange;
@@ -2827,10 +3545,10 @@ describe('DeployEngine — rollback journal (issue #1183)', () => {
           deps: { B: [], C: [] },
           noRollback: true,
           currentEtag: 'e0',
-          currentResources: { B: prevB() },
+          currentResources: { B: prevB(TYPE) },
           engineOptions: {
             resourceWarnAfterMs: 10,
-            resourceTimeoutByType: { 'AWS::SQS::Queue': 60 },
+            resourceTimeoutByType: { [TYPE]: 60 },
           },
         });
         const provider = (
@@ -2847,13 +3565,13 @@ describe('DeployEngine — rollback journal (issue #1183)', () => {
             await sleep(400);
             return { physicalId: 'phys-C', attributes: {} };
           }
-          reportCreatedResource('B', 'AWS::SQS::Queue', 'b-new');
+          reportCreatedResource('B', TYPE, 'b-new');
           return { physicalId: 'b-new', attributes: {} };
         });
         provider.delete.mockImplementation(oldDelete);
         const tmpl: CloudFormationTemplate = {
           Resources: {
-            B: { Type: 'AWS::SQS::Queue', Properties: { p: 'new' } },
+            B: { Type: TYPE, Properties: { p: 'new' } },
             C: { Type: 'AWS::S3::Bucket', Properties: {} },
           },
         };
@@ -3030,15 +3748,80 @@ describe('DeployEngine — rollback journal (issue #1183)', () => {
       expect(ops[0]).not.toHaveProperty('replacementOrphaned');
     });
 
+    // go-to-k/cdkd#6655: the delete-first deleted the resource the record
+    // names, so its AWS-minted id is dead. Kept, it would refuse the delete
+    // of the same-name resource the failed create made (destroy, or the
+    // revert's record): the saved record drops it, keeping the rest.
+    it('a failed delete-first replacement saves the record without the dead identity id', async () => {
+      const ROLE = 'AWS::IAM::Role';
+      const { engine, provider, saveState } = replacingEngine(
+        markCreatedBeforeFailure(new Error('x'), 'B', ROLE, 'b-old'),
+        { inPlace: true, type: ROLE, prevAttributes: { Arn: 'arn-old', RoleId: 'role-id-old' } }
+      );
+      (provider as unknown as { update: ReturnType<typeof vi.fn> }).update.mockRejectedValue(
+        Object.assign(new Error('update not supported'), { name: 'UnsupportedActionException' })
+      );
+      await expect(engine.deploy(stackName, replaceTemplate(ROLE))).rejects.toThrow();
+      expect(provider.delete.mock.calls.map((c: unknown[]) => c[1])).toEqual(['b-old']);
+      const saved = saveState.mock.calls.at(-1)![2] as { resources: Record<string, ResourceState> };
+      expect(saved.resources['B']!.physicalId).toBe('b-old');
+      expect(saved.resources['B']!.attributes).toEqual({ Arn: 'arn-old' });
+    });
+
+    it('a failed delete-first replacement records the id its create reported for the same-name resource', async () => {
+      const ROLE = 'AWS::IAM::Role';
+      const { engine, provider, saveState } = replacingEngine(
+        markCreatedBeforeFailure(new Error('x'), 'B', ROLE, 'b-old', 'role-id-made'),
+        { inPlace: true, type: ROLE, prevAttributes: { Arn: 'arn-old', RoleId: 'role-id-old' } }
+      );
+      (provider as unknown as { update: ReturnType<typeof vi.fn> }).update.mockRejectedValue(
+        Object.assign(new Error('update not supported'), { name: 'UnsupportedActionException' })
+      );
+      await expect(engine.deploy(stackName, replaceTemplate(ROLE))).rejects.toThrow();
+      const saved = saveState.mock.calls.at(-1)![2] as { resources: Record<string, ResourceState> };
+      expect(saved.resources['B']!.attributes).toEqual({ Arn: 'arn-old', RoleId: 'role-id-made' });
+    });
+
+    // go-to-k/cdkd#6655: the adopt / ambiguous paths. A create that adopted a
+    // prior attempt's role (`iam-replay-adopt`) or timed out reports nothing,
+    // so no mark names the same-name resource: the dead id is dropped, and
+    // the record falls back to main's by-name delete rather than refusing it.
+    it('a failed delete-first replacement whose create left no mark drops the dead id', async () => {
+      const ROLE = 'AWS::IAM::Role';
+      const { engine, provider, saveState } = replacingEngine(new Error('create failed after adopting'), {
+        inPlace: true,
+        type: ROLE,
+        prevAttributes: { Arn: 'arn-old', RoleId: 'role-id-old' },
+      });
+      (provider as unknown as { update: ReturnType<typeof vi.fn> }).update.mockRejectedValue(
+        Object.assign(new Error('update not supported'), { name: 'UnsupportedActionException' })
+      );
+      await expect(engine.deploy(stackName, replaceTemplate(ROLE))).rejects.toThrow();
+      expect(provider.delete.mock.calls.map((c: unknown[]) => c[1])).toEqual(['b-old']);
+      const saved = saveState.mock.calls.at(-1)![2] as { resources: Record<string, ResourceState> };
+      expect(saved.resources['B']!.attributes).toEqual({ Arn: 'arn-old' });
+    });
+
+    it('a failed create-first replacement keeps the record identity id (its resource is alive)', async () => {
+      const ROLE = 'AWS::IAM::Role';
+      const { engine, saveState } = replacingEngine(new Error('create rejected'), {
+        type: ROLE,
+        prevAttributes: { Arn: 'arn-old', RoleId: 'role-id-old' },
+      });
+      await expect(engine.deploy(stackName, replaceTemplate(ROLE))).rejects.toThrow();
+      const saved = saveState.mock.calls.at(-1)![2] as { resources: Record<string, ResourceState> };
+      expect(saved.resources['B']!.attributes).toEqual({ Arn: 'arn-old', RoleId: 'role-id-old' });
+    });
+
     it('stamps no failed create-first UPDATE', async () => {
       const ops = await failedOpsOf(new Error('create rejected'));
       expect(ops.find((o) => o['changeType'] === 'UPDATE')).not.toHaveProperty('oldDeletedBeforeCreate');
     });
 
-    // The automatic rollback warns about the delete-first UPDATE itself and
-    // settles it with its orphan: no `--revert-failed` hint, which would only
-    // repeat that warning.
-    it('names no --revert-failed after warning about a delete-first replacement', async () => {
+    // The automatic rollback re-creates the old resource the delete-first
+    // UPDATE deleted (go-to-k/cdkd#7340) and settles it with its orphan: no
+    // `--revert-failed` hint, which would only repeat that attempt.
+    it('names no --revert-failed after re-creating a delete-first replacement', async () => {
       const { engine, provider } = replacingEngine(
         markCreatedBeforeFailure(new Error('x'), 'B', 'AWS::SQS::Queue', 'b-new'),
         { inPlace: true, noRollback: false }
@@ -3047,11 +3830,41 @@ describe('DeployEngine — rollback journal (issue #1183)', () => {
         Object.assign(new Error('update not supported'), { name: 'UnsupportedActionException' })
       );
       const warn = vi.mocked(getLogger().warn);
+      const info = vi.mocked(getLogger().info);
       warn.mockClear();
+      info.mockClear();
       await expect(engine.deploy(stackName, replaceTemplate())).rejects.toThrow();
+      const infoLines = info.mock.calls.map((c) => String(c[0]));
+      expect(infoLines.some((l) => l.includes('re-creating') && l.includes('its replacement deleted'))).toBe(true);
       const lines = warn.mock.calls.map((c) => String(c[0]));
-      expect(lines.some((l) => l.includes('its replacement deleted the old resource'))).toBe(true);
       expect(lines.some((l) => l.includes('--revert-failed'))).toBe(false);
+    });
+
+    // go-to-k/cdkd#3338 / #7310: the replay skips the delete-first UPDATE
+    // (`skip-failed-replaced-deleted`: the old resource is gone), so the
+    // automatic rollback keeps the segment naming it, as for a failure. This
+    // is the skip the template's own deploy can reach; a removal's completed
+    // DELETE no longer precedes a failure (go-to-k/cdkd#7209).
+    it('keeps the auto-rollback-started segment after skipping a delete-first replacement', async () => {
+      const { engine, provider } = replacingEngine(
+        markCreatedBeforeFailure(new Error('x'), 'B', 'AWS::SQS::Queue', 'b-new'),
+        { inPlace: true, noRollback: false }
+      );
+      (provider as unknown as { update: ReturnType<typeof vi.fn> }).update.mockRejectedValue(
+        Object.assign(new Error('update not supported'), { name: 'UnsupportedActionException' })
+      );
+      await expect(engine.deploy(stackName, replaceTemplate())).rejects.toThrow();
+      // The orphan's delete ran (the new copy is gone) ...
+      expect(provider.delete.mock.calls.map((c: unknown[]) => c[1])).toEqual(['b-old', 'b-new']);
+      // ... and the segment naming the skipped UPDATE was kept, not settled.
+      expect(journal.appendRollbackJournalSegment).toHaveBeenCalledOnce();
+      const started = journal.appendRollbackJournalSegment.mock.calls[0]![2];
+      expect(started.reason).toBe('auto-rollback-started');
+      expect(
+        (started.failedOperations as Array<Record<string, unknown>>).find((o) => o['changeType'] === 'UPDATE')
+      ).toMatchObject({ logicalId: 'B', replacementOrphaned: 'delete-first' });
+      expect(journal.popRollbackJournalSegment).not.toHaveBeenCalled();
+      expect(journal.deleteRollbackJournal).not.toHaveBeenCalled();
     });
 
     // A reused engine: the previous deploy's delete-first must not mark this
@@ -3569,7 +4382,7 @@ describe('DeployEngine — rollback journal (issue #1183)', () => {
     expect(seg.failedOperations[0].attemptedProperties).toEqual({ p: 'new' });
   });
 
-  it('records a failed DELETE op with previousState-derived id and no attemptedProperties (#1198)', async () => {
+  it('a removal whose delete fails is no failed op: it is kept after success, unjournaled (go-to-k/cdkd#7209)', async () => {
     const changes = new Map<string, ResourceChange>();
     changes.set('A', makeChange('A'));
     changes.set('D', {
@@ -3599,15 +4412,10 @@ describe('DeployEngine — rollback journal (issue #1183)', () => {
         };
       }
     ).providerRegistry.getProviderFor().provider;
-    provider.delete.mockRejectedValue(new Error('delete failed: D'));
-    await expect(engine.deploy(stackName, template)).rejects.toThrow();
-    const seg = journal.appendRollbackJournalSegment.mock.calls[0]![2];
-    const failed = seg.failedOperations.find((o: { logicalId: string }) => o.logicalId === 'D');
-    expect(failed).toBeDefined();
-    expect(failed.changeType).toBe('DELETE');
-    expect(failed.physicalId).toBe('phys-D');
-    expect(failed.previousState).toMatchObject({ physicalId: 'phys-D' });
-    expect(failed.attemptedProperties).toBeUndefined();
+    provider.delete.mockRejectedValue(deleteDeadline('D', 'AWS::S3::Bucket'));
+    const result = await engine.deploy(stackName, template);
+    expect(result.deleteSkipped).toBe(1);
+    expect(journal.appendRollbackJournalSegment).not.toHaveBeenCalled();
   });
 
   it('journals a failed-only segment when the very first op fails (#1198)', async () => {
@@ -4339,6 +5147,34 @@ describe('DeployEngine — rollback journal (issue #1183)', () => {
       const warned = vi.mocked(getLogger().warn).mock.calls.map((c) => String(c[0]));
       const strip = warned.find((w) => w.includes('Failed to remove the settled entries'));
       expect(strip).toContain('run a successful cdkd deploy of the stack first');
+    });
+
+    it("go-to-k/cdkd#6262: the failed-strip remedy carries the run's --aws-emulator", async () => {
+      buildProgram();
+      const run = async (): Promise<string> => {
+        const engine = noChangeEngine();
+        foreignHeld(engine);
+        journal.loadRollbackJournal.mockResolvedValue(journalWith(orphanOp()));
+        journal.deleteRollbackJournal.mockResolvedValue(false);
+        journal.dropRollbackJournalFailedOperations.mockRejectedValue(new Error('PutObject denied'));
+        vi.mocked(getLogger().warn).mockClear();
+        await engine.deploy(stackName, template);
+        const warned = vi.mocked(getLogger().warn).mock.calls.map((c) => String(c[0]));
+        return warned.find((w) => w.includes('Failed to remove the settled entries'))!;
+      };
+      try {
+        setPasteableRunFlags({});
+        const plain = await run();
+        setPasteableRunFlags({ awsEmulator: 'https://127.0.0.1:4599' });
+        const emulated = await run();
+        expect(plain).toContain('run a successful cdkd deploy of the stack first');
+        expect(emulated).toContain(
+          'run a successful cdkd deploy --aws-emulator=https://127.0.0.1:4599 of the stack first'
+        );
+      } finally {
+        setPasteableRunFlags({});
+        setPasteableVerbFlags(undefined);
+      }
     });
 
     // Review CODE-M1's type check: a record of ANOTHER type holding the same id

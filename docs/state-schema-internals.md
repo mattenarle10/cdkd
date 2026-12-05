@@ -22,7 +22,7 @@ up and secure the bucket. The authority for everything here is
 | [Which region a record belongs to](#which-region-a-record-belongs-to) | The key decides; when a destroy or rollback refuses |
 | [Sidecar objects in the state bucket](#sidecar-objects-in-the-state-bucket) | Response placeholders, the create-token ledger, the rollback journal, the bootstrap marker |
 | [Bucket name and region resolution](#bucket-name-and-region-resolution) | The legacy-name fallback and the `GetBucketLocation` probe |
-| [Schema version history](#schema-version-history) | `version: 1` through `version: 11` |
+| [Schema version history](#schema-version-history) | `version: 1` through `version: 18` |
 | [Fields added without a version bump](#fields-added-without-a-version-bump) | `skippedOutputs`, `conditionVerdicts`, the masked-property fingerprints |
 | [Schema reference](#schema-reference) | `StackState`, `ResourceState`, `LockInfo`, malformed-record handling, physical ids |
 | [Lock implementation](#lock-implementation) | Acquire, release, retry, renewal |
@@ -159,6 +159,36 @@ when it was first sent, written BEFORE the create is sent. It holds no secret.
   create left it, and this create does not take it over. It may hold data, so
   inspect it before deleting it. FSx has no lookup by token, so an FSx file
   system left that way is not named.
+- Before `cdkd destroy` and `cdkd state destroy` delete the record, each create
+  a killed deploy sent and never recorded is settled. Every EFS and origin
+  access identity `sent` entry is looked up by its token (`CreationToken`; the
+  `CallerReference` in each identity's config), and a holder whose physical id
+  the record and the journal did not name at the destroy's start is deleted --
+  so a killed replacement's new resource, under a logical id the record names
+  with the old one, is found too. A holder the stack's history names -- an
+  earlier `state.json` version, or any row of its newest 20 event runs that
+  carries a physical id (a replacement's surviving old copy is recorded by a
+  `RESOURCE_SKIPPED` row) -- is never deleted: a rotation that failed when
+  a resource was kept leaves the kept copy's token in the ledger. Such a
+  holder, or a history that cannot be read, keeps the record as below. An entry whose logical id the record did not
+  name and whose `DeletionPolicy` keeps it (`Retain` / `RetainExceptOnCreate`)
+  is let go of, unlooked-up. One that cannot be settled -- an FSx file system,
+  no synthesized template and no record row giving its type (`cdkd state
+  destroy`), a logical id the template lacks, a failed lookup or delete --
+  keeps the record and the ledger: the destroy exits 2, and the next
+  `cdkd deploy` takes the resource back by its token
+  ([#7710](https://github.com/go-to-k/cdkd/issues/7710)). FSx has no lookup by
+  token, so an FSx entry whose logical id the record names is left alone: a
+  killed FSx replacement's new file system goes unrecorded with the ledger (a
+  known residual). This needs `elasticfilesystem:DescribeFileSystems` and
+  `cloudfront:ListCloudFrontOriginAccessIdentities` /
+  `GetCloudFrontOriginAccessIdentityConfig` only when such an entry exists, and
+  `s3:ListBucketVersions` / `s3:GetObjectVersion` on the state bucket only when
+  a token holder is found (without them the record is kept). Residuals of that
+  history: on an unversioned bucket the earlier records are not there, so only
+  the event history speaks, and `cdkd events prune` (`all` / `keep N`) empties
+  it; a stack migrated from the legacy region-less key has no earlier versions
+  under the new key (its event history still covers it).
 - `s3:DeleteObject` on the ledger key is required wherever deleting the stack
   record is: a denied delete stops the command before the record is touched,
   even when no ledger exists, because S3 checks the permission first.
@@ -167,7 +197,11 @@ when it was first sent, written BEFORE the create is sent. It holds no secret.
 
 The write-ahead copy of a first deploy's `stackInstanceId`
 (`{"stackInstanceVersion": 1, "stackInstanceId": "<uuid>"}`), described with
-[schema version 13](#version-13-adds-stackinstanceid). It
+[schema version 13](#version-13-adds-stackinstanceid). A first deploy whose
+`AWS::StackId` derives from the id writes version 2, which adds
+`"stackIdFromInstance": true` ([schema version 16](#version-16-adds-stackidfrominstance));
+an older cdkd refuses a version 2 body rather than re-run the deploy with the
+`cdkd` tail. It
 exists only between a first deploy's first create and its first state save,
 or after such a deploy was interrupted. `s3:DeleteObject` on its key is
 required wherever deleting the stack record is: `deleteState` deletes it
@@ -411,10 +445,13 @@ region the CDK app declares.
 ## Schema version history
 
 
-Writers always emit the current version, `version: 15`. Readers accept every
+Writers emit `stateSchemaVersionFor(state)`: `version: 18` for a state that
+holds a `versionsSent` attestation, else `version: 17` for one that holds a
+`noEchoValueMacs` entry, `version: 16` otherwise. Readers accept every
 earlier version and upgrade it in memory; the next write persists the current
 shape. A binary that meets a version newer than it knows refuses the record
-with an "Upgrade cdkd" error.
+with an "Upgrade cdkd" error, unless the record names a `minReaderVersion` it
+reads ([below](#minreaderversion-reading-a-newer-record-read-only)).
 
 | Version | What it added |
 | --- | --- |
@@ -433,10 +470,118 @@ with an "Upgrade cdkd" error.
 | 13 | `stackInstanceId` and `retiredNameGenerations` on the stack, `nameGeneration` / `nameGenerationHigh` on each resource |
 | 14 | `unsettledProperties` on each resource |
 | 15 | `unsettledItems` on each resource |
+| 16 | `stackIdFromInstance` on the stack |
+| 17 | `noEchoValueMacs` on each resource; written only for a state that holds one, else 16 |
+| 18 | `referenceProvenance[token].versionsSent`; written only for a state that holds one, else 17 or 16 |
 
 `version: 2` and `version: 4` have no section of their own below: the first is
 the key layout every later section assumes, and the second is described with
 `imports` in the [schema reference](#stackstate-state-json).
+
+### `minReaderVersion`: reading a newer record read-only
+
+Issue [#6440](https://github.com/go-to-k/cdkd/issues/6440). `StackState.minReaderVersion` is the oldest
+schema version whose reader can READ the record correctly by ignoring the
+fields it does not know. It is not a version bump: ABSENT means it equals
+`version`, which is the strictest reading, so dropping it loses nothing. A
+writer omits it when it equals `version`, and this binary always omits it:
+`saveState` strips any value a state carries, because the record it writes
+holds only the fields of the version it stamps.
+
+`classifyStateRecordAccess(version, minReaderVersion)` (`src/types/state.ts`)
+decides what a binary may do with a record:
+
+| `version` | `minReaderVersion` | Access |
+| --- | --- | --- |
+| absent, or a version this binary reads | ignored | read and write |
+| a safe integer above `STATE_SCHEMA_VERSION_CURRENT` | a version this binary reads | read-only |
+| anything else | anything | refused ("Unsupported state schema version") |
+
+**Read-only loads are opt-in.** `getState(stack, region)` refuses a read-only
+record at `parseStateBody` with "written by a newer cdkd ... Upgrade cdkd", so
+every writer fails at its load, before any AWS call. Only a caller that passes
+`{ readOnly: true }` gets the record, marked with the enumerable symbol
+`READ_ONLY_STATE_MARK`: a `{ ...state }` copy carries it, and `JSON.stringify`
+skips it. `saveState` refuses a marked state, or one whose `version` is above
+this binary's newest (a `structuredClone` copy loses the mark but keeps the
+version), before any S3 call. The callers that opt in read a record they never
+save:
+
+- `cdkd diff` (`loadStateOrEmpty`, which adds a deploy-refusal reason, and the
+  nested-child walk in `build-tree.ts`)
+- `cdkd state show`, `state resources` and `state list`; `state info` reads the
+  raw `version` itself
+- cross-stack reads of another stack: `Fn::GetStackOutput` (same account and
+  `RoleArn`), `Fn::ImportValue`, the producer-state reads behind
+  `referenceProvenance`, and the export-index rebuild
+- deletion-safety scans of OTHER stacks: the active-import consumer scan
+  (`scanActiveConsumers`, behind `cdkd destroy`'s export-in-use refusal and
+  the deploy's check before it removes an export), the downstream-consumer
+  scan of `--recreate-via-*` (`findDownstreamConsumers`), the sibling scan of
+  orphan adoption and the foreign-holder scan of a journaled orphan
+- a nested stack's parent reading the child's outputs
+  (`readChildOutputsAsAttributes`), and the parent-chain reads of
+  `state destroy`'s termination-protection check (`protectedRootOf`, which
+  reads each parent's `terminationProtection`), `cdkd drift`'s producer
+  regions and `cdkd rollback`'s child preview
+- `cdkd local`'s state loader
+
+Every other caller keeps the default and fails closed. The refusal is PER
+RECORD, at that record's load:
+
+- A nested child is loaded by its own deploy, inside the parent's. `version` is
+  computed from each record's content (`stateSchemaVersionFor`), so a child can
+  be newer than its parent (today a child holding a `NoEcho` value MAC is 17, or
+  an attestation 18, under a 16 parent). An older binary deploying such a parent fails at the
+  child's load, after the parent's earlier resources ran, and the parent's
+  failure path handles it like any other failed nested row. Refusing at the
+  parent's load would cost one S3 read per child on every deploy.
+- A multi-stack deploy applies each stack in turn, so earlier stacks are
+  deployed before a later stack's newer record refuses. Asset publishing
+  (content-addressed uploads) can run before the engine's load too.
+
+This is how an unsupported record already behaves; the read-only class adds no
+new partial-deploy path.
+
+**The rule for a future bump.** Classify each new field by what an older binary
+does with it:
+
+1. **No bump.** Reading it as absent is correct, and a write that drops it
+   loses nothing a later reader needs. The field is ignorable in both directions.
+2. **Bump, `minReaderVersion` unchanged.** A reader that ignores the field still
+   reads the record correctly, but a write that drops it loses information.
+   Stamp the new `version` and keep `minReaderVersion` at the version the
+   record would otherwise be. Older binaries, from the release that includes
+   issue #6440 on, read it read-only.
+3. **Bump, `minReaderVersion` = the new version.** A reader that ignores the
+   field would read the record WRONGLY (a changed meaning, or a value a reader
+   must act on). Omit `minReaderVersion`; older binaries refuse the record.
+   Two classes always land here, even when reading around them is correct:
+   - **A field a reader must withhold, mask or redact, or metadata that marks
+     values as secret.** An older binary does not know to withhold it, and a
+     read-only load hands it on: `cdkd state show --json` prints a field it
+     does not know verbatim; a dependent stack's deploy resolves
+     `Fn::GetStackOutput` / `Fn::ImportValue` from a newer producer's record
+     and writes the value into its own `state.json` and into AWS; and the
+     export-index rebuild writes a newer record's outputs into the exports
+     index.
+   - **A field that holds a physical id, a protection flag or another claim
+     that a read-only caller above acts on** (the deletion-safety scans and
+     the parent-chain reads in the list above), which an older binary would
+     otherwise miss.
+
+The fields `minReaderVersion` names must hold for every record the writer
+stamps with that version, so a writer computes it from the record, as
+`stateSchemaVersionFor` computes `version`.
+
+**Separate gates stay separate.** The exports index (`indexVersion`), the
+create-token ledger (`create-tokens.json`) and the rollback journal
+(`journalVersion`) carry their own version numbers and their own refusals. They
+are separate objects, so a `state.json` bump changes none of them: a binary
+reading a newer record read-only still reads them as it does today. A change to
+one of their formats needs its own compatibility decision. The ledger and the
+journal are read only by the deploy, destroy and rollback that also write the
+record, which refuse a newer record first.
 
 ### Legacy layout (`version: 1`) — read path only
 
@@ -492,6 +637,11 @@ only where the template spells a `{{resolve:...}}` reference, so such a value
 is stored as AWS returned it, by design; see
 [`cdkd import`'s note on it](import.md#a-value-your-template-never-references-is-recorded-as-aws-holds-it)
 and [Values that are stored in the clear](state-management-secrets.md#values-that-are-stored-in-the-clear).
+A readback list element no template element resolved to that contains the
+text of a 1-3 character secret the template's references consumed is
+stored as `***` (fail closed: `upgrade` holding the secret `pg` cannot be
+told apart from `pgabc`), so `cdkd drift` reports such a resource's baseline
+as uncertified on every run.
 
 **v2 → v3 upgrade is automatic on the next `cdkd deploy`.** When the
 deploy engine loads state and finds resources without
@@ -634,8 +784,25 @@ its next write. The one alternative is a declared `normalizeCcPhysicalId` on
 the entry: a strict map from the Cloud Control id to the SDK provider's form,
 applied wherever a cc-api record reaches the SDK provider and persisted with
 `'sdk'` on the flip's write (`AWS::ECS::Service`, whose Cloud Control id is
-`<serviceArn>|<cluster>` and SDK id the bare ARN; issue
-[#5654](https://github.com/go-to-k/cdkd/issues/5654)). Either is a per-type
+`<serviceArn>|<cluster>` and SDK id the bare ARN, issue
+[#5654](https://github.com/go-to-k/cdkd/issues/5654); `AWS::ApiGateway::Authorizer`
+and `AWS::ApiGateway::Stage`, whose Cloud Control ids are
+`<restApiId>|<authorizerId>` and `<restApiId>|<stageName>` and SDK ids the
+bare second segment, issue [#6490](https://github.com/go-to-k/cdkd/issues/6490); the
+API Gateway v2 `Stage`, `Integration` and `Route`, whose Cloud Control ids are
+`<apiId>|<id>`, and `Authorizer`, whose Cloud Control id is
+`<authorizerId>|<apiId>`, each with the bare id as SDK id; and
+`AWS::AppSync::GraphQLApi` and `AWS::S3Vectors::VectorBucket`, whose Cloud
+Control ids are the ARN and SDK ids the bare API id and bucket name, issue
+[#6490](https://github.com/go-to-k/cdkd/issues/6490) batch 8). A normalizer
+whose SDK id is not inside the Cloud Control id also reads the record: its
+properties and the region, account and partition it lives in. It still checks
+the Cloud Control id's shape, and where the id and the properties name the
+same value it refuses a mismatch (`AWS::WAFv2::WebACL`, whose Cloud Control id is `<Name>|<Id>|<Scope>`
+and SDK id the web ACL ARN built from those; `AWS::CodeCommit::Repository`,
+whose Cloud Control id is the RepositoryId and SDK id the record's
+`RepositoryName`, a read through which must return that RepositoryId; issue [#6490](https://github.com/go-to-k/cdkd/issues/6490)
+batch 10). Either is a per-type
 empirical fact, not an argument, so each entry names an integration fixture
 that OBSERVED it on a live resource; a unit test refuses an entry whose
 fixture does not exist or has never run.
@@ -649,9 +816,10 @@ conditional the escape is:
   unaddressable via Cloud Control), `AWS::RDS::DBProxyTargetGroup` (the
   read and delete handlers cannot derive the proxy name from the
   TargetGroupArn), `AWS::Lambda::EventInvokeConfig` (every Cloud Control
-  update fails validation) and `AWS::Pipes::Pipe` (a Cloud Control UPDATE
+  update fails validation), `AWS::Pipes::Pipe` (a Cloud Control UPDATE
   cannot change a stream or broker source's write-only `SourceParameters`)
-  are the members today.
+  and `AWS::AppConfig::Environment` (Cloud Control's delete drops the
+  write-only `DeletionProtectionCheck`) are the members today.
 - **`'sdk-coverage'`** — Cloud Control manages the type, apart from at most a
   defect that only an update reaches, and is slower; cdkd has since gained full
   property coverage. The escape is
@@ -663,8 +831,33 @@ conditional the escape is:
   waits one deploy. `AWS::SNS::Topic`,
   `AWS::ElasticLoadBalancingV2::Listener`, `AWS::Lambda::WebFunctionRevision`,
   `AWS::Lambda::WebFunctionEndpoint`, `AWS::Lambda::NetworkConnector`,
-  `AWS::EFS::MountTarget`, `AWS::Route53::HostedZone` and `AWS::ECS::Service`
-  are the members today.
+  `AWS::EFS::MountTarget`, `AWS::Route53::HostedZone`, `AWS::ECS::Service`,
+  `AWS::ApiGateway::RestApi`, `AWS::EC2::SecurityGroup`,
+  `AWS::EC2::RouteTable`, `AWS::ElasticLoadBalancingV2::TargetGroup`,
+  `AWS::KMS::Key`, `AWS::SecretsManager::Secret`,
+  `AWS::Lambda::EventSourceMapping`, `AWS::IAM::Role`,
+  `AWS::IAM::ManagedPolicy`, `AWS::SQS::Queue`, `AWS::SSM::Parameter`,
+  `AWS::EC2::VPC`, `AWS::EC2::InternetGateway`, `AWS::EC2::NetworkAcl`,
+  `AWS::IAM::User`, `AWS::IAM::Group`, `AWS::IAM::InstanceProfile`,
+  `AWS::StepFunctions::StateMachine`, `AWS::Lambda::Url`,
+  `AWS::Cognito::UserPool`, `AWS::CloudFront::OriginAccessControl`,
+  `AWS::KMS::Alias`, `AWS::CloudFront::CloudFrontOriginAccessIdentity`,
+  `AWS::ServiceDiscovery::HttpNamespace`, `AWS::Glue::Database`,
+  `AWS::Glue::Job`, `AWS::ECR::Repository`, `AWS::Events::EventBus`,
+  `AWS::ServiceDiscovery::PrivateDnsNamespace`,
+  `AWS::Glue::Workflow`, `AWS::Glue::Crawler`,
+  `AWS::ElasticLoadBalancingV2::LoadBalancer`,
+  `AWS::ServiceDiscovery::Service`, `AWS::S3Tables::TableBucket`,
+  `AWS::BedrockAgentCore::Runtime`, `AWS::BedrockAgentCore::Evaluator`,
+  `AWS::ApiGateway::Authorizer`, `AWS::ApiGateway::Stage`,
+  `AWS::ApiGateway::Method`, `AWS::ApiGatewayV2::Stage`,
+  `AWS::ApiGatewayV2::Integration`, `AWS::ApiGatewayV2::Route`,
+  `AWS::ApiGatewayV2::Authorizer`, `AWS::AppSync::GraphQLApi`,
+  `AWS::S3Vectors::VectorBucket`, `AWS::WAFv2::WebACL`,
+  `AWS::CodeCommit::Repository`, `AWS::CloudFront::Distribution`,
+  `AWS::RDS::DBProxy`, `AWS::RDS::DBProxyEndpoint`, `AWS::Events::Archive`,
+  `AWS::Logs::DeliverySource`, `AWS::Logs::DeliveryDestination` and
+  `AWS::Logs::Delivery` are the members today.
 
 When a `'sdk-coverage'` flip is about to happen, `cdkd diff` annotates the
 resource `[returning to SDK provider]`, and `--pin-cc-api
@@ -896,8 +1089,38 @@ reports it; none holds any part of a value:
 | `noEchoLeaves` | the positions in `properties` (and so in `observedProperties`) stored as `***` because a `NoEcho` parameter, or an attribute declared `NoEcho`, supplied them; each position is a list of keys and array indexes |
 | `noEchoAttributeNames` | the record's own `attributes` its provider declared `NoEcho`: every attribute of a custom resource that answered `NoEcho: true`, a nested stack's masked outputs, and an attribute that echoes a `NoEcho` value. Each is stored as `***` whatever its type or length |
 | `noEchoExactEchoLeaves` | the `noEchoLeaves` positions, under a create-only property, at which AWS was seen to report exactly what cdkd sent (no version bump; see the table below) |
+| `observedMaskedLeaves` | the positions in `observedProperties`, under a key the template does not set, stored as `***` because the readback echoed a `NoEcho` value or a secret reference's plaintext there, or because the template removed a key the previous record held a secret at (#7602: kept, and re-masked on every readback, until the template sets the key again); `cdkd drift` reports them as `maskedEcho`, never as drift (no version bump: an older binary ignores the field and reports such a position as drift) |
 
 An ABSENT field means "not known", which is every record an older cdkd wrote.
+
+A custom resource's record also carries `typedPayloadLeaves` (issue #6309, no
+version bump): the positions in `properties` whose value its handler receives
+with its own JSON type, because an `Fn::GetAtt` served it. Every other number
+and boolean is sent as a string, as CloudFormation does. The `Update`
+payload's `OldResourceProperties` and the `Delete` payload read it; ABSENT
+keeps the previous rule (every number and boolean under an object a string, a
+list passed as it is).
+
+It also carries `customResourceStackId` (issue #7400, no version bump): the
+request `StackId` its `Create` was sent, which is this stack's `AWS::StackId`
+at that moment, so two stacks whose custom resources share a logical id no
+longer share one. Its `Update` and `Delete` send the recorded value as it is,
+never a recomputed one, because a handler can key what it writes on it (CDK's
+S3 notifications handler names each configuration `<StackId>-<hash>` and
+deletes every configuration under that prefix). ABSENT, which is every record
+an older cdkd wrote, sends the legacy `stack/cdkd-<logicalId>/cdkd` value the
+resource was created under. A downgrade is not safe for such a resource: a
+record this cdkd created and an older cdkd then updates or destroys is sent
+the legacy value, so the S3 notification update can fail and a destroy can
+leave its configuration behind. This caveat goes away at v1 (#6441).
+
+`cdkd import` records it on every custom resource it adopts from a
+CloudFormation stack, by `--migrate-from-cloudformation` (#7411) or from a
+same-named stack that stays live (#7478), as the `StackId` of the stack that
+owns the resource (a nested child's own stack ARN), which is what
+CloudFormation sent its `Create`. Only a resource imported under the physical
+id CloudFormation reports for it takes that value. Any other import keeps the
+value a record of the same physical id carried, and otherwise records none.
 
 #### How a deploy compares a masked value
 
@@ -943,8 +1166,10 @@ expired keeps the resource and warns, and
 One case the flag cannot catch: a provider whose readback right after a create
 reports exactly what was sent, while AWS normalizes the value later. Each
 rotation-free deploy then reads a different value and replaces the resource.
-cdkd stores nothing derived from the value, so it cannot tell this from a
-change; the stateful-resource guard still stops a stateful type.
+State holds nothing a reader could compare the value with (a `noEchoValueMacs`
+MAC needs the KMS key), and the MAC compares only what cdkd SENT, so it cannot
+tell this from a change; the stateful-resource guard still stops a stateful
+type.
 
 A stack whose resources read a `NoEcho` parameter, with nothing else changed,
 is reported as `No changes`: those resources are compared as above and do not
@@ -1439,7 +1664,7 @@ names, and a later deploy back to the recorded template would diff empty and
 leave AWS on the other side. A v13 document is read unchanged (nothing
 unsettled).
 
-### `version: 15` adds `unsettledItems` (current writers)
+### `version: 15` adds `unsettledItems`
 
 Schema `version: 15` adds `ResourceState.unsettledItems` (issue
 [#5498](https://github.com/go-to-k/cdkd/issues/5498)): per member path, the
@@ -1481,9 +1706,95 @@ A bump: an older binary rewriting the record would drop the items, and the
 next deploy would keep an index or metric the failed update added. A v14
 document is read unchanged (no items).
 
+### `version: 16` adds `stackIdFromInstance`
+
+Schema `version: 16` adds `StackState.stackIdFromInstance` (issue
+[#6170](https://github.com/go-to-k/cdkd/issues/6170)). CloudFormation's stack
+id ends in a per-stack UUID, and CDK apps cut a unique name suffix out of it
+(`Fn.select(2, Fn.split('/', Aws.STACK_ID))`, then a `-` split). cdkd ended it
+in the constant `cdkd`, so that suffix was the same for every stack, or an
+`Fn::Select` index past the end.
+
+A stack marked `true` has an `AWS::StackId` ending in a UUID derived one-way
+from its `stackInstanceId`: the first 16 bytes of
+`sha256("AWS::StackId" NUL id)` with the UUID version and variant bits set. It
+is computed from the record alone, so resolving it costs no AWS call. The id
+itself is still never logged, and the digest does not disclose it.
+
+#### Where the marker comes from
+
+| Situation | Marker |
+| --- | --- |
+| A first deploy | Set. The deploy settles the id before its conditions, diff and approval table run, so each sees the tail its creates are sent with; the write-ahead sibling records the flag (version 2). |
+| A re-run of an interrupted first deploy | Copied from the sibling it reads back: version 2 sets it, a version 1 sibling (an older cdkd's) leaves it unset, so the re-run names resources as the interrupted run did. |
+| `cdkd import` creating a record | Copied from such a sibling the same way; unset when there is none. |
+| Any existing record | Never added: its resources were named from `cdkd`, and changing the value would replace them. |
+
+A marker that is not `true`, or one beside a missing id, refuses rather than
+fall back to `cdkd`. Deploy, `cdkd diff` (its nested rows too), `cdkd import`,
+`cdkd export` and `cdkd scrub` read the tail from the same record through the
+resolver context's `stackIdTail`. `cdkd diff` of a stack with no record yet
+resolves `cdkd`, since the id that names it does not exist until the first
+deploy, and a first `cdkd deploy --dry-run` previews a candidate UUID the real
+deploy does not reuse.
+
+A bump, for v10's reason: an older binary rewriting the record would drop the
+marker, and the next deploy would resolve `AWS::StackId` back to `.../cdkd`.
+Every field-enumerating writer carries it through `stackInstanceIdCarriedFrom`.
+A v15 document is read unchanged.
+
 ## Fields added without a version bump
 
 
+
+### `version: 17` adds `noEchoValueMacs` (written only with a MAC)
+
+Schema `version: 17` adds `ResourceState.noEchoValueMacs` (issue
+[#6146](https://github.com/go-to-k/cdkd/issues/6146)), described under
+[`noEchoValueMacs`](#noechovaluemacs-version-17-conditional). Unlike every
+earlier bump it is conditional: a save writes `version: 17` only when some
+record of the state (a resource, an `orphans` entry's record, a
+`supersededResources` entry) carries the field, and `version: 16` otherwise.
+
+A bump, because an older binary mishandles the field. Its failed update
+writes the pre-update record back verbatim (its failure save keeps the record
+it loaded, unknown fields included) after the provider may already have sent
+a new value, so the record would keep the MAC of the old value while AWS holds
+the new one. A later deploy by this binary with the old value would then match
+that MAC on a key AWS does not report and skip a real change. An older binary
+now refuses such a state with "Upgrade cdkd" instead.
+
+The cost is that a stack holding a MAC can no longer be deployed or read by an
+older cdkd until no record holds a MAC (a failed update or a rollback drops
+the MACs it covers, and so does removing the `NoEcho` read; the next save then
+writes 16). An older-binary CONSUMER of such a stack is refused too: a
+cross-stack or cross-account `Fn::GetStackOutput` reading its state, or a
+nested-stack parent of a child holding a MAC, gets "Upgrade cdkd". Because the
+bump is conditional, a
+stack with no `NoEcho`-fed property, or in a region without the key, keeps
+writing `version: 16` and stays readable by older binaries. A v16 document is
+read unchanged (no MACs).
+
+### `version: 18` adds `versionsSent` (written only with an attestation)
+
+Schema `version: 18` adds `ReferenceProvenance.versionsSent` (issue
+[#6824](https://github.com/go-to-k/cdkd/issues/6824)): on a token under a
+measured write-only key (a password Cloud Control re-sets on every re-send),
+the writer's attestation that the single recorded version is the one it SENT.
+An update leaves such a key out of the patch only while the version this
+deploy resolved equals that attested version; every send of another version
+first persists the entry without its version arm (the write-ahead), so a
+failed or killed send leaves nothing to trust.
+
+A bump for v17's reason. An older binary sends a rotated password without the
+write-ahead, and a kill (which writes nothing) or its failure save (which keeps
+the record it loaded, unknown fields included) leaves the attestation naming a
+version AWS no longer holds; moving the secret back to that version would then
+leave the password unsent. Conditional like 17: a save writes `version: 18`
+only when some record carries an attestation, so a stack holding no
+secret-referenced measured write-only key stays at 17 or 16 and readable by
+older binaries. A v17 document is read unchanged (nothing attested: the first
+deploy re-sends and attests).
 ### `skippedOutputs` (informational, no version bump)
 
 An Output the deploy could NOT resolve is SKIPPED — warned about when the
@@ -1609,6 +1920,180 @@ the condition's FALSE branch, as before
   scrub, orphan rewrite, `state refresh-observed`) may carry it, since none of
   them changes a definition or an input the fingerprint covers.
 
+### `noEchoValueMacs` (version 17, conditional)
+
+Per top-level property that reads a `NoEcho` parameter, per such parameter,
+`kms-hmac-sha256:<keyArn>:<base64>`: KMS `GenerateMac` (`HMAC_SHA_256`) under
+`alias/cdkd-noecho-mac` (created by the first deploy that needs one, one per account and region) over
+`cdkd-noecho-mac/v1 \0 <stack binding> \0 <parameter> \0 <s|j> \0 <value>`
+(`s` and a string, `j` and the JSON text of anything else). The stack binding
+is `instance \0 <stackInstanceId>`, or `legacy \0 <stackName> \0 <region>` for a
+stack with no instance id.
+
+- **Written** by every save of a record the deploy wrote (create, in-place
+  update, replacement), from the run's MACs: one `GenerateMac` per `NoEcho`
+  parameter per run, memoized, the first resolving the alias to the key ARN and
+  the rest in parallel (a failed one costs only its parameter), and only once a
+  resource reading one is provisioned. A key the update did not send keeps its
+  previous entry: a REST API `Body` the provider left unsent and an RDS restore
+  key (`UpdateContext.keptNoEchoOnlyProperty`), and a create-only key. A
+  record the deploy did not write carries the field.
+- **Dropped** for the keys an update was handed when that update fails (AWS
+  may hold either value), and wholly by a rollback revert or re-create, which
+  sends AWS's value at a `NoEcho` position rather than the one the MAC
+  describes. `cdkd drift --revert` refuses a masked write-only key and carries
+  the field.
+- **Read** by the UPDATE arm only for a key AWS does not report: a readback
+  found it absent, or, when nothing was read because something else moved, the
+  type's schema declares it write-only. An equal MAC settles it like a
+  confirmed readback, a different one sends it as a change (never a
+  NoEcho-only one, so the REST API `Body` is put). A verdict needs the key's
+  template text unmoved (the record's text fingerprint), every fresh `NoEcho`
+  leaf at a position where the template reads a `NoEcho` parameter, and an
+  entry naming exactly the parameters the key reads under the same key ARN. An
+  equal MAC settles a key that reads nothing but `NoEcho` parameters, literals
+  and the stack's constant pseudo parameters (a `{{resolve:...}}` token only as
+  a leaf of its own). A key that also reads other inputs settles only through
+  the entry's input binding (below). Anything else is no verdict: the pre-#6146 behaviour (a re-send; the REST API
+  `Body` stop-gap). `cdkd diff` marks a top-level stack's schema write-only
+  property whose MAC differs as changed under the same guards, and makes no
+  KMS call unless a record carries the field.
+- **Input binding** (`cdkd:inputs`, no version bump): for a key that also
+  reads other inputs (a REST API `Body` with an `Fn::GetAtt` Lambda
+  integration, a password joined with an endpoint), the entry holds
+  `{ "fingerprint": "inputs-sha256:...+sha256:..." }`, the key's input
+  fingerprint as the deploy that sent the value resolved it. It is written
+  only when every input other than the entry's `NoEcho` parameters was
+  resolved and hashed, and only beside the same save's
+  `maskedPropertyInputFingerprints` entry for the key (equal to it; a
+  template whose text holds a secret's value has none, so gets no binding).
+  An input kept as written (a secret-reading or custom resource attribute, a
+  nested output not classed clean, a cross-stack read named by a secret, a
+  parameter carrying a reference, a `{{resolve:...}}` reference joined into a
+  leaf) is no proof that it did not move; a template leaf holding a reference
+  no intrinsic joins is compared as its text, as for a key reading only
+  `NoEcho` parameters. An equal MAC settles the key
+  only when today's fingerprint is also fully resolved and equal to the
+  binding. The binding is rebuilt with the MACs and kept with them when a key
+  is left unsent; it is never re-baselined, unlike
+  `maskedPropertyInputFingerprints`, so it always describes the send the MACs
+  describe. It hashes no `NoEcho` value: those stay as their `Ref`.
+  No bump: the member is an OBJECT, and an older binary reads only an entry's
+  STRING members, so it never counts it. Every entry it rebuilds or keeps
+  drops the binding (a missing binding is the behaviour without one), and a
+  record it does not write keeps the binding beside the MACs it describes.
+  `cdkd diff` also marks such a key whose MAC differs as changed when its
+  other inputs resolve to values holding no `NoEcho` value.
+- **Passed-secret MACs** (`cdkd:passed`, issue #7050): in a
+  nested child, a key the record holds masked that reads a parameter the
+  parent passed as `secret` (`passedParameterClasses`) gets
+  `{ "fingerprint": "inputs-sha256:...", "macs": { "<Parameter>": "kms-hmac-sha256:..." } }`.
+  The MACs use the same key and message as the `NoEcho` ones. The fingerprint is
+  the key's input fingerprint, stamped only when every input other than
+  those parameters and `{{resolve:...}}` text was resolved and hashed, and
+  only while equal to the same save's `maskedPropertyInputFingerprints`
+  entry. The input walk keeps such a parameter as written, so the
+  fingerprints alone hash the same whatever its value. The deploy's plan and
+  its update path (`movedMaskedProperties`) count the key unchanged only
+  when the binding equals today's and every MAC equals today's. A differing
+  MAC is a move. With no usable MAC, the key's recorded input fingerprint
+  decides: if it differs from today's, the key is a move. If it is equal,
+  or none is recorded (it is then re-baselined to today's), the key is
+  unchanged and the plan warns, naming the resource and the key, never a
+  value. A move would never settle there: a stateful create-only key
+  (RDS `DBName`) is refused, and only a sent value gets a MAC. A record
+  holding no member for the key (written before #7050, with no KMS, or by
+  an older binary's rebuild that dropped it) is backfilled: the same deploy
+  stamps today's member, bound to the input fingerprint the record holds or
+  the plan re-baselines, and the key is compared from then on. With no KMS
+  this run, or in a dry run, nothing is stamped, and the warning repeats on
+  every deploy. A member that exists but proves nothing (malformed, under
+  another key, bound to another input fingerprint, or no KMS this run) is
+  never backfilled. It warns on every deploy until the key is sent again. A
+  key whose other inputs are not all proven (kept as written, or unknown
+  here) can bind no MAC: it is a move only when its recorded input
+  fingerprint differs from today's. Otherwise it is unchanged, warned of on
+  every deploy, and re-baselined when it holds no input fingerprint. A
+  masked key with no passed-secret parameter whose inputs prove nothing
+  either way is likewise compared masked by the plan, with the same
+  warning, where the plan's own value holds a mask too, or where it is in
+  the clear but the template spells a `{{resolve:...}}`. A plan value in
+  the clear is compared as is when the template spells no reference, or
+  when the record's mask is a `NoEcho` leaf's (`noEchoLeaves`), so a value
+  whose `NoEcho` was removed and then changed is planned. Such a stale
+  `NoEcho` leaf is decided by the engine's readback alone: its input
+  fingerprint is never re-baselined (stamped unsent, it would read a later
+  deploy unchanged), and a recorded one that differs is no move (it hashed
+  the `NoEcho` input as written). Only that non-proof is dropped: a key
+  whose text fingerprint moved (the template itself was edited), or whose
+  public `ssm` value moved, or whose passed-secret value MAC proves a
+  move, is still a move. A key that holds another masked leaf is re-hashed
+  with some of the parameters its stale leaves read kept as written, as the
+  record hashed the ones that were `NoEcho` then (every subset, largest
+  first, since a plain parameter beside them was hashed by its value).
+  Equal to the recorded input fingerprint, only the stale leaves moved and
+  the readback decides them (the settle re-stamps today's fingerprint, so
+  the next deploy compares it). A parameter the key also reads outside its
+  stale leaves (a live `NoEcho` sibling's, say) is never kept as written on
+  the hash's word, since no readback compares it there: a match only with
+  it kept as written makes the key UNPROVABLE (no value MAC decides it: a
+  parameter's MAC is recorded only while it is `NoEcho`). An unprovable key
+  is treated as unchanged from its record and warned of on every deploy,
+  naming the resource and the key, never a value: it is never refused, its
+  stale leaves stay marked, and its input fingerprint is never re-stamped,
+  so no stamp ever rests on that evidence. A create-only key is then never
+  sent, so a change to such a parameter is not applied there (the warning
+  names the `--recreate-via-*` remedy); an updatable one is decided by its
+  readback. When no subset matched, it is a move (its input fingerprint
+  still covers that leaf's inputs), refused or sent as the plan reports it.
+  Known limit: the whole set of the stale leaves' parameters, with and
+  without the ones the key also reads outside them, is always tried; the
+  walk over their other subsets stops after 1024 re-hashes (every subset of
+  up to ten parameters) and then reads the key as a move, never unchanged,
+  so a key whose stale leaves read more parameters than that, some of them
+  plain when recorded (the matching subset is then a strict one), can be
+  refused (create-only) or sent on every deploy. The plan needs no such
+  drop: the stale leaf's key is planned from its masked record anyway. An
+  updatable key is sent, as
+  any planned key is, and its record settles. For a create-only key, a
+  readback holding today's value settles the leaf and unmarks it; one
+  holding another value, which the provider reports exactly, is a change
+  (a stateful key is refused); with no usable readback the deploy warns on
+  every run that the value is not applied, and the plan keeps showing it.
+  A key the `NoEcho`
+  comparison already masked (its value MAC proved it) is not warned of. An unsent key carries its previous member. A
+  sent key with no new member (no KMS this run) carries it only while it is
+  bound to the input fingerprint the same save stamps. Otherwise the key
+  holds none, and the next run with the MACs backfills it once. A failed
+  update, or a written record with no template, leaves
+  `{ "fingerprint": "cdkd:dropped" }`. So outside such a send, a key that
+  once held a member never reads as one that never had one, and the
+  backfill fires at most once per record. The entry may hold no `NoEcho`
+  MAC at all. An older binary never reads the object member. `cdkd diff`
+  holds no passed-secret MACs, and a nested child's preview holds no input
+  fingerprints either, so it shows such a key as a change whether or not
+  its value moved. It never hides a move; the deploy decides with its MACs.
+  An entry holding only this member
+  still sets `noEchoValueMacs`, so a save of such a nested child writes
+  [`version: 17`](#version-17-adds-noechovaluemacs-written-only-with-a-mac)
+  where it would otherwise write 16, and a binary older than #6146 refuses
+  that child's state. That bump is kept on purpose: the older binary's failure
+  save would carry these MACs verbatim past a value it had sent, the hazard
+  the version 17 section describes.
+- **Not an oracle**: testing a guess needs `kms:GenerateMac` on the key, which
+  reading `state.json` (a cross-account `Fn::GetStackOutput` consumer, a
+  noncurrent S3 version) does not grant. This is why it is not the salted
+  hash #3729 rejected.
+- **Version 17, written only with a MAC**: see
+  [`version: 17`](#version-17-adds-noechovaluemacs-written-only-with-a-mac). The
+  older-binary path the bump fences is a FAILED update, whose failure save
+  writes the pre-update record back verbatim. Every other older path is safe on
+  its own: a successful create, update or replacement rebuilds the record field
+  by field and drops the field; a rollback revert or re-create refuses to send
+  a key AWS does not report (the only kind a MAC decides); and a writer that
+  spreads a record without sending (a no-change skip, an attribute-only
+  update) leaves the MAC true.
+
 ### `maskedPropertyFingerprints` / `maskedPropertyInputFingerprints` (no version bump)
 
 A property whose resolved value carries a secret in a form state cannot
@@ -1632,6 +2117,23 @@ CloudFormation does.
   cross-stack read, and the branch an evaluated condition selects. So a new
   parameter value, a replaced resource's new name and a flipped condition
   are sent too.
+- `maskedPropertyReferenceFingerprints` (`refs-sha256:`, then after a `+`
+  the property's input fingerprint, or its text hash when the record holds
+  none, issue #7050) is written for a property whose template spells a
+  plain `{{resolve:ssm:...}}` reference, or one whose name an intrinsic
+  assembles (`Fn::Sub` / `Fn::Join` over a parameter, the CDK
+  `valueForStringParameter` shape: its tokens are read from the input walk's
+  resolved form). It hashes each such reference with the PUBLIC
+  (`String` / `StringList`) value it resolved to, so a changed public
+  parameter is sent: CloudFormation documents the skip of a value change
+  only for Secrets Manager and `ssm-secure`. A `SecureString` read through
+  `ssm` enters as a marker, and `secretsmanager` / `ssm-secure` references
+  are left out. A value that cannot be told (no proof, as for a read in a
+  producer's other region, or a name that stays assembled) enters as an
+  `unknown` marker: the first deploy that meets it, like one reading a
+  record without the entry or with one bound to another input or text
+  fingerprint, plans the property as changed; once stamped it settles on the
+  text and input comparison.
 
 Secrets stay in their template form and never reach the hash, decided by
 where an input comes from, never by comparing its value with a secret it did
@@ -2212,10 +2714,13 @@ interface ResourceState {
   noEchoLeaves?: (string | number)[][]         // v11+: positions in `properties` stored as `***` for a NoEcho value
   noEchoAttributeNames?: string[]              // v11+: `attributes` the provider declared NoEcho, each stored as `***`
   noEchoExactEchoLeaves?: string[][]           // optional, no bump: `noEchoLeaves` positions AWS reports exactly
-  referenceProvenance?: Record<string, ReferenceProvenance> // v12+: token → { region?, versions?, readVersions? }; absent = not known
+  observedMaskedLeaves?: (string | number)[][] // optional, no bump: `observedProperties` positions under template-absent keys stored as `***` (issue #7158)
+  referenceProvenance?: Record<string, ReferenceProvenance> // v12+: token → { region?, versions?, readVersions?, versionsSent? (v18+, written only with one) }; absent = not known
   acceptedCreateOnlyDrops?: string[] // optional, no bump: create-only properties the SDK route was told to drop, so never sent
   maskedPropertyFingerprints?: Record<string, string> // optional, no bump: per property `properties` holds as `***`, a hash of its template text (issue #4451)
   maskedPropertyInputFingerprints?: Record<string, string> // optional, no bump: per such property, a hash of its template value with its non-secret inputs resolved, bound to the text hash (issue #4543)
+  maskedPropertyReferenceFingerprints?: Record<string, string> // optional, no bump: per such property spelling (or assembling) a plain `ssm` reference, a hash of each with its public value, bound to the input fingerprint or else the text hash (issue #7050)
+  noEchoValueMacs?: Record<string, Record<string, string | { fingerprint: string; macs?: Record<string, string> }>> // v17+, written only with a MAC: per property reading a NoEcho parameter, per parameter, a KMS HMAC of the value last sent (issue #6146); `cdkd:inputs` binds it to the input fingerprint it was sent with (no bump, issue #6209); `cdkd:passed` holds the MACs of passed-secret nested-child parameters a masked key reads (issue #7050; an entry holding only it still writes v17)
   secretNamedAttributes?: string[] // optional, no bump: on a nested-stack row, the `Outputs.<Key>` attributes holding a child resource's name taken from a secret; keys only, read only to mask log lines (issue #3869)
   nameGeneration?: number                      // v13+, id stacks only: the generation its generated name was derived at; absent = 0
   nameGenerationHigh?: number                  // v13+, id stacks only: the highest generation a replacement created, when above nameGeneration (a rollback restored this record); absent = none
@@ -2311,8 +2816,9 @@ tell, so:
   the new value with the old one. If AWS already holds exactly the new value
   there, the consumer is not replaced: it is updated in place when something
   else about it changed, and left alone when nothing did. The readback is
-  compared in memory and never stored, so nothing derived from the value lands
-  in state. The consumer is still REPLACED (or, for a stateful type, the deploy
+  compared in memory and never stored; the only value-derived field in state
+  is `noEchoValueMacs`, a KMS keyed MAC of a `NoEcho` PARAMETER value, never of
+  a custom resource's. The consumer is still REPLACED (or, for a stateful type, the deploy
   stops and asks for `--force-stateful-recreation`) whenever the readback cannot
   confirm the value: AWS holds a different one, the resource type has no
   readback, or the read fails. The deploy log says which, as a warning. A
@@ -2501,14 +3007,22 @@ anything; the table is here because the difference is visible when you compare
 | `AWS::AppSync::DataSource` | the data source **ARN** |
 | `AWS::AppSync::Resolver` | the resolver **ARN** |
 | `AWS::EC2::EIP` | the public IP (the segment before the first `\|`) |
+| `AWS::EC2::VPCGatewayAttachment` | `IGW\|<vpcId>` or `VGW\|<vpcId>`, by the stored gateway id's `igw-` / `vgw-` prefix; a Cloud-Control-routed id already has that shape |
 | `AWS::Glue::Table` | the table name — everything after the recorded `DatabaseName` and its `\|`, so a table named `a\|b` resolves to `a\|b` |
 | `AWS::Route53::RecordSet` | the record **name**. A three-part id returns its middle segment without reading state. When the name itself contains `\|` (a longer id), it is everything between the first and the last `\|`, only when that matches the recorded `Name` and the last segment the recorded `Type`; an id that does not match passes through raw |
-| `AWS::S3Tables::Namespace` | the namespace name (the segment after the last `\|`) |
+| `AWS::S3Tables::Namespace` | the stored composite, `<tableBucketARN>\|<namespace>`, unchanged; a Cloud-Control-routed id (`<namespace>\|<tableBucketARN>`) is reordered to it |
 | `AWS::S3Tables::Table` | the table **ARN**, from the recorded `TableARN` attribute; a Cloud-Control-routed table's physical id is already the ARN |
 
 The three `AWS::AppSync::*` children and an SDK-routed `AWS::S3Tables::Table`
 are the cases where the `Ref` value is not a segment at all: cdkd recovers the
-ARN from the attribute the provider records.
+ARN from the attribute the provider records. Three types with a non-composite id
+take the same recovery: `AWS::AppSync::GraphQLApi` (stored id: the API id; `Ref`:
+the recorded `Arn`), `AWS::S3Vectors::VectorBucket` (stored id: the bucket
+name; `Ref`: the recorded `VectorBucketArn`) and `AWS::Batch::JobDefinition`
+(stored id: the job definition name; `Ref`: the recorded `JobDefinitionArn`, the
+revision ARN). A job definition update registers a new revision, so a resource
+or output reading its `Ref` or `Fn::GetAtt JobDefinitionArn` is re-resolved
+after the update.
 `cdkd import` records the same attribute a fresh deploy does — it reconstructs
 the ARN from the composite id you supply — so an adopted child's `Ref` and
 `Fn::GetAtt` resolve immediately.
@@ -2517,7 +3031,11 @@ Some records can still lack the attribute. `Ref` on such a record falls back to
 the raw composite id, except for an `AWS::S3Tables::Table` (one created by a
 cdkd older than v0.201.0): its `Ref` is read like `Fn::GetAtt TableARN`, so the
 re-read below applies to it too, and a `Ref` the re-read cannot answer is
-refused rather than served the composite id. For `Fn::GetAtt` on the ARN attribute, `cdkd deploy`
+refused rather than served the composite id. A GraphQL API, vector bucket or
+job definition recorded without its ARN is resolved through `Fn::GetAtt
+VectorBucketArn` / `Fn::GetAtt JobDefinitionArn` (re-read from AWS as below) /
+`Fn::GetAtt Arn` (built from the API id, account and region), and is refused
+rather than served its bare id or name. For `Fn::GetAtt` on the ARN attribute, `cdkd deploy`
 re-reads the resource from AWS once and records the real ARN; when that read
 cannot supply one it FAILS rather than serving a value CloudFormation would not
 return. The records are:

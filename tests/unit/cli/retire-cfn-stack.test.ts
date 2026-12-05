@@ -1467,7 +1467,7 @@ describe('retireCloudFormationStack (nested-stack-aware path)', () => {
   });
 
   // The TWIN of the test above, and the only thing fencing the lazy arm at
-  // `retire-cfn-stack.ts`'s `resourceTree ?? (await
+  // `retire-cfn-stack/prepare.ts`'s `resourceTree ?? (await
   // getCloudFormationResourceTree(...))`. Issue #2572 removed `cdkd migrate`,
   // which was the only caller that omitted `resourceTree` -- `cdkd import`'s
   // migration path always supplies it -- so the arm survives on its CONTRACT
@@ -1738,6 +1738,25 @@ describe('prepareCloudFormationStackRetirement / deleteRetiredCloudFormationStac
     expect(calls.map((c) => c.name).at(-1)).toBe('DeleteStack');
     expect(calls.at(-1)!.input).toEqual({ StackName: 'S' });
     expect(waitDeleteMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('claims cdkd manages every resource only when the import left none unmanaged (#7402)', async () => {
+    infoSpy.mockReset();
+    warnSpy.mockReset();
+    const { client } = buildCfnClient({ DeleteStack: {} });
+    await deleteRetiredCloudFormationStack('S', client as never);
+    expect(infoSpy.mock.calls.flat().join('\n')).toContain(
+      'AWS resources are now solely managed by cdkd.'
+    );
+    expect(warnSpy).not.toHaveBeenCalled();
+
+    infoSpy.mockReset();
+    await deleteRetiredCloudFormationStack('S', client as never, 2);
+    const warned = warnSpy.mock.calls.flat().join('\n');
+    expect(warned).toContain(
+      '2 resource(s) it held have no cdkd record (warned above) and are managed by neither CloudFormation nor cdkd'
+    );
+    expect(infoSpy.mock.calls.flat().join('\n')).not.toContain('solely managed by cdkd.');
   });
 
   it('reports templateUpdated=false only when no update completed', async () => {

@@ -14,7 +14,9 @@
  *     wide defaults, etc.) that cdkd never set; treating those as drift
  *     would fire false positives on every resource. Mirrors the diff
  *     calculator's "keys-only-in-old-side ignored" rule, but applied in
- *     the opposite direction (state is now the authoritative side).
+ *     the opposite direction (state is now the authoritative side). Nested
+ *     objects follow the same rule unless `unionWalkObjects` or a declared
+ *     `unionWalkPaths` subtree says otherwise (see below).
  *   - Nested objects are compared structurally — a property change deep
  *     inside (`VersioningConfiguration.Status`) surfaces with the dotted
  *     path so the CLI output points at exactly the leaf that drifted.
@@ -23,14 +25,24 @@
  *     (we do not synthesize per-index drift entries — that's not useful
  *     output).
  */
-
+import { mentionsDynamicReference } from '../deployment/secret-redaction/recorded-secrecy.js';
 import {
   canonicalizeIdArraysDeep,
   canonicalizeTagListsDeep,
   canonicalizeUnorderedArraysAtPaths,
   matchesPathPrefix,
+  orderSignificantIdArrayPaths,
 } from './drift-normalize.js';
 import { hasPlainPrototype } from '../utils/own-keys.js';
+import { registryDriftUnorderedPaths } from '../provisioning/registry-unordered-paths.js';
+import { canonicalPolicyDocument, isPolicyDocument } from './drift-unordered-policy-normalize.js';
+import {
+  NOT_A_POLICY_PATH,
+  canonicalPolicyFoldForm,
+  policyFoldLeafEqual,
+  isOmittedVersionDefault,
+  isVerbatimStatementPath,
+} from './drift-verbatim-paths.js';
 
 /**
  * A single property-level drift between state and AWS-current.
@@ -83,7 +95,27 @@ export interface PropertyDrift {
  * `TargetGroup.Targets`, issue #1620, ordered by a key-order-independent
  * canonical serialization). Those are sorted on BOTH sides before comparison
  * so an AWS-side reorder is not phantom drift. Path matching uses the same
- * prefix rule as `ignorePaths`.
+ * prefix rule as `ignorePaths`. With `options.resourceType`, every array the
+ * type's registry schema marks `insertionOrder: false` is added to them
+ * (`registryDriftUnorderedPaths`, go-to-k/cdkd#7271, #7274), whichever
+ * provider reads the record: CloudFormation drift detection compares those
+ * lists as sets on every type.
+ *
+ * `options.unionWalkPaths` names subtrees walked by the key UNION even when
+ * `unionWalkObjects` is off: properties whose readback echoes the template
+ * verbatim (`verbatimEchoDriftKeys`, go-to-k/cdkd#6622), where a key only AWS
+ * holds can only have been added out of band. Same prefix rule. At
+ * `<entry>.Statement` a statement object equals a one-element list holding it
+ * (go-to-k/cdkd#6624), and at and under it the measured policy-statement folds
+ * apply (`canonicalPolicyFoldForm`, go-to-k/cdkd#6852), so entries must be
+ * `verbatimEchoDriftKeys` values: a non-verbatim entry would take the folds too.
+ *
+ * `options.resourceType` keeps that type's ORDER-SIGNIFICANT id/ARN lists
+ * (Lambda `Layers`, go-to-k/cdkd#6761) out of the id/ARN sort, on both sides.
+ * A caller comparing a resource type should always pass it: without it a
+ * reordered list compares equal. Two IAM policy documents, of any type, in
+ * either form and at any depth, compare with their unordered lists as sets
+ * (`deepEqual`, go-to-k/cdkd#7264, #7761).
  */
 export function calculateResourceDrift(
   stateProperties: Record<string, unknown>,
@@ -92,23 +124,32 @@ export function calculateResourceDrift(
     ignorePaths?: readonly string[];
     unionWalkObjects?: boolean;
     unorderedPaths?: readonly string[];
+    unionWalkPaths?: readonly string[];
+    resourceType?: string;
   }
 ): PropertyDrift[] {
   const drifts: PropertyDrift[] = [];
   const ignore = options?.ignorePaths ?? [];
   const union = options?.unionWalkObjects ?? false;
-  const unordered = options?.unorderedPaths ?? [];
+  const schemaUnordered =
+    options?.resourceType === undefined ? [] : registryDriftUnorderedPaths(options.resourceType);
+  const unordered =
+    schemaUnordered.length === 0
+      ? (options?.unorderedPaths ?? [])
+      : [...new Set([...(options?.unorderedPaths ?? []), ...schemaUnordered])];
+  const unionPaths = options?.unionWalkPaths ?? [];
+  const orderedIdPaths = orderSignificantIdArrayPaths(options?.resourceType);
   // Canonicalize tag lists and AWS resource-id/ARN arrays on BOTH sides before
   // any comparison. AWS does not guarantee element ordering across reads, so a
   // reorder between the deploy-time observedProperties snapshot and a later
   // drift read would otherwise surface as phantom drift (the deepEqual walk
   // below compares arrays positionally). See drift-normalize.ts.
   stateProperties = canonicalizeUnorderedArraysAtPaths(
-    canonicalizeIdArraysDeep(canonicalizeTagListsDeep(stateProperties)),
+    canonicalizeIdArraysDeep(canonicalizeTagListsDeep(stateProperties), orderedIdPaths),
     unordered
   ) as Record<string, unknown>;
   awsProperties = canonicalizeUnorderedArraysAtPaths(
-    canonicalizeIdArraysDeep(canonicalizeTagListsDeep(awsProperties)),
+    canonicalizeIdArraysDeep(canonicalizeTagListsDeep(awsProperties), orderedIdPaths),
     unordered
   ) as Record<string, unknown>;
   // Top-level walk is intentionally state-keys-only even with union mode:
@@ -119,7 +160,7 @@ export function calculateResourceDrift(
   // deeper, on map-shaped values (Environment.Variables, etc.).
   for (const key of Object.keys(stateProperties)) {
     if (isIgnoredPath(key, ignore)) continue;
-    diffAt(key, stateProperties[key], awsProperties[key], drifts, ignore, union);
+    diffAt(key, stateProperties[key], awsProperties[key], drifts, ignore, union, unionPaths);
   }
   return drifts;
 }
@@ -151,16 +192,29 @@ export function calculateResourceDrift(
  * cluster setting) is still compared, so a console-side change to it still
  * surfaces as drift.
  *
+ * A DECLARED key is compared, so a group's non-empty inline rule list is not
+ * skipped here: the rules a sibling `AWS::EC2::SecurityGroupIngress` /
+ * `SecurityGroupEgress` owns are dropped from it instead
+ * (`provisioning/sg-sibling-rules.ts`, go-to-k/cdkd#6418).
+ *
  * Returned keys are fed into `calculateResourceDrift`'s `ignorePaths`, so
  * they are excluded as whole subtrees from detection — and therefore from
  * `--revert` / `--accept`, which operate on the detected changes.
+ *
+ * `comparedKeys` names undeclared keys that are compared even when captured
+ * empty: keys of this resource type that no other resource or AWS fills, so
+ * a value appearing there was added outside cdkd (go-to-k/cdkd#6651). The
+ * caller supplies them from the per-type table
+ * `undeclaredEmptyComparedDriftKeys` (`cli/commands/drift/baseline-keys.ts`).
  */
 export function undeclaredEmptyObservedKeys(
   observed: Record<string, unknown>,
-  declared: Record<string, unknown>
+  declared: Record<string, unknown>,
+  comparedKeys: readonly string[] = []
 ): string[] {
   const keys: string[] = [];
   for (const key of Object.keys(observed)) {
+    if (comparedKeys.includes(key)) continue;
     // `Object.hasOwn`, not `in` (issue #3515). `in` read an inherited
     // `Object.prototype` member name as DECLARED, so a captured-empty
     // undeclared key of that name was COMPARED instead of skipped: phantom
@@ -201,7 +255,9 @@ function diffAt(
   awsValue: unknown,
   out: PropertyDrift[],
   ignorePaths: readonly string[],
-  unionWalkObjects: boolean
+  unionWalkObjects: boolean,
+  unionWalkPaths: readonly string[],
+  shadow?: { readonly state: unknown; readonly aws: unknown }
 ): void {
   // Compared and DESCENDED in JSON form (issue #3121 follow-up): a `Date` the
   // raw SDK readback carries now survives the canonicalizers by identity, and
@@ -210,9 +266,32 @@ function diffAt(
   // forever. The PUSHED values stay the originals: `--accept` serializes the
   // Date to the same ISO string, and a caller inspecting `awsValue` sees what
   // AWS returned.
-  const stateForm = jsonForm(stateValue);
-  const awsForm = jsonForm(awsValue);
+  let stateForm = jsonForm(stateValue);
+  let awsForm = jsonForm(awsValue);
+  // go-to-k/cdkd#6624: a verbatim-echo document's `Statement` object and the
+  // one-element list a service returns it as are one value. Compared as two
+  // lists from here, so a key added inside the live statement still differs.
+  if (isVerbatimStatementPath(path, unionWalkPaths)) {
+    stateForm = asStatementList(stateForm, awsForm);
+    awsForm = asStatementList(awsForm, stateForm);
+  }
   if (deepEqual(stateForm, awsForm)) return;
+  // go-to-k/cdkd#7761: below two policy documents the walk carries their
+  // canonical copies (set lists sorted) as a SHADOW, and a child whose shadows
+  // are equal is no drift, so a real change beside a reorder reports only
+  // itself. The pushed values stay the originals.
+  if (shadow === undefined && isPolicyDocument(stateForm) && isPolicyDocument(awsForm)) {
+    shadow = { state: canonicalPolicyDocument(stateForm), aws: canonicalPolicyDocument(awsForm) };
+  } else if (shadow !== undefined && deepEqual(shadow.state, shadow.aws)) {
+    return;
+  }
+  // go-to-k/cdkd#6852: inside a verbatim-echo document's `Statement`, the
+  // spellings a service returns for what the template sent (a one-element
+  // list as its scalar, an account id as its root ARN, `Effect` case, a
+  // Condition number as its string) are one value. Folded for this
+  // comparison only: on a difference the walk below continues over the
+  // original forms, so a report and `--revert` carry what each side holds.
+  if (policyFoldsEqual(path, stateForm, awsForm, unionWalkPaths)) return;
 
   // FALLBACK for a state leaf whose `{{resolve:...}}` dynamic reference could
   // not be resolved (GHSA fix: cdkd persists the expression, not the resolved
@@ -232,7 +311,7 @@ function diffAt(
   // per-resource and falls back to the unresolved baseline for exactly those,
   // and this line is what then keeps the resource's other properties comparable
   // instead of drowning them in phantom drift.
-  if (typeof stateValue === 'string' && stateValue.includes('{{resolve:')) return;
+  if (typeof stateValue === 'string' && mentionsDynamicReference(stateValue)) return;
 
   if (
     isPlainObject(stateForm) &&
@@ -244,14 +323,36 @@ function diffAt(
     // union of state + aws keys so console-side key additions to a
     // map-shaped property (e.g. Lambda Environment.Variables) surface as
     // drift; without it, only state's keys are walked (preserves the
-    // pre-unionWalkObjects behavior for the v2-state-fallback baseline).
-    const keys = unionWalkObjects
-      ? new Set([...Object.keys(stateForm), ...Object.keys(awsForm)])
-      : Object.keys(stateForm);
+    // pre-unionWalkObjects behavior for the v2-state-fallback baseline),
+    // except under a declared verbatim-echo path (go-to-k/cdkd#6622).
+    const keys =
+      unionWalkObjects || matchesPathPrefix(path, unionWalkPaths)
+        ? new Set([...Object.keys(stateForm), ...Object.keys(awsForm)])
+        : Object.keys(stateForm);
     for (const key of keys) {
       const childPath = `${path}.${key}`;
       if (isIgnoredPath(childPath, ignorePaths)) continue;
-      diffAt(childPath, stateForm[key], awsForm[key], out, ignorePaths, unionWalkObjects);
+      // go-to-k/cdkd#6624: on the template-only baseline, the `2008-10-17`
+      // a service writes into a document the template submitted without a
+      // `Version` -- what the omission means. An observed baseline captured
+      // that write, so it compares as usual.
+      if (
+        !unionWalkObjects &&
+        stateForm[key] === undefined &&
+        isOmittedVersionDefault(childPath, awsForm[key], unionWalkPaths)
+      ) {
+        continue;
+      }
+      diffAt(
+        childPath,
+        stateForm[key],
+        awsForm[key],
+        out,
+        ignorePaths,
+        unionWalkObjects,
+        unionWalkPaths,
+        shadow === undefined ? undefined : childShadow(shadow, key)
+      );
     }
     return;
   }
@@ -291,10 +392,18 @@ function jsonForm(value: unknown): unknown {
  * JSON form via {@link jsonForm}, so the persisted ISO string of an accepted
  * readback equals the `Date` the next readback returns.
  */
-function deepEqual(a: unknown, b: unknown): boolean {
+function deepEqual(
+  a: unknown,
+  b: unknown,
+  stringLeafEqual?: (a: string, b: string) => boolean
+): boolean {
   a = jsonForm(a);
   b = jsonForm(b);
   if (a === b) return true;
+  if (stringLeafEqual && typeof a === 'string' && typeof b === 'string') {
+    return stringLeafEqual(a, b);
+  }
+  if (typeof a === 'string' && typeof b === 'string') return jsonDocumentStringsEqual(a, b);
   if (a === null || b === null || a === undefined || b === undefined) {
     return a === b;
   }
@@ -304,18 +413,57 @@ function deepEqual(a: unknown, b: unknown): boolean {
   if (Array.isArray(a) || Array.isArray(b)) {
     if (!Array.isArray(a) || !Array.isArray(b)) return false;
     if (a.length !== b.length) return false;
-    return a.every((v, i) => deepEqual(v, b[i]));
+    return a.every((v, i) => deepEqual(v, b[i], stringLeafEqual));
   }
 
-  const aObj = a as Record<string, unknown>;
-  const bObj = b as Record<string, unknown>;
+  let aObj = a as Record<string, unknown>;
+  let bObj = b as Record<string, unknown>;
+  // go-to-k/cdkd#7264, #7761: two IAM policy documents (a parsed JSON string
+  // lands here too, via jsonDocumentStringsEqual) compare with their
+  // unordered lists sorted: services return a Principal list in a varying
+  // order. Decided by shape, for every type; the copies are compared only.
+  if (isPolicyDocument(aObj) && isPolicyDocument(bObj)) {
+    aObj = canonicalPolicyDocument(aObj);
+    bObj = canonicalPolicyDocument(bObj);
+  }
   const aKeys = definedKeys(aObj);
   if (aKeys.length !== definedKeys(bObj).length) return false;
   for (const key of aKeys) {
     if (!Object.prototype.hasOwnProperty.call(bObj, key)) return false;
-    if (!deepEqual(aObj[key], bObj[key])) return false;
+    if (!deepEqual(aObj[key], bObj[key], stringLeafEqual)) return false;
   }
   return true;
+}
+
+/**
+ * True when two different strings are both a JSON object or array document
+ * with the same content (go-to-k/cdkd#7496): a property carried as a JSON
+ * STRING (an ECR lifecycle policy, a policy document) that the console or
+ * another tool rewrote with other whitespace or key order is the same value.
+ * CloudFormation's drift detection compares such a string by content too.
+ * Array order still counts, and a string that is not a JSON object or array
+ * (a scalar, or text that does not parse) keeps the exact comparison, and so
+ * does a document holding a run of 16+ digits or a 3-digit exponent:
+ * `JSON.parse` rounds an integer past 2^53 and takes `1e400` / `1e-400` to
+ * `Infinity` / `0`, which would make two different values compare equal. Parsed only
+ * on a mismatch, so an equal string costs nothing.
+ */
+function jsonDocumentStringsEqual(a: string, b: string): boolean {
+  const aDoc = parseJsonDocument(a);
+  if (aDoc === undefined) return false;
+  const bDoc = parseJsonDocument(b);
+  return bDoc !== undefined && deepEqual(aDoc, bDoc);
+}
+
+function parseJsonDocument(text: string): unknown {
+  const first = text.trimStart()[0];
+  if (first !== '{' && first !== '[') return undefined;
+  if (/\d{16}|\d[eE][+-]?\d{3}/.test(text)) return undefined;
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -488,6 +636,50 @@ function sameJson(a: unknown, b: unknown): boolean {
  */
 function definedKeys(obj: Record<string, unknown>): string[] {
   return Object.keys(obj).filter((k) => obj[k] !== undefined);
+}
+
+/**
+ * `statement` as a one-element list when it is a single statement object and
+ * `other` is a list; otherwise `statement` itself. The wrapped object then
+ * equals only a ONE-element list holding an equal statement, so a list of two
+ * (or none) against one object is a statement added or removed, which stays
+ * drift.
+ */
+function asStatementList(statement: unknown, other: unknown): unknown {
+  return isPlainObject(statement) && !Array.isArray(statement) && Array.isArray(other)
+    ? [statement]
+    : statement;
+}
+
+/**
+ * True when `path` lies in a verbatim-echo policy statement and the two values
+ * are equal under the measured policy folds (`canonicalPolicyFoldForm`).
+ */
+function policyFoldsEqual(
+  path: string,
+  stateForm: unknown,
+  awsForm: unknown,
+  verbatimKeys: readonly string[]
+): boolean {
+  const state = canonicalPolicyFoldForm(path, stateForm, verbatimKeys);
+  if (state === NOT_A_POLICY_PATH) return false;
+  return deepEqual(
+    state,
+    canonicalPolicyFoldForm(path, awsForm, verbatimKeys),
+    policyFoldLeafEqual
+  );
+}
+
+/** The shadow pair one key down (a side that is no object yields `undefined`). */
+function childShadow(
+  shadow: { readonly state: unknown; readonly aws: unknown },
+  key: string
+): { readonly state: unknown; readonly aws: unknown } | undefined {
+  const at = (v: unknown): unknown =>
+    v !== null && typeof v === 'object' && !Array.isArray(v)
+      ? (v as Record<string, unknown>)[key]
+      : undefined;
+  return { state: at(shadow.state), aws: at(shadow.aws) };
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {

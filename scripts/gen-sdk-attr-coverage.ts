@@ -22,25 +22,27 @@
  * provider handles it" without verifying the SDK provider's create/update
  * attribute-key names.
  *
- * WHY ONLY `Arn` / `Url` SUFFIXES
- * -------------------------------
+ * WHY ONLY `Arn` / `Url` SUFFIXES (AND `ARN` / `URL`)
+ * ---------------------------------------------------
  * The resolver resolves a `Fn::GetAtt` through three layers, in order:
  *   1. cached `resource.attributes[<name>]` (written by the SDK provider's
  *      create/update),
  *   2. `constructAttribute`'s per-type handlers (build the value from the
  *      physical id + account + region, etc.),
  *   3. `guardedPhysicalIdFallback` — returns the physical id, EXCEPT it
- *      HARD-THROWS for a `*Arn` name whose fallback is not `arn:`-shaped or a
- *      `*Url` name whose fallback is not `http(s)://`-shaped.
- * So a read-only `*Arn` / `*Url` attribute that is NEITHER cached by the
+ *      HARD-THROWS for a `*Arn` / `*ARN` name whose fallback is not
+ *      `arn:`-shaped or a `*Url` / `*URL` name whose fallback is not
+ *      `http(s)://`-shaped.
+ * So a read-only `*Arn` / `*ARN` / `*Url` / `*URL` attribute that is NEITHER cached by the
  * provider NOR handled by `constructAttribute` is a guaranteed deploy break the
  * moment it is `Fn::GetAtt`'d. Non-ARN/URL read-only attributes degrade to a
  * warn-and-return of the physical id (a silent wrong value, not a crash) and,
  * critically, are legitimately left uncached by many providers (resolved live
  * via `getAttribute` for `cdkd orphan`, or never referenced) — flagging every
  * one would be almost all false positives. So this critic scopes to the
- * deploy-BREAKING `Arn` / `Url` class only; broader wrong-key detection stays a
- * manual-review concern.
+ * deploy-BREAKING `Arn` / `Url` class in both spellings (`ARN` / `URL`:
+ * #6238 counted them here, #6268 made the guard test them too). Broader
+ * wrong-key detection stays a manual-review concern.
  *
  * RESOLVABLE = CACHED-BY-PROVIDER **OR** COVERED-BY-constructAttribute
  * -------------------------------------------------------------------
@@ -96,12 +98,12 @@
  *
  * CLASSIFICATION (per SDK-backed type with a cached schema)
  * ---------------------------------------------------------
- *   - no-arn-attr    — the type has no `Arn`/`Url` read-only attribute to worry
+ *   - no-arn-attr    — the type has no `Arn`/`ARN`/`Url`/`URL` read-only attribute to worry
  *                      about.
- *   - covered        — every `Arn`/`Url` read-only attribute is cached by the
+ *   - covered        — every `Arn`/`ARN`/`Url`/`URL` read-only attribute is cached by the
  *                      provider OR the type is handled by `constructAttribute`
  *                      OR allow-listed.
- *   - gap            — an `Arn`/`Url` read-only attribute that is neither cached
+ *   - gap            — an `Arn`/`ARN`/`Url`/`URL` read-only attribute that is neither cached
  *                      nor constructAttribute-covered nor allow-listed. The
  *                      `--check` critic hard-fails on any of these.
  *
@@ -128,6 +130,7 @@ import ts from 'typescript-v6';
 // Same-directory `.ts` import: Node 24 native type-stripping resolves imports
 // literally when run via `node scripts/gen-sdk-attr-coverage.ts`.
 import { parseProviderSource } from './gen-property-coverage.ts';
+import { companionFiles } from './provider-companion-files.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -150,7 +153,7 @@ const OUT_JSON = resolve(repoRoot, 'docs/_generated/sdk-attr-coverage.json');
 const OUT_MD = resolve(repoRoot, 'docs/_generated/sdk-attr-coverage.md');
 
 /**
- * Allow-list of (type -> read-only `Arn`/`Url` attributes) that are NOT a gap
+ * Allow-list of (type -> read-only `Arn`/`ARN`/`Url`/`URL` attributes) that are NOT a gap
  * even though they are neither cached by the provider nor referenced in
  * `constructAttribute`. Each entry carries a one-line rationale.
  */
@@ -205,7 +208,7 @@ export const SDK_ATTR_ALLOW_LIST: ReadonlyMap<string, AllowListEntry> = new Map<
   // update / import literals in each provider is enough to keep its type
   // classified `cached`. Measured on the real tree: neutralizing BOTH the create
   // and update spreads leaves the critic green — the `import()` occurrences alone
-  // (`rds-provider.ts` / `ssm-parameter-provider.ts`) carry the classification —
+  // (`rds/` / `ssm-parameter/`) carry the classification —
   // and it flips to `gap` only when all three literals go. So PER-PATH binding
   // comes from the provider suite
   // (`tests/unit/provisioning/uncached-arn-attributes-issue-1824.test.ts`, which
@@ -232,6 +235,7 @@ export const SDK_ATTR_ALLOW_LIST: ReadonlyMap<string, AllowListEntry> = new Map<
 interface SchemaFixture {
   resourceType: string;
   readOnlyProperties: string[];
+  primaryIdentifier?: string[];
 }
 
 const sanitizeFixtureName = (type: string): string => type.replace(/::/g, '-');
@@ -247,6 +251,7 @@ export function loadAllFixtures(fixtureDir: string = FIXTURE_DIR): SchemaFixture
     out.push({
       resourceType: parsed.resourceType,
       readOnlyProperties: Array.isArray(parsed.readOnlyProperties) ? parsed.readOnlyProperties : [],
+      primaryIdentifier: Array.isArray(parsed.primaryIdentifier) ? parsed.primaryIdentifier : [],
     });
   }
   return out.sort((a, b) => a.resourceType.localeCompare(b.resourceType));
@@ -259,7 +264,7 @@ export function loadAllFixtures(fixtureDir: string = FIXTURE_DIR): SchemaFixture
  * the file. Scoped to the whole file rather than just create/update because a
  * provider may build attributes via a `buildAttributes()` helper (issue #1179).
  * Over-collection is harmless in the usual case: the classifier only intersects
- * this set with a type's `Arn`/`Url` read-only names, and a camelCase SDK-input
+ * this set with a type's `Arn`/`ARN`/`Url`/`URL` read-only names, and a camelCase SDK-input
  * key cannot collide with a PascalCase CFn `*Arn` name.
  *
  * What that does NOT say — and an earlier revision did, wrongly — is that an
@@ -389,8 +394,11 @@ export const GAP_REMEDY =
   'the `create()` line that already mints the value and, for a REAL gap, a\n' +
   'tracking issue.';
 
-/** A read-only attribute whose absence would HARD-FAIL the resolver's guard. */
-const isArnOrUrlAttr = (name: string): boolean => name.endsWith('Arn') || name.endsWith('Url');
+/**
+ * A read-only attribute whose absence would HARD-FAIL the resolver's guard,
+ * in either spelling (#6268: the ASG's `AutoScalingGroupARN`).
+ */
+const isArnOrUrlAttr = (name: string): boolean => /(?:Arn|ARN|Url|URL)$/.test(name);
 
 export type Bucket = 'no-arn-attr' | 'covered' | 'gap';
 
@@ -408,7 +416,7 @@ export interface TypeClassification {
 }
 
 /**
- * Classify one SDK-backed type's `Arn`/`Url` read-only attributes. Pure +
+ * Classify one SDK-backed type's `Arn`/`ARN`/`Url`/`URL` read-only attributes. Pure +
  * exported so unit tests can drive it with synthetic inputs.
  *
  * Takes NO `primaryIdentifier`: that field describes the Cloud Control
@@ -452,8 +460,21 @@ export function classifyType(
   return { resourceType, bucket, arnAttributes, gaps };
 }
 
+/**
+ * go-to-k/cdkd#6242: a read-only attribute of an SDK-backed type that no
+ * provider records, no resolver arm names and `PHYSICAL_ID_ATTRIBUTES` does
+ * not list: the resolver REFUSES it (`guardedPhysicalIdFallback`), where
+ * CloudFormation would answer a value. A parity gap, listed so each new one
+ * shows up as a diff of this generated file rather than silently.
+ */
+export interface RefusedAttributes {
+  readonly resourceType: string;
+  readonly attributes: readonly string[];
+}
+
 export interface SdkAttrCoverageReport {
   readonly schemaVersion: 1;
+  readonly refusedAttributes: readonly RefusedAttributes[];
   readonly summary: {
     readonly classifiedCount: number;
     readonly covered: number;
@@ -461,6 +482,8 @@ export interface SdkAttrCoverageReport {
     readonly gap: number;
     /** Allow-listed attributes whose entry is flagged `knownGap` (real, tracked debt). */
     readonly knownGap: number;
+    /** Read-only attributes the resolver refuses (`refusedAttributes`), summed. */
+    readonly refused: number;
   };
   readonly types: readonly TypeClassification[];
 }
@@ -476,7 +499,8 @@ export function buildReport(
   sdkBackedTypes: ReadonlySet<string>,
   cachedKeysByType: ReadonlyMap<string, ReadonlySet<string>>,
   constructAttributeTypes: ReadonlySet<string>,
-  allowList: ReadonlyMap<string, AllowListEntry> = SDK_ATTR_ALLOW_LIST
+  allowList: ReadonlyMap<string, AllowListEntry> = SDK_ATTR_ALLOW_LIST,
+  refusedAttributes: readonly RefusedAttributes[] = []
 ): SdkAttrCoverageReport {
   const types = fixtures
     .filter((f) => sdkBackedTypes.has(f.resourceType))
@@ -492,6 +516,7 @@ export function buildReport(
 
   return {
     schemaVersion: 1,
+    refusedAttributes,
     summary: {
       classifiedCount: types.length,
       covered: types.filter((t) => t.bucket === 'covered').length,
@@ -506,9 +531,65 @@ export function buildReport(
           ).length,
         0
       ),
+      refused: refusedAttributes.reduce((n, r) => n + r.attributes.length, 0),
     },
     types,
   };
+}
+
+/**
+ * The `'AWS::X::Y.Attr'` entries of a resolver set (`PHYSICAL_ID_ATTRIBUTES`
+ * by default, or `CFN_REJECTED_GETATT_ATTRIBUTES`), read from the resolver
+ * source (the script cannot import `src/`, whose `.js` specifiers Node's type
+ * stripping does not map). Throws when the set is not found, so a rename fails
+ * loudly instead of emptying the allow-list.
+ */
+export function parseResolverAttributeSet(
+  source: string,
+  setName = 'PHYSICAL_ID_ATTRIBUTES'
+): Set<string> {
+  const block = new RegExp(`\\bconst ${setName}[^=]*=\\s*new Set\\(\\[([\\s\\S]*?)\\]\\)`).exec(source);
+  if (!block) throw new Error(`${setName} not found in getatt-refusals.ts`);
+  return new Set([...block[1]!.matchAll(/'([^']+)'/g)].map((m) => m[1]!));
+}
+
+/**
+ * go-to-k/cdkd#6242: per SDK-backed type, the top-level read-only attributes
+ * the resolver refuses: not a key any provider file records, not a literal
+ * any resolver construct file names (a coarse, over-crediting test: a name
+ * appearing for ANOTHER type counts as handled), not allow-listed.
+ */
+export function collectRefusedAttributes(
+  fixtures: readonly SchemaFixture[],
+  sdkBackedTypes: ReadonlySet<string>,
+  cachedKeysByType: ReadonlyMap<string, ReadonlySet<string>>,
+  resolverText: string,
+  excludedAttributes: ReadonlySet<string>
+): RefusedAttributes[] {
+  const out: RefusedAttributes[] = [];
+  for (const f of fixtures) {
+    if (!sdkBackedTypes.has(f.resourceType)) continue;
+    const cached = cachedKeysByType.get(f.resourceType) ?? new Set<string>();
+    const attributes = f.readOnlyProperties
+      .filter((p) => !p.includes('/') && !p.includes('.'))
+      .filter((p) => !cached.has(p))
+      .filter((p) => !resolverText.includes(`'${p}'`))
+      .filter((p) => !excludedAttributes.has(`${f.resourceType}.${p}`))
+      // The runtime keeps serving a member of the type's identifier (not
+      // CodeCommit's, whose physical id is the name) and its own ARN.
+      .filter(
+        (p) =>
+          f.resourceType === 'AWS::CodeCommit::Repository' || !(f.primaryIdentifier ?? []).includes(p)
+      )
+      .filter((p) => {
+        const typeName = (f.resourceType.split('::').pop() ?? '').toLowerCase();
+        const lower = p.toLowerCase();
+        return lower !== 'arn' && lower !== `${typeName}arn`;
+      })
+      .sort((a, b) => a.localeCompare(b));
+    if (attributes.length > 0) out.push({ resourceType: f.resourceType, attributes });
+  }
+  return out.sort((a, b) => a.resourceType.localeCompare(b.resourceType));
 }
 
 /** The `--check` gate: the types the critic hard-fails on. */
@@ -544,8 +625,8 @@ export function renderMarkdown(report: SdkAttrCoverageReport): string {
   lines.push('## Summary');
   lines.push('');
   lines.push(`- SDK-backed types classified: **${report.summary.classifiedCount}**`);
-  lines.push(`- Covered (every Arn/Url readOnly resolvable): **${report.summary.covered}**`);
-  lines.push(`- No Arn/Url readOnly attribute: **${report.summary.noArnAttr}**`);
+  lines.push(`- Covered (every Arn/ARN/Url/URL readOnly resolvable): **${report.summary.covered}**`);
+  lines.push(`- No Arn/ARN/Url/URL readOnly attribute: **${report.summary.noArnAttr}**`);
   lines.push(`- **Latent gaps (blocks CI): ${report.summary.gap}**`);
   lines.push(
     `- Allow-listed KNOWN GAPs (real debt, tracked, does not block CI): ` +
@@ -553,13 +634,32 @@ export function renderMarkdown(report: SdkAttrCoverageReport): string {
   );
   lines.push('');
 
+  lines.push('## Read-only attributes cdkd refuses (CloudFormation parity gaps)');
+  lines.push('');
+  lines.push(
+    `**${report.summary.refused}** read-only attribute(s) of SDK-backed types that no provider records ` +
+      'and no resolver arm builds: `Fn::GetAtt` of one fails the deploy with a clear error, where ' +
+      'CloudFormation would answer a value (go-to-k/cdkd#6242). Closing a row means recording the ' +
+      'value AWS returns, or adding a resolver arm that builds or reads it. Names are top-level: a ' +
+      'recorded dotted member of an object-valued one (`Endpoint.Address`) is still served. The list ' +
+      'is coarse (a name a resolver arm spells for any type counts as handled), so it can omit some.'
+  );
+  lines.push('');
+  if (report.refusedAttributes.length > 0) {
+    lines.push('| Resource type | Refused attributes |');
+    lines.push('| --- | --- |');
+    for (const r of report.refusedAttributes) {
+      lines.push(`| \`${r.resourceType}\` | ${r.attributes.map((a) => `\`${a}\``).join(', ')} |`);
+    }
+    lines.push('');
+  }
   const gapTypes = report.types.filter((t) => t.bucket === 'gap');
   if (gapTypes.length > 0) {
-    lines.push('## Latent gaps (UNRESOLVABLE Arn/Url readOnly) — BLOCKS CI');
+    lines.push('## Latent gaps (UNRESOLVABLE Arn/ARN/Url/URL readOnly) — BLOCKS CI');
     lines.push('');
     lines.push(GAP_REMEDY.replace(/\n/g, ' '));
     lines.push('');
-    lines.push('| Resource type | Unresolvable Arn/Url attributes |');
+    lines.push('| Resource type | Unresolvable Arn/ARN/Url/URL attributes |');
     lines.push('| --- | --- |');
     for (const t of gapTypes) {
       lines.push(`| \`${t.resourceType}\` | ${t.gaps.map((g) => `\`${g}\``).join(', ')} |`);
@@ -568,13 +668,13 @@ export function renderMarkdown(report: SdkAttrCoverageReport): string {
   } else {
     lines.push('## Latent gaps');
     lines.push('');
-    lines.push('None. Every `Arn`/`Url` read-only attribute on a cached SDK-backed type is cached or constructAttribute-resolvable.');
+    lines.push('None. Every `Arn`/`ARN`/`Url`/`URL` read-only attribute on a cached SDK-backed type is cached or constructAttribute-resolvable.');
     lines.push('');
   }
 
-  lines.push('## Full classification (types with an Arn/Url readOnly)');
+  lines.push('## Full classification (types with an Arn/ARN/Url/URL readOnly)');
   lines.push('');
-  lines.push('| Resource type | Bucket | Arn/Url attributes (status) |');
+  lines.push('| Resource type | Bucket | Arn/ARN/Url/URL attributes (status) |');
   lines.push('| --- | --- | --- |');
   for (const t of report.types) {
     if (t.arnAttributes.length === 0) continue;
@@ -617,6 +717,13 @@ function loadReport(): SdkAttrCoverageReport {
     const parsed = parseProviderSource(src, file);
     if (parsed.handled.size === 0) continue;
     const keys = collectStoredAttributeKeys(src, file);
+    // The provider's companion files (scripts/provider-companion-files.ts) hold
+    // the bodies split out of it, so their keys are the provider's keys too.
+    for (const companion of companionFiles(join(PROVIDERS_DIR, file))) {
+      for (const k of collectStoredAttributeKeys(readFileSync(companion, 'utf8'), companion)) {
+        keys.add(k);
+      }
+    }
     for (const type of parsed.handled.keys()) {
       sdkBackedTypes.add(type);
       const target = cachedKeysByType.get(type) ?? new Set<string>();
@@ -626,10 +733,34 @@ function loadReport(): SdkAttrCoverageReport {
   }
 
   const constructAttributeTypes = new Set<string>();
+  let resolverText = '';
   for (const file of constructAttributeFiles()) {
-    for (const t of collectConstructAttributeTypes(readFileSync(file, 'utf8'))) constructAttributeTypes.add(t);
+    const source = readFileSync(file, 'utf8');
+    resolverText += source;
+    for (const t of collectConstructAttributeTypes(source)) constructAttributeTypes.add(t);
   }
-  return buildReport(fixtures, sdkBackedTypes, cachedKeysByType, constructAttributeTypes);
+  // A CloudFormation-rejected attribute is excluded too: refusing it IS the
+  // parity, so it is no gap to close.
+  const refusalsSource = readFileSync(join(RESOLVER_DIR, 'getatt-refusals.ts'), 'utf8');
+  const excludedAttributes = new Set([
+    ...parseResolverAttributeSet(refusalsSource),
+    ...parseResolverAttributeSet(refusalsSource, 'CFN_REJECTED_GETATT_ATTRIBUTES'),
+  ]);
+  const refused = collectRefusedAttributes(
+    fixtures,
+    sdkBackedTypes,
+    cachedKeysByType,
+    resolverText,
+    excludedAttributes
+  );
+  return buildReport(
+    fixtures,
+    sdkBackedTypes,
+    cachedKeysByType,
+    constructAttributeTypes,
+    SDK_ATTR_ALLOW_LIST,
+    refused
+  );
 }
 
 function main(): void {
@@ -640,10 +771,11 @@ function main(): void {
     const gaps = findGaps(report);
     if (gaps.length > 0) {
       process.stderr.write(
-        'sdk-attr-coverage: FAIL — SDK provider read-only Arn/Url attribute gap(s) detected.\n' +
+        'sdk-attr-coverage: FAIL — SDK provider read-only Arn/ARN/Url/URL attribute gap(s) detected.\n' +
           'Each attribute below is neither cached by the provider create/update (under its\n' +
           'exact CFn readOnlyProperties name) nor handled by constructAttribute, so\n' +
-          `Fn::GetAtt would HARD-FAIL at deploy (the #1179 class).\n${GAP_REMEDY}\n\n`
+          'Fn::GetAtt would HARD-FAIL at deploy (`Arn` / `Url`, the #1179 class) or fall\n' +
+          `back to a wrong value with a warning (\`ARN\` / \`URL\`, #6238).\n${GAP_REMEDY}\n\n`
       );
       for (const t of gaps) process.stderr.write(`  ${t.resourceType}: ${t.gaps.join(', ')}\n`);
       process.exit(1);

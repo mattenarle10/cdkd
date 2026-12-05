@@ -121,6 +121,15 @@ export class RdsAuroraStack extends cdk.Stack {
     cfnProxy.addPropertyOverride('EndpointNetworkType', 'IPV4');
     cfnProxy.addPropertyOverride('TargetConnectionNetworkType', 'IPV4');
 
+    // go-to-k/cdkd#7538: CDKD_TEST_POOL_REMOVAL drops the target group's
+    // ConnectionPoolConfigurationInfo (Phase 2d). CloudFormation keeps the live
+    // pool settings on that removal, so MaxConnectionsPercent must stay 90.
+    if (process.env.CDKD_TEST_POOL_REMOVAL === 'true') {
+      (proxy.node.findChild('ProxyTargetGroup') as rds.CfnDBProxyTargetGroup).addPropertyDeletionOverride(
+        'ConnectionPoolConfigurationInfo'
+      );
+    }
+
     // Issue #4087: Tags on the proxy's DBProxyTargetGroup, keyed by
     // CDKD_TEST_TG_TAGS (v1 / v2; unset = no Tags). aws-cdk-lib does not expose
     // `tags` on CfnDBProxyTargetGroup yet, hence the override.
@@ -176,6 +185,24 @@ export class RdsAuroraStack extends cdk.Stack {
       managedPolicies: [
         iam.ManagedPolicy.fromAwsManagedPolicyName('service-role/AmazonRDSEnhancedMonitoringRole'),
       ],
+    });
+
+    // go-to-k/cdkd#5639: the SecurityCluster's AssociatedRoles. Phase 1
+    // attaches the import role for `s3Import`; phases 1b / 1c (keyed on
+    // CDKD_TEST_TG_TAGS, set only there) swap it for the export role for
+    // `s3Export`, so the update both detaches and attaches; phase 2 DROPS the
+    // property, which detaches the export role, as CloudFormation's handler
+    // removes the previous roles the desired list lacks. Before
+    // #5639 the declared list routed the SecurityCluster to Cloud Control (the
+    // provisionedBy=sdk guard in verify.sh catches it); verify.sh asserts the
+    // live associations after each phase. Both roles exist in every phase, so
+    // only the association changes. RDS assumes neither here: an association
+    // needs only the trust policy.
+    const s3ImportRole = new iam.Role(this, 'SecurityS3ImportRole', {
+      assumedBy: new iam.ServicePrincipal('rds.amazonaws.com'),
+    });
+    const s3ExportRole = new iam.Role(this, 'SecurityS3ExportRole', {
+      assumedBy: new iam.ServicePrincipal('rds.amazonaws.com'),
     });
 
     // Aurora PostgreSQL Serverless v2 cluster — NO cluster instance: the
@@ -280,10 +307,15 @@ export class RdsAuroraStack extends cdk.Stack {
       // Issue #5466: SecondsUntilAutoPause is 600 in phase 1 and 1800 in
       // phase 2 (AWS default 300; MinCapacity 0 makes the cluster auto-pause).
       // verify.sh asserts each value is live: a pre-fix cdkd never sends it.
+      // go-to-k/cdkd#7697: CDKD_TEST_AUTOPAUSE_DROP=true removes the member,
+      // which must reset the live delay to the 300-second default, as
+      // CloudFormation's removal does (RDS alone keeps an omitted delay).
       serverlessV2ScalingConfiguration: {
         minCapacity: 0,
         maxCapacity: 1,
-        secondsUntilAutoPause: isUpdate ? 1800 : 600,
+        ...(process.env.CDKD_TEST_AUTOPAUSE_DROP === 'true'
+          ? {}
+          : { secondsUntilAutoPause: isUpdate ? 1800 : 600 }),
       },
       // go-to-k/cdkd#5639: `postgresql` in phase 1, swapped for
       // `iam-db-auth-error` in phase 2, so the update's
@@ -296,17 +328,41 @@ export class RdsAuroraStack extends cdk.Stack {
       //   * AutoMinorVersionUpgrade: false in phase 1 (AWS default true),
       //     true in phase 2, so ModifyDBCluster must send the change.
       //   * PerformanceInsightsEnabled true in both phases; the retention is
-      //     7 days in phase 1 and 31 in phase 2, which sends the trio.
+      //     7 days in phase 1 and 465 in phase 2 (beside DatabaseInsightsMode
+      //     advanced), which sends the trio.
       //   * NetworkType IPV4 in both phases (DUAL needs IPv6 subnets): only
       //     the routing guard discriminates it.
       //   * EnableHttpEndpoint true in phase 1 (rides CreateDBCluster) and
       //     DROPPED in phase 2, which turns the Data API off
       //     (DisableHttpEndpoint), as CloudFormation's handler does.
+      // go-to-k/cdkd#5639: phase 2 also switches DatabaseInsightsMode from
+      // `standard` to `advanced`, which needs the 465-day retention beside it
+      // (measured accepted on a cluster with no instance).
       autoMinorVersionUpgrade: isUpdate,
       performanceInsightsEnabled: true,
-      performanceInsightsRetentionPeriod: isUpdate ? 31 : 7,
+      performanceInsightsRetentionPeriod: isUpdate ? 465 : 7,
       networkType: 'IPV4',
       ...(isUpdate ? {} : { enableHttpEndpoint: true }),
+      databaseInsightsMode: isUpdate ? 'advanced' : 'standard',
+      // go-to-k/cdkd#5639, unchanged in both phases: before #5639 it routed
+      // the SecurityCluster to Cloud Control (the provisionedBy=sdk guard
+      // catches it), and verify.sh asserts it live; a change is refused, as
+      // CloudFormation refuses it. MasterUserAuthenticationType is NOT declared
+      // here: CreateDBCluster refuses ANY declared type beside the Data API
+      // (EnableHttpEndpoint, phase 1), `password` included ("The master user
+      // authentication type 'iam-db-auth' isn't supported with Data API"),
+      // and CloudFormation fails the same template the same way (measured
+      // us-east-1, 2026-11-04). The EngineCluster below carries it.
+      engineLifecycleSupport: 'open-source-rds-extended-support-disabled',
+      ...(isUpdate
+        ? {}
+        : {
+            associatedRoles: [
+              process.env.CDKD_TEST_TG_TAGS
+                ? { roleArn: s3ExportRole.roleArn, featureName: 's3Export' }
+                : { roleArn: s3ImportRole.roleArn, featureName: 's3Import' },
+            ],
+          }),
     });
     // Issue #1160: once phase 2 drops the Ref, this keeps the security group
     // deleted AFTER the cluster that may still hold it.
@@ -324,6 +380,43 @@ export class RdsAuroraStack extends cdk.Stack {
       engine: process.env.CDKD_TEST_ENGINE_SWAP === 'true' ? 'aurora-postgresql' : 'aurora-mysql',
       masterUsername: 'cdkdadmin',
       manageMasterUserPassword: true,
+      // go-to-k/cdkd#5639: carries the DBCluster MasterUserAuthenticationType
+      // routing check (verify.sh), since the SecurityCluster's Data API rules
+      // it out there. `password` beside the managed password is accepted on
+      // create (measured), and no Data API is declared here.
+      masterUserAuthenticationType: 'password',
+      // go-to-k/cdkd#5639: before #5639 each routed the EngineCluster to Cloud
+      // Control (the provisionedBy=sdk guard in verify.sh catches it).
+      //   * ClusterScalabilityType `standard` in every phase (create-only).
+      //     `standard` is AWS's default, so only the routing guard
+      //     discriminates it (as NetworkType IPV4 on the SecurityCluster).
+      //   * BacktrackWindow 3600 in phase 1, 7200 in phases 1b / 1c (keyed on
+      //     CDKD_TEST_TG_TAGS, set only there), so ModifyDBCluster must send
+      //     the change; DROPPED in phase 2, where the live window is kept.
+      //   * EnableLocalWriteForwarding true in phases 1-1c, DROPPED in phase
+      //     2, which turns forwarding off, as CloudFormation's handler does
+      //     (`Translator.modifyDbClusterRequest`). That disable also proves
+      //     phase 2's ModifyDBCluster reached this cluster, so the kept
+      //     BacktrackWindow assertion cannot pass vacuously.
+      // Both are aurora-mysql features; phase 2c's Engine swap is an update
+      // phase, so neither is declared there.
+      clusterScalabilityType: 'standard',
+      // go-to-k/cdkd#5639: before #5639 each routed the EngineCluster to Cloud
+      // Control (the provisionedBy=sdk guard in verify.sh catches it).
+      //   * EngineMode `provisioned` in every phase (create-only, AWS's
+      //     default for Serverless v2): only the routing guard discriminates it.
+      //   * AvailabilityZones: the VPC's zones in phases 1-1c, DROPPED in
+      //     phase 2. ModifyDBCluster has no member for it and CloudFormation's
+      //     update sends none, so the drop completes in place: verify.sh
+      //     asserts the same cluster with the same live zones afterwards.
+      engineMode: 'provisioned',
+      ...(isUpdate ? {} : { availabilityZones: vpc.availabilityZones }),
+      ...(isUpdate
+        ? {}
+        : {
+            backtrackWindow: process.env.CDKD_TEST_TG_TAGS ? 7200 : 3600,
+            enableLocalWriteForwarding: true,
+          }),
       backupRetentionPeriod: 1,
       dbSubnetGroupName: securitySubnetGroup.subnetGroupName,
       serverlessV2ScalingConfiguration: { minCapacity: 0, maxCapacity: 1 },
@@ -334,6 +427,149 @@ export class RdsAuroraStack extends cdk.Stack {
     });
     engineCluster.cfnOptions.deletionPolicy = cdk.CfnDeletionPolicy.DELETE;
     engineCluster.cfnOptions.updateReplacePolicy = cdk.CfnDeletionPolicy.DELETE;
+
+    // go-to-k/cdkd#5639: DBCluster GlobalClusterIdentifier, single-region. An
+    // empty global cluster (named per run, so cleanup can address it) and a
+    // cluster with NO instance that joins it on create as its primary. Before
+    // #5639 the declared GlobalClusterIdentifier routed the cluster to Cloud
+    // Control (verify.sh's provisionedBy=sdk check catches it). Phase 2
+    // (CDKD_TEST_UPDATE=true) DROPS it, which detaches the cluster in place,
+    // as CloudFormation's update handler does (RemoveFromGlobalCluster): the
+    // same cluster stays, standalone, and the global cluster lists no member.
+    // Neither existing cluster can join: the EngineCluster backtracks (no
+    // global database supports it), the SecurityCluster auto-pauses at 0 ACU.
+    // The password is the L2 cluster's generated one, as the SecurityCluster's
+    // phase 2 reuses it.
+    const globalClusterName = `rdsaurorastack-${process.env.CDKD_TEST_RUN_ID ?? 'global'}`;
+    const globalCluster = new rds.CfnGlobalCluster(this, 'GlobalCluster', {
+      globalClusterIdentifier: globalClusterName,
+      engine: 'aurora-postgresql',
+      engineVersion: '17.9',
+      deletionProtection: false,
+    });
+    globalCluster.cfnOptions.deletionPolicy = cdk.CfnDeletionPolicy.DELETE;
+    const globalMemberCluster = new rds.CfnDBCluster(this, 'GlobalMemberCluster', {
+      engine: 'aurora-postgresql',
+      engineVersion: '17.9',
+      masterUsername: 'postgres',
+      masterUserPassword: cluster.secret!.secretValueFromJson('password').unsafeUnwrap(),
+      backupRetentionPeriod: 1,
+      dbSubnetGroupName: securitySubnetGroup.subnetGroupName,
+      serverlessV2ScalingConfiguration: { minCapacity: 0.5, maxCapacity: 1 },
+      ...(isUpdate ? {} : { globalClusterIdentifier: globalCluster.ref }),
+      // go-to-k/cdkd#5639 (DBCluster EnableGlobalWriteForwarding), every phase:
+      // CreateDBCluster carries it, as CloudFormation's create does. RDS keeps
+      // it on a primary for a later demotion (ModifyDBCluster docs; unmeasured
+      // on CreateDBCluster). Before #5639 the declared key routed the cluster
+      // to Cloud Control (verify.sh's provisionedBy=sdk check catches it).
+      enableGlobalWriteForwarding: true,
+      ...(process.env.CDKD_TEST_RUN_ID
+        ? { tags: [{ key: 'cdkd-integ-run', value: process.env.CDKD_TEST_RUN_ID }] }
+        : {}),
+    });
+    globalMemberCluster.cfnOptions.deletionPolicy = cdk.CfnDeletionPolicy.DELETE;
+    globalMemberCluster.cfnOptions.updateReplacePolicy = cdk.CfnDeletionPolicy.DELETE;
+    // Once phase 2 drops the Ref, this keeps the global cluster deleted AFTER
+    // the cluster, should a later edit leave it a member.
+    globalMemberCluster.node.addDependency(globalCluster);
+
+    // go-to-k/cdkd#5639 (DBCluster DBInstanceParameterGroupName): a cluster
+    // with ONE writer instance (RDS refuses an engine-version change on a
+    // cluster without a primary instance, measured) and two instance
+    // parameter groups, one per major version, both in every phase. Phase 1
+    // declares the 16 group, which CreateDBCluster cannot carry (no such
+    // member) and so only records. Phase 2 (CDKD_TEST_UPDATE=true) upgrades
+    // 16.13 -> 17.9 and swaps both parameter groups for the 17 family: the
+    // ModifyDBCluster carries the 17 instance group beside EngineVersion and
+    // AllowMajorVersionUpgrade, as CloudFormation's handler sends it
+    // (`Translator.modifyDbClusterRequest`), and RDS applies it to the writer
+    // during the upgrade, which verify.sh asserts. RDS also takes a manual
+    // `preupgrade-*` snapshot, which verify.sh's cleanup deletes. Before
+    // #5639 the declared key routed the cluster to Cloud Control (the
+    // provisionedBy=sdk guard catches it). DeletionPolicy Delete on both: no
+    // final snapshot.
+    const upgradeParams16 = new rds.CfnDBParameterGroup(this, 'UpgradeInstanceParams16', {
+      family: 'aurora-postgresql16',
+      description: 'cdkd #5639 instance parameter group (16)',
+      parameters: { log_min_duration_statement: '2000' },
+    });
+    const upgradeParams17 = new rds.CfnDBParameterGroup(this, 'UpgradeInstanceParams17', {
+      family: 'aurora-postgresql17',
+      description: 'cdkd #5639 instance parameter group (17)',
+      parameters: { log_min_duration_statement: '2000' },
+    });
+    const upgradeCluster = new rds.CfnDBCluster(this, 'UpgradeCluster', {
+      engine: 'aurora-postgresql',
+      engineVersion: isUpdate ? '17.9' : '16.13',
+      dbClusterParameterGroupName: isUpdate
+        ? 'default.aurora-postgresql17'
+        : 'default.aurora-postgresql16',
+      dbInstanceParameterGroupName: isUpdate ? upgradeParams17.ref : upgradeParams16.ref,
+      masterUsername: 'postgres',
+      masterUserPassword: cluster.secret!.secretValueFromJson('password').unsafeUnwrap(),
+      backupRetentionPeriod: 1,
+      dbSubnetGroupName: securitySubnetGroup.subnetGroupName,
+      ...(process.env.CDKD_TEST_RUN_ID
+        ? { tags: [{ key: 'cdkd-integ-run', value: process.env.CDKD_TEST_RUN_ID }] }
+        : {}),
+    });
+    upgradeCluster.cfnOptions.deletionPolicy = cdk.CfnDeletionPolicy.DELETE;
+    upgradeCluster.cfnOptions.updateReplacePolicy = cdk.CfnDeletionPolicy.DELETE;
+    // RDS refuses to delete a parameter group a cluster or instance still uses.
+    upgradeCluster.node.addDependency(upgradeParams16);
+    upgradeCluster.node.addDependency(upgradeParams17);
+    const upgradeWriter = new rds.CfnDBInstance(this, 'UpgradeWriter', {
+      engine: 'aurora-postgresql',
+      dbClusterIdentifier: upgradeCluster.ref,
+      // Provisioned, not db.serverless: pg_upgrade on a Serverless v2 writer
+      // capped at 1 ACU fails ("shared memory segment sizes are configured
+      // too large", measured go-to-k/cdkd#5639), and RDS rolls the upgrade back.
+      dbInstanceClass: 'db.t4g.medium',
+    });
+    upgradeWriter.cfnOptions.deletionPolicy = cdk.CfnDeletionPolicy.DELETE;
+    upgradeWriter.cfnOptions.updateReplacePolicy = cdk.CfnDeletionPolicy.DELETE;
+
+    // go-to-k/cdkd#5639 (DBCluster ReplicationSourceIdentifier / SourceRegion):
+    // an Aurora MySQL read replica cluster of an RDS for MySQL instance in the
+    // same region, created by CreateDBCluster with the instance's ARN, as
+    // CloudFormation's create sends it. 8.0.46 replicates into Aurora MySQL
+    // 3.14.0 (compatible with MySQL 8.0.46; DescribeDBEngineVersions,
+    // us-east-1). A replica takes its master user from the source, so none is
+    // declared. `SourceRegion` is validated and never sent (the AWS SDK for
+    // JavaScript presigns a cross-region source from its ARN). No instance:
+    // CloudFormation's create waits for the cluster alone, as cdkd does
+    // (unmeasured). Before #5639 either key routed the cluster to Cloud
+    // Control (verify.sh's provisionedBy=sdk check catches it). The replica
+    // depends on the source through the ARN, so destroy deletes it first.
+    const replicaSource = new rds.CfnDBInstance(this, 'ReplicaSourceInstance', {
+      engine: 'mysql',
+      engineVersion: '8.0.46',
+      dbInstanceClass: 'db.t3.micro',
+      allocatedStorage: '20',
+      masterUsername: 'admin',
+      masterUserPassword: cluster.secret!.secretValueFromJson('password').unsafeUnwrap(),
+      // Binary logs, which the replica reads, need automated backups.
+      backupRetentionPeriod: 1,
+      dbSubnetGroupName: securitySubnetGroup.subnetGroupName,
+      ...(process.env.CDKD_TEST_RUN_ID
+        ? { tags: [{ key: 'cdkd-integ-run', value: process.env.CDKD_TEST_RUN_ID }] }
+        : {}),
+    });
+    replicaSource.cfnOptions.deletionPolicy = cdk.CfnDeletionPolicy.DELETE;
+    replicaSource.cfnOptions.updateReplacePolicy = cdk.CfnDeletionPolicy.DELETE;
+    const replicaCluster = new rds.CfnDBCluster(this, 'ReplicaCluster', {
+      engine: 'aurora-mysql',
+      engineVersion: '8.0.mysql_aurora.3.14.0',
+      replicationSourceIdentifier: replicaSource.attrDbInstanceArn,
+      sourceRegion: this.region,
+      dbSubnetGroupName: securitySubnetGroup.subnetGroupName,
+      backupRetentionPeriod: 1,
+      ...(process.env.CDKD_TEST_RUN_ID
+        ? { tags: [{ key: 'cdkd-integ-run', value: process.env.CDKD_TEST_RUN_ID }] }
+        : {}),
+    });
+    replicaCluster.cfnOptions.deletionPolicy = cdk.CfnDeletionPolicy.DELETE;
+    replicaCluster.cfnOptions.updateReplacePolicy = cdk.CfnDeletionPolicy.DELETE;
 
     // Outputs
     new cdk.CfnOutput(this, 'ProxyEndpoint', {

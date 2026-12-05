@@ -91,7 +91,7 @@
  * throwing, so the out-throw substitutes a worse error rather than killing a
  * degradation *here*. It does NOT mean nothing is lost: an always-throwing
  * handler can still run cleanup before its throw, and an out-throw skips it.
- * `lambda-function-provider.ts`'s post-create cleanup is exactly that, which is
+ * `lambda-function/create.ts`'s post-create cleanup is exactly that, which is
  * why it was converted despite sitting in the non-degrading bucket. Measured
  * across the remaining 363: none has an `await` after the occurrence, so there
  * is no live instance today -- but go-to-k/cdkd#3341 should not assume the
@@ -261,7 +261,7 @@ function containsNonThrowingExit(stmt: ts.Statement): boolean {
  *   - It scanned only the handler's TOP-LEVEL statements for a `throw`, so a
  *     handler ending in a rethrow read as "throwing" even when an earlier
  *     `continue` nested in an `if` left it first. That mislabelled ~15 sites,
- *     `ec2-provider.ts`'s `deleteVpc` among them, whose `DependencyViolation`
+ *     `ec2/vpc.ts`'s `deleteVpc` among them, whose `DependencyViolation`
  *     -> `continue` retry is exactly what this fence protects. It also
  *     contradicted this file's own `silentReturn` fixture: the same `return`
  *     nested one level deeper flipped the verdict.
@@ -292,7 +292,7 @@ function occurrenceCanDegrade(block: ts.Block, occurrence: ts.Node): boolean {
   // substring and rethrows otherwise, so a trailing `throw` sits AFTER the
   // `continue` that carries the degradation. Asking `suffix.some(alwaysThrows)`
   // finds that throw and calls the site "throwing" -- which is how the shallow
-  // predicate lost `ec2-provider.ts`'s `deleteVpc`.
+  // predicate lost `ec2/vpc.ts`'s `deleteVpc`.
   for (const stmt of block.statements.slice(index + 1)) {
     if (containsNonThrowingExit(stmt)) return true;
     if (alwaysThrows(stmt)) return false;
@@ -473,10 +473,10 @@ describe('provisioning swallowing-handler out-throw (#3309 follow-up)', () => {
     /(?:could not be|was not) deleted: \$\{(?:safeStringify|describeAwsFailure)\(/;
 
   const PERSISTED_REASON_SITES: readonly string[] = [
-    'providers/acm-certificate-provider.ts',
-    'providers/apigateway-provider.ts',
-    'providers/iam-managed-policy-provider.ts',
-    'providers/iam-role-provider.ts',
+    'providers/acm-certificate/update.ts',
+    'providers/apigateway/resource-deployment.ts',
+    'providers/iam-managed-policy/update.ts',
+    'providers/iam-role/update.ts',
   ];
 
   it('lists every persisted orphanReason site, so a fifth cannot appear unwatched', () => {
@@ -572,7 +572,7 @@ describe('provisioning swallowing-handler out-throw (#3309 follow-up)', () => {
       // --- the shapes classifier 3 got wrong, one per exit kind, each NESTED
       // ahead of a trailing rethrow. The shallow predicate saw only the
       // trailing `throw` and called all four "throwing". `nestedContinue` is
-      // `ec2-provider.ts`'s `deleteVpc` reduced to its essentials.
+      // `ec2/vpc.ts`'s `deleteVpc` reduced to its essentials.
       nestedContinue:
         'for (;;) {\n  try { a(); } catch (e) {\n    if (String(e).includes("x")) { continue; }\n    throw e;\n  }\n}',
       nestedBreak:
@@ -583,7 +583,7 @@ describe('provisioning swallowing-handler out-throw (#3309 follow-up)', () => {
       ifOnlyThenThrows: 'try { a(); } catch (e) {\n  if (x) { throw e; }\n  else { log(String(e)); }\n}',
       // THE SHAPE THE ROUND-3 DEFECT WAS, and the one no fixture covered: the
       // `String` is computed in ONE statement, the exit is in a LATER one, and
-      // a `throw` follows it. Reduced from `ec2-provider.ts`'s `deleteVpc`.
+      // a `throw` follows it. Reduced from `ec2/vpc.ts`'s `deleteVpc`.
       // Without this, replacing the in-order suffix walk with
       // `suffix.some(alwaysThrows)` passes the whole suite -- measured.
       suffixExitBeforeThrow:

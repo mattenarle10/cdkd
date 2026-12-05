@@ -1,0 +1,415 @@
+# TLA+ models of cdkd
+
+Seven models of the parts of cdkd where concurrency, crashes, interleavings or
+an operation order decide correctness, checked with TLC. Each model's header carries its code
+map (every action cites the `file:line` it models), its "Cited files" list and
+its modelling assumptions; this page is the index.
+
+| Model | Covers | Found |
+| --- | --- | --- |
+| `lock/CdkdLock.tla` | The S3 lease lock (acquire, expired-lock takeover, renewal, release, `cdkd force-unlock`) and the deploy's conditional `state.json` saves | #7523 (fixed by #7526, modelled as `RetryMode = "own"`) |
+| `journal/CdkdJournal.tla` | `state.json`, the rollback journal and the create-token ledger against AWS, with `kill -9` between any two steps; `cdkd rollback`'s replay, including the record (and ledger) delete that ends a first deploy's rollback | #7524 (fixed by #7529, modelled as `StampSuperseded`); #7704 (found by the property test; fixed: the rollback lets the ledger go per taken-back create and keeps a first deploy's record while the ledger names any, modelled as `LedgerGuard`; TLC found a hole in the fix's first version, a create re-made after a killed rollback) |
+| `dag/CdkdDag.tla` (+ `MC.tla`) | The DAG executor, the per-resource save chain, SIGINT and the force-quit flush | #7525 (fixed by #7530, modelled as `FlushReadsRecords`); #7528 (fixed by #7539, modelled as `FlushRechecks`); #7540 (fixed, modelled as `HaltOnFailure`); #7700 (fixed: a record a failed save left out of `state.json` is saved again, or journaled, before the flush is unregistered; modelled as `GuardStateBehind`, with the success path's end step by step under `SuccessTail`) |
+| `traits/CdkdTraits.tla` | Create, automatic rollback, destroy and destroy-then-create replacement (the three deploy arms and the rollback's reversal) of a producer / consumer pair under AWS timing traits (principal propagation, async delete, pending-after-create, in-use refusal, a delete refused while a sibling's delete is in flight) and a replacement create that refuses its template, each path with its retry budget; P's physical id per create (`gen`) and the one C names (`cref`), so a reversal that re-creates P under a new id must move C onto it | #7532 (fixed by retrying every rollback replay delete, modelled as `RbDelBudget = 3`); #7619 / #7627 (fixed by #7624 / #7634: the create's pre-flight runs before the delete, modelled as `PreFlight`); #7653 (fixed: the AgentCore Evaluator provider re-sends a delete refused for a sibling's in-flight delete, modelled as `RetryConflict`); #7632 / #7656 (fixed: the create's read-side pre-flight `refuseCreateAfterReads` is awaited before the delete, modelled as `PreFlightReads`); #7723 (fixed: the replay re-points every reader of a copy a reversal re-created under a new physical id, modelled as `RepointReaders`) |
+| `rollback-order/CdkdRollbackOrder.tla` | The order the rollback replays a failed deploy's completed ops (in-place reverts, create-first and delete-first reversals, the renamed-reversal hoist, CREATE deletes) over 3-4 resources with Ref / DependsOn / grant edges, against an AWS that refuses an op whose referent or grant is not in the state it needs | the class #6423 / #7377 / #7535 (fixed by #6448, #7387, #7537; modelled as `Fix6423`, `Fix7377`, `Fix7537`); its five further shapes F1-F5, #7556 (fixed by one replay order over every op kind, modelled as `Fix7556`) |
+| `observed-restore/CdkdObservedRestore.tla` | The `observedProperties` snapshot a keep-on-removal property's rollback revert and unsettled retry converge to: when it is written (success drain), kept (failed update), dropped (completed update under `--no-rollback`) and read (`restoredObservedProperties`, `currentRecordObservedProperties`), over every sequence of 5 deploys, `cdkd rollback` and out-of-band changes | #7507 / #7545's first design (fixed by #7513 / #7545; modelled as `BlindRollbackReset`, `BlindUnsettledReset`); #7563 (fixed by #7568; modelled as `LiveReadOnAbsent`); #7712's rollback arm (a pre-fix record's level-less logging block reverts to its snapshot; modelled as `LevelLessPrefersSnapshot`) |
+| `create-settle/CdkdCreateSettle.tla` | A provider create AWS accepts whose resource then fails asynchronously while a just-written grant propagates (the EventBridge Pipes create): the settle's failed read, the retire, the bounded re-create over a confirmed-gone name | #7652 (fixed by re-creating on the role-permission StateReason, modelled as `RecreateBudget = 2`) |
+
+## Running
+
+```bash
+specs/tla/run.sh ci            # every config whose invariants hold on main (CI runs this)
+specs/tla/run.sh bugs          # every bug-reproducing / assumption config: each must still FAIL
+specs/tla/run.sh one lock/A    # one config, TLC output as-is
+specs/tla/run.sh trace <dir>   # TLC over recorded lock traces (see below)
+specs/tla/run.sh mbt journal   # regenerate tests/fixtures/tla-mbt/journal.json (see below)
+specs/tla/run.sh mbt all check # fail when a committed MBT trace file is stale (CI runs this)
+```
+
+`run.sh` downloads `tla2tools.jar` v1.7.4 into `specs/tla/.tools/` and
+verifies its sha256. It uses `$TLA_JAVA`, else a working `java`, else Docker
+(`eclipse-temurin:21-jre`). `run.sh ci` takes about three minutes (most of it `lock/D`, `lock/E` and `rollback-order/O4`).
+
+## Configs
+
+CI runs every config in `CI_CONFIGS` (`run.sh`); a red one means the code or
+the model changed so that an invariant that held on main no longer does.
+
+| Config | Constants that matter | Invariants | Verdict on main |
+| --- | --- | --- | --- |
+| `lock/A` | timely renewal, own-write retry (`RetryMode = "own"`, main), no force-unlock | MutualExclusion, NoLostUpdate | holds (CI) |
+| `lock/B` | renewals starve past the TTL, own-write retry | NoLostUpdate | holds (CI) — #7523 fixed |
+| `lock/D` | one force-unlock, own-write retry | NoLostUpdate | holds (CI) — #7523 fixed |
+| `lock/C`, `lock/E` | as B / D with no retry at all | NoLostUpdate | holds (CI) |
+| `lock/B-prefix`, `lock/D-prefix` | as B / D with the blind retry (`RetryMode = "blind"`, main before #7526) | NoLostUpdate | **violated: #7523**, pre-fix witnesses |
+| `journal/P1w-prefix` | as P1w with `LedgerGuard = FALSE` (main before #7704: a rollback that empties a first deploy deletes the record and the ledger, which may alone name a later, killed create) | NoUntrackedOrphan | **violated: #7704**, pre-fix witness |
+| `journal/P5` | `NEXT NextD`: `cdkd destroy` beside deploys, rollbacks and kills; `DestroyGuard` (an operator, TRUE on main: a destroy settles each create only the ledger names before deleting the record and the ledger, #7710) | NoUntrackedOrphan, NoStaleReplay, PopOnce, NoStaleJournal | holds (CI) |
+| `journal/P5-prefix` | as P5 with `DestroyGuard <- NoDestroyGuard` (main before #7710: destroy deletes the ledger that alone names a killed create) | NoUntrackedOrphan | **violated: #7710**, pre-fix witness |
+| `journal/P1w`, `P3`, `P3b` | write-ahead ledger; crashes; failing journal delete (all journal configs carry `StampSuperseded` and `LedgerGuard`, TRUE on main) | NoUntrackedOrphan, PopOnce | holds (CI) |
+| `journal/P2`, `P2d`, `P24x` | a crash / a failing delete between the success save and the journal delete; `StampSuperseded = TRUE` (#7524's fix: the success save names the segments it superseded, and `cdkd rollback` sets them aside) | NoStaleReplay (`P24x` also NoStaleJournal, PopOnce, 3 deploys) | holds (CI) |
+| `journal/P4` | same, fix on | NoStaleJournal, weakened to "every segment older than the last success is named as superseded" — a stale segment can still survive a kill, but inert | holds (CI) |
+| `journal/P2-prefix`, `P2d-prefix`, `P4-prefix` | the same configs with `StampSuperseded = FALSE` (main before #7529) | NoStaleReplay, NoStaleJournal | **violated: #7524**, kept as pre-fix witnesses (`run.sh bugs`) |
+| `journal/P1` | `WriteAhead = FALSE` (a create with no ledger intent) | NoUntrackedOrphan | violated: assumption config — a `kill -9` between a create and its save leaves the resource untracked unless a ledger intent covers it, which is the gap the create-token ledger narrows for token types |
+| `dag/S1`, `S2`, `S4`, `S6`, `S8`, `D1`, `D2`, `L1`, `L2` | chain and diamond graphs, concurrency 1-3, the force-quit budget exit | DepsBeforeStart, ConcurrencyBound, SaveMonotone, NoDispatchAfterFailure, NoLostResource, Termination | holds (CI) |
+| `dag/S3` | `Window = TRUE` (awaits between recording a create and `completedOperations.push`), `FlushReadsRecords = TRUE` (main) | NoLostResource | holds (CI) — #7525 fixed |
+| `dag/S3-prefix` | as S3 with `FlushReadsRecords = FALSE` (main before #7530) | NoLostResource | **violated: #7525**, pre-fix witness |
+| `dag/S9` | `FlushRechecks = TRUE` (main: once its segment is written, the flush checks again and adds what settled meanwhile) | NoLostLearnedResource | holds (CI) — #7528 fixed |
+| `dag/S9-prefix` | as S9 with `FlushRechecks = FALSE` (main before #7539) | NoLostLearnedResource | **violated: #7528**, pre-fix witness |
+| `dag/S10` | `SuccessTail = TRUE` (the success path's end step by step: a re-save, the flush's takeOver, a final save that may fail, a force-quit between any two), `GuardStateBehind = TRUE` (main) | NoLostLearnedResource, SaveMonotone | holds (CI) — #7700 fixed |
+| `dag/S10w` | as S10 with `Window = TRUE` (awaits between a create's record and `completedOperations.push`, create.ts:448, :458): the MBT dag sample's second config | NoLostLearnedResource, SaveMonotone | holds (CI) |
+| `dag/S10-prefix` | as S10 with `GuardStateBehind = FALSE` (main before #7700: takeOver at once, so a failed final save or a force-quit after it left a record a failed per-resource save dropped recorded nowhere) | NoLostLearnedResource | **violated: #7700**, pre-fix witness |
+| `dag/S7` | `Reports = FALSE` (a provider that breaks the sink contract) | NoLostResource | violated: assumption config — shows the provider contract (A3) is load-bearing |
+| `traits/R` | every trait combination; `RepointReaders = TRUE` (main: the replay re-points readers, #7723); `RbDelBudget = 3` (main: `deleteWithRollbackRetry`); `PreFlight = TRUE` (main: `refuseCreateBeforeDelete` before every destroy-then-create delete); `PreFlightReads = TRUE` (main: `refuseCreateAfterReadsBeforeDelete` after it); `RetryConflict = TRUE` (main: the provider re-sends a delete refused for a sibling's in-flight delete); a call-free refusal only (`RefuseRead = FALSE`) | P1, P2, P3rb, P3destroy, P4, RefusedReplacementKeepsOld, ReaderOnLiveCopy | holds (CI) — #7532, #7619 / #7627, #7653, #7723 fixed |
+| `traits/R-prefix` | as R with `RbDelBudget = 0` (main before #7532: one call per rollback delete) | P2 | **violated: #7532**, pre-fix witness |
+| `traits/R-7619-prefix` | as R with `PreFlight = FALSE` and `PreFlightReads = FALSE` (main before #7624 / #7634: the refusal fired inside `create()`, after the delete) | RefusedReplacementKeepsOld | **violated: #7619 / #7627**, pre-fix witness |
+| `traits/R-7653-prefix` | as R with `RetryConflict = FALSE` (main before #7653: the refusal surfaced at once, matched by no engine retry classifier) | P2 | **violated: #7653**, pre-fix witness |
+| `traits/R-7632` | as R with `RefuseRead = TRUE` and `LateArm = TRUE` (the rbLate arm too: MBT draws its traits sample from this config): the create also refuses after an AWS read, which `refuseCreateAfterReads` mirrors before the delete (`PreFlightReads = TRUE`) | P1, P2, P3rb, P3destroy, P4, RefusedReplacementKeepsOld, ReaderOnLiveCopy | holds (CI) — #7632 fixed |
+| `traits/R-7632-prefix` | as R-7632 with `PreFlightReads = FALSE` (main before #7632: only the synchronous, call-free pre-flight ran before the delete) | RefusedReplacementKeepsOld | **violated: #7632**, pre-fix witness |
+| `traits/R-7723` | as R, checking `ReaderOnLiveCopy` alone: the rbRev arm opens with the failed forward's delete-first replacement (`fwdRep`, C updated onto its new copy or never reached) and ends with the replay's re-point of C (`RepointReaders = TRUE`, main: `sweepReaders` in `replay-completed.ts`) | ReaderOnLiveCopy | holds (CI) — #7723 fixed |
+| `traits/R-7723-prefix` | as R-7723 with `RepointReaders = FALSE` (main before #7723: C kept the physical id AWS deleted) | ReaderOnLiveCopy | **violated: #7723**, pre-fix witness |
+| `traits/R-7725` | as R-7723: the rbFail arm opens with the failed forward's delete-first replacement whose new copy's create failed (`fwdFail`: old copy gone, record unchanged, C never reached); the failed-op replay re-creates P under a new id and the reader sweep re-points C (`RepointRecreated = TRUE`) | ReaderOnLiveCopy | holds (CI) — #7725 fixed |
+| `traits/R-7725-prefix` | as R-7725 with `RepointRecreated = FALSE` (main before #7725: C kept the physical id the forward deleted) | ReaderOnLiveCopy | **violated: #7725**, pre-fix witness |
+| `traits/R-7747` | as R-7725, checking `RerunConverges`: the rbLost arm (`fwdLost`: P lost by an earlier run, C on its lost id; P created again, C moved onto it, the deploy fails); the rollback SENDS C's revert; AWS refuses it for good when C's old copy is lost (`lostOld`), settled as unrecoverable (`SettleLost = TRUE`, main), or only for now when a re-run can revert C, which stays a failure with the journal (#7736) | RerunConverges | holds (CI) — #7747 fixed |
+| `traits/R-7747-prefix` | as R-7747 with `SettleLost = FALSE` (main before #7747: the revert fails for good and every re-run repeats it) | RerunConverges | **violated: #7747**, pre-fix witness |
+| `traits/R-7725b` | as R-7725 with `LateArm = TRUE`, checking `LateRecreateConverges`: the rbLate arm (#7725's other half: C delete-first too; the failed forward replaced P and C, C's new create failed, so C is absent and its record names the deleted copy). The rollback reverses P, its reader sweep leaves C alone (`HeldFromSweep = TRUE`, main: `heldFromSweep`), and C's late re-create names P's re-created id | LateRecreateConverges, ReaderOnLiveCopy | holds (CI) — #7725 fixed |
+| `traits/R-7725b-prefix` | as R-7725b with `HeldFromSweep = FALSE` (no hold: the sweep sends C's deleted copy an in-place update, refused for good) | LateRecreateConverges | **violated: #7725**, pre-fix witness |
+| `segments/S-7746` | CdkdSegments.tla: two kept segments replace P (ids 1 -> 2, 2 -> 3), C reads it; `cdkd rollback` replays newest first, re-runs on a failure or a Ctrl-C (at any point, once) from the moves the popped newer segment carried onto it (`Persist = TRUE`); the older segment reads the copy the newer one re-created as its own, with id evidence from the run's moves (`RecognizeRestored = TRUE`, main) | ReplayConverges, ReaderOnLive, Converges | holds (CI) — #7746 fixed |
+| `segments/S-7746-prefix` | as S-7746 with `RecognizeRestored = FALSE` (main before #7746: the older op skips, C is sent the deleted id 1 on every run) | ReplayConverges | **violated: #7746**, pre-fix witness |
+| `segments/S-7746-persist-prefix` | as S-7746 (one Ctrl-C at any point) with `Persist = FALSE` (main before #7746's interrupt fix: the moves lived in memory only, so a Ctrl-C after the newer segment popped left the older one without evidence) | ReplayConverges | **violated: #7746**, pre-fix witness |
+| `dag/S5` | `PostFail = TRUE` (a node fails after `completedOperations.push` without setting `engine.interrupted`), `HaltOnFailure = TRUE` (main) | NoDispatchAfterFailure | holds (CI) — #7540 fixed: the executor stops dispatch at the first rejection it records |
+| `dag/S5-prefix` | as S5 with `HaltOnFailure = FALSE` (main before #7540: dispatch gated only on `cancelled()`) | NoDispatchAfterFailure | **violated: #7540**, pre-fix witness |
+| `rollback-order/O3`, `O3n`, `O4` | every op kind x edge kind (both templates, one only) x completed subset and order, 3 resources (`O3n`: deletes never refused in use; `O4`: 4 resources, edges in both templates); `Fix7556 = TRUE` (main: one replay order), nothing skipped | NoRefusal, Restored | holds (CI) — #6423, #7377, #7535, #7556 fixed |
+| `rollback-order/O3-6423-prefix`, `O3-7377-prefix`, `O3-7537-prefix` | as O3 with that fix off and `Fix7556 = FALSE` (`Fix6423` / `Fix7377` / `Fix7537 = FALSE`, main before #6448 / #7387 / #7537) | NoRefusal | **violated: #6423, #7377, #7535**, pre-fix witnesses |
+| `rollback-order/F1` .. `F5` | O3's space with one of the shapes #7556 found let in (model header, "FOUND"), `Fix7556 = TRUE` | NoRefusal, Restored | holds (CI) — #7556 fixed |
+| `rollback-order/F1-prefix` .. `F5-prefix` | as F1 .. F5 with `Fix7556 = FALSE` (main before #7556) | NoRefusal | **violated: #7556**, pre-fix witnesses |
+| `rollback-order/I3` | `Implicit = TRUE`: a grant only dag-builder's implicit custom-resource policy edge orders | NoRefusal | violated: assumption config — the edge is in no record, so the rollback cannot order it; CloudFormation has no such edge either (parity, not a finding) |
+| `observed-restore/R` | 3 values, 5 deploys (template set v / set w / remove; success, failure + automatic rollback, `--no-rollback` + `cdkd rollback` or redeploy, deadline-unsettled with either), 2 out-of-band changes | RemovalKeepsLive, DeclaredIsApplied, RollbackRestoresPreDeploy, UnsettledRetryNeverInvents | holds (CI) |
+| `observed-restore/BlindRollbackReset`, `BlindUnsettledReset` | as R with the revert of a kept removal resetting to the default (main before #7513) / the unsettled retry sending the default (#7545's first design) | RollbackRestoresPreDeploy / UnsettledRetryNeverInvents | **violated: #7507, #7545's first design**, pre-fix witnesses |
+| `observed-restore/K1` | as R with `DeclareDefault = TRUE`: a template may declare AWS's default | DeclaredIsApplied | holds (CI) |
+| `observed-restore/K1-prefix` | as K1 with `LiveReadOnAbsent = FALSE` (main before #7568: an absent recorded retention read as 24 after a kept removal) | DeclaredIsApplied | **violated: #7563**, pre-fix witness |
+| `observed-restore/K2` | as R checking RollbackRestoresPreDeployStrict (no warned exemption) | RollbackRestoresPreDeployStrict | violated: parity config — a `--no-rollback` failure leaves a rebuilt record with no snapshot, so a later rollback warns and keeps the live value, as CloudFormation keeps it (model header, "PARITY CONFIG") |
+| `observed-restore/LL` | as R with `DeclareDefault` and `LegacyLevelLess = TRUE`: the initial record may be one a binary before #7712 left for a Step Functions logging block without `Level` (declares OFF, AWS kept the old level); every update sends the declared config | RemovalKeepsLive, DeclaredIsApplied, RollbackRestoresPreDeploy, UnsettledRetryNeverInvents | holds (CI) |
+| `observed-restore/LL-prefix` | as LL with `LevelLessPrefersSnapshot = FALSE` (#7712's first shape: the revert sends the declared OFF) | RollbackRestoresPreDeploy | **violated: #7712's rollback arm**, pre-fix witness |
+| `observed-restore/L` | `Lag = TRUE`: a readback right after a write may show the old value | UnsettledRetryNeverInvents | violated: assumption config — the snapshot is trusted as read-after-write |
+| `create-settle/S` | `Bound = 2` ticks of propagation, `RecreateBudget = 2` (main: `PIPE_ROLE_PROPAGATION_RECREATES`) | NoPropagationFailureSurfaced, NoCreateOverHeldName, NoUnrecordedPipe, FailLeavesNothing | holds (CI) — #7652 fixed |
+| `create-settle/S-prefix` | as S with `RecreateBudget = 0` (main before #7652: a CREATE_FAILED settle was final) | NoPropagationFailureSurfaced | **violated: #7652**, pre-fix witness |
+
+**When a fix merges**, model the fixed behavior (a trait constant such as
+`StampSuperseded`, or new actions), move its configs from `BUG_CONFIGS` to
+`CI_CONFIGS` in `run.sh` so the fix stays fenced, and keep a `-prefix` copy with
+the fix switched off in `BUG_CONFIGS` as the counterexample's witness (#7524 is
+the worked example).
+
+## Trace validation (lock and journal models)
+
+Model checking proves the model; trace validation checks that the code is a
+model of it. Method: Cirstea, Kuppe, Merz et al., "Validating Traces of
+Distributed Programs Against TLA+ Specifications" (2024).
+
+1. `tests/unit/state/_conditional-s3.ts` is an in-memory S3 with conditional
+   writes (`If-Match` / `If-None-Match` on PutObject and DeleteObject, one
+   ETag counter, 412 `PreconditionFailed` / 404 `NoSuchKey` shaped as the SDK
+   throws them). Every call on `lock.json` / `state.json` parks at a gate and
+   is recorded when applied as `{proc, obj, op, cond, condEtag, outcome, etag,
+   exp, existed, t}` — at the S3 boundary, no production-code instrumentation.
+2. `tests/unit/state/lock-trace.test.ts` runs two real deploy flows
+   (`acquireLockWithRetry`, `getState`, three `persistStateAfterOutputFailure`
+   saves, `releaseLock`) and on some seeds a real `forceReleaseLock`. A seeded
+   scheduler picks which parked call S3 applies, when the fake clock advances
+   (renewal timers, retry sleeps, lease expiry) and which renewals fail with a
+   transient 503. 50 seeds; the test asserts the seeds reach an expired-lock
+   takeover, a force-unlock of a live lock, a lost renewal, a 412 save whose
+   retry re-reads the record, and a refused release. With `CDKD_TLA_TRACE_DIR` it writes each
+   trace (`traces/seed-N.ndjson`) and `TraceData.tla`.
+3. `lock/CdkdLockTrace.tla` instantiates CdkdLock and consumes one event per
+   step, requiring the matching CdkdLock action with the condition the code
+   sent and the outcome S3 gave. An unexplained event leaves no successor,
+   which TLC reports as a deadlock. Constants in `CdkdLockTrace.cfg` mirror
+   the harness (TTL 6000 ms, three saves, `RetryMode = "own"`). Each process
+   gets its own bucket NAME (the fake ignores it): `readOwnStateWrite` keeps
+   what a process landed in a module-level map keyed by bucket and key, which
+   two real processes do not share.
+
+CI (`ci.yml`, job `tla-models`) runs steps 2 and 3 on every PR.
+
+The first run of the check corrected the model, not the code: CdkdLock
+stamped a takeover's deadline at its PUT, while `acquire.ts` reads the clock
+once per attempt and reuses that body for the PUT after deleting the expired
+lock — so a takeover's lease is short by the takeover's own latency. The
+model now carries that reading (`stamp`, assumption L2).
+
+**The model and trace check describe main as it is**, including #7523's fix
+(#7526): after a 412 the retry re-reads the record only when this process has
+landed a write, and overwrites only its own last write. Before the fix the
+trace check rejected exactly this behavior (the PR that added it showed a
+removed retry being rejected), so a later change to the retry reds it again.
+
+**Journal model.** The same method checks that every run of the journal
+crash-consistency harness is a behavior of CdkdJournal. It catches the code
+writing state.json, the journal or the ledger, or calling AWS, in a way or an
+order the model does not describe. An invariant-based property test passes
+such a change.
+
+1. The harness (`_journal-harness.ts`) records each effect at the S3 and
+   provider boundary in the model's vocabulary (`JournalEvent`):
+   - a command's start (with the deploy's changed set);
+   - a write of state.json (the records it holds, or its delete), of the
+     journal (each segment's completed ops: logical id, CREATE / UPDATE, pid),
+     or of the ledger (the ids it names);
+   - a provider create, update or delete (logical id, fs-N as pid N);
+   - a refused journal delete, a kill, a command's end.
+
+   The success save carries `final`.
+
+   **Not recorded**, so a new write to them passes:
+   - the objects the model does not have, namely `stack-instance.json`,
+     `retained.json` and the event store;
+   - a segment's `failedOperations` and its other fields;
+   - ledger ids outside A and B. The runs declare no other resource.
+2. Two runs record traces:
+   - `tests/unit/state/journal-trace.test.ts`: 120 deterministic runs (seeds
+     7704, 7710 and 7524, 40 command sequences each, kill -9 at random steps)
+     over resources A and B;
+   - `tests/unit/deployment/mbt-journal.test.ts`: every MBT replay's run.
+
+   With `CDKD_TLA_TRACE_DIR` they write `<dir>/journal/` and
+   `<dir>/journal-mbt/`.
+3. `journal/CdkdJournalTrace.tla` instantiates CdkdJournal (Res = {"A", "B"})
+   and consumes each event with the action it is, the model's state after it
+   equal to what the event observed. An event is never left to both an action
+   and a stutter (TLC would report the other branch's dead end), and an
+   unexplained event is a deadlock.
+   - Its header lists each step that consumes no event: the silent `Fail` before
+     the failure save, a skipping `RbAct`, and a write that leaves the model's
+     abstraction unchanged.
+   - Where the code splits one model step in two, either event takes the step
+     and the other then leaves the abstraction unchanged: the success settle's
+     ledger forget and journal delete, and the destroy's ledger, state and
+     journal deletes.
+     When a kill or a refused delete leaves the journal after the forget, the
+     settle is SettleDelFail, and the journal stays for the next rollback.
+
+`specs/tla/run.sh trace <dir>` fails when any of the three trace sets (lock,
+journal, journal-mbt) is missing, and otherwise checks each one. CI runs both
+tests and the check in `tla-models`, adding about 10 s.
+
+The first run corrected the model, not the code. CdkdJournal's `SaveState`
+wrote every op's record in one step (`st' = mem`). The per-resource save
+snapshots the records when it starts and lands later (`saveChain`,
+execute.ts:244-264), so an op that completed after the snapshot waits for the
+next save. `SaveState` now writes the ops completed up to some op `k` (each
+op carries its completion index `n`). The configs' verdicts are unchanged.
+
+Mutations it catches (each restored):
+- a segment that drops its UPDATE ops (caught at that journal write);
+- an extra state.json save before any op;
+- the failure journal write moved before the failure save;
+- a skipped ledger let-go after a rollback took a create back.
+
+The journal crash-consistency property test passes all three (no invariant
+breaks). MBT catches them too, through its replays.
+
+The segments model is not trace-validated. Its decisions read replay memory
+(the moves, which copy a record is), which leaves no trace at the S3 or
+provider boundary, so its vocabulary does not map onto the recorded effects
+without recording the replay's internal choices. Next step: the DAG model, whose save-chain
+harness (`_save-chain-harness.ts`) records the same shape of events.
+
+## Model-based testing (journal, segments, traits, dag)
+
+TLC enumerates interleavings that a random property test reaches only by
+luck: an interrupt between two particular steps, a kill before a pop, a
+re-run after either. Three times the traits and journal property tests missed
+such a shape (#7704's hole, #7746's newer-segment copy, its interrupt and
+re-run) that a model config then showed. Model-based testing (MBT) turns the
+models' traces into FIXED tests that drive the real code through the same
+harnesses the property tests use.
+
+**Generating.** `specs/tla/run.sh mbt <model>` (`journal`, `segments`,
+`traits`, or `all`) writes `tests/fixtures/tla-mbt/<model>.json` from two TLC
+outputs, through `scripts/tla-mbt.ts`:
+
+- every `-prefix` witness config of the model in `BUG_CONFIGS`: its
+  counterexample (TLC `-tool`, one worker, so BFS gives the same shortest
+  trace every run) becomes a regression trace that the CURRENT code must pass;
+- the state graph of one CI config (`-dump dot,actionlabels`: journal/P5,
+  segments/S-7746, traits/R-7632, whose `LateArm = TRUE` adds the rbLate arm). Every step label, and every pair of
+  consecutive labels, is a coverage target. The shortest path from an initial
+  state that ends in each target is a candidate, and a greedy set cover keeps
+  the fewest candidates that cover every target. States are renumbered by
+  their text, so the output depends on the graph alone.
+
+TLC 1.7.4 (the pinned version) has no `-dumpTrace json`. The script parses
+TLC's printed values: a record or a function over model values becomes an
+object, a sequence an array, a set a sorted array. A label is the action name,
+refined where one action hides what a step did: the journal's `RbAct` (acted
+or skipped) and `Create` (new, or handed back by its ledger token), and the
+traits model's single `Step` (`Step:<phase>:<op>:<resource>:<outcome>`, plus
+the Init's arm). The traces are committed. CI's `tla-models` job runs
+`run.sh mbt all check`, and a model change that moves them fails there until
+they are regenerated. The unit suite only checks that each file parses and
+names known labels (`tests/unit/scripts/tla-mbt-fixtures.test.ts`).
+
+**Mapping to the code.** The core check is that the CODE TOOK THE TRACE'S
+PATH, not only that its end state holds the invariants. Each model's mapper
+fails a trace on a label it does not know, on a step the code does not take,
+and on a state that differs from the model's. A label with no harness step of
+its own is mapped explicitly, with the reason (`VOCABULARY` in
+`tests/unit/deployment/_mbt.ts`).
+
+Some model behaviors the code cannot take, because of its own fixed order,
+are filtered out where the generator draws the coverage sample (`FILTERS` in
+`scripts/tla-mbt.ts`):
+
+- `destroy-tokens-last`: a destroy settles ledger-only creates after its
+  record's rows.
+
+Each target that only filtered behaviors reach is written to
+`targets.unrealizable` with its rule, and the rule's reason is in
+`targets.rules`. The journal harness has no limitation of its own here
+(#7759). A deploy runs every op at once, and a hold releases each state.json,
+journal and ledger write, and each provider call, at the model's step. So a
+save can land after the next op, and an intent can be written ahead of
+another op's create, as the real code's trailing, non-awaited
+`saveStateAfterResource` and its concurrency allow. A `DsKeep` with nothing
+live refuses the record's own delete. A deploy that fails with several
+intents written and none created fails every one of those ops (`alsoFail`):
+the executor drains each in-flight op before it rejects.
+
+- `mbt-journal.test.ts`, on the journal crash-consistency harness
+  (`tests/unit/state/_journal-harness.ts`).
+  - The trace splits into deploy, rollback and destroy commands. A deploy
+    changes the model's `todo` and runs every op at once (an op the model
+    never starts waits for the failing one). The hold above releases each
+    write and call at its model step (`scheduler` in the test), and the op
+    that `Fail` picks fails. A `DsKeep` destroy is refused
+    the deletes the model did not make.
+  - Every effect label has an anchor: the S3 write or fake AWS call it is,
+    checked against the state the write left. Anchors must land in the
+    model's order. A `Crash` kills the process right after the last one, and
+    so does the end of a trace mid-command. An AWS call the model did not make
+    is a divergence.
+  - After each command, the record, each resource's physical id, the journal
+    length, the ledger and the live AWS set must equal the model's. There is
+    one tolerance: a destroy may let go of the intent of a create it deleted.
+  - One divergence is named and counted (`act-order`): a sampled rollback or
+    destroy that makes exactly the model's AWS calls (as a multiset), only in
+    another order. The model acts on its ops in any order, while the code's
+    plan fixes one. That command is replayed with its effects matched in any
+    order, and its state is still compared; any other divergence fails the
+    trace. A witness never takes it.
+  - `RbAct:absent` and `RbAct:mismatch` are the two skips (the record holds
+    no copy, or another one): neither sends anything.
+- `mbt-segments.test.ts`, on the traits harness.
+  - The Init is the (F) history: two kept segments replacing R0, with R1
+    reading it. Each run is one `cdkd rollback`.
+  - The code's effects in a run (R0's delete and re-create, R1's update, the
+    journal pop) must equal the model's steps' effects. An `Interrupt` fires
+    SIGINT right after the last of them.
+  - After each run, the number of segments left, whether R1 names R0's
+    recorded copy, and whether that copy is live must equal the model's.
+- `mbt-traits.test.ts`, on the traits harness. The model's single
+  `HeldFromSweep` folds the two parts of `heldFromSweep`
+  (plan/failed-ops.ts) into one: the deferred late ops, and each failed
+  delete-first replacement whose record still names the deleted copy.
+  - The Init (AWS traits, arm, F failing) and the path pick one scenario.
+    Every arm is mapped, including rbFail (a create that fails after the
+    delete, `mode: 'create'`) and rbLost refused for now (`staleOld`).
+  - Each `Step` is then compared with the fake AWS's per-resource log of
+    provider calls and their outcomes (ok, retried, failed, refused), in
+    order. Repeats of one outcome count as one, because the number of retries
+    follows from the clock, not from the path.
+  - A behavior that ends before the run does is compared as a prefix: a
+    witness at its bug, or a sample cut short.
+  - What the harness has no step for is named: an evaluator-only sibling
+    conflict (`UNREALIZABLE`), and a history call of the (G) shape (`ignore`).
+
+A witness is checked up to its violating step. `R-7619-prefix` and
+`R-7632-prefix` are checked up to their replace phase, because their pre-fix
+path sends the delete that the fixed pre-flight refuses first. Each test then
+asserts its harness's invariants, the same ones its property test asserts. The
+floors are what the model offers: every target label and label pair must be
+realized by a trace that took its path, witnesses included, except the named
+ones. Labels no provider call stands for are never counted: the Init, a free
+AWS tick, and a pre-flight that passes.
+
+- `mbt-dag.test.ts`, on the save-chain harness
+  (`_save-chain-harness.ts`), for the DAG model's save-chain tail only
+  (#7700). It replays the `dag/S10-prefix` witness and a coverage sample of
+  `dag/S10`.
+  - Nodes a, b, c are R0, R1 (reads R0) and R2, at concurrency 2. Each
+    create's outcome and each save's comes from the trace.
+  - The property test's fast-check scheduler is replaced by the trace. Each
+    step that is a scheduled point of the code is released in the model's
+    order: a create call returning, a `state.json` save landing, the
+    force-quit flush's journal write or amend. A SIGINT runs the engine's own
+    handler, and a force-quit starts the CLI's flush.
+  - After every step, the records in the last saved `state.json` and the ids
+    the journal names must equal the model's `persisted` and `journal`.
+  - At the model's exit, NoLostLearnedResource must hold. A final save the
+    model fails ends its run, so the code's later saves meet the same
+    refusal.
+  - The sample is drawn from `dag/S10` (`Window = FALSE`) and `dag/S10w`
+    (`Window = TRUE`). In S10w, every create's post-create window is the
+    harness's held `establishNoEchoEchoFidelity` (create.ts:448). A step that
+    completes the create releases that window, and a failure after its record
+    rejects it.
+  - Filters:
+    - `same-turn` (code order): a dispatch or save start the code makes in the
+      turn that enabled it.
+    - `record-at-once` (code order, S10w): a returned create is recorded in
+      the same turn (create.ts:348-444).
+    - `call-completes-at-once` (MODEL CONFIG, S10 only): completing in the
+      call's turn is S10's `Window = FALSE`. The code's awaits there are
+      S10w's.
+  - Removing the `stateBehind` re-save (execute.ts) fails the witness and
+    coverage traces. So does reverting #7525's record read in the flush,
+    which fails S10w traces.
+
+**What each technique covers.**
+
+- TLC proves an invariant on the abstraction, over every interleaving within
+  its bounds.
+- Trace validation (the lock and journal models, above) checks that the
+  code's recorded behaviors are behaviors of the model. It catches a recorded
+  write or an order the model does not describe, even when no invariant
+  breaks; writes to unrecorded objects (above) pass it.
+- The property tests drive the real code with random scenarios, beyond any
+  model's abstraction, but reach a rare interleaving only by chance.
+- MBT drives the real code along the interleavings TLC found or sampled: the
+  pre-fix counterexamples as regressions, and a deterministic sample of
+  every label and label pair.
+
+**When one technique misses, the next step.** Each of these happened while
+building the layers above, and the step in brackets is what closed it.
+
+- A new model invariant gets a property-test twin, citing `CdkdX.tla:<line>`.
+- A property test finds a bug outside a model's abstraction. Fix the code
+  AND extend the model, with a `-prefix` config that violates on the pre-fix
+  behavior, then run TLC on the fix itself (TLC found a hole in #7704's first
+  fix that the property test passed).
+- TLC reaches a shape the property test does not, such as an interrupt at
+  one exact step. Replay it through MBT (`run.sh mbt`); never narrow a
+  generator to hide it (#7746 hid behind one).
+- A mutation survives MBT. The model lacks that shape: extend the model
+  (rbLate for `heldFromSweep`, `dag/S10w` for #7525's window) instead of
+  calling the shape unreachable. A filter cites the code that makes a
+  behavior impossible; a harness limitation is labelled as one and tracked
+  (#7759).
+- A fake throws what the real code receives: a `ProvisioningError` wrapping
+  the AWS error, a Cloud Control error with `ccErrorCode`. A fix that
+  classifies AWS errors also gets an integ fixture on real AWS (#7747's
+  bare-error fake passed every unit test while the fix never fired in
+  production; `rollback-lost-copy-settle` now proves it).
+- Every fix is probed by mutation: with it reverted, its property test and
+  its MBT traces must both fail.
+
+## Keeping models and code in sync
+
+Trace validation only sees the paths its harness drives. The `tla-sync`
+markgate gate (`.markgate.yml`) covers the rest: a branch that changes a file
+any model cites (or a model) cannot merge until the `tla-sync` skill
+(`.claude/skills/tla-sync/SKILL.md`) reviews the change against the models and
+sets the marker. `.claude/hooks/tla-sync-gate.sh` enforces it;
+`tests/unit/scripts/tla-sync-scope.test.ts` keeps the gate's scope covering
+every cited file.

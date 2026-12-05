@@ -105,7 +105,22 @@ A construct such as `Vpc.fromLookup()` needs a value from the AWS account, and
 the app cannot fetch it. So the app records the missing key in the manifest
 and exits. `Synthesizer` (`src/synthesis/synthesizer.ts`) looks the value up
 through the AWS SDK, saves the answer to `cdk.context.json`, and runs the app
-again. The loop ends when the manifest reports nothing missing.
+again. The loop ends when the manifest reports nothing missing, or when it
+reports the same keys as on the previous run: the app has then had its
+looked-up (or default) values once, and that synthesis is used, as the AWS CDK
+CLI does. A lookup that failed is handed to the app's next run without being
+saved, and the app turns it into an error annotation that fails `synth` and
+`deploy`. Other commands that pick stacks (`diff`, `import`, `local invoke`,
+...) fail with `Context lookup failed` when a stack they use asked for the
+failed lookup, or when no stack can be matched to it, instead of running on its
+default value; a failure in another stack does not block them, as with the AWS
+CDK CLI. `cdkd list` and `cdkd destroy` go ahead either way.
+
+With `--no-lookups` the loop never looks anything up: the first manifest that
+reports missing context fails synthesis with `Context lookups have been
+disabled`, naming the keys, and `cdk.context.json` is not written. A
+pre-synthesized assembly (`-a <dir>`) that still reports missing context is
+refused the same way.
 
 ```text diagram=synthesizer-loop
 1. Execute CDK app (AppExecutor)
@@ -208,7 +223,14 @@ it are skipped.
 Each asset node is run by a publisher in `src/assets/`:
 
 - `FileAssetPublisher` checks for the object with `HeadObject` and skips the
-  upload when the object exists.
+  upload when the object exists. An object of 5 MiB or less is one
+  `PutObject`. A larger one is a multipart upload in 5 MiB parts, as
+  cdk-assets does it. A failed upload is aborted. The first Ctrl-C (or
+  SIGTERM) of a `deploy` lets an upload in progress finish. The second one
+  aborts it before `deploy` exits. If the asset bucket's default encryption is a
+  customer-managed KMS key, an upload over 5 MiB also needs `kms:Decrypt` on
+  that key, not only `kms:GenerateDataKey`. cdk-assets has the same
+  requirement, and the CDK bootstrap roles already grant it.
 - `DockerAssetPublisher` builds the image and pushes it.
 
 A third class, `AssetPublisher`, is the orchestrator behind the standalone
@@ -244,13 +266,16 @@ stack it does nine things in order:
 5. Diff the template against the state. Each resource becomes `CREATE`,
    `UPDATE`, `DELETE` or `NO_CHANGE`.
 6. Print the plan. With `--dry-run`, stop here.
-7. Run the creates and updates in dependency order, then the deletes in
-   reverse dependency order.
+7. Run the creates and updates in dependency order.
 8. Resolve the template's `Outputs`.
-9. Save the state and release the lock.
+9. Run the cleanup phase: delete the resources removed from the template and
+   the old copies of replaced resources, in reverse dependency order.
+10. Save the state and release the lock.
 
-State is also saved after each resource completes. A crash in the middle of a
-deploy therefore leaves a state file that matches what is in AWS.
+State is also saved after each resource completes, on a stack's first deploy
+too, where the first of these saves creates the state file. A crash in the
+middle of a deploy therefore leaves a state file recording the resources that
+completed before it. A resource whose create was still in flight is not in it.
 
 ### Which resources depend on which
 
@@ -261,7 +286,7 @@ resource names another in the template. Three things create an edge:
 - a `Ref`,
 - an `Fn::GetAtt`.
 
-The graph also has two kinds of edge that the template does not state:
+The graph also has three kinds of edge that the template does not state:
 
 - An IAM policy attached to a custom resource's handler role gets an edge to
   the custom resource. Without it, the handler could be invoked before the
@@ -269,6 +294,9 @@ The graph also has two kinds of edge that the template does not state:
   before that policy, as with several `AwsCustomResource`s that share one handler
   and run in a chain: each waits for its own policy and the earlier ones, never
   for a later one.
+- An IAM policy attached to an EventBridge pipe's role gets an edge to the
+  pipe. AWS checks the role's permissions while it creates the pipe, and a
+  pipe created before its grant fails.
 - A Lambda function in a VPC gets edges from its subnets and security groups.
   On delete the function then goes first, and its network interfaces have time
   to detach.

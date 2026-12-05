@@ -33,6 +33,13 @@
       "apiMaxLength": 64,
       "apiSource": "measured: CreateCapacityProvider refuses a name over 64 (go-to-k/cdkd#5064)"
     },
+    "AWS::CloudWatch::MetricStream": {
+      "nameProperty": "Name",
+      "schemaMaxLength": 255,
+      "schemaMinLength": 1,
+      "apiMaxLength": 255,
+      "apiSource": "PutMetricStream Name: 1-255 of [A-Za-z0-9_-]; measured: 255 accepted, 256 refused (go-to-k/cdkd#6555)"
+    },
     "AWS::IAM::Role": {
       "nameProperty": "RoleName",
       "apiMaxLength": 64,
@@ -86,6 +93,11 @@
       "nameProperty": "LogGroupName",
       "schemaMaxLength": 512,
       "schemaPattern": "^[.\\-_/#A-Za-z0-9]{1,512}\\Z"
+    },
+    "AWS::Lightsail::Alarm": {
+      "nameProperty": "AlarmName",
+      "apiMaxLength": 255,
+      "apiSource": "PutAlarm alarmName (measured us-east-1 2026-11-22: 255 accepted, 256 InvalidInputException)"
     },
     "AWS::CloudWatch::Alarm": {
       "nameProperty": "AlarmName",
@@ -215,6 +227,12 @@
       "schemaPattern": "[0-z]*",
       "schemaPatternUnanchored": "The registry's [0-z]* omits '-', which the RDS API accepts (letters, digits and hyphens): matched unanchored, as a character the name must contain"
     },
+    "AWS::Events::Archive": {
+      "nameProperty": "ArchiveName",
+      "schemaMaxLength": 48,
+      "schemaMinLength": 1,
+      "schemaPattern": "[\\.\\-_A-Za-z0-9]+"
+    },
     "AWS::Scheduler::Schedule": {
       "nameProperty": "Name",
       "schemaMaxLength": 64,
@@ -289,11 +307,26 @@
       "apiMaxLength": 255,
       "apiSource": "CreateTrigger Name"
     },
+    "AWS::Glue::Workflow": {
+      "nameProperty": "Name",
+      "apiMaxLength": 255,
+      "apiSource": "CreateWorkflow Name"
+    },
+    "AWS::ApiGateway::Stage": {
+      "nameProperty": "StageName",
+      "apiMaxLength": 128,
+      "apiSource": "CreateStage stageName (128 accepted, 129 refused: 'Stage name must be under 128 characters', measured 2026-12-01)"
+    },
     "AWS::KinesisFirehose::DeliveryStream": {
       "nameProperty": "DeliveryStreamName",
       "schemaMaxLength": 64,
       "schemaMinLength": 1,
       "schemaPattern": "[a-zA-Z0-9._-]+"
+    },
+    "AWS::Budgets::Budget": {
+      "nameProperty": "Budget.BudgetName",
+      "apiMaxLength": 100,
+      "apiSource": "CreateBudget Budget.BudgetName"
     }
   }
 }

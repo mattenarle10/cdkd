@@ -49,6 +49,11 @@ MyStack: AWS::DynamoDB::Table MyTable MyTable794EDED1 will be orphaned
 
 Nested stacks are always checked. `AWS::CDK::Metadata` is never reported.
 
+A replacement that deletes the old resource before the deploy succeeds says
+so on its line, since a failed deploy's rollback cannot bring back what the
+old resource held:
+[`--fail-on=destructive`](cli-diff.md#destructive) lists the cases.
+
 ## Fail a CI check: `cdkd diff --fail-on=destructive`
 
 Run the diff as a pull-request check. It prints the full diff, lists the
@@ -86,8 +91,9 @@ Do you wish to deploy these changes? (y/n)
 ```
 
 Answering no fails that stack's deploy with nothing changed. A nested stack
-asks when its parent reaches it; declining fails the nested stack, and the
-parent rolls back. A stack with no destructive change deploys without a
+asks when its parent reaches it, before the parent changes anything the nested
+stack does not read from; declining fails the nested stack, and the parent
+rolls back what did change. A stack with no destructive change deploys without a
 question.
 
 To make it the default for an app, set it in `cdk.json`, where the AWS CDK CLI

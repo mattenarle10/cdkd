@@ -23,6 +23,11 @@
 # cleared the CloudWatch Logs pair too, which would be a NEW divergence from
 # CloudFormation rather than a fix.
 #
+# RecursiveLogging (issue #6166) is deployed as its non-default `false` and
+# asserted on the SDK route (pre-fix it was SDK-unwired, which routed the trail
+# through Cloud Control). Its phase-2 removal is KEPT -- CloudFormation's
+# behaviour is unmeasured -- and named in update()'s kept-removal warning.
+#
 # Phases 2c-2e (issue #2762) deploy AdvancedEventSelectors + AggregationConfigurations
 # (CDKD_TEST_ADVANCED=true), assert they landed on the SDK route and read back
 # drift-clean, revert an out-of-band switch to basic selectors with
@@ -69,11 +74,13 @@ assert_gone() { # usage: assert_gone "<leak description>" aws <service> <read-ve
 # ---------------------------------------------------------------------------
 
 cd "$(dirname "$0")"
+. ../revert-identity.sh
 
 STACK="CdkdCloudTrailTrailExample"
 REGION="${AWS_REGION:-us-east-1}"
 STATE_KEY="cdkd/${STACK}/${REGION}/state.json"
 P2_LOG=""
+REVERT_WORK=""
 
 ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text)"
 TRAIL_NAME="cdkd-integ-ct-${ACCOUNT_ID}"
@@ -97,6 +104,11 @@ cleanup() {
   # cleanup on the first `"${STATE_BUCKET}"` expansion -- best-effort cleanup
   # should run as much as it can with the env it has.
   set +eu
+  if [ -n "${REVERT_WORK:-}" ]; then
+    rm -f "${REVERT_WORK}/revert-ids-2b-before" "${REVERT_WORK}/revert-ids-2b-after" "${REVERT_WORK}/revert-2b.log" \
+      "${REVERT_WORK}/revert-ids-2d-before" "${REVERT_WORK}/revert-ids-2d-after" "${REVERT_WORK}/revert-2d.log"
+    rmdir "${REVERT_WORK}" 2>/dev/null
+  fi
   state_destroy_rc=1
   if [ -x "${LOCAL_DIST}" ]; then
     # `--state-bucket` is REQUIRED here: without it the command resolves
@@ -209,6 +221,17 @@ assert_event_selector() { # usage: assert_event_selector <description> <jq-path>
 assert_event_selector "EventSelectors count" '(.EventSelectors | length)' '1'
 assert_event_selector "EventSelectors ReadWriteType" '.EventSelectors[0].ReadWriteType' 'WriteOnly'
 
+# Issue #6166. The readback alone does not tell the fix from the Cloud Control
+# fallback, which applies the same value: the routing assertion does.
+assert_field "RecursiveLogging" '.RecursiveLogging' 'false'
+STATE_P1="$(aws s3 cp "s3://${STATE_BUCKET}/${STATE_KEY}" - --region "${REGION}")"
+TRAIL_PROVISIONED_BY_P1="$(printf '%s' "${STATE_P1}" | jq -r '.resources.Trail.provisionedBy // "<absent>"')"
+if [ "${TRAIL_PROVISIONED_BY_P1}" != "sdk" ]; then
+  echo "FAIL: AWS::CloudTrail::Trail routing layer is '${TRAIL_PROVISIONED_BY_P1}', expected 'sdk' (RecursiveLogging still routes it to Cloud Control, #6166)" >&2
+  exit 1
+fi
+echo "    ok: trail with RecursiveLogging stayed on the SDK route"
+
 # Issue #1533. Captured rather than asserted against a literal: the key ARN is
 # account- and run-specific. The emptiness guard below is what makes the
 # phase-2 reset assertion non-vacuous -- "KmsKeyId is null afterwards" is also
@@ -249,17 +272,22 @@ rm -f "${P2_LOG}"
 printf '%s\n' "${P2_PLAIN}" | sed 's/^/  /'
 
 # Issue #5541: the Trail now declares removalHandledInUpdate. Every removal in
-# this phase is either reset or a keep CloudFormation was measured to make, so
-# neither the shared caller's line nor update()'s own kept-removal line may
-# name the trail. A hit means a property fell out of the audit. Two separate
-# greps, not `grep | grep -q`: under pipefail the early exit of `grep -q` can
-# fail the first grep with SIGPIPE and hide a hit.
+# this phase is either reset or a keep CloudFormation was measured to make,
+# except RecursiveLogging (#6166), whose CloudFormation behaviour is unmeasured:
+# update()'s kept-removal line must name it, and it alone. Any other name means
+# a property fell out of the audit; no line at all means the wording drifted.
+# Here-strings, not `printf | grep -q`: under pipefail the early exit of
+# `grep -q` can fail the writer with SIGPIPE and hide a hit.
 P2_TRAIL_LINES="$(grep -F "(AWS::CloudTrail::Trail)" <<<"${P2_PLAIN}" || true)"
-if grep -qE "(was|were) removed from the template" <<<"${P2_TRAIL_LINES}"; then
-  echo "FAIL [phase 2]: a removal warning named the trail, but every phase-2 removal is reset or kept as CloudFormation keeps it (issue #5541):" >&2
-  printf '%s\n' "${P2_TRAIL_LINES}" >&2
+P2_REMOVED_LINES="$(grep -E "(was|were) removed from the template" <<<"${P2_TRAIL_LINES}" || true)"
+P2_KEPT_LINE="): property RecursiveLogging was removed from the template"
+if [ -z "${P2_REMOVED_LINES}" ] || [ "$(wc -l <<<"${P2_REMOVED_LINES}" | tr -d ' ')" != "1" ] ||
+   ! grep -qF "${P2_KEPT_LINE}" <<<"${P2_REMOVED_LINES}"; then
+  echo "FAIL [phase 2]: expected exactly one kept-removal warning naming only RecursiveLogging (issues #5541, #6166), got:" >&2
+  printf '%s\n' "${P2_TRAIL_LINES:-<no trail lines>}" >&2
   exit 1
 fi
+echo "    ok: the kept-removal warning names RecursiveLogging alone"
 
 echo "==> Phase 2: the six UpdateTrail fields CFn RESETS must be cleared"
 # Pre-fix these were absent -> undefined -> UpdateTrail merge no-op, so the
@@ -276,6 +304,9 @@ assert_field "KMSKeyId reset"                   '.KmsKeyId'                   'n
 assert_field "IsMultiRegionTrail reset"         '.IsMultiRegionTrail'         'false'
 assert_field "LogFileValidationEnabled reset"   '.LogFileValidationEnabled'   'false'
 assert_field "IncludeGlobalServiceEvents reset" '.IncludeGlobalServiceEvents' 'false'
+# Issue #6166: UpdateTrail keeps a field it is not sent, and cdkd sends none
+# for a removed RecursiveLogging, so the phase-1 `false` survives.
+assert_field "RecursiveLogging kept" '.RecursiveLogging' 'false'
 
 # Issue #1533. The KEY itself must still be alive here — only the trail's
 # REFERENCE to it was dropped from the template. Without this, a fixture that
@@ -376,10 +407,21 @@ echo "==> Phase 2b: drift --revert MUST actually undo the enable"
 # baseline's `''` pair as "absent", so --revert issued an UpdateTrail without
 # the fields, AWS's merge semantics kept the console wiring, and cdkd still
 # printed the resource as reverted -- a silent no-op with a success message.
+REVERT_WORK="$(mktemp -d)"
+revert_identity_snapshot "${REVERT_WORK}/revert-ids-2b-before" "${STACK}" Trail || exit 1
+set +e
 CDKD_TEST_REMOVAL=true node "${LOCAL_DIST}" drift "${STACK}" \
   --state-bucket "${STATE_BUCKET}" \
   --region "${REGION}" \
-  --revert --yes
+  --revert --yes > "${REVERT_WORK}/revert-2b.log" 2>&1
+REVERT_RC=$?
+set -e
+cat "${REVERT_WORK}/revert-2b.log"
+revert_identity_verify "${REVERT_WORK}/revert-ids-2b-before" "${REVERT_WORK}/revert-ids-2b-after" 1 "${REVERT_WORK}/revert-2b.log" || exit 1
+if [ "${REVERT_RC}" -ne 0 ]; then
+  echo "FAIL: drift --revert exited ${REVERT_RC}, expected 0" >&2
+  exit 1
+fi
 assert_field "CloudWatchLogsLogGroupArn re-cleared by --revert" '.CloudWatchLogsLogGroupArn' 'null'
 assert_field "CloudWatchLogsRoleArn re-cleared by --revert" '.CloudWatchLogsRoleArn' 'null'
 
@@ -488,10 +530,20 @@ rm -f "${DRIFT_OUT}"
 echo "    ok: out-of-band selector switch reported as drift on AdvancedEventSelectors"
 
 echo "==> Phase 2d: drift --revert MUST restore the advanced selectors"
+revert_identity_snapshot "${REVERT_WORK}/revert-ids-2d-before" "${STACK}" Trail || exit 1
+set +e
 CDKD_TEST_REMOVAL=true CDKD_TEST_ADVANCED=true node "${LOCAL_DIST}" drift "${STACK}" \
   --state-bucket "${STATE_BUCKET}" \
   --region "${REGION}" \
-  --revert --yes
+  --revert --yes > "${REVERT_WORK}/revert-2d.log" 2>&1
+REVERT_RC=$?
+set -e
+cat "${REVERT_WORK}/revert-2d.log"
+revert_identity_verify "${REVERT_WORK}/revert-ids-2d-before" "${REVERT_WORK}/revert-ids-2d-after" 1 "${REVERT_WORK}/revert-2d.log" || exit 1
+if [ "${REVERT_RC}" -ne 0 ]; then
+  echo "FAIL: drift --revert exited ${REVERT_RC}, expected 0" >&2
+  exit 1
+fi
 assert_event_selector "AdvancedEventSelectors restored by --revert" '(.AdvancedEventSelectors | length)' '1'
 assert_event_selector "AdvancedEventSelectors name restored" '.AdvancedEventSelectors[0].Name' 'cdkd-integ-s3-data'
 assert_event_selector "AdvancedEventSelectors fields restored" '(.AdvancedEventSelectors[0].FieldSelectors | map(.Field) | sort | join(" "))' 'eventCategory resources.ARN resources.type'

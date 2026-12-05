@@ -49,7 +49,7 @@ vi.mock('../../../src/utils/logger.js', () => ({
 
 // Mock IntrinsicFunctionResolver - resolve returns properties as-is, others are no-ops
 vi.mock('../../../src/deployment/intrinsic-function-resolver.js', () => ({
-  IntrinsicFunctionResolver: vi.fn().mockImplementation(() => ({
+  IntrinsicFunctionResolver: vi.fn(() => ({
     getPhysicalIdFallbackCount: vi.fn().mockReturnValue(0),
     resetPhysicalIdFallbackCount: vi.fn(),
     resolve: vi.fn().mockImplementation((props: unknown) => Promise.resolve(props)),
@@ -388,8 +388,8 @@ describe('DeployEngine - Resource Replacement', () => {
     // Create should have succeeded
     expect(mockProvider.create).toHaveBeenCalledTimes(1);
 
-    // Delete was attempted inline, retried once after the DAG (go-to-k/cdkd#4900), and failed both times
-    expect(mockProvider.delete).toHaveBeenCalledTimes(2);
+    // Delete was sent once, by the cleanup phase after the DAG (go-to-k/cdkd#6374), and failed
+    expect(mockProvider.delete).toHaveBeenCalledTimes(1);
 
     // State should still be saved with the new physicalId
     // saveState is now (stackName, region, state, options) — state is index 2.

@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vite-plus/test';
 import { readdirSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
+import { readEngineFamily } from '../_engine-family.js';
 
 /**
  * `docs/cli-deploy-safety.md` quotes the stateful-replace refusals' text
@@ -174,16 +175,8 @@ describe('the stateful-replace refusal and its documented example stay in sync',
   ) as Record<keyof typeof SOURCE_PATHS, string>;
   // `engine` is `DeployEngine`'s whole source: the class file plus the
   // modules split out of it (#4200), where the provisioning arms now live.
-  const mixinDir = join(repoRoot, 'src', 'deployment', 'deploy-engine');
-  sources.engine = flattenWhitespace(
-    [
-      readFileSync(SOURCE_PATHS.engine, 'utf8'),
-      ...readdirSync(mixinDir)
-        .filter((f) => f.endsWith('.ts'))
-        .sort()
-        .map((f) => readFileSync(join(mixinDir, f), 'utf8')),
-    ].join('\n')
-  );
+  // Read recursively by `_engine-family.ts` (go-to-k/cdkd#5835).
+  sources.engine = flattenWhitespace(readEngineFamily());
   const doc = readFileSync(docPath, 'utf8');
   const docBlocks = fencedTextBlocks(doc).map(flattenWhitespace);
   /**
@@ -260,14 +253,20 @@ describe('the stateful-replace refusal and its documented example stay in sync',
     //   recreate-targets.ts        -> --recreate-via-cc-api,
     //                                 --recreate-via-sdk-provider
     //                                 (one pre-flight probe, two flags)
-    //   deploy-engine/update-replace.ts -> property-driven replacement
-    //   deploy-engine/update-in-place.ts -> --replace,
+    //   deploy-engine/update-replace/preflight.ts -> property-driven replacement
+    //   deploy-engine/update-in-place/replace-fallback.ts -> --replace,
     //     (update-failure fallback)   Cloud Control auto-fallback
     //                                 (one guard, two triggers)
     //   recreate-target-readers.ts -> a resource a --recreate-via-* deploy
     //                                 replaces through a create-only reference
     //                                 to a target (go-to-k/cdkd#4383; the
     //                                 deploy pre-flight's refusal)
+    //   replace-resource-targets.ts -> --replace-resource (go-to-k/cdkd#7079;
+    //                                 its target's pre-flight refusal; its
+    //                                 readers go through recreate-target-readers.ts)
+    //   update-in-place/update-failure-remedy.ts -> NO row: ADVISORY, it only
+    //                                 says a NotUpdatable remedy's replacement
+    //                                 deletes data (go-to-k/cdkd#7079)
     //   rollback-executor.ts       -> NO row. It is an ADVISORY reader: it
     //                                 warns that a reverse-replacement cannot
     //                                 bring the data back, and gates nothing.
@@ -361,10 +360,12 @@ describe('the stateful-replace refusal and its documented example stay in sync',
     expect(readers.length).toBeGreaterThanOrEqual(5);
     expect(readers.map((f) => f.slice(repoRoot.length + 1)).sort()).toEqual([
       'src/cli/commands/recreate-confirm-prompt.ts',
-      'src/deployment/deploy-engine/update-in-place.ts',
-      'src/deployment/deploy-engine/update-replace.ts',
+      'src/deployment/deploy-engine/update-in-place/replace-fallback.ts',
+      'src/deployment/deploy-engine/update-in-place/update-failure-remedy.ts',
+      'src/deployment/deploy-engine/update-replace/preflight.ts',
       'src/deployment/recreate-target-readers.ts',
       'src/deployment/recreate-targets/validate.ts',
+      'src/deployment/replace-resource-targets.ts',
       'src/deployment/rollback-executor/replay-reverse-replacement.ts',
     ]);
 
@@ -377,6 +378,6 @@ describe('the stateful-replace refusal and its documented example stay in sync',
     const table = afterMarker.slice(0, afterMarker.indexOf('\n#'));
     const rows = table.split('\n').filter((line) => line.startsWith('| ') && line.includes(' | '));
     // Header row + separator row + one row per documented path.
-    expect(rows).toHaveLength(2 + 6);
+    expect(rows).toHaveLength(2 + 7);
   });
 });

@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vite-plus/test';
 import {
   AddTagsToStreamCommand,
   CreateStreamCommand,
-  DescribeStreamCommand,
+  DescribeStreamSummaryCommand,
   RemoveTagsFromStreamCommand,
 } from '@aws-sdk/client-kinesis';
 
@@ -18,7 +18,7 @@ vi.mock('@aws-sdk/client-kinesis', async () => {
     await vi.importActual<typeof import('@aws-sdk/client-kinesis')>('@aws-sdk/client-kinesis');
   return {
     ...actual,
-    KinesisClient: vi.fn().mockImplementation(() => ({
+    KinesisClient: vi.fn(() => ({
       send: mockSend,
       config: { region: () => Promise.resolve('us-east-1') },
     })),
@@ -31,7 +31,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn,
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return { getLogger: () => ({ child: () => childLogger }) };
 });
@@ -78,9 +78,9 @@ describe('KinesisStreamProvider Tags (go-to-k/cdkd#3994)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockSend.mockImplementation(async (cmd: unknown) =>
-      cmd instanceof DescribeStreamCommand
+      cmd instanceof DescribeStreamSummaryCommand
         ? {
-            StreamDescription: {
+            StreamDescriptionSummary: {
               StreamName: STREAM,
               StreamStatus: 'ACTIVE',
               StreamARN: `arn:aws:kinesis:us-east-1:123456789012:stream/${STREAM}`,
@@ -111,7 +111,7 @@ describe('KinesisStreamProvider Tags (go-to-k/cdkd#3994)', () => {
   it.each(PROVIDER_MALFORMED_DESIRED)(
     'refuses a desired %s on create before any call',
     async (_label, tags) => {
-      const err = await refusal(() => provider.create('S', TYPE, { Name: STREAM, Tags: tags }));
+      const err = await refusal(() => provider.create('S', TYPE, { ShardCount: 1, Name: STREAM, Tags: tags }));
       expect(err.message).toContain(`Tags of ${TYPE} S`);
       expect(mockSend).not.toHaveBeenCalled();
     }
@@ -183,7 +183,7 @@ describe('KinesisStreamProvider Tags (go-to-k/cdkd#3994)', () => {
   // go-to-k/cdkd#4971: the tags ride on CreateStream itself, so an SCP
   // requiring `aws:RequestTag/...` on kinesis:CreateStream sees them.
   it('creates with the desired tags on CreateStream and no AddTagsToStream call', async () => {
-    await provider.create('S', TYPE, { Name: STREAM, Tags: DESIRED });
+    await provider.create('S', TYPE, { ShardCount: 1, Name: STREAM, Tags: DESIRED });
     const create = commands().filter(
       (c) => c instanceof CreateStreamCommand
     ) as CreateStreamCommand[];
@@ -192,8 +192,8 @@ describe('KinesisStreamProvider Tags (go-to-k/cdkd#3994)', () => {
   });
 
   it('creates with no Tags member when Tags is absent or empty', async () => {
-    await provider.create('S', TYPE, { Name: STREAM });
-    await provider.create('S2', TYPE, { Name: `${STREAM}-2`, Tags: [] });
+    await provider.create('S', TYPE, { ShardCount: 1, Name: STREAM });
+    await provider.create('S2', TYPE, { ShardCount: 1, Name: `${STREAM}-2`, Tags: [] });
     const create = commands().filter(
       (c) => c instanceof CreateStreamCommand
     ) as CreateStreamCommand[];

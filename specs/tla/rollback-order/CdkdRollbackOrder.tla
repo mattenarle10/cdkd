@@ -1,0 +1,576 @@
+------------------------- MODULE CdkdRollbackOrder -------------------------
+(* The ORDER in which cdkd's rollback replays a failed deploy's completed
+   operations, against an AWS that refuses an operation whose referent or
+   grant is not in the state it needs.  Closes the class #6423 -> #7377 ->
+   #7535: each was a revert that ran before the revert of a dependency it
+   needed.  The automatic rollback and `cdkd rollback` share this replay.
+
+   Cited files (each short citation below resolves to one of these; the
+   tla-sync gate in .markgate.yml covers every one):
+     src/deployment/rollback-executor/plan.ts
+     src/deployment/rollback-executor/plan/replay-order.ts
+     src/deployment/rollback-executor/plan/classify.ts
+     src/deployment/rollback-executor/plan/failed-ops.ts
+     src/deployment/rollback-executor/replay-completed.ts
+     src/deployment/rollback-executor/replay-reverse-replacement.ts
+     src/deployment/rollback-executor/replay-revert.ts
+     src/deployment/deploy-engine/dependencies.ts
+     src/deployment/deploy-engine/create.ts
+     src/deployment/deploy-engine/execute.ts
+     src/deployment/deploy-engine/record-shape.ts
+     src/deployment/deploy-engine/replacement/delete-replaced.ts
+     src/analyzer/dag-builder.ts
+
+   SCENARIO (chosen in Init, fixed for the run).  Resources 1..N; a resource
+   may depend only on lower-numbered ones, so every graph is acyclic.
+     kind[r]   what the deploy does to r:
+       "none"     unchanged
+       "inplace"  in-place UPDATE; reverted in place (classify.ts:562)
+       "cfKeep"   create-first replacement, new physical id, the old copy's
+                  delete deferred to the cleanup phase a failed deploy never
+                  reaches (delete-replaced.ts:116 'deferred'); reversed by
+                  re-adopting the old copy and deleting the new one
+                  (replay-reverse-replacement.ts:223, replay-revert.ts:80;
+                  every revert here succeeds, so the #7724 guard that keeps
+                  the new copy for a reader whose revert failed never fires)
+       "cfGone"   create-first replacement whose old copy was deleted inline;
+                  reversed by re-creating the old copy, then deleting the new
+                  one -- a "renamed" reversal (plan.ts:144), which the replay
+                  may split into two steps (replay-completed.ts:674)
+       "df"       delete-first replacement, same physical id
+                  (`oldDeletedBeforeCreate`); reversed by deleting the new
+                  resource, then re-creating the old one
+       "create"   CREATE; the rollback deletes it (plan.ts:222)
+     edge[<<r, d>>] (d < r), the edge KINDS:
+       "ref"     Ref / Fn::GetAtt in the old and the new template: recorded
+                 in the record's `dependencies`, carries d's physical id (r at
+                 version v names d's copy of version v), and holds d in use
+       "refOld" / "refNew"   the same, in one template only (a property change)
+       "dep"     DependsOn in both: recorded, orders only
+       "depOld" / "depNew"   DependsOn in one template only (diffs NO_CHANGE
+                 when nothing else changed: record-shape.ts:93)
+     needs[r]  GRANT edges (the permission kind): r's OLD configuration is
+               refused by AWS unless d is at its OLD configuration too (an
+               event invoke config's destination needs the role policy's
+               grant).  With Implicit = FALSE a grant is reachable through the
+               OLD records' dependencies, possibly through unchanged records
+               (#7377's mapping -> function -> policy); with Implicit = TRUE it
+               may also be one only dag-builder's implicit edges order
+               (dag-builder.ts:263 role-policy edge: a custom resource's
+               handler role, or a pipe's role since #7652): the forward
+               DAG has it, no record does (record-shape.ts:77).
+
+   FORWARD.  The deploy completes changed resources in any order the DAG
+   allows: a node waits for the nearest changed resources behind its NEW
+   template dependencies, through unchanged ones (execute.ts:396,
+   dependencies.ts:44).  It may fail at any point; completed = any
+   downward-closed set in any topological order.
+
+   PLAN, Fix7556 = TRUE (the code on main, #7556): ONE order over every op
+     kind (replay-order.ts orderReplaySteps, called by plan.ts replaySteps and
+     replay-completed.ts).  Base order: UPDATE ops in reverse completion
+     order, then the CREATE deletes dependents-first.  Nodes: an in-place
+     revert; a re-adopt; a renamed reversal's re-create and its new copy's
+     delete (two nodes); a delete-first reversal; a CREATE delete.  Edges:
+       - a re-create before its own new copy's delete;
+       - a WRITE (revert, re-create, delete-first reversal) after the node
+         restoring each op its OLD record reaches, walking through non-ops and
+         through ops with no such node (UOldDepsF, ORMembers);
+       - a DELETE (re-adopt, new-copy delete, CREATE delete) after the node
+         moving each op whose CURRENT record reaches it off it (nearest ops);
+       each added unless it closes a cycle (dropped: none is in this space);
+     then built from the END, the latest base position each time (RKahn).
+     The replay's re-check before an early re-create always passes here:
+     every old physical id is unique.
+
+   PLAN, Fix7556 = FALSE (main before #7556; the `-prefix` configs).  Its
+   citations below name that tree: `git show f51e8739d:<file>`.
+     step 1  UPDATE ops in reverse completion order, then
+       orderDeleteFirstAfterDependencies (plan.ts:188, #6423)     Fix6423
+       orderInPlaceRevertsAfterDependencies (in-place-order@f51e8739d:44,
+         #7377 with walls through unchanged records, op-reach@f51e8739d:25)  Fix7377
+         as a stable topological sort (#7535 / PR #7537)            Fix7537
+         -- hard pairs, soft pairs and Kahn of the in-place-order module (removed by
+            #7556: the in-place-order module at f51e8739d);
+            FALSE: the move-later algorithm before #7537
+       then executed with `recreateAhead` (removed by #7556; #5064)
+     step 2  CREATE deletes, dependents first (plan.ts sortRollbackCreates)
+   Each Fix* constant FALSE is main before that fix (the `-prefix` witness);
+   Fix6423 / Fix7377 / Fix7537 matter only with Fix7556 = FALSE.
+
+   AWS (the refusal trait): a write of r's OLD configuration (an in-place
+   revert, a re-create of the old copy) is refused unless every d its old
+   configuration refers to exists (a replaced d: its OLD copy), and every d it
+   needs a grant from is at its OLD configuration.  With InUseRefusal, a
+   delete of a copy some live object refers to is refused (a security group
+   with ENIs); without it the delete goes through (a schedule group takes its
+   schedules with it).
+
+   Properties: NoRefusal (every replayed op succeeds in cdkd's order) and
+   Restored (the stack ends in its pre-deploy state).
+
+   FOUND, FIXED by #7556 (Fix7556; each a `Skip` name that F1.cfg .. F5.cfg
+   let in, with a fix-off copy F1-prefix.cfg .. F5-prefix.cfg):
+     F1  #6423's move took a delete-first reversal past the create-first
+         reversal (old copy deferred) its new copy names: the re-adopt deleted
+         that new copy while the delete-first one still used it.
+     F2  step 2 ran after every step-1 op, so a CREATE naming a create-first
+         replacement's new copy still held it when the re-adopt deleted it.
+     F3  the hard pairs kept reverse completion order for EVERY reach pair, so
+         an unneeded pair dropped a needed dependency (three in-place ops).
+     F4  dependencies-first held only between in-place reverts and from a
+         delete-first op to its DIRECT old dependencies.
+     F5  a create-first replacement whose old copy is gone was re-created at
+         its slot with no dependencies-first rule.
+   ASSUMPTION CONFIG (not a finding): I3.cfg, Implicit = TRUE.  A grant only
+   dag-builder's implicit edge orders (dag-builder.ts:263) is in no record,
+   so the rollback never orders it.  CloudFormation has no such edge in
+   either direction, so this is parity; the config shows the recorded-edge
+   assumption is load-bearing.
+
+   Assumptions:
+     A1  The failed op applied nothing (`markRefusedBeforeApplying`); its own
+         replay (replay-failed.ts) is not modelled.  It runs before this
+         order, except a re-create of a deleted old copy whose old record
+         depends on an op replaced here, which runs inside it, right after
+         those ops' steps (plan/failed-ops.ts `failedOpsAfterCompleted`,
+         replay-completed.ts `lateFailedOps`, #7725).  A skip-mismatch op
+         (a record no scenario kind here produces) orders its readers after
+         its step too (replay-order.ts, #7746): the replay may re-read it as
+         restored and rebuild its move (CdkdSegments.tla).
+     A2  No standalone inline policy (#4821 walls), no regenerated secret
+         (#6591), no moved revision (#7292), no Retain, no orphan flag, no
+         nested stack, no interrupt: their reorders are identities here.
+     A3  A failed deploy journals no DELETE op: template removals run only in
+         the post-success cleanup pass (execute.ts:282), and a journaled one
+         classifies 'unrecoverable-delete' (classify.ts:372).
+     A4  `revertReferences` is walked in ascending id order (the code walks
+         the old record's dependency list order).
+     A5  A delete-first reversal's delete of the new resource is never refused
+         in use: the forward deleted the old one under the same references.
+     A6  A completed op's record carries the NEW template's dependencies, any
+         other record its old ones (create.ts:402; a failed deploy refreshes
+         none, record-shape.ts:97). *)
+EXTENDS Naturals, Sequences, FiniteSets
+
+CONSTANTS N, Kinds, EdgeKinds, Implicit, InUseRefusal, Fix6423, Fix7377, Fix7537, Fix7556, Skip
+
+Res == 1..N
+Pairs == {p \in Res \X Res : p[2] < p[1]}
+CF == {"cfKeep", "cfGone"}
+Writes == {"inplace", "cfGone", "df"}
+
+VARIABLES kind, edge, needs, phase, done, live, acts, pc, refused
+vars == <<kind, edge, needs, phase, done, live, acts, pc, refused>>
+
+\* ---------------------------------------------------------------- helpers
+SetOf(s) == {s[i] : i \in DOMAIN s}
+Max(S) == CHOOSE x \in S : \A y \in S : y <= x
+Min(S) == CHOOSE x \in S : \A y \in S : x <= y
+Pos(s, x) == CHOOSE i \in DOMAIN s : s[i] = x
+Rev(s) == [i \in 1..Len(s) |-> s[Len(s) - i + 1]]
+RemoveAt(s, i) == SubSeq(s, 1, i - 1) \o SubSeq(s, i + 1, Len(s))
+InsertAt(s, i, x) == SubSeq(s, 1, i - 1) \o <<x>> \o SubSeq(s, i, Len(s))
+RECURSIVE SeqAsc(_)
+SeqAsc(S) == IF S = {} THEN <<>> ELSE <<Min(S)>> \o SeqAsc(S \ {Min(S)})
+
+\* nearestMemberDependencies (dependencies.ts:44): the nearest members behind
+\* id's dependencies, walking THROUGH non-members.  Df: [Res -> SUBSET Res].
+RECURSIVE Behind(_, _, _)
+Behind(d, Df, M) == IF d \in M THEN {d} ELSE UNION {Behind(e, Df, M) : e \in Df[d]}
+Nearest(id, Df, M) == UNION {Behind(d, Df, M) : d \in Df[id]}
+RECURSIVE Closure(_, _)
+Closure(r, Df) == Df[r] \cup UNION {Closure(d, Df) : d \in Df[r]}
+
+\* ---------------------------------------------------------------- scenario
+E(r, d) == IF d < r THEN edge[<<r, d>>] ELSE "none"
+OldDeps(r) == IF kind[r] = "create" THEN {}
+              ELSE {d \in Res : E(r, d) \in {"ref", "refOld", "dep", "depOld"}}
+NewDeps(r) == {d \in Res : E(r, d) \in {"ref", "refNew", "dep", "depNew"}}
+RefOld(r) == IF kind[r] = "create" THEN {} ELSE {d \in Res : E(r, d) \in {"ref", "refOld"}}
+RefNew(r) == {d \in Res : E(r, d) \in {"ref", "refNew"}}
+OldDepsF == [r \in Res |-> OldDeps(r)]
+Created == {r \in Res : kind[r] = "create"}
+Changed == {r \in Res : kind[r] # "none"}
+
+ValidEdges ==
+  \A p \in Pairs :
+    LET r == p[1]  d == p[2]  e == edge[p] IN
+    /\ (kind[d] = "create" \/ kind[r] = "create") => e \in {"none", "refNew", "depNew"}
+    \* a Ref that changes is a property change; a Ref to a resource replaced
+    \* under a new id changes value
+    /\ kind[r] = "none" => e \notin {"refOld", "refNew"}
+    /\ (kind[r] = "none" /\ e = "ref") => kind[d] \notin CF
+
+AllowedNeeds(k) ==
+  IF kind[k] \notin Writes THEN {}
+  ELSE (IF Implicit THEN {d \in Res : d < k} ELSE Closure(k, OldDepsF))
+         \ (Created \cup RefOld(k))
+  \* (a Ref already checks a replaced d's old copy; for any other d a grant
+  \* beside the Ref only adds a check the Ref's existence check implies)
+RECURSIVE NeedsSpace(_)
+NeedsSpace(k) == IF k = 0 THEN {<<>>}
+                 ELSE {Append(f, s) : f \in NeedsSpace(k - 1), s \in SUBSET AllowedNeeds(k)}
+
+\* The forward DAG: new template dependencies plus dag-builder's implicit edges.
+FwdDepsF == [r \in Res |-> NewDeps(r) \cup (needs[r] \ Closure(r, OldDepsF))]
+FwdDeps(r) == Nearest(r, FwdDepsF, Changed)
+
+\* ---------------------------------------------------------------- records
+\* A6: what the rollback reads as stateResources[id].dependencies.
+CurDeps(r) == IF r \in SetOf(done) THEN NewDeps(r)
+              ELSE IF kind[r] = "create" THEN {} ELSE OldDeps(r)
+PrevDeps(r) == OldDeps(r)                         \* op.previousState.dependencies
+RevRefs(r) == PrevDeps(r) \cup CurDeps(r)        \* revertReferences, plan.ts:189
+\* opReach (op-reach@f51e8739d:25): an op's deps are its old and current records', a
+\* non-op's its current record's.
+OpReach(S, r) ==
+  Nearest(r, [x \in Res |-> IF x \in S THEN PrevDeps(x) \cup CurDeps(x) ELSE CurDeps(x)], S)
+\* The walls: through unchanged records since #7377, direct before it.
+WallReach(S, r) == IF Fix7377 THEN OpReach(S, r) ELSE RevRefs(r)
+\* renamedReverseReplacement (plan.ts:112): no oldDeletedBeforeCreate, no
+\* oldResourceMaySurvive, a different old id.
+Renamed == {r \in Res : kind[r] = "cfGone"}
+
+\* ------------------------------------- orderDeleteFirstAfterDependencies
+\* plan.ts:188-236: latest-first, each delete-first reversal to just after its
+\* last old-record dependency (renamed ones excluded), unless an op between
+\* reaches it.  Returns <<out, moved>>.
+DFOne(out, op, S) ==
+  IF kind[op] # "df" THEN <<out, FALSE>>
+  ELSE
+    LET deps == PrevDeps(op) \ ({op} \cup Renamed)
+        F == Pos(out, op)
+        Ls == {i \in 1..Len(out) : out[i] # op /\ out[i] \in deps}
+        L == IF Ls = {} THEN 0 ELSE Max(Ls)
+    IN IF deps = {} \/ L <= F THEN <<out, FALSE>>
+       ELSE IF \E i \in (F + 1)..L : op \in WallReach(S, out[i]) THEN <<out, FALSE>>
+       ELSE <<InsertAt(RemoveAt(out, F), L, op), TRUE>>
+RECURSIVE DFFold(_, _, _, _)
+DFFold(todo, out, moved, S) ==
+  IF todo = <<>> THEN <<out, moved>>
+  ELSE LET x == DFOne(out, Head(todo), S) IN DFFold(Tail(todo), x[1], moved \/ x[2], S)
+RECURSIVE DFLoop(_, _, _)
+DFLoop(out, pass, S) ==
+  IF pass >= Len(out) THEN out
+  ELSE LET x == DFFold(Rev(out), out, FALSE, S) IN
+       IF x[2] THEN DFLoop(x[1], pass + 1, S) ELSE x[1]
+OrderDF(ops) == IF Fix6423 THEN DFLoop(ops, 0, SetOf(ops)) ELSE ops
+
+\* ------------------------------- orderInPlaceRevertsAfterDependencies
+InPl(ops) == {r \in SetOf(ops) : kind[r] = "inplace"}
+\* in-place-order@f51e8739d:64-73: an in-place op's deps are its OLD record's, any
+\* other op is a wall, a non-op is walked through.
+IPDepsF(ops) == [x \in Res |-> IF x \in SetOf(ops)
+                                THEN (IF kind[x] = "inplace" THEN PrevDeps(x) ELSE {})
+                                ELSE CurDeps(x)]
+NearIP(ops, r) == Nearest(r, IPDepsF(ops), InPl(ops))
+
+\* Main (#7537): a stable topological order.  Edges <<a, b>>: position a first.
+RECURSIVE ReachFrom(_, _, _)
+ReachFrom(G, seen, k) ==
+  IF k = 0 THEN seen
+  ELSE ReachFrom(G, seen \cup {e[2] : e \in {g \in G : g[1] \in seen}}, k - 1)
+Reaches(G, a, b, n) == b \in ReachFrom(G, {a}, n)
+RECURSIVE SoftFold(_, _, _)
+\* in-place-order@f51e8739d:127-137: for each in-place op in input order, its nearest
+\* in-place deps ascending: dep before op unless op already must precede dep.
+SoftFold(ops, k, G) ==
+  LET n == Len(ops) IN
+  IF k >= n * n THEN G
+  ELSE LET at == (k \div n) + 1
+           dep == (k % n) + 1
+       IN IF /\ ops[at] \in InPl(ops) /\ dep # at
+             /\ ops[dep] \in NearIP(ops, ops[at])
+             /\ ~Reaches(G, at, dep, n)
+          THEN SoftFold(ops, k + 1, G \cup {<<dep, at>>})
+          ELSE SoftFold(ops, k + 1, G)
+RECURSIVE Kahn(_, _, _, _)
+\* in-place-order@f51e8739d:139-154: always the earliest ready input position.
+Kahn(ops, G, rem, out) ==
+  IF rem = {} THEN out
+  ELSE LET ready == {i \in rem : ~\E j \in rem : <<j, i>> \in G} IN
+       IF ready = {} THEN ops
+       ELSE Kahn(ops, G, rem \ {Min(ready)}, Append(out, ops[Min(ready)]))
+OrderIPTopo(ops) ==
+  LET n == Len(ops)
+      S == SetOf(ops)
+      IsSoft(a, b) == a \in InPl(ops) /\ b \in InPl(ops) /\ b \in NearIP(ops, a)
+      \* in-place-order@f51e8739d:93-98: every reach pair, unless soft, keeps input order
+      Hard == {<<IF i < Pos(ops, o) THEN i ELSE Pos(ops, o),
+                 IF i < Pos(ops, o) THEN Pos(ops, o) ELSE i>> :
+                 <<i, o>> \in {q \in (1..n) \X S :
+                                 /\ q[2] \in OpReach(S, ops[q[1]])
+                                 /\ ~IsSoft(ops[q[1]], q[2])
+                                 /\ Pos(ops, q[2]) # q[1]}}
+  IN Kahn(ops, SoftFold(ops, 0, Hard), 1..n, <<>>)
+
+\* Before #7537: move an in-place revert to just after its last in-place
+\* dependency, carrying the in-place reverts between that depend on it,
+\* unless a staying op is a wall.
+RECURSIVE Carry(_, _, _)
+Carry(ops, C, BS) ==
+  LET add == {o \in BS \ C : o \in InPl(ops) /\ \E c \in C : c \in NearIP(ops, o)} IN
+  IF add = {} THEN C ELSE Carry(ops, C \cup add, BS)
+IPOne(ops, out, op) ==
+  IF op \notin InPl(ops) THEN <<out, FALSE>>
+  ELSE
+    LET deps == NearIP(ops, op)
+        F == Pos(out, op)
+        Ls == {i \in 1..Len(out) : out[i] # op /\ out[i] \in InPl(ops) /\ out[i] \in deps}
+        L == IF Ls = {} THEN 0 ELSE Max(Ls)
+    IN IF deps = {} \/ L <= F THEN <<out, FALSE>>
+       ELSE
+         LET between == SubSeq(out, F + 1, L)
+             carried == Carry(ops, {op}, SetOf(between))
+             staying == SelectSeq(between, LAMBDA x : x \notin carried)
+             movedOps == <<op>> \o SelectSeq(between, LAMBDA x : x \in carried)
+         IN IF out[L] \in carried THEN <<out, FALSE>>
+            ELSE IF \E o \in SetOf(staying) : \E c \in carried :
+                      \/ c \in OpReach(SetOf(ops), o)
+                      \/ (o \notin InPl(ops) /\ o \in OpReach(SetOf(ops), c))
+                 THEN <<out, FALSE>>
+            ELSE <<SubSeq(out, 1, F - 1) \o staying \o movedOps \o SubSeq(out, L + 1, Len(out)),
+                   TRUE>>
+RECURSIVE IPFold(_, _, _, _)
+IPFold(ops, todo, out, moved) ==
+  IF todo = <<>> THEN <<out, moved>>
+  ELSE LET x == IPOne(ops, out, Head(todo)) IN IPFold(ops, Tail(todo), x[1], moved \/ x[2])
+RECURSIVE IPLoop(_, _, _)
+IPLoop(ops, out, pass) ==
+  IF pass > Len(out) THEN out
+  ELSE LET x == IPFold(ops, Rev(out), out, FALSE) IN
+       IF x[2] THEN IPLoop(ops, x[1], pass + 1) ELSE x[1]
+
+OrderIP(ops) ==
+  IF ~Fix7377 \/ Cardinality(InPl(ops)) < 2 THEN ops
+  ELSE IF Fix7537 THEN OrderIPTopo(ops) ELSE IPLoop(ops, ops, 0)
+
+\* ---------------------------------------------------------------- the plan
+OtherOps == SelectSeq(done, LAMBDA r : kind[r] # "create")
+CreateOps == SelectSeq(done, LAMBDA r : kind[r] = "create")
+StepOne == OrderIP(OrderDF(Rev(OtherOps)))
+
+Act(a, r) == [a |-> a, r |-> r]
+NoAct == Act("none", 0)
+RunActs(r) ==
+  CASE kind[r] = "inplace" -> <<Act("revert", r)>>
+    [] kind[r] = "cfKeep"  -> <<Act("readopt", r)>>
+    [] kind[r] = "cfGone"  -> <<Act("recreateOld", r), Act("delNew", r)>>
+    [] kind[r] = "df"      -> <<Act("dfReverse", r)>>
+
+\* recreateAhead (replay-completed.ts:674-698): a renamed reversal re-created
+\* before the first op naming it, unless its own old record names (or, since
+\* #7377, reaches) an op still to revert ahead of its slot that is not renamed.
+Eligible(t, st, so) ==
+  /\ t \in SetOf(so) /\ t \notin st /\ t \in Renamed
+  /\ ~\E id \in RevRefs(t) \cup (IF Fix7377 THEN OpReach(SetOf(so), t) ELSE {}) :
+        /\ id \in SetOf(so) /\ id \notin st
+        /\ Pos(so, id) < Pos(so, t) /\ id \notin Renamed
+RECURSIVE RA(_, _, _, _)
+RA(refs, st, as, so) ==
+  IF refs = <<>> THEN <<st, as>>
+  ELSE LET t == Head(refs) IN
+       IF Eligible(t, st, so)
+       THEN LET inner == RA(SeqAsc(RevRefs(t)), st \cup {t}, as, so) IN
+            RA(Tail(refs), inner[1], Append(inner[2], Act("recreateOld", t)), so)
+       ELSE RA(Tail(refs), st, as, so)
+\* replay-completed.ts:635-711: each slot; a hoisted op's slot deletes its new copy.
+RECURSIVE Exec(_, _, _, _)
+Exec(k, st, as, so) ==
+  IF k > Len(so) THEN as
+  ELSE LET op == so[k]
+           pre == IF op \notin st THEN RA(SeqAsc(RevRefs(op)), st, as, so) ELSE <<st, as>>
+       IN IF op \in pre[1]
+          THEN Exec(k + 1, pre[1], Append(pre[2], Act("delNew", op)), so)
+          ELSE Exec(k + 1, pre[1] \cup {op}, pre[2] \o RunActs(op), so)
+
+\* sortRollbackCreates (plan.ts:256-318): levels of ops no remaining created
+\* op depends on (through other records), each level in completion order.
+CDeps(r) == Nearest(r, [x \in Res |-> CurDeps(x)], SetOf(CreateOps))
+RECURSIVE Levels(_)
+Levels(rem) ==
+  IF rem = <<>> THEN <<>>
+  ELSE LET lvl == SelectSeq(rem, LAMBDA x : ~\E y \in SetOf(rem) : x \in CDeps(y)) IN
+       IF lvl = <<>> THEN rem
+       ELSE lvl \o Levels(SelectSeq(rem, LAMBDA x : x \notin SetOf(lvl)))
+
+PlanBefore7556 ==
+  LET cs == Levels(CreateOps) IN
+  Exec(1, {}, <<>>, StepOne) \o [i \in 1..Len(cs) |-> Act("delete", cs[i])]
+
+\* ------------------------------------------- the one replay order (#7556)
+\* replay-order.ts:85 orderReplaySteps over plan.ts:97 replaySteps's base order;
+\* edges replay-order.ts:242 (1), :270 (3), :292 (4); RKahn replay-order.ts:352;
+\* executed by replay-completed.ts:635.
+UParts(r) ==
+  CASE kind[r] = "inplace" -> <<"revert">>
+    [] kind[r] = "cfKeep"  -> <<"readopt">>
+    [] kind[r] = "cfGone"  -> <<"recreateOld", "delNew">>
+    [] kind[r] = "df"      -> <<"dfReverse">>
+    [] kind[r] = "create"  -> <<"delete">>
+RECURSIVE UNodesOf(_)
+UNodesOf(s) ==
+  IF s = <<>> THEN <<>>
+  ELSE [i \in 1..Len(UParts(Head(s))) |-> Act(UParts(Head(s))[i], Head(s))] \o UNodesOf(Tail(s))
+UNodes == UNodesOf(Rev(OtherOps) \o Levels(CreateOps))
+IsWrite(a) == a.a \in {"revert", "recreateOld", "dfReverse"}       \* also restores old
+IsLeaveNew(a) == a.a \in {"revert", "readopt", "delNew", "dfReverse", "delete"}
+IsDelete(a) == a.a \in {"readopt", "delNew", "delete"}
+\* The old-record walk: an op's old record, a non-op's current one; members
+\* are the ops with a restoring node (replay-order.ts step 3).
+UOldDepsF == [x \in Res |-> IF x \in SetOf(done) THEN PrevDeps(x) ELSE CurDeps(x)]
+ORMembers == {r \in SetOf(done) : kind[r] \in Writes}
+CurDepsF == [x \in Res |-> CurDeps(x)]
+UEdges(ns) ==
+  LET K == Len(ns)
+      At(r, P(_)) == {i \in 1..K : ns[i].r = r /\ P(ns[i])}
+      Intrinsic == {<<i, i + 1>> : i \in {j \in 1..K : ns[j].a = "recreateOld"}}
+      T1 == {<<o, i>> : <<i, o>> \in
+               {q \in (1..K) \X (1..K) :
+                  /\ IsWrite(ns[q[1]]) /\ IsWrite(ns[q[2]]) /\ q[1] # q[2]
+                  /\ ns[q[2]].r \in Nearest(ns[q[1]].r, UOldDepsF, ORMembers)}}
+      T2 == {<<l, i>> : <<i, l>> \in
+               {q \in (1..K) \X (1..K) :
+                  /\ IsDelete(ns[q[1]]) /\ IsLeaveNew(ns[q[2]])
+                  /\ ns[q[2]].r # ns[q[1]].r
+                  /\ ns[q[1]].r \in Nearest(ns[q[2]].r, CurDepsF, SetOf(done))}}
+  IN <<Intrinsic, T1, T2>>
+\* Each edge unless it closes a cycle, class by class; within a class the
+\* edges along the base order first (replay-order.ts `flush`), each ascending.
+RECURSIVE AddEach(_, _, _)
+AddEach(G, S, n) ==
+  IF S = {} THEN G
+  ELSE LET e == CHOOSE e \in S : \A f \in S : e[1] < f[1] \/ (e[1] = f[1] /\ e[2] <= f[2])
+       IN AddEach(IF Reaches(G, e[2], e[1], n) THEN G ELSE G \cup {e}, S \ {e}, n)
+AddEdges(G, S, n) ==
+  AddEach(AddEach(G, {e \in S : e[1] < e[2]}, n), {e \in S : e[1] > e[2]}, n)
+\* Built from the end: the latest base position among the nodes whose
+\* successors are all placed.
+RECURSIVE RKahn(_, _, _, _)
+RKahn(ns, G, rem, out) ==
+  IF rem = {} THEN out
+  ELSE LET ready == {i \in rem : ~\E j \in rem : <<i, j>> \in G} IN
+       IF ready = {} THEN ns
+       ELSE RKahn(ns, G, rem \ {Max(ready)}, <<ns[Max(ready)]>> \o out)
+UnifiedPlan ==
+  LET ns == UNodes
+      K == Len(ns)
+      Es == UEdges(ns)
+      G == AddEdges(AddEdges(AddEdges({}, Es[1], K), Es[2], K), Es[3], K)
+  IN RKahn(ns, G, 1..K, <<>>)
+
+Plan == IF Fix7556 THEN UnifiedPlan ELSE PlanBefore7556
+
+\* ---------------------------------------------------------------- AWS
+\* A Ref names d's physical id: a replaced d's OLD copy must be alive, any
+\* other d must exist.  A grant needs d at its OLD configuration.
+WriteOk(r, lv) ==
+  /\ \A d \in RefOld(r) : IF kind[d] \in CF THEN "old" \in lv[d] ELSE lv[d] # {}
+  /\ \A d \in needs[r] : "old" \in lv[d]
+InUse(r, lv) == InUseRefusal /\ \E x \in Res \ {r} : "new" \in lv[x] /\ r \in RefNew(x)
+Pre(r) == IF kind[r] = "create" THEN {} ELSE {"old"}
+
+\* Scenario shapes a config may leave out: the shapes #7556 found (FOUND in
+\* the header), each let in by its own F<k>.cfg and F<k>-prefix.cfg.
+Both == [x \in Res |-> OldDeps(x) \cup NewDeps(x)]
+Skipped ==
+  \* F1: a delete-first replacement whose NEW copy names a create-first one.
+  \/ /\ "F1" \in Skip
+     /\ \E r, d \in Res : kind[r] = "df" /\ kind[d] \in CF /\ d \in RefNew(r)
+  \* F2: a CREATE whose resource names a create-first replacement.
+  \/ /\ "F2" \in Skip
+     /\ \E r, d \in Res : kind[r] = "create" /\ kind[d] \in CF /\ d \in RefNew(r)
+  \* F3: a wall pair the deletes do not need: a create-first replacement
+  \* reaching an op, any op reaching a delete-first one, or an op whose nearest
+  \* ops differ between the two templates.
+  \/ /\ "F3" \in Skip
+     /\ \/ \E r \in Res : kind[r] \in CF /\ Nearest(r, Both, Changed) # {}
+        \/ \E r, x \in Res : kind[r] = "df" /\ x \in Changed /\ r \in Nearest(x, Both, Changed)
+        \/ \E x \in Changed \ Created :
+             Nearest(x, OldDepsF, Changed \ Created)
+               # Nearest(x, [y \in Res |-> NewDeps(y)], Changed \ Created)
+  \* F4: a grant held by, or reached through, a delete-first or create-first
+  \* replacement, or a delete-first op's dependency behind an unchanged record.
+  \/ /\ "F4" \in Skip
+     /\ LET Stop == [x \in Res |-> IF kind[x] \in CF \cup {"df"} THEN {} ELSE OldDeps(x)] IN
+        \/ \E r, d \in Res : kind[d] = "df" /\ d \in needs[r]
+        \/ \E r \in Res : kind[r] = "df" /\ ~(needs[r] \cap Closure(r, OldDepsF) \subseteq OldDeps(r))
+        \/ \E r \in Res : kind[r] = "df" /\ ~(Nearest(r, OldDepsF, Changed) \subseteq OldDeps(r))
+        \/ \E r \in Res :
+             ~(needs[r] \cap Closure(r, OldDepsF)
+                 \subseteq OldDeps(r) \cup UNION {Closure(d, Stop) : d \in OldDeps(r)})
+  \* F5: a grant to or from a create-first replacement whose old copy is gone.
+  \/ /\ "F5" \in Skip
+     /\ \E r, d \in Res : d \in needs[r] /\ "cfGone" \in {kind[r], kind[d]}
+
+\* ---------------------------------------------------------------- spec
+Init ==
+  /\ kind \in [Res -> Kinds]
+  /\ edge \in [Pairs -> EdgeKinds]
+  /\ ValidEdges
+  /\ needs \in NeedsSpace(N)
+  /\ ~Skipped
+  /\ phase = "deploy"
+  /\ done = <<>>
+  /\ live = [r \in Res |-> Pre(r)]
+  /\ acts = <<>>
+  /\ pc = 1
+  /\ refused = NoAct
+
+Complete(r) ==
+  /\ phase = "deploy"
+  /\ r \in Changed \ SetOf(done)
+  /\ FwdDeps(r) \subseteq SetOf(done)
+  /\ done' = Append(done, r)
+  /\ live' = [live EXCEPT ![r] = IF kind[r] = "cfKeep" THEN {"old", "new"} ELSE {"new"}]
+  /\ UNCHANGED <<kind, edge, needs, phase, acts, pc, refused>>
+
+\* The deploy fails (or a later step does) after the ops in `done`.
+Fail ==
+  /\ phase = "deploy"
+  /\ phase' = "replay"
+  /\ acts' = Plan
+  /\ UNCHANGED <<kind, edge, needs, done, live, pc, refused>>
+
+Step ==
+  /\ phase = "replay"
+  /\ IF pc > Len(acts)
+     THEN /\ phase' = "end" /\ UNCHANGED <<live, pc, refused>>
+     ELSE
+       LET a == acts[pc]  r == a.r
+           \* the outcome: <<ok, live after>>
+           res ==
+             CASE a.a = "revert" ->
+                    <<WriteOk(r, live), [live EXCEPT ![r] = {"old"}]>>
+               [] a.a = "recreateOld" ->
+                    <<WriteOk(r, live), [live EXCEPT ![r] = @ \cup {"old"}]>>
+               [] a.a = "delNew" ->
+                    <<~InUse(r, live), [live EXCEPT ![r] = @ \ {"new"}]>>
+               [] a.a = "readopt" ->
+                    <<~InUse(r, live), [live EXCEPT ![r] = {"old"}]>>
+               [] a.a = "dfReverse" ->
+                    LET gone == [live EXCEPT ![r] = {}] IN
+                    <<WriteOk(r, gone), IF WriteOk(r, gone) THEN [live EXCEPT ![r] = {"old"}] ELSE gone>>
+               [] a.a = "delete" ->
+                    <<~InUse(r, live), [live EXCEPT ![r] = {}]>>
+       IN IF res[1]
+          THEN /\ live' = res[2] /\ pc' = pc + 1 /\ UNCHANGED <<phase, refused>>
+          ELSE /\ refused' = a /\ phase' = "end" /\ UNCHANGED <<live, pc>>
+  /\ UNCHANGED <<kind, edge, needs, done, acts>>
+
+Next == (\E r \in Res : Complete(r)) \/ Fail \/ Step
+
+Spec == Init /\ [][Next]_vars
+
+\* ---------------------------------------------------------------- properties
+TypeOK ==
+  /\ phase \in {"deploy", "replay", "end"}
+  /\ live \in [Res -> SUBSET {"old", "new"}]
+  /\ Len(done) <= N
+
+\* Every replayed op succeeds when cdkd's order is followed.
+NoRefusal == refused = NoAct
+\* ... and the stack ends in its pre-deploy state.
+Restored == (phase = "end" /\ refused = NoAct) => \A r \in Res : live[r] = Pre(r)
+=============================================================================

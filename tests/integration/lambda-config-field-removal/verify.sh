@@ -33,10 +33,16 @@
 #       the backfill. The durable/tenancy function must keep its blocks (their
 #       removal is a replacement, not an in-place edit).
 #
-# Issue #1160 rider: `RecursiveLoop: Allow` is set in phase 1 and removed in
-# phase 2. cdkd declares no reset for it, so the phase-2 deploy must print ONE
-# warning naming it, and AWS must still hold `Allow` (the companion removals
-# above prove the update ran).
+# Issue #6996 rider: `RecursiveLoop: Allow` is set in phase 1 and removed in
+# phase 2. CloudFormation resets it to `Terminate`, and so must cdkd, with no
+# "left in place" warning naming it.
+#
+# go-to-k/cdkd#7538 rider: phase 2 also removes `Handler`; CloudFormation keeps
+# the live handler (measured A/B), so it must stay `index.handler`. Phase 2d
+# declares `other.handler` beside a queue SQS refuses, so the deploy rolls back;
+# the rollback must put back `index.handler` from the restored record's
+# observed snapshot (the record no longer names a Handler). A pre-fix rollback
+# sends no Handler member and leaves `other.handler` live.
 #
 # Required env vars:
 #   STATE_BUCKET — cdkd state bucket (e.g. cdkd-state-{accountId})
@@ -314,6 +320,14 @@ if [ "${TR}" != "PassThrough" ]; then
 fi
 echo "    all six fields reset to CFn defaults"
 
+# go-to-k/cdkd#7538: CloudFormation keeps a removed Handler. The resets above
+# prove this same update ran.
+H="$(fncfg Handler)"
+if [ "${H}" != "index.handler" ]; then
+  echo "FAIL: Handler not kept after its removal (want index.handler, got '${H}')" >&2; exit 1
+fi
+echo "    Handler removed -> kept index.handler (CFn parity)"
+
 # --- Phase 2b: issue #609 removal spellings --------------------------------
 # Neither property is a member of UpdateFunctionConfiguration, so each needs
 # its own removal call. Before the backfill both were silent no-ops.
@@ -329,28 +343,21 @@ if [ "${CS_AFTER}" != "GONE" ]; then
 fi
 echo "    RuntimeManagementConfig reset to Auto; code-signing config detached"
 
-# --- Phase 2c: issue #1160, the removal cdkd does NOT reset is named ---------
-# Sentinel: any line naming RecursiveLoop as removed must carry the rest of the
-# sentence too, so a reworded warning fails here instead of reading as absent.
+# --- Phase 2c: issue #6996, RecursiveLoop resets to Terminate ----------------
+# CloudFormation resets a removed RecursiveLoop to `Terminate` (measured on a
+# CFn A/B stack), so cdkd declares it and the deploy names no removal as left
+# in place: every property this phase removes is reset.
 WARN_LINES="$(printf '%s\n' "${DEPLOY2_OUT}" | grep -F 'removed from the template' || true)"
-if grep -qF 'RecursiveLoop' <<<"${WARN_LINES}" \
-  && ! grep -qF 'cdkd leaves the current AWS value in place' <<<"${WARN_LINES}"; then
-  echo "FAIL: the RecursiveLoop removal warning changed wording: ${WARN_LINES}" >&2; exit 1
-fi
-if ! grep -qF 'property RecursiveLoop was removed from the template' <<<"${WARN_LINES}"; then
-  echo "FAIL: no warning named the RecursiveLoop removal (got: '${WARN_LINES}')" >&2; exit 1
-fi
-# The six reset fields are DECLARED, so they must not be named as left in place.
-for declared in Timeout MemorySize Description Environment EphemeralStorage TracingConfig; do
+for declared in Timeout MemorySize Description Environment EphemeralStorage TracingConfig RecursiveLoop; do
   if grep -qw "${declared}" <<<"${WARN_LINES}"; then
     echo "FAIL: the removal warning names ${declared}, which cdkd resets: ${WARN_LINES}" >&2; exit 1
   fi
 done
 RL_AFTER="$(recursive_loop)"
-if [ "${RL_AFTER}" != "Allow" ]; then
-  echo "FAIL: RecursiveLoop changed after the removal (want Allow kept, got '${RL_AFTER}')" >&2; exit 1
+if [ "${RL_AFTER}" != "Terminate" ]; then
+  echo "FAIL: RecursiveLoop not reset to Terminate after removal (got '${RL_AFTER}')" >&2; exit 1
 fi
-echo "    RecursiveLoop removal warned and left in place (Allow)"
+echo "    RecursiveLoop reset to Terminate"
 
 # The durable/tenancy function keeps both blocks across the update — a drop
 # there would be a replacement, not an in-place edit (see the stack docstring).
@@ -361,6 +368,61 @@ if [ "${DUR_TIMEOUT_AFTER}" != "3600" ] || [ "${TENANCY_AFTER}" != "PER_TENANT" 
   exit 1
 fi
 echo "    durable/tenancy function unchanged across the update"
+
+# --- Phase 2d: a rollback puts back the kept Handler (go-to-k/cdkd#7538) ------
+# The state record no longer names Handler, so only its observed snapshot says
+# the function ran index.handler before this failing deploy.
+echo "==> Phase 2d: declare Handler other.handler beside a queue SQS refuses (expect a rollback)"
+DEPLOY_2D_LOG="$(mktemp)"
+if CDKD_TEST_UPDATE=true CDKD_TEST_HANDLER_ROLLBACK=true node "${LOCAL_DIST}" deploy "${STACK}" \
+  --state-bucket "${STATE_BUCKET}" --region "${REGION}" --yes --verbose >"${DEPLOY_2D_LOG}" 2>&1; then
+  echo "FAIL: the deploy with the refused queue succeeded. Tail:" >&2
+  tail -30 "${DEPLOY_2D_LOG}" >&2
+  exit 1
+fi
+grep -iE "DoomedQueue.*(fail|error)|(fail|error).*DoomedQueue" "${DEPLOY_2D_LOG}" >/dev/null ||
+  { echo "FAIL: no failure line names DoomedQueue. Tail:" >&2; tail -30 "${DEPLOY_2D_LOG}" >&2; exit 1; }
+grep -qiF "rollback completed" "${DEPLOY_2D_LOG}" ||
+  { echo "FAIL: the failed deploy did not report a completed rollback. Tail:" >&2; tail -30 "${DEPLOY_2D_LOG}" >&2; exit 1; }
+# "Rollback completed." prints even when a rollback op failed; that case
+# names its failures, so refuse it here. The live read below is the proof.
+if grep -qiE "Rollback completed with [0-9]+ failed|Rollback failed" "${DEPLOY_2D_LOG}"; then
+  echo "FAIL: the rollback reported failed operations. Tail:" >&2; tail -30 "${DEPLOY_2D_LOG}" >&2; exit 1
+fi
+rm -f "${DEPLOY_2D_LOG}"
+H_RB="$(fncfg Handler)"
+if [ "${H_RB}" != "index.handler" ]; then
+  echo "FAIL: the rollback did not put back the pre-deploy Handler (want index.handler, got '${H_RB}')" >&2; exit 1
+fi
+echo "    rolled back to Handler index.handler"
+
+# --- Phase 2e: Runtime removal on inline code is refused (go-to-k/cdkd#7538) --
+# CloudFormation fails this template ("Using the ZipFile attribute requires a
+# runtime to be specified") with nothing changed. cdkd used to omit Runtime
+# from UpdateFunctionConfiguration and report success; it now refuses before
+# any call. The failing exit is the discriminator: a pre-fix build exits 0.
+echo "==> Phase 2e: drop Runtime beside inline code (expect a refusal)"
+CDKD_TEST_UPDATE=true CDKD_TEST_RUNTIME_REMOVAL=true node "${LOCAL_DIST}" synth --region "${REGION}" >/dev/null
+DECLARED_RT="$(jq -r --arg fn "${FN}" '[.Resources[] | select(.Type == "AWS::Lambda::Function" and .Properties.FunctionName == $fn) | .Properties | has("Runtime")] | map(tostring) | join(",")' "cdk.out/${STACK}.template.json")"
+if [ "${DECLARED_RT}" != "false" ]; then
+  echo "FAIL: #7538 premise: the removal template's function declares Runtime ('${DECLARED_RT}', expected 'false')" >&2
+  exit 1
+fi
+DEPLOY_2E_LOG="$(mktemp)"
+if CDKD_TEST_UPDATE=true CDKD_TEST_RUNTIME_REMOVAL=true node "${LOCAL_DIST}" deploy "${STACK}" \
+  --state-bucket "${STATE_BUCKET}" --region "${REGION}" --yes >"${DEPLOY_2E_LOG}" 2>&1; then
+  echo "FAIL: #7538: the deploy removing Runtime beside inline code succeeded; CloudFormation fails it. Tail:" >&2
+  tail -30 "${DEPLOY_2E_LOG}" >&2
+  exit 1
+fi
+grep -qF "removes Runtime while Code is an inline ZipFile" "${DEPLOY_2E_LOG}" ||
+  { echo "FAIL: #7538: the failed deploy does not name the Runtime refusal. Tail:" >&2; tail -30 "${DEPLOY_2E_LOG}" >&2; exit 1; }
+rm -f "${DEPLOY_2E_LOG}"
+RT_2E="$(fncfg Runtime)"
+if [ "${RT_2E}" != "nodejs20.x" ]; then
+  echo "FAIL: #7538: Runtime changed by the refused removal (want nodejs20.x, got '${RT_2E}')" >&2; exit 1
+fi
+echo "    Runtime removal refused, nodejs20.x kept"
 
 # --- Phase 3: destroy --------------------------------------------------
 echo "==> Phase 3: destroy"

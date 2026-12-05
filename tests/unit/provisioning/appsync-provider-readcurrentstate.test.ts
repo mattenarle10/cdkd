@@ -16,7 +16,7 @@ vi.mock('@aws-sdk/client-appsync', async () => {
   );
   return {
     ...actual,
-    AppSyncClient: vi.fn().mockImplementation(() => ({
+    AppSyncClient: vi.fn(() => ({
       send: mockSend,
       config: { region: () => Promise.resolve('us-east-1') },
     })),
@@ -29,7 +29,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -58,6 +58,9 @@ describe('AppSyncProvider.readCurrentState', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    // go-to-k/cdkd#6759: a follow-up read the test does not script answers "nothing
+    // configured" (a failed sub-read now rejects the read, so `undefined` would be a TypeError).
+    mockSend.mockResolvedValue({});
     provider = new AppSyncProvider();
   });
 
@@ -529,6 +532,66 @@ describe('AppSyncProvider.readCurrentState', () => {
 
   describe('AWS::AppSync::GraphQLSchema', () => {
     const encode = (sdl: string): Uint8Array => new TextEncoder().encode(sdl);
+
+    describe('schema definition normalization (#6779)', () => {
+      const body = `type Item {
+  id: ID!
+  name: String
+}
+
+type Query {
+  getItem(id: ID!): Item
+}`;
+      const read = async (awsSdl: string, stateSdl: string) => {
+        mockSend.mockResolvedValueOnce({ schema: encode(awsSdl) });
+        return provider.readCurrentState('api-1', 'L', 'AWS::AppSync::GraphQLSchema', {
+          ApiId: 'api-1',
+          Definition: stateSdl,
+        });
+      };
+
+      it('treats a state SDL without a schema block as equal to AWS SDL carrying the default one', async () => {
+        const stateSdl = 'type Item { id: ID! name: String }\ntype Query { getItem(id: ID!): Item }\n';
+        const result = await read(`schema {\n  query: Query\n}\n\n${body}`, stateSdl);
+        expect(result).toEqual({ ApiId: 'api-1', Definition: stateSdl });
+      });
+
+      it('drops a default schema block that names mutation and subscription too', async () => {
+        const stateSdl = `${body}\ntype Mutation { m: String }\ntype Subscription { s: String }\n`;
+        const awsSdl = `schema {\n  query: Query\n  mutation: Mutation\n  subscription: Subscription\n}\n\n${body}\n\ntype Mutation {\n  m: String\n}\n\ntype Subscription {\n  s: String\n}`;
+        const result = await read(awsSdl, stateSdl);
+        expect(result).toEqual({ ApiId: 'api-1', Definition: stateSdl });
+      });
+
+      it('keeps a schema block with a non-default root type so the change is drift', async () => {
+        const awsSdl = `schema {\n  query: RootQuery\n}\n\n${body.replace('type Query', 'type RootQuery')}`;
+        const result = (await read(awsSdl, body)) as { Definition: string };
+        expect(result.Definition).toContain('query: RootQuery');
+        expect(result.Definition).not.toBe(body);
+      });
+
+      it('keeps the block when it omits a default-named Mutation type that the document defines (AWS has the block)', async () => {
+        const withMutation = `${body}\n\ntype Mutation {\n  m: String\n}`;
+        const awsSdl = `schema {\n  query: Query\n}\n\n${withMutation}`;
+        const result = (await read(awsSdl, withMutation)) as { Definition: string };
+        expect(result.Definition).toBe(awsSdl);
+        expect(result.Definition).toContain('schema {');
+      });
+
+      it('keeps the block in the mirror case (state has the block, AWS does not)', async () => {
+        const withMutation = `${body}\n\ntype Mutation {\n  m: String\n}`;
+        const stateSdl = `schema {\n  query: Query\n}\n\n${withMutation}`;
+        const result = (await read(withMutation, stateSdl)) as { Definition: string };
+        expect(result.Definition).not.toBe(stateSdl);
+        expect(result.Definition).not.toContain('schema {');
+      });
+
+      it('keeps a schema block carrying a directive', async () => {
+        const awsSdl = `schema @aws_cognito_user_pools {\n  query: Query\n}\n\n${body}`;
+        const result = (await read(awsSdl, body)) as { Definition: string };
+        expect(result.Definition).toContain('schema @aws_cognito_user_pools');
+      });
+    });
 
     it('canonicalizes whitespace/comment-only differences to a no-drift result', async () => {
       // State holds the user-authored SDL with comments + extra whitespace.

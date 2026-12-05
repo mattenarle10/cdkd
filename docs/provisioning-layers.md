@@ -226,8 +226,7 @@ in AWS.
 
 A resource your template does not name gets the same generated name on either
 layer, so moving it between layers or recreating it on the other one never
-changes the name cdkd expects. cdkd never sends a CodeBuild project or a
-budget through Cloud Control, so their SDK providers always name them.
+changes the name cdkd expects.
 
 An `AWS::Lambda::Permission` has no name property; its statement id is the
 name. The SDK provider generates it as `<StackName>-<LogicalId>-<suffix>`, as
@@ -241,10 +240,18 @@ each layer gave before:
 | Type | SDK provider | Cloud Control |
 | --- | --- | --- |
 | `AWS::Logs::LogGroup` | `/cdkd/<StackName>-<LogicalId>` | `<StackName>-<LogicalId>` |
-| `AWS::SSM::Parameter` | `/<StackName>-<LogicalId>` | `<StackName>-<LogicalId>` |
-| `AWS::CodeBuild::Project` | `<LogicalId>` | No Cloud Control route |
+| `AWS::CodeBuild::Project` | `<LogicalId>` | `<StackName>-<LogicalId>` |
 | Auto Scaling group, DynamoDB global table, ECS task definition family, Lambda network connector, EventBridge pipe, EventBridge Scheduler schedule | `<StackName>-<LogicalId>` | Named by AWS |
 | EC2 security group, CloudTrail trail, Glue job, crawler, connection and trigger, Firehose delivery stream | `<LogicalId>` | Named by AWS |
+
+An un-named `AWS::SSM::Parameter` is named `<StackName>-<LogicalId>[-<suffix>]`
+on both layers. One an older cdkd's SDK provider named with a leading `/` is
+re-spelled without it on the next `cdkd deploy`: SSM stores a one-level `/x` as
+`x`, so it is the same parameter, and every resource reading its `Ref` (a
+`grantRead` policy, an environment variable) updates to the new spelling in
+that deploy. `cdkd diff` previews it. In a nested stack this happens on the
+next deploy that updates that nested stack. A stack exporting the name must then be
+deployed together with the stacks importing it.
 
 Neither layer generates the name of an `AWS::Events::EventBus`, which
 CloudFormation requires. A Cloud Control create of an un-named
@@ -252,6 +259,11 @@ CloudFormation requires. A Cloud Control create of an un-named
 from `LocationName`. When `LocationName` is an Availability Zone name rather
 than a zone id such as `use1-az5`, the create is refused; set `LocationName`
 to the zone id or declare `BucketName`.
+
+A generated FIFO queue or topic name (`FifoQueue` / `FifoTopic` `true`, or the
+string `'true'`) ends with `.fifo`, which SQS and SNS require, as
+CloudFormation's does. The suffix counts toward the type's length limit (80 for
+a queue, 256 for a topic) and is kept when a long name is truncated.
 
 A generated security group name never starts with `sg-`, which EC2 refuses:
 for a stack whose name starts with `sg-` in any case, the hyphen is dropped.

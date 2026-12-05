@@ -19,7 +19,9 @@ It works whatever state backend the other deployment uses: another
 
 For most resource types, a create call fails when the name is taken. For the
 types below it does not fail. The call hands back the existing resource, or
-overwrites it:
+overwrites it. A log group is the exception: its create fails on a taken name,
+and it is checked so that a log group this stack's own records name is taken
+back (see [When a taken name is allowed](#when-a-taken-name-is-allowed)):
 
 | Resource type | Looked up with |
 | --- | --- |
@@ -126,8 +128,9 @@ The lookups need the read action in the table above for each type the stack
 creates.
 
 A lookup that AWS refuses with 403 prints a warning, and the create goes
-ahead as it did before the check existed. Any other lookup failure refuses
-that create.
+ahead as it did before the check existed. A throttled lookup is retried up
+to four times, backing off 1s to 8s. Any other lookup failure, or a throttle
+that outlasts those retries, refuses that create.
 
 Two more actions on the state bucket are optional: `s3:ListBucketVersions` and
 `s3:GetObjectVersion`. cdkd uses them to read earlier versions of a record

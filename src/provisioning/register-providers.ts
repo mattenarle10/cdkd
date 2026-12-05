@@ -53,13 +53,21 @@ export function registerAllProviders(registry: ProviderRegistry, classes: Provid
     DynamoDBTableProvider,
     DynamoDBGlobalTableProvider,
     LogsLogGroupProvider,
+    LogsDeliverySourceProvider,
+    LogsDeliveryDestinationProvider,
+    LogsDeliveryProvider,
     CloudWatchAlarmProvider,
+    LightsailAlarmProvider,
     CloudWatchAnomalyDetectorProvider,
     SecretsManagerSecretProvider,
     SSMParameterProvider,
     EventBridgeRuleProvider,
     EventBridgeBusProvider,
+    EventBridgeArchiveProvider,
+    ConnectInstanceProvider,
+    GameLiftGameServerGroupProvider,
     EC2Provider,
+    EC2VPCEndpointProvider,
     ApiGatewayProvider,
     ApiGatewayV2Provider,
     CloudFrontOAIProvider,
@@ -72,12 +80,15 @@ export function registerAllProviders(registry: ProviderRegistry, classes: Provid
     StepFunctionsProvider,
     ECSProvider,
     ELBv2Provider,
+    ELBv2ListenerCertificateProvider,
+    EC2VPNGatewayRoutePropagationProvider,
     RDSProvider,
     RDSDBProxyProvider,
     RDSDBProxyEndpointProvider,
     RDSDBProxyTargetGroupProvider,
     DocDBProvider,
     DocDBSubnetGroupProvider,
+    AppConfigEnvironmentProvider,
     NeptuneProvider,
     Route53Provider,
     WAFv2WebACLProvider,
@@ -115,6 +126,7 @@ export function registerAllProviders(registry: ProviderRegistry, classes: Provid
     ASGProvider,
     NestedStackProvider,
     WaitConditionHandleProvider,
+    WaitConditionProvider,
     ACMCertificateProvider,
   } = classes;
 
@@ -161,7 +173,11 @@ export function registerAllProviders(registry: ProviderRegistry, classes: Provid
 
   // Monitoring
   registry.register('AWS::Logs::LogGroup', new LogsLogGroupProvider());
+  registry.register('AWS::Logs::DeliverySource', new LogsDeliverySourceProvider());
+  registry.register('AWS::Logs::DeliveryDestination', new LogsDeliveryDestinationProvider());
+  registry.register('AWS::Logs::Delivery', new LogsDeliveryProvider());
   registry.register('AWS::CloudWatch::Alarm', new CloudWatchAlarmProvider());
+  registry.register('AWS::Lightsail::Alarm', new LightsailAlarmProvider());
   registry.register('AWS::CloudWatch::AnomalyDetector', new CloudWatchAnomalyDetectorProvider());
 
   // Secrets / Config
@@ -171,6 +187,10 @@ export function registerAllProviders(registry: ProviderRegistry, classes: Provid
   // EventBridge
   registry.register('AWS::Events::Rule', new EventBridgeRuleProvider());
   registry.register('AWS::Events::EventBus', new EventBridgeBusProvider());
+  registry.register('AWS::Events::Archive', new EventBridgeArchiveProvider());
+  registry.register('AWS::Connect::Instance', new ConnectInstanceProvider());
+  // go-to-k/cdkd#7549: the Cloud Control create handler fails for this type.
+  registry.register('AWS::GameLift::GameServerGroup', new GameLiftGameServerGroupProvider());
 
   // EC2 / Networking
   const ec2Provider = new EC2Provider();
@@ -188,7 +208,13 @@ export function registerAllProviders(registry: ProviderRegistry, classes: Provid
   registry.register('AWS::EC2::Instance', ec2Provider);
   registry.register('AWS::EC2::NetworkAcl', ec2Provider);
   registry.register('AWS::EC2::NetworkAclEntry', ec2Provider);
+  // go-to-k/cdkd#7236: NON_PROVISIONABLE in Cloud Control; its own provider.
+  registry.register(
+    'AWS::EC2::VPNGatewayRoutePropagation',
+    new EC2VPNGatewayRoutePropagationProvider()
+  );
   registry.register('AWS::EC2::SubnetNetworkAclAssociation', ec2Provider);
+  registry.register('AWS::EC2::VPCEndpoint', new EC2VPCEndpointProvider());
 
   // API Gateway
   const apigwProvider = new ApiGatewayProvider();
@@ -198,6 +224,7 @@ export function registerAllProviders(registry: ProviderRegistry, classes: Provid
   registry.register('AWS::ApiGateway::Deployment', apigwProvider);
   registry.register('AWS::ApiGateway::Stage', apigwProvider);
   registry.register('AWS::ApiGateway::Method', apigwProvider);
+  registry.register('AWS::ApiGateway::RestApi', apigwProvider);
 
   // API Gateway V2 (HTTP API)
   const apigwV2Provider = new ApiGatewayV2Provider();
@@ -226,6 +253,11 @@ export function registerAllProviders(registry: ProviderRegistry, classes: Provid
   registry.register('AWS::ElasticLoadBalancingV2::LoadBalancer', elbv2Provider);
   registry.register('AWS::ElasticLoadBalancingV2::TargetGroup', elbv2Provider);
   registry.register('AWS::ElasticLoadBalancingV2::Listener', elbv2Provider);
+  // go-to-k/cdkd#7236: NON_PROVISIONABLE in Cloud Control; its own provider.
+  registry.register(
+    'AWS::ElasticLoadBalancingV2::ListenerCertificate',
+    new ELBv2ListenerCertificateProvider()
+  );
 
   // RDS
   const rdsProvider = new RDSProvider();
@@ -240,6 +272,7 @@ export function registerAllProviders(registry: ProviderRegistry, classes: Provid
   // the cluster and instance are NON_PROVISIONABLE and their provider opts out
   // of the Cloud Control fallback, which the subnet group must keep (#3866).
   registry.register('AWS::DocDB::DBSubnetGroup', new DocDBSubnetGroupProvider());
+  registry.register('AWS::AppConfig::Environment', new AppConfigEnvironmentProvider());
   const docdbProvider = new DocDBProvider();
   registry.register('AWS::DocDB::DBCluster', docdbProvider);
   registry.register('AWS::DocDB::DBInstance', docdbProvider);
@@ -254,6 +287,7 @@ export function registerAllProviders(registry: ProviderRegistry, classes: Provid
   const route53Provider = new Route53Provider();
   registry.register('AWS::Route53::HostedZone', route53Provider);
   registry.register('AWS::Route53::RecordSet', route53Provider);
+  registry.register('AWS::Route53::RecordSetGroup', route53Provider);
 
   // WAFv2
   registry.register('AWS::WAFv2::WebACL', new WAFv2WebACLProvider());
@@ -332,16 +366,19 @@ export function registerAllProviders(registry: ProviderRegistry, classes: Provid
   // future unhandled property.
   registry.register('AWS::FSx::FileSystem', new FSxFileSystemProvider());
 
-  // EMR — NON_PROVISIONABLE in the CFn registry, so no Cloud Control
-  // fallback exists (issue #1043). RunJobFlow-backed create + limited
+  // EMR — NON_PROVISIONABLE in the CFn registry when this provider landed
+  // (issue #1043); Cloud Control has had handlers for it since, so an
+  // SDK-unhandled property routes there. RunJobFlow-backed create + limited
   // mutable update surface (termination protection / visibility /
   // step concurrency / managed-scaling / auto-termination / tags);
   // everything else is createOnly → replacement.
   registry.register('AWS::EMR::Cluster', new EMRClusterProvider());
 
   // EMR InstanceGroupConfig / InstanceFleetConfig — also NON_PROVISIONABLE
-  // (issue #1070). These add a standalone instance group / fleet to an
-  // EXISTING cluster (referenced by JobFlowId / ClusterId) via
+  // when these providers landed (issue #1070), FULLY_MUTABLE since 2025-10;
+  // an SDK-unhandled property routes them via Cloud Control. These add a
+  // standalone instance group / fleet to an EXISTING cluster (referenced by
+  // JobFlowId / ClusterId) via
   // AddInstanceGroups / AddInstanceFleet, with a limited mutable update
   // surface (resize + config); delete has no standalone AWS API, so it is a
   // no-op that relies on the parent cluster's TerminateJobFlows (best-effort
@@ -391,11 +428,14 @@ export function registerAllProviders(registry: ProviderRegistry, classes: Provid
   // set around their DeployEngine.deploy / runDestroyForStack call.
   registry.register('AWS::CloudFormation::Stack', new NestedStackProvider());
 
-  // WaitConditionHandle is a no-op placeholder outside CloudFormation (its
-  // real physical id is a CloudFormation-internal pre-signed URL). Registered
-  // so stacks that carry one — e.g. cdk-multi-region-stack's empty-twin
-  // placeholder — pass pre-flight and deploy (issue #1020). Note:
-  // AWS::CloudFormation::WaitCondition (the blocking signal-wait) remains
-  // unsupported.
-  registry.register('AWS::CloudFormation::WaitConditionHandle', new WaitConditionHandleProvider());
+  // A WaitConditionHandle's Ref is a pre-signed URL into the state bucket, and
+  // a WaitCondition polls it (#6694); both share the registry's bucket.
+  registry.register(
+    'AWS::CloudFormation::WaitConditionHandle',
+    new WaitConditionHandleProvider(registry.waitConditionSignals)
+  );
+  registry.register(
+    'AWS::CloudFormation::WaitCondition',
+    new WaitConditionProvider(registry.waitConditionSignals)
+  );
 }

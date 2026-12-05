@@ -1,3 +1,4 @@
+import { isMaskLeaf, holdsMaskLeaf } from '../secret-redaction/recorded-secrecy.js';
 import type { DeployEngine } from '../deploy-engine.js';
 import type { SecretsRunState } from './masking.js';
 import type { CloudFormationTemplate } from '../../types/resource.js';
@@ -7,14 +8,12 @@ import {
   MIN_NEEDLE_LENGTH,
   noEchoComparison,
   canonicalCoordinates,
-  carriesSecretMask,
   maskAtCoordinates,
   maskReadbackAtCoordinates,
   maskWholeValue,
   noEchoCoordinatesOf,
   noEchoLeavesOf,
   noEchoParameterPlaintextsOf,
-  SECRET_MASK,
   valueAtCoordinate,
   type NoEchoCoordinate,
   type NoEchoPositionSources,
@@ -23,9 +22,10 @@ import {
 import { isWrittenFromDeployedTemplate } from '../masked-property-fingerprints.js';
 import { readRecordAttributes } from '../read-only-attribute-healer.js';
 import { type FreshNoEchoReadback, keyOrderFreeJson } from '../deploy-value-equality.js';
-import { getCreateOnlyPropertyPaths } from '../../provisioning/create-only-properties.js';
 import { safeMsg } from '../../utils/display-safe.js';
 import { declaresNoEcho } from '../noecho-declared.js';
+import type { NoEchoValueMacs, PassedSecretMacsMember } from '../noecho-value-macs.js';
+import { noEchoExactEchoLeavesOf } from './noecho/echo-fidelity.js';
 
 /**
  * One deploy's `NoEcho` positional-arm state (go-to-k/cdkd#4043, #2449,
@@ -112,6 +112,45 @@ export class NoEchoRunState {
    * save. `undefined` until the template is pruned; reset per deploy.
    */
   constructPathTemplate: CloudFormationTemplate | undefined = undefined;
+  /**
+   * go-to-k/cdkd#6146: this deploy's KMS MACs of its `NoEcho` parameter
+   * values, made on the first resource that reads one (`undefined` until the
+   * parameters are bound). Read by the UPDATE comparison and the save.
+   */
+  noEchoMacs: NoEchoValueMacs | undefined = undefined;
+  /**
+   * go-to-k/cdkd#6146: per logical id, the properties an update's provider
+   * left UNSENT though the engine named them changed for an unconfirmed
+   * `NoEcho` value (`UpdateContext.keptNoEchoOnlyProperty`, the
+   * go-to-k/cdkd#6140 stop-gap). The save keeps their previous MAC entries.
+   */
+  noEchoMacKept = new Map<string, Set<string>>();
+  /**
+   * go-to-k/cdkd#6146: per logical id, the keys an in-flight update was handed.
+   * A failed update leaves AWS holding either value there, so the failure
+   * save drops their MAC entries (`dropFailedUpdateMacs`); a finished one
+   * clears its entry.
+   */
+  noEchoMacSent = new Map<string, Set<string>>();
+  /**
+   * go-to-k/cdkd#6209: per logical id, each property's fully resolved input
+   * fingerprint from its latest resolution (`noEchoMacInputBindingsFor`): the
+   * UPDATE matches the record's binding against it, the save stamps it.
+   */
+  noEchoMacInputBindings = new Map<string, ReadonlyMap<string, string>>();
+  /**
+   * go-to-k/cdkd#7050: a nested child's parameters the parent passed as
+   * `secret` (`passedSecretParametersOf`), MACed with the `NoEcho` ones.
+   */
+  passedSecretParameters: ReadonlySet<string> = new Set();
+  /**
+   * go-to-k/cdkd#7050: per logical id, the passed-secret MAC member of each
+   * masked key from its latest resolution (`passedSecretMacEntriesFor`): what
+   * the save stamps (`cdkd:passed`).
+   */
+  passedSecretMacEntries = new Map<string, ReadonlyMap<string, PassedSecretMacsMember>>();
+  /** go-to-k/cdkd#6146: this deploy's schema write-only lookups (`macWriteOnlyKeys`). */
+  macWriteOnlyLookups = new Map<string, Promise<ReadonlySet<string> | undefined>>();
 }
 
 /**
@@ -152,222 +191,16 @@ export type NoEchoPositionSourcesFn = (
   conditions?: Record<string, boolean>
 ) => NoEchoPositionSources | undefined;
 
-/**
- * Read a persisted `noEchoExactEchoLeaves` field (go-to-k/cdkd#4656),
- * tolerating a malformed one as ABSENT: every entry a non-empty array of
- * object keys, since an array index never addresses an eligible leaf.
- */
-export function noEchoExactEchoLeavesOf(
-  record: { noEchoExactEchoLeaves?: unknown } | undefined
-): string[][] | undefined {
-  const field = record?.noEchoExactEchoLeaves;
-  if (!Array.isArray(field)) return undefined;
-  const out: string[][] = [];
-  for (const entry of field) {
-    if (!Array.isArray(entry) || entry.length === 0) return undefined;
-    if (!entry.every((segment) => typeof segment === 'string')) return undefined;
-    out.push([...(entry as string[])]);
-  }
-  return out;
-}
-
-/**
- * One coordinate the echo-fidelity readback may judge (go-to-k/cdkd#4656):
- * a `NoEcho` PARAMETER coordinate and the value this deploy sent there.
- */
-export interface EchoFidelityCandidate {
-  readonly coordinate: readonly string[];
-  readonly plaintext: string;
-}
-
-/**
- * The coordinates of `coordinates` that may carry the echo-fidelity flag
- * (go-to-k/cdkd#4656), each with the value `resolved` holds there: a WHOLE
- * scalar string leaf (never a list, a number or an object, whose echo a
- * provider may reorder or retype), reached by object keys alone (an array
- * index names a position a provider may reorder), under a create-only path
- * of `createOnly` (the only properties the flag decides anything for).
- */
-export function echoFidelityCandidates(
-  coordinates: readonly NoEchoCoordinate[],
-  resolved: Record<string, unknown>,
-  createOnly: ReadonlyArray<readonly string[]>
-): EchoFidelityCandidate[] {
-  const out: EchoFidelityCandidate[] = [];
-  for (const coordinate of coordinates) {
-    if (!coordinate.every((segment): segment is string => typeof segment === 'string')) continue;
-    const keys = coordinate as readonly string[];
-    if (
-      !createOnly.some((path) => path.length <= keys.length && path.every((s, i) => s === keys[i]))
-    )
-      continue;
-    const plaintext = valueAtCoordinate(resolved, keys);
-    if (typeof plaintext !== 'string' || carriesSecretMask(plaintext)) continue;
-    out.push({ coordinate: keys, plaintext });
-  }
-  return out;
-}
-
-/**
- * The string a readback reports at `candidate`'s coordinate, or `undefined`
- * where it proves nothing about AWS (go-to-k/cdkd#4656). `handed` is the
- * `properties` the provider was given: only a readback handed the mask at
- * exactly that coordinate counts, so a provider that PROJECTS its read from
- * the record it was handed reports the mask there, which is no report. Nor is
- * a leaf that is missing or not a string.
- */
-function reportedLeafAt(
-  live: Record<string, unknown>,
-  handed: Record<string, unknown>,
-  candidate: EchoFidelityCandidate
-): string | undefined {
-  if (valueAtCoordinate(handed, candidate.coordinate) !== SECRET_MASK) return undefined;
-  const leaf = valueAtCoordinate(live, candidate.coordinate);
-  return typeof leaf === 'string' && !carriesSecretMask(leaf) ? leaf : undefined;
-}
-
-/**
- * Did a readback ECHO the value exactly at `candidate`'s coordinate
- * (go-to-k/cdkd#4656)? Strict string equality with what was sent, on a leaf
- * {@link reportedLeafAt} accepts as AWS's own report.
- */
-export function echoesExactlyAt(
-  live: Record<string, unknown>,
-  handed: Record<string, unknown>,
-  candidate: EchoFidelityCandidate
-): boolean {
-  return reportedLeafAt(live, handed, candidate) === candidate.plaintext;
-}
-
-/**
- * Does a readback PROVE the value at `candidate`'s coordinate changed
- * (go-to-k/cdkd#4656)? AWS reports a different string there, through a
- * provider already proven to echo the coordinate exactly (the caller's
- * `noEchoExactEchoLeaves` check). A projected, missing, non-string or masked
- * report proves nothing.
- */
-export function provesEchoChangeAt(
-  live: Record<string, unknown>,
-  handed: Record<string, unknown>,
-  candidate: EchoFidelityCandidate
-): boolean {
-  const reported = reportedLeafAt(live, handed, candidate);
-  return reported !== undefined && reported !== candidate.plaintext;
-}
-
-/**
- * Record what one NoEcho readback proved about the provider's echo
- * (go-to-k/cdkd#4656): each candidate it echoed exactly. `set` replaces what
- * this deploy noted before for the resource (a create or replacement: a new
- * resource), `add` unions (a later readback that holds the value). Each
- * verdict is bound to the physical id it judged (`physicalId`): one of
- * another resource is replaced, never unioned, and the save applies it only
- * to a record of that id (a rollback restoring the old record). A failed
- * or unreadable read proves nothing: `set` leaves the resource with none,
- * `add` changes nothing. A `differs` never removes an entry.
- */
-export function noteNoEchoExactEchoes(
-  run: NoEchoRunState,
-  logicalId: string,
-  physicalId: string,
-  read: FreshNoEchoReadback,
-  handed: Record<string, unknown>,
-  candidates: readonly EchoFidelityCandidate[],
-  mode: 'set' | 'add'
-): void {
-  const exact =
-    'failure' in read
-      ? []
-      : candidates
-          .filter((candidate) => echoesExactlyAt(read.live, handed, candidate))
-          .map((candidate) => [...candidate.coordinate]);
-  const noted = run.noEchoExactEchoes.get(logicalId);
-  const previous = mode === 'add' && noted?.physicalId === physicalId ? noted.coordinates : [];
-  run.noEchoExactEchoes.set(logicalId, {
-    physicalId,
-    coordinates: sortedCoordinates([...previous, ...exact]),
-  });
-}
-
-function sortedCoordinates(coordinates: readonly (readonly string[])[]): string[][] {
-  const keyed = new Map<string, string[]>();
-  for (const coordinate of coordinates) keyed.set(JSON.stringify(coordinate), [...coordinate]);
-  return [...keyed.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([, c]) => c);
-}
-
-/**
- * The echo-fidelity readback of a resource this deploy just CREATED, or
- * created as a replacement (go-to-k/cdkd#4656): `record` is the new in-memory
- * record, `resolvedProps` what was sent. The provider is handed a copy of the
- * record with `***` at every `NoEcho` parameter coordinate, never the resolved
- * bag, so only what AWS reports can match. Its verdict REPLACES what this
- * deploy noted for the logical id before (a readback of the resource it
- * replaced): a failed read leaves the new record with no entry. A resource
- * with no candidate has nothing noted either, since this deploy's readbacks
- * judge the same candidates.
- */
-export async function establishNoEchoEchoFidelity(
-  run: NoEchoRunState,
-  deps: NoEchoDeps,
-  logicalId: string,
-  record: ResourceState,
-  resolvedProps: Record<string, unknown>,
-  stateResources: Record<string, ResourceState>,
-  secrets: RecordedSecretValues
-): Promise<void> {
-  run.noEchoExactEchoes.delete(logicalId);
-  const templateProps = deps.perResourceTemplateProps().get(logicalId);
-  const sources = noEchoPositionSources(run, stateResources);
-  if (templateProps === undefined || sources === undefined || sources.parameters.size === 0) {
-    return;
-  }
-  const coordinates = canonicalCoordinates(
-    noEchoCoordinatesOf(templateProps, resolvedProps, {
-      parameters: sources.parameters,
-      ...(sources.conditions !== undefined && { conditions: sources.conditions }),
-    })
-  );
-  if (coordinates.length === 0) return;
-  const createOnly = await getCreateOnlyPropertyPaths(record.resourceType).catch(
-    () => [] as ReadonlyArray<readonly string[]>
-  );
-  const candidates = echoFidelityCandidates(coordinates, resolvedProps, createOnly);
-  if (candidates.length === 0) return;
-  const handed = { ...record, properties: maskAtCoordinates(record.properties, coordinates) };
-  const read = await deps.readReaderForFreshNoEchoCeiling(logicalId, handed, secrets);
-  noteNoEchoExactEchoes(
-    run,
-    logicalId,
-    record.physicalId,
-    read,
-    handed.properties,
-    candidates,
-    'set'
-  );
-}
-
-/**
- * `record` with this deploy's echo-fidelity verdicts for `logicalId` unioned
- * into its `noEchoExactEchoLeaves` (go-to-k/cdkd#4656), for the save. The
- * save then keeps only entries still in `noEchoLeaves` (`applyNoEchoPersist`).
- */
-export function withNoEchoExactEchoes(
-  run: NoEchoRunState,
-  logicalId: string,
-  record: ResourceState
-): ResourceState {
-  const noted = run.noEchoExactEchoes.get(logicalId);
-  if (noted === undefined || noted.coordinates.length === 0) return record;
-  // A verdict on another physical resource (a rollback restored the record a
-  // replacement superseded) says nothing about this one.
-  if (noted.physicalId !== record.physicalId) return record;
-  const merged = sortedCoordinates([
-    ...(noEchoExactEchoLeavesOf(record) ?? []),
-    ...noted.coordinates,
-  ]);
-  return { ...record, noEchoExactEchoLeaves: merged };
-}
-
+export {
+  noEchoExactEchoLeavesOf,
+  echoFidelityCandidates,
+  echoesExactlyAt,
+  provesEchoChangeAt,
+  noteNoEchoExactEchoes,
+  establishNoEchoEchoFidelity,
+  withNoEchoExactEchoes,
+} from './noecho/echo-fidelity.js';
+export type { EchoFidelityCandidate } from './noecho/echo-fidelity.js';
 /**
  * The `NoEcho: true` parameter names a template declares. CloudFormation
  * accepts the string `'true'` as well as the boolean.
@@ -435,6 +268,14 @@ export function noEchoPositionSources(
  *   for the same logical id and type: the migration of a record this deploy
  *   did not reach. Over-masking a leaf that no longer reads one only costs
  *   the next deploy a re-send; leaving one unmasked would keep the plaintext.
+ *   An EMPTY field (go-to-k/cdkd#7194: a writer evaluated the record and
+ *   found no position) takes this branch too, so a `NoEcho` declaration that
+ *   reaches a leaf since that write still positions it.
+ *
+ * `persisted` (the bag as saved, go-to-k/cdkd#7189) also positions a leaf
+ * that EMBEDS a declared `NoEcho` attribute where the containment rule
+ * masked it whole; every branch reads it, so a record an older binary wrote
+ * gains the coordinate on its next save.
  */
 export function noEchoLeavesFor(
   run: NoEchoRunState,
@@ -442,16 +283,46 @@ export function noEchoLeavesFor(
   logicalId: string,
   record: ResourceState,
   templateProps: Record<string, unknown> | undefined,
-  sources: NoEchoPositionSources
+  sources: NoEchoPositionSources,
+  persisted?: unknown
 ): (string | number)[][] | undefined {
+  const positionsOf = (template: unknown, only = false): NoEchoCoordinate[] =>
+    noEchoCoordinatesOf(
+      template,
+      record.properties,
+      sources,
+      undefined,
+      persisted === undefined ? undefined : { maskedAt: persisted, only }
+    );
   if (templateProps !== undefined && isWrittenFromDeployedTemplate(record.properties)) {
-    return canonicalCoordinates(noEchoCoordinatesOf(templateProps, record.properties, sources));
+    return canonicalCoordinates(positionsOf(templateProps));
   }
   const existing = noEchoLeavesOf(record);
-  if (existing !== undefined) {
-    // Plus every leaf the migration witness confirmed this deploy (#4831).
+  if (existing !== undefined && existing.length > 0) {
+    // Plus every leaf the migration witness confirmed this deploy (#4831),
+    // and every embedded leaf today's template positions where the record
+    // holds the mask (#7189).
     const confirmed = run.witnessConfirmedLeaves.get(logicalId) ?? [];
-    return canonicalCoordinates([...existing, ...confirmed]);
+    const template = templatePropertiesFor(run, logicalId, record.resourceType);
+    // Walked only over the top-level keys holding a mask no recorded
+    // coordinate covers: a carried record already healed, or masked only at
+    // its own coordinates, walks nothing (it is saved once per resource op).
+    const keys =
+      template === undefined || persisted === undefined
+        ? new Set<string>()
+        : uncoveredMaskKeysOf(persisted, [...existing, ...confirmed]);
+    const embedded =
+      keys.size === 0
+        ? []
+        : positionsOf(
+            Object.fromEntries(
+              [...keys]
+                .filter((key) => Object.hasOwn(template!, key))
+                .map((key) => [key, template![key]])
+            ),
+            true
+          );
+    return canonicalCoordinates([...existing, ...confirmed, ...embedded]);
   }
   // The bag THIS deploy resolved describes the record only when it was
   // resolved as the record's own type (a failed Type change did not write it).
@@ -460,7 +331,50 @@ export function noEchoLeavesFor(
     (templateProps !== undefined && resolvedAsSame ? templateProps : undefined) ??
     templatePropertiesFor(run, logicalId, record.resourceType);
   if (source === undefined) return undefined;
-  return canonicalCoordinates(noEchoCoordinatesOf(source, record.properties, sources));
+  return canonicalCoordinates(positionsOf(source));
+}
+
+/**
+ * go-to-k/cdkd#7189: the top-level keys of `bag` holding a whole-leaf mask that
+ * no coordinate in `covered` covers (at or above it). One walk over a shared
+ * path stack: coverage is checked only at a mask, which is rare.
+ */
+function uncoveredMaskKeysOf(bag: unknown, covered: readonly NoEchoCoordinate[]): Set<string> {
+  const keys = new Set<string>();
+  if (bag === null || typeof bag !== 'object' || Array.isArray(bag)) return keys;
+  const path: (string | number)[] = [];
+  const seen = new Set<object>();
+  const isCovered = (): boolean =>
+    covered.some(
+      (marked) =>
+        marked.length <= path.length &&
+        marked.every((segment, i) => String(segment) === String(path[i]))
+    );
+  const walk = (node: unknown): boolean => {
+    if (isMaskLeaf(node)) return !isCovered();
+    if (node === null || typeof node !== 'object' || seen.has(node)) return false;
+    seen.add(node);
+    const step = (segment: string | number, child: unknown): boolean => {
+      path.push(segment);
+      const found = walk(child);
+      path.pop();
+      return found;
+    };
+    if (Array.isArray(node)) {
+      for (let index = 0; index < node.length; index++) if (step(index, node[index])) return true;
+      return false;
+    }
+    for (const key of Object.keys(node)) {
+      if (step(key, (node as Record<string, unknown>)[key])) return true;
+    }
+    return false;
+  };
+  for (const [key, value] of Object.entries(bag)) {
+    path.push(key);
+    if (walk(value)) keys.add(key);
+    path.pop();
+  }
+  return keys;
 }
 
 function templatePropertiesFor(
@@ -502,9 +416,9 @@ function noEchoAttributeNamesFor(
   let echoed = false;
   for (const coordinate of leaves ?? []) {
     const value = valueAtCoordinate(record.properties, coordinate);
-    if (value === undefined || carriesSecretMask(value)) continue;
+    if (value === undefined || holdsMaskLeaf(value)) continue;
     for (const [name, attribute] of Object.entries(attributes)) {
-      if (carriesSecretMask(attribute)) continue;
+      if (holdsMaskLeaf(attribute)) continue;
       // The physical id only names the resource (kept in the clear); an ARN
       // that merely CONTAINS the value names it too, but one EQUAL to the
       // value is the value.
@@ -534,7 +448,7 @@ function noEchoAttributeNamesFor(
   }
   const prior = noEchoAttributeNamesOf(record);
   for (const name of prior ?? []) {
-    if (Object.hasOwn(attributes, name) && carriesSecretMask(attributes[name])) names.add(name);
+    if (Object.hasOwn(attributes, name) && holdsMaskLeaf(attributes[name])) names.add(name);
   }
   if (declared === undefined && prior === undefined && !echoed) return undefined;
   return [...names].sort();
@@ -590,7 +504,7 @@ export function withAttemptedItemsMasked<R extends ResourceState>(
 ): R {
   const items = (record as { unsettledItems?: unknown }).unsettledItems;
   if (typeof items !== 'object' || items === null || Array.isArray(items)) return record;
-  const usable = needles.filter((needle) => needle !== '' && needle !== '***');
+  const usable = needles.filter((needle) => needle !== '' && !isMaskLeaf(needle));
   if (usable.length === 0) return record;
   let changed = false;
   const masked: Record<string, unknown> = {};
@@ -622,7 +536,17 @@ export function withAttemptedItemsMasked<R extends ResourceState>(
  * - `observedProperties` at the same coordinates, through each list's
  *   identity field, or the whole list where none pairs them (review B4);
  * - `attributes` at every declared name, whatever the value's type or length;
- * - both fields are written, an empty set omitted.
+ * - both fields are written, an empty set omitted, except an empty
+ *   `noEchoLeaves` (go-to-k/cdkd#7194): it is the marker that a writer
+ *   positioned THIS bag and found none, so it is written only under
+ *   `markEmpty` (the live record's save, and a dropped record's when this
+ *   deploy resolved its logical id as its type, go-to-k/cdkd#7224) for a bag
+ *   this deploy WROTE from today's template. Any other bag may be of another
+ *   template generation: a carried orphan or superseded record, a journal's
+ *   previous record, a failed update's kept bag, or a record this deploy
+ *   never reached (no template bag either way, so "unchanged" cannot be told
+ *   from "not reached" here). Today's template proves nothing about it, so it keeps an
+ *   empty field it already had, and gains none.
  */
 export function applyNoEchoPersist(
   run: NoEchoRunState,
@@ -633,12 +557,21 @@ export function applyNoEchoPersist(
   templateProps: Record<string, unknown> | undefined,
   resources: Record<string, ResourceState>,
   secrets?: RecordedSecretValues,
-  carried = false
+  carried = false,
+  markEmpty = false
 ): ResourceState {
   scrubbed = withNoEchoItemsMasked(run, deps, logicalId, scrubbed);
   const sources = noEchoPositionSources(run, resources);
   if (sources === undefined) return scrubbed;
-  const leaves = noEchoLeavesFor(run, deps, logicalId, record, templateProps, sources);
+  const leaves = noEchoLeavesFor(
+    run,
+    deps,
+    logicalId,
+    record,
+    templateProps,
+    sources,
+    scrubbed.properties
+  );
   const names = noEchoAttributeNamesFor(run, logicalId, record, carried, leaves);
   if (leaves === undefined && names === undefined) return scrubbed;
   const next: ResourceState = { ...scrubbed };
@@ -654,8 +587,12 @@ export function applyNoEchoPersist(
         ),
       });
     }
-    if (leaves.length > 0) next.noEchoLeaves = leaves;
-    else delete next.noEchoLeaves;
+    // go-to-k/cdkd#7194: an empty set is the marker that a writer positioned
+    // this bag and found none, so `cdkd scrub` can tell it from a record
+    // written before v11 (no field); see the conditions above.
+    const sameGeneration = isWrittenFromDeployedTemplate(record.properties);
+    if (leaves.length > 0 || (markEmpty && sameGeneration)) next.noEchoLeaves = leaves;
+    else if (noEchoLeavesOf(scrubbed)?.length !== 0) delete next.noEchoLeaves;
     // go-to-k/cdkd#4656: an echo-fidelity entry describes a coordinate the
     // record still marks, or nothing.
     const marked = new Set(leaves.map((coordinate) => JSON.stringify(coordinate)));
@@ -764,7 +701,7 @@ export function maskOutputsByPosition(
       (key) =>
         !Object.hasOwn(templateValues, key) &&
         outputs[key] !== undefined &&
-        !carriesSecretMask(outputs[key]) &&
+        !holdsMaskLeaf(outputs[key]) &&
         maskedValues.has(keyOrderFreeJson(outputs[key]))
     )
     .map((key) => [key]);
@@ -840,7 +777,7 @@ export async function noEchoAttributeOverridesFor(
     const record = Object.hasOwn(stateResources, logicalId) ? stateResources[logicalId] : undefined;
     if (record === undefined) continue;
     if (noEchoAttributeNamesOf(record)?.includes(attribute) !== true) continue;
-    if (!carriesSecretMask(record.attributes?.[attribute])) continue;
+    if (!holdsMaskLeaf(record.attributes?.[attribute])) continue;
     if (!deps.perResourceSecrets().has(logicalId)) continue;
     const set = wanted.get(logicalId) ?? new Set<string>();
     set.add(attribute);

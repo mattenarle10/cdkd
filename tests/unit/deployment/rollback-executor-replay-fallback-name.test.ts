@@ -149,6 +149,10 @@ describe('the Cloud Control replay-CREATE receives a generated name (#3199)', ()
     // THE DISCRIMINATOR: before the fix this bag was `{}`.
     expect(bags[0]).toEqual({ QueueName: `${STACK}-Q` });
     expect(state['Q']?.physicalId).toBe('old-q');
+    // go-to-k/cdkd#6770: the new copy deleted after the old one is back is
+    // the rolled-back run's, so its holders are too: they are stripped.
+    expect(del).toHaveBeenCalledTimes(1);
+    expect(del.mock.calls[0]![4]).toHaveProperty('stackHoldersStillAttached', true);
   });
 
   it('delete-new-first arm: the post-delete re-create gets it too', async () => {
@@ -176,6 +180,10 @@ describe('the Cloud Control replay-CREATE receives a generated name (#3199)', ()
 
     expect(result.failures).toBe(0);
     expect(del).toHaveBeenCalledTimes(1);
+    // go-to-k/cdkd#6770: this delete frees the name while the stack's own
+    // holders still hold the copy, so it strips them, as a forward
+    // delete-first does.
+    expect(del.mock.calls[0]![4]).toHaveProperty('stackHoldersStillAttached', true);
     expect(create).toHaveBeenCalledTimes(2);
     // BOTH creates carry it — the collision arm re-enters through the same
     // helper, so a fix applied to only one site reds exactly this line.
@@ -249,8 +257,8 @@ describe('the fill must NOT fire (#3199)', () => {
 describe('the properties that make the fill CORRECT, not merely present (#3199)', () => {
   it('the replayed name is byte-identical to what the forward create would mint', async () => {
     // Not a restatement of the first case's literal. Both rollback entry points
-    // bind `withStackScope` (`cli/commands/rollback.ts` for the standalone
-    // command, `deploy-engine.ts` around `doDeploy` for the in-process one), so
+    // bind `withStackScope` (`cli/commands/rollback/replay.ts` for the standalone
+    // command, `deploy-engine/deploy-flow.ts` for the in-process one), so
     // the replay resolves the SAME AsyncLocalStorage-scoped stack name the
     // forward create did. Were that scope absent, the fill would mint an
     // UNPREFIXED name and re-create the resource under a name that never

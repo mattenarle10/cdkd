@@ -25,7 +25,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -125,6 +125,7 @@ describe('AWS::EC2::Instance BlockDeviceMappings mapping (issue #5445)', () => {
           Ebs: {
             Encrypted: 'true',
             Iops: '3000',
+            Throughput: '250',
             VolumeSize: '8',
             VolumeType: 'gp3',
             DeleteOnTermination: 'false',
@@ -138,6 +139,7 @@ describe('AWS::EC2::Instance BlockDeviceMappings mapping (issue #5445)', () => {
     >;
     expect(ebs['Encrypted']).toBe(true);
     expect(ebs['Iops']).toBe(3000);
+    expect(ebs['Throughput']).toBe(250);
     expect(ebs['VolumeSize']).toBe(8);
     expect(ebs['DeleteOnTermination']).toBe(false);
   });

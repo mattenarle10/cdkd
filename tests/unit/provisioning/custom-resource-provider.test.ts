@@ -38,7 +38,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: childWarnSpy,
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -52,7 +52,7 @@ vi.mock('../../../src/utils/logger.js', () => {
 });
 
 vi.mock('@aws-sdk/s3-request-presigner', () => ({
-  getSignedUrl: vi.fn().mockResolvedValue('https://s3.example.com/presigned-url'),
+  getSignedUrl: vi.fn(async () => 'https://s3.example.com/presigned-url'),
 }));
 
 // Issue #2353's once-per-process lifecycle check sends on the same S3 mock and
@@ -71,11 +71,10 @@ describe('CustomResourceProvider', () => {
   let provider: CustomResourceProvider;
 
   beforeEach(() => {
-    // mockReset (not clearAllMocks) so any unconsumed `mockResolvedValueOnce`
-    // queue items from a failing earlier test do not leak into the next test.
-    // (CR sendRequest now does `waitUntilFunctionActiveV2` + `waitUntilFunctionUpdatedV2`
-    // before every Lambda Invoke; tests that forget those mocks would otherwise
-    // pollute later tests with stale queued responses.)
+    // Explicit resets, redundant with `mockReset: true` in vite.config.ts,
+    // which resets every mock before each test. (CR sendRequest now does
+    // `waitUntilFunctionActiveV2` + `waitUntilFunctionUpdatedV2` before every
+    // Lambda Invoke, so each test primes those waits itself.)
     mockLambdaSend.mockReset();
     mockSnsSend.mockReset();
     mockS3Send.mockReset();
@@ -650,9 +649,36 @@ describe('CustomResourceProvider', () => {
 
       expect(result.physicalId).toBe('sns-custom-id-456');
       expect(result.wasReplaced).toBe(false);
+      // go-to-k/cdkd#6117: no new id, nothing left for the cleanup phase.
+      expect(result.oldPhysicalIdLeftForCleanup).toBeUndefined();
       expect(result.attributes).toEqual({ UpdatedAttr: 'new-value' });
       expect(mockSnsSend).toHaveBeenCalledTimes(1);
       expect(mockLambdaSend).not.toHaveBeenCalled();
+    });
+
+    it('leaves the old id for the cleanup phase when the handler answers a new one (#6117)', async () => {
+      const snsTopicArn = 'arn:aws:sns:us-east-1:123456789012:my-topic';
+      mockS3Send.mockResolvedValueOnce({});
+      mockSnsSend.mockResolvedValueOnce({ MessageId: 'msg-update' });
+      mockS3Send.mockResolvedValueOnce({
+        Body: {
+          transformToString: () =>
+            Promise.resolve(JSON.stringify({ Status: 'SUCCESS', PhysicalResourceId: 'name-2' })),
+        },
+      });
+      mockS3Send.mockResolvedValueOnce({});
+
+      const result = await provider.update(
+        'MySnsCustom',
+        'name-1',
+        'Custom::SnsResource',
+        { ServiceToken: snsTopicArn, Name: 'name-2' },
+        { ServiceToken: snsTopicArn, Name: 'name-1' }
+      );
+
+      expect(result.physicalId).toBe('name-2');
+      expect(result.wasReplaced).toBe(true);
+      expect(result.oldPhysicalIdLeftForCleanup).toBe(true);
     });
   });
 
@@ -1071,7 +1097,7 @@ describe('CustomResourceProvider', () => {
         () => '',
         (e: unknown) => String((e as Error).message)
       );
-      expect(message).not.toContain("'cdkd state orphan <stack> --stack-region <region>',");
+      expect(message).not.toContain("cdkd state orphan '<stack>' --stack-region '<region>',");
       if (label === 'create') {
         // A create reads the template (or, on a rollback, the journal's
         // recorded value): no record to repair, and on a first deploy no
@@ -1105,8 +1131,8 @@ describe('CustomResourceProvider', () => {
         // template removal, never the bare form.
         expect(message).toContain(
           'For a resource removed from the template, to give up on the delete and stop tracking ' +
-            "it, drop the record with 'cdkd state orphan <stack> --stack-region <region> --resource " +
-            "MyCustomResource', which drops only this record — never run it without --resource"
+            "it, drop the record with cdkd state orphan '<stack>' --stack-region '<region>' --resource " +
+            "MyCustomResource, which drops only this record — never run it without --resource"
         );
       }
     });
@@ -1123,8 +1149,8 @@ describe('CustomResourceProvider', () => {
       ).rejects.toThrow(
         // Region-scoped (go-to-k/cdkd#3996), and quoted rather than
         // backticked, which would run the command when pasted.
-        "re-run 'cdkd import', or drop the record with 'cdkd state orphan <stack> --stack-region " +
-          "<region>', which drops every record the stack still has in that region, not just this " +
+        "re-run 'cdkd import', or drop the record with cdkd state orphan '<stack>' --stack-region " +
+          "'<region>', which drops every record the stack still has in that region, not just this " +
           "one (add '--resource MyCustomResource' to drop only this one), to recover."
       );
     });

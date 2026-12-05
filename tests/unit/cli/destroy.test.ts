@@ -29,7 +29,7 @@ vi.mock('../../../src/cli/config-loader.js', () => ({
 
 vi.mock('../../../src/utils/aws-clients.ts', () => {
   return {
-    AwsClients: vi.fn().mockImplementation(() => ({
+    AwsClients: vi.fn(() => ({
       get s3() {
         return {};
       },
@@ -49,7 +49,7 @@ const mockGetState =
   vi.fn<(stackName: string, region?: string) => Promise<{ state: StackState; etag: string } | null>>();
 const mockVerifyBucketExists = vi.fn<() => Promise<void>>();
 vi.mock('../../../src/state/s3-state-backend.js', () => ({
-  S3StateBackend: vi.fn().mockImplementation(() => ({
+  S3StateBackend: vi.fn(() => ({
     destroyClient: vi.fn(),
     listStacks: mockListStacks,
     getState: mockGetState,
@@ -58,14 +58,14 @@ vi.mock('../../../src/state/s3-state-backend.js', () => ({
 }));
 
 vi.mock('../../../src/state/lock-manager.js', () => ({
-  LockManager: vi.fn().mockImplementation(() => ({
+  LockManager: vi.fn(() => ({
     acquireLock: vi.fn().mockResolvedValue(true),
     releaseLock: vi.fn(),
   })),
 }));
 
 vi.mock('../../../src/provisioning/provider-registry.js', () => ({
-  ProviderRegistry: vi.fn().mockImplementation(() => ({
+  ProviderRegistry: vi.fn(() => ({
     setCustomResourceResponseBucket: vi.fn(),
     getProvider: vi.fn(),
   })),
@@ -102,7 +102,7 @@ vi.mock('../../../src/cli/commands/deployment-events-run.js', () => ({
 // with terminationProtection set on individual stacks).
 const mockSynthesize = vi.hoisted(() => vi.fn());
 vi.mock('../../../src/synthesis/synthesizer.js', () => ({
-  Synthesizer: vi.fn().mockImplementation(() => ({
+  Synthesizer: vi.fn(() => ({
     synthesize: mockSynthesize,
   })),
 }));
@@ -301,6 +301,24 @@ describe('cdkd destroy: terminationProtection guard', () => {
     });
   });
 
+  // go-to-k/cdkd#7481: the runner's pre-flight consumer scan reuses the
+  // selection's whole-bucket listing instead of listing again.
+  it('hands the runner the listing its target selection took', async () => {
+    mockSynthesize.mockResolvedValue({
+      manifest: {},
+      assemblyDir: '/tmp/cdk.out',
+      stacks: [makeStackInfo('Protected', 'us-east-1', false)],
+    });
+    const listed = [{ stackName: 'Protected', region: 'us-east-1' }];
+    mockListStacks.mockResolvedValue(listed);
+    mockGetState.mockResolvedValue({ state: makeStackState('Protected'), etag: '"x"' });
+
+    await runDestroy(['Protected', '--yes']).catch(() => undefined);
+
+    expect(mockListStacks).toHaveBeenCalledOnce();
+    expect(mockRunDestroyForStack.mock.calls[0]?.[2].preflightStateRefs).toEqual(listed);
+  });
+
   it('the protected-stack retry carries --profile, the bucket and the prefix (go-to-k/cdkd#4648 review)', async () => {
     mockSynthesize.mockResolvedValue({
       manifest: {},
@@ -325,7 +343,8 @@ describe('cdkd destroy: terminationProtection guard', () => {
     mockSynthesize.mockResolvedValue({
       manifest: {},
       assemblyDir: '/tmp/cdk.out',
-      stacks: [makeStackInfo('Multi', 'eu-west-1')],
+      // Env-agnostic: a pinned region would take only its own record (#7430).
+      stacks: [{ ...makeStackInfo('Multi'), region: undefined }],
     });
     mockListStacks.mockResolvedValue([
       { stackName: 'Multi', region: 'us-east-1' },
@@ -347,7 +366,7 @@ describe('cdkd destroy: terminationProtection guard', () => {
     mockSynthesize.mockResolvedValue({
       manifest: {},
       assemblyDir: '/tmp/cdk.out',
-      stacks: [makeStackInfo('Multi', 'eu-west-2')],
+      stacks: [{ ...makeStackInfo('Multi'), region: undefined }],
     });
     mockListStacks.mockResolvedValue([
       { stackName: 'Multi', region: 'us-east-1' },
@@ -366,7 +385,7 @@ describe('cdkd destroy: terminationProtection guard', () => {
     mockSynthesize.mockResolvedValue({
       manifest: {},
       assemblyDir: '/tmp/cdk.out',
-      stacks: [makeStackInfo('Multi', 'eu-west-2')],
+      stacks: [{ ...makeStackInfo('Multi'), region: undefined }],
     });
     mockListStacks.mockResolvedValue([
       { stackName: 'Multi', region: 'us-east-1' },
@@ -583,10 +602,19 @@ describe('cdkd destroy: terminationProtection guard', () => {
     expect(calls).toEqual([['Multi', 'eu-west-1']]);
   });
 
-  it('plannedDestroyRegion: the only region, the CLI region for a legacy record, the synth region among several, else none', async () => {
+  it('plannedDestroyRegion: the targeted region only, the CLI region for a legacy record, an untargeted stack its only record, else none', async () => {
     const { plannedDestroyRegion } = await import('../../../src/cli/commands/destroy.js');
-    expect(plannedDestroyRegion([{ region: 'eu-west-1' }], 'us-east-1', 'ap-1')).toBe('eu-west-1');
+    // go-to-k/cdkd#7430: a stack targeted at us-east-1 never takes the only
+    // record of its name in eu-west-1 -- that is another deployment.
+    expect(plannedDestroyRegion([{ region: 'eu-west-1' }], 'us-east-1', 'ap-1')).toBeUndefined();
+    expect(plannedDestroyRegion([{ region: 'us-east-1' }], 'us-east-1', 'ap-1')).toBe('us-east-1');
+    // Untargeted (env-agnostic, inferred region): the only record, wherever it is.
+    expect(plannedDestroyRegion([{ region: 'eu-west-1' }], undefined, 'ap-1')).toBe('eu-west-1');
     expect(plannedDestroyRegion([{}], undefined, 'ap-1')).toBe('ap-1');
+    expect(plannedDestroyRegion([{}], 'us-east-1', 'ap-1')).toBe('ap-1');
+    expect(
+      plannedDestroyRegion([{ region: 'us-east-1' }, { region: 'eu-west-1' }], undefined, 'ap-1')
+    ).toBeUndefined();
     expect(
       plannedDestroyRegion([{ region: 'us-east-1' }, { region: 'eu-west-1' }], 'eu-west-1', 'ap-1')
     ).toBe('eu-west-1');
@@ -620,7 +648,7 @@ describe('cdkd destroy: terminationProtection guard', () => {
     const message = String(errorSpy.mock.calls[0]?.[0] ?? '');
     expect(message).toContain('Destroy completed with 1 resource error(s)');
     expect(message).toContain(
-      "'cdkd state orphan <stack> --stack-region <region>' removes the stack's state in that region (every resource's record)"
+      "cdkd state orphan '<stack>' --stack-region '<region>' removes the stack's state in that region (every resource's record)"
     );
   });
 
@@ -673,7 +701,7 @@ describe('cdkd destroy: terminationProtection guard', () => {
     // Region-scoped: a bare `cdkd state orphan <stack>` drops that name's
     // record in EVERY region (go-to-k/cdkd#3996).
     expect(message).toContain(
-      "drop the records with 'cdkd state orphan <stack> --stack-region <region>'."
+      "drop the records with cdkd state orphan '<stack>' --stack-region '<region>'."
     );
 
     // The run-level record must agree with the exit code — a skip-only run is
@@ -969,7 +997,12 @@ describe('cdkd destroy: terminationProtection guard', () => {
         },
       ],
     });
-    mockListStacks.mockResolvedValue([{ stackName: 'Plain', region: 'us-east-1' }]);
+    // A pinned stack only ever takes its own region's record (#7430); a legacy
+    // region-less record, destroyed in the CLI region, is the one way a
+    // template synthesized for another region still reaches the runner.
+    mockListStacks.mockResolvedValue([
+      synthRegion === undefined ? { stackName: 'Plain', region: 'us-east-1' } : { stackName: 'Plain' },
+    ]);
     mockGetState.mockResolvedValue({ state: makeStackState('Plain'), etag: '"x"' });
 
     await runDestroy(['Plain', '--yes']);
@@ -1712,6 +1745,38 @@ describe('cdkd destroy: a Stage that failed to load fails synthesis (go-to-k/cdk
     expect(mockRunDestroyForStack).toHaveBeenCalledTimes(2);
   });
 
+  it('forwards --no-lookups to the synthesizer (go-to-k/cdkd#6883)', async () => {
+    mockSynthesize.mockResolvedValue({
+      manifest: {},
+      assemblyDir: '/tmp/cdk.out',
+      stacks: [makeStackInfo('Other')],
+      failedLookups: [],
+    });
+    mockListStacks.mockResolvedValue([{ stackName: 'Other', region: 'us-east-1' }]);
+
+    await runDestroy(['Other', '--yes', '--no-lookups']);
+
+    expect(mockSynthesize.mock.calls[0]![0]).toMatchObject({ lookups: false });
+  });
+
+  // go-to-k/cdkd#5807: destroy never refuses a failed context lookup, so its
+  // synthesis tells the Synthesizer the caller owns that check.
+  it('synthesizes with failedLookupsCheckedByCaller and destroys despite an unattributable failed lookup', async () => {
+    mockSynthesize.mockResolvedValue({
+      manifest: {},
+      assemblyDir: '/tmp/cdk.out',
+      stacks: [makeStackInfo('Other')],
+      failedLookups: [{ key: 'ssm:k', error: 'AccessDenied' }],
+    });
+    mockListStacks.mockResolvedValue([{ stackName: 'Other', region: 'us-east-1' }]);
+
+    await runDestroy(['Other', '--yes']);
+
+    expect(mockSynthesize.mock.calls[0]![0]).toMatchObject({ failedLookupsCheckedByCaller: true });
+    expect(exitSpy).not.toHaveBeenCalled();
+    expect(mockRunDestroyForStack).toHaveBeenCalledTimes(1);
+  });
+
   it('refuses --all or a wildcard over an app that synthesized no stacks', async () => {
     for (const [args, selector] of [
       [['--all'], '--all'],
@@ -1982,7 +2047,6 @@ describe('cdkd destroy: no synthesized app means no app scope for --all or a wil
   afterEach(() => {
     exitSpy.mockRestore();
     vi.mocked(resolveApp).mockReset();
-    vi.mocked(resolveApp).mockReturnValue('fake-app-cmd');
     vi.clearAllMocks();
   });
 

@@ -506,18 +506,19 @@ describe('unrecognized keys and the narrowings (issue #3713)', () => {
 });
 
 /**
- * go-to-k/cdkd#2790. `AWS::EC2::Subnet` is the pair
- * `tests/integration/sdk-to-cc-autoroute/` deploys: `AvailabilityZoneId` is a
- * CREATE-ONLY SDK-unwired property, `EnableDns64` a plain one.
+ * go-to-k/cdkd#2790. On `AWS::EC2::Subnet`, `OutpostArn` is a CREATE-ONLY
+ * SDK-unwired property (`unhandledByDesign`; go-to-k/cdkd#5632 wired the
+ * `AvailabilityZoneId` these cases used before). The unit cases pair it with
+ * the still-unwired `EnableLniAtDeviceIndex` as a plain property.
  */
 describe('the record COMPARISON side and its create-only drops (#2790)', () => {
   const TYPE = 'AWS::EC2::Subnet';
-  const CREATE_ONLY = 'AvailabilityZoneId';
-  const PLAIN = 'EnableDns64';
+  const CREATE_ONLY = 'OutpostArn';
+  const PLAIN = 'EnableLniAtDeviceIndex';
   const ALLOW = new Set([`${TYPE}:${CREATE_ONLY}`]);
   const NONE = new Set<string>();
   const WRITTEN = { VpcId: 'vpc-1', CidrBlock: '10.0.0.0/24' };
-  const RECORD = { ...WRITTEN, [CREATE_ONLY]: 'use1-az1' };
+  const RECORD = { ...WRITTEN, [CREATE_ONLY]: 'arn:aws:outposts:us-east-1:123456789012:outpost/op-1' };
   // What an SDK-route deploy that accepted the drop records beside it.
   const EVIDENCE = new Set([CREATE_ONLY]);
   const NO_EVIDENCE = new Set<string>();
@@ -545,12 +546,12 @@ describe('the record COMPARISON side and its create-only drops (#2790)', () => {
     });
 
     it('removes it when a SIBLING drop is un-allowed, since the resource then routes', () => {
-      const desired = { ...RECORD, [PLAIN]: true };
+      const desired = { ...RECORD, [PLAIN]: 1 };
       expect(withoutUnwrittenSdkUnwiredProperties(TYPE, RECORD, desired, ALLOW, EVIDENCE)).toEqual(WRITTEN);
     });
 
     it('removes a plain drop even while it is allowed', () => {
-      const record = { ...WRITTEN, [PLAIN]: true };
+      const record = { ...WRITTEN, [PLAIN]: 1 };
       const allow = new Set([`${TYPE}:${PLAIN}`]);
       expect(withoutUnwrittenSdkUnwiredProperties(TYPE, record, record, allow, EVIDENCE)).toEqual(WRITTEN);
     });
@@ -591,7 +592,7 @@ describe('the record COMPARISON side and its create-only drops (#2790)', () => {
     });
 
     it('is empty when the template CHANGED the value: that replacement is a template edit', () => {
-      const desired = { ...RECORD, [CREATE_ONLY]: 'use1-az2' };
+      const desired = { ...RECORD, [CREATE_ONLY]: 'arn:aws:outposts:us-east-1:123456789012:outpost/op-2' };
       expect(findUnwrittenCreateOnlyDrops(TYPE, RECORD, desired, NONE, EVIDENCE)).toEqual([]);
     });
 
@@ -604,18 +605,18 @@ describe('the record COMPARISON side and its create-only drops (#2790)', () => {
     });
 
     it('never names a PLAIN drop: applying one needs no replacement', () => {
-      const record = { ...WRITTEN, [PLAIN]: true };
+      const record = { ...WRITTEN, [PLAIN]: 1 };
       expect(findUnwrittenCreateOnlyDrops(TYPE, record, record, NONE, EVIDENCE)).toEqual([]);
     });
 
     it('names it when the allow set covers it but a sibling drop routes the resource', () => {
-      const desired = { ...RECORD, [PLAIN]: true };
+      const desired = { ...RECORD, [PLAIN]: 1 };
       expect(findUnwrittenCreateOnlyDrops(TYPE, RECORD, desired, ALLOW, EVIDENCE)).toEqual([CREATE_ONLY]);
     });
 
     it('counts a recorded dynamic-reference expression as unchanged: the refusal destroys nothing', () => {
       const record = { ...WRITTEN, [CREATE_ONLY]: '{{resolve:ssm:/az-id}}' };
-      const desired = { ...WRITTEN, [CREATE_ONLY]: 'use1-az1' };
+      const desired = { ...WRITTEN, [CREATE_ONLY]: 'arn:aws:outposts:us-east-1:123456789012:outpost/op-1' };
       expect(findUnwrittenCreateOnlyDrops(TYPE, record, desired, NONE, EVIDENCE)).toEqual([CREATE_ONLY]);
     });
   });

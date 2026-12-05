@@ -1,4 +1,11 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vite-plus/test';
+
+// go-to-k/cdkd#7025 step 6: this file's fake AWS keeps answering the drifted
+// read after an update, so the post-revert re-read is stubbed out here; it is
+// covered by `tests/unit/cli/drift-revert-verify-7025.test.ts`.
+vi.mock('../../../src/cli/commands/drift/revert-verify.js', () => ({
+  verifyRevertedStack: vi.fn(async () => ({ notApplied: 0, unverified: 0 })),
+}));
 import { UpdateTableCommand } from '@aws-sdk/client-dynamodb';
 import type { ResourceState, StackState } from '../../../src/types/state.js';
 
@@ -39,7 +46,7 @@ vi.mock('../../../src/cli/config-loader.js', () => ({
 
 // The REAL DynamoDBTableProvider runs against this client.
 vi.mock('../../../src/utils/aws-clients.js', () => ({
-  AwsClients: vi.fn().mockImplementation(() => ({
+  AwsClients: vi.fn(() => ({
     get s3() {
       return {};
     },
@@ -64,7 +71,7 @@ const mockGetState = vi.fn<
 const mockListStacks = vi.fn<() => Promise<Array<{ stackName: string; region?: string }>>>();
 const mockSaveState = vi.fn<() => Promise<string>>();
 vi.mock('../../../src/state/s3-state-backend.js', () => ({
-  S3StateBackend: vi.fn().mockImplementation(() => ({
+  S3StateBackend: vi.fn(() => ({
     destroyClient: vi.fn(),
     getState: mockGetState,
     listStacks: mockListStacks,
@@ -74,7 +81,7 @@ vi.mock('../../../src/state/s3-state-backend.js', () => ({
 }));
 
 vi.mock('../../../src/state/lock-manager.js', () => ({
-  LockManager: vi.fn().mockImplementation(() => ({
+  LockManager: vi.fn(() => ({
     acquireLock: vi.fn(async () => true),
     releaseLock: vi.fn(async () => undefined),
   })),
@@ -86,14 +93,14 @@ vi.mock('../../../src/provisioning/register-providers.js', () => ({
 }));
 
 vi.mock('../../../src/provisioning/cloud-control-provider.js', () => ({
-  CloudControlProvider: vi.fn().mockImplementation(() => ({
+  CloudControlProvider: vi.fn(() => ({
     readCurrentState: vi.fn(async () => undefined),
   })),
 }));
 
 const mockRegistryGetProvider = vi.fn<(resourceType: string) => unknown>();
 vi.mock('../../../src/provisioning/provider-registry.js', () => ({
-  ProviderRegistry: vi.fn().mockImplementation(() => ({
+  ProviderRegistry: vi.fn(() => ({
     getProvider: mockRegistryGetProvider,
     getProviderFor: (input: { resourceType: string }) => ({
       provider: mockRegistryGetProvider(input.resourceType),

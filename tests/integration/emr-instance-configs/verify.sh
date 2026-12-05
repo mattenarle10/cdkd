@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # verify.sh — cdkd AWS::EMR::InstanceGroupConfig SDK provider integ (issue #1070).
 #
-# InstanceFleetConfig is ProvisioningType: NON_PROVISIONABLE, so it has no
-# Cloud Control fallback (InstanceGroupConfig does). This fixture proves
+# InstanceFleetConfig and InstanceGroupConfig were NON_PROVISIONABLE when their
+# providers landed; AWS has since given both Cloud Control handlers. This fixture proves
 # the InstanceGroupConfig SDK provider end to end: a group-based cluster
 # (1x m5.xlarge master + 1x m5.xlarge core) + a standalone TASK instance group
 # (1x m5.xlarge) added via AddInstanceGroups. The core node is required — EMR
@@ -29,14 +29,26 @@
 #   2. Re-deploy with CDKD_TEST_UPDATE=true: resize the TASK group 1 -> 2
 #      (ModifyInstanceGroups, polled to RUNNING). Assert the group Id is
 #      UNCHANGED (in-place, no replace) and the group has 2 RUNNING instances.
+#   2b. Drift (go-to-k/cdkd#6769): the group row is compared and clean; an
+#      out-of-band resize to 1 is drift on InstanceCount (exit 1); `drift
+#      --revert` resizes it back to 2 with the group id unchanged; clean again.
+#   2c. Add a second TASK group with an AutoScalingPolicy (mode scaled-group),
+#      assert the policy is ATTACHED with its Application Auto Scaling target
+#      and CloudWatch alarm(s), then redeploy without it: cdkd deletes the
+#      group with the cluster still up. The delete must remove the policy
+#      before the scale to 0, so the alarm(s) and the target are gone
+#      (go-to-k/cdkd#6806; before #6802 they outlived the group).
+#   2d. Drop the TASK group's InstanceCount: refused (go-to-k/cdkd#7538).
+#   2e. Drop the cluster's Instances: refused before any call, the cluster
+#      unchanged (go-to-k/cdkd#7538: CloudFormation fails it at execution).
 #   3. Destroy + assert the cluster is TERMINATED (it bills per instance-hour,
 #      so a leftover is never acceptable) with no ACTIVE cluster carrying the
 #      fixture tag, and the cdkd state file is removed. The standalone group is
 #      released by the cluster termination (there is no standalone delete API).
 #
 # NOTE: EMR cluster creation to WAITING takes ~5-15 minutes, adding the group a
-# few more, and termination a few more — expect a total wall clock of 25-45
-# minutes.
+# few more, the scaling-policy group of Phase 2c another 5-15, and termination
+# a few more — expect a total wall clock of 35-60 minutes.
 #
 # Required env vars:
 #   STATE_BUCKET — cdkd state bucket (e.g. cdkd-state-{accountId})
@@ -81,6 +93,8 @@ assert_gone() { # usage: assert_gone "<leak description>" aws <service> <read-ve
 export AWS_PAGER=""
 
 cd "$(dirname "$0")"
+# shellcheck source=../revert-identity.sh
+. ../revert-identity.sh
 
 STACK="CdkdEmrInstanceConfigsExample"
 REGION="${AWS_REGION:-us-east-1}"
@@ -173,8 +187,75 @@ wait_cluster_terminated() {
   return 1
 }
 
+# go-to-k/cdkd#6806: the cluster (recorded once Phase 1 names it) and the
+# scaled group Phase 2c adds, and the alarm names its policy had. A policy that outlived its
+# group leaves an Application Auto Scaling target and CloudWatch alarm(s).
+SCALED_CID=""
+SCALED_GID=""
+SCALED_ALARMS=""
+scaled_target_ids() { # $1 = cluster id, $2 = group id -> the group's scalable target, or nothing
+  aws application-autoscaling describe-scalable-targets --service-namespace elasticmapreduce \
+    --resource-ids "instancegroup/$1/$2" --region "${REGION}" \
+    --query 'ScalableTargets[].ResourceId' --output text </dev/null
+}
+# Alarms tied to the group: those its scaling policies name, plus any alarm
+# whose action names the group (the policy ARN carries its resource id).
+group_alarm_names() { # $1 = cluster id, $2 = group id -> alarm names, one per line
+  local aas cw
+  aas="$(aws application-autoscaling describe-scaling-policies --service-namespace elasticmapreduce \
+    --resource-id "instancegroup/$1/$2" --region "${REGION}" \
+    --query 'ScalingPolicies[].Alarms[].AlarmName' --output text </dev/null)" || return 1
+  cw="$(aws cloudwatch describe-alarms --region "${REGION}" \
+    --query "MetricAlarms[?contains(join(',', AlarmActions || \`[]\`), '$2')].AlarmName" \
+    --output text </dev/null)" || return 1
+  printf '%s\n%s\n' "${aas}" "${cw}" | tr '\t' '\n' | sed '/^$/d' | sort -u
+}
+# Which of the named alarms (one per line in $1) CloudWatch still holds.
+alarms_remaining() {
+  local name out
+  while IFS= read -r name || [ -n "${name}" ]; do
+    [ -n "${name}" ] || continue
+    out="$(aws cloudwatch describe-alarms --alarm-names "${name}" --region "${REGION}" \
+      --query 'MetricAlarms[].AlarmName' --output text </dev/null)" || return 1
+    if [ -n "${out}" ]; then printf '%s\n' "${name}"; fi
+  done <<<"$1"
+  return 0
+}
+# Cluster-scoped, so a Phase 2c deploy that failed after creating the group
+# (no group id recorded) is swept too: every elasticmapreduce scalable target
+# of the cluster, and every alarm whose action names it. Only the scaled group
+# carries a policy in this fixture.
+sweep_cluster_scaling_leftovers() { ( # usage: sweep_cluster_scaling_leftovers <cluster id>
+  set +eu
+  case "$1" in
+    j-?*) ;;
+    '') exit 0 ;;
+    *) echo "    WARN: teardown sweep refused a scaling scope outside j-*: '$1'" >&2
+       exit 0 ;;
+  esac
+  targets="$(aws application-autoscaling describe-scalable-targets --service-namespace elasticmapreduce \
+    --region "${REGION}" --query "ScalableTargets[?starts_with(ResourceId, 'instancegroup/$1/')].ResourceId" \
+    --output text </dev/null)"
+  for rid in ${targets}; do
+    echo "    deregistering leftover scalable target ${rid}"
+    aws application-autoscaling deregister-scalable-target --service-namespace elasticmapreduce \
+      --resource-id "${rid}" --scalable-dimension elasticmapreduce:instancegroup:InstanceCount \
+      --region "${REGION}" >/dev/null 2>&1
+  done
+  names="$(aws cloudwatch describe-alarms --region "${REGION}" \
+    --query "MetricAlarms[?contains(join(',', AlarmActions || \`[]\`), '/$1/')].AlarmName" \
+    --output text </dev/null)"
+  printf '%s\n%s\n' "${names}" "${SCALED_ALARMS}" | tr '\t' '\n' | sed '/^$/d' | sort -u \
+    | while IFS= read -r name || [ -n "${name}" ]; do
+      echo "    deleting leftover alarm ${name}"
+      aws cloudwatch delete-alarms --alarm-names "${name}" --region "${REGION}" >/dev/null 2>&1
+    done
+) }
+
 cleanup() {
   echo "==> Cleanup: dropping any leftover state + AWS resources"
+  [ -n "${REVERT_WORK:-}" ] && rm -rf "${REVERT_WORK}"
+  [ -n "${DRIFT_JSON:-}" ] && rm -f "${DRIFT_JSON}"
   set +eu
   if [ -f "${LOCAL_DIST}" ] && [ -n "${STATE_BUCKET:-}" ]; then
     node "${LOCAL_DIST}" state destroy "${STACK}" --state-bucket "${STATE_BUCKET:-}" \
@@ -189,7 +270,9 @@ cleanup() {
       --region "${REGION}" >/dev/null 2>&1
     aws emr terminate-clusters --cluster-ids "${cid}" --region "${REGION}" >/dev/null 2>&1
     wait_cluster_terminated "${cid}"
+    [ "${cid}" = "${SCALED_CID}" ] || sweep_cluster_scaling_leftovers "${cid}"
   done
+  sweep_cluster_scaling_leftovers "${SCALED_CID}"
   # Best-effort teardown of the fixture VPC (found via the CDK Name tag).
   for vpcid in $(aws ec2 describe-vpcs --region "${REGION}" \
     --filters "Name=tag:Name,Values=${STACK}/Vpc" \
@@ -285,6 +368,7 @@ if [ -z "${CID_P1}" ] || [ -z "${GID_P1}" ]; then
   exit 1
 fi
 echo "    cluster id: ${CID_P1}, task group id: ${GID_P1}"
+SCALED_CID="${CID_P1}"
 
 # Ref and Fn::GetAtt Id must both equal the AWS instance group id.
 if [ "${GID_P1}" != "${GID_ATTR_P1}" ]; then
@@ -377,6 +461,34 @@ fi
 # count is never diffed, so the deploy refuses before any call and the name
 # stays (go-to-k/cdkd#5487: the requested count used to read as settled, so
 # the retry sent nothing and cleared the name).
+#
+# The refusal fires only while the group READS in transition, and EMR answers
+# RUNNING for a moment after ModifyInstanceGroups (or the 20s deadline can fire
+# before the modify is sent): a retry that reads RUNNING legitimately re-sends
+# the resize and exits 0 (go-to-k/cdkd#7197). So wait (bounded) until the
+# group reads RESIZING first, and fail naming the state if it never does --
+# the arm's premise did not hold, which is not the refusal regressing.
+# (The SDK helper, not `aws emr list-instance-groups`: some installed CLI
+# models lack that verb.)
+P1C_STATE=""
+for _ in $(seq 1 30); do
+  if ! P1C_GROUPS="$(list_instance_groups_json "${CID_P1}")"; then
+    echo "FAIL: could not list the instance groups of ${CID_P1} while waiting for the TASK group to read RESIZING" >&2
+    exit 1
+  fi
+  P1C_STATE="$(printf '%s' "${P1C_GROUPS}" | jq -r --arg gid "${GID_P1}" \
+    '[.[] | select(.Id == $gid) | .Status.State] | first // "<group not listed>"')" || {
+    echo "FAIL: could not read the TASK group state from: ${P1C_GROUPS}" >&2
+    exit 1
+  }
+  [ "${P1C_STATE}" = "RESIZING" ] && break
+  sleep 2
+done
+if [ "${P1C_STATE}" != "RESIZING" ]; then
+  echo "FAIL: the TASK group ${GID_P1} read '${P1C_STATE}' (not RESIZING) for 60s after the cut-short resize, so the retry arm's premise (a group in transition) does not hold (go-to-k/cdkd#7197)" >&2
+  exit 1
+fi
+echo "    the TASK group reads RESIZING; retrying the same template"
 P1C_RETRY_LOG="$(mktemp)"
 set +e
 CDKD_TEST_UPDATE=true node "${LOCAL_DIST}" deploy "${STACK}" \
@@ -429,25 +541,26 @@ if [ "${GCOUNT_P2}" != "2" ]; then
 fi
 echo "    resize reached AWS (2 RUNNING instances)"
 
-# --- Phase 2b: drift over the deny-listed instance group (issue #5179) ----
-# AWS gave `AWS::EMR::InstanceGroupConfig` Cloud Control handlers keyed by a COMPOSITE
-# primaryIdentifier (`InstanceGroupId` + `JobFlowId`). The SDK provider has no `readCurrentState` and
-# records the bare instance group id as the physicalId, so drift's Cloud Control
-# fallback had `GetResource` refuse it with a ValidationException on every run:
-# the row landed in `notCompared` (readFailed) and drift exited 2. The type is
-# now on `CC_API_FALLBACK_DENY_LIST`, so the row must be in `notSupported`
-# (drift unknown) and in no `notCompared` entry. One drift call over the stack
-# as deployed; no extra deploy. The exit code is not asserted: other rows in
-# this stack are not this phase's subject.
-echo "==> Phase 2b: drift reports the instance group as drift unknown, not a read failure"
+# --- Phase 2b: drift reads the instance group back (issue #6769) -------
+# Cloud Control cannot address the bare group id (its primaryIdentifier is the
+# composite `InstanceGroupId` + `JobFlowId`, #5179), so the type was
+# deny-listed and drift unknown. The SDK provider now reads it back itself
+# through `ListInstanceGroups` on the recorded cluster: the TaskGroup row must
+# be CLEAN (not in notSupported, not in notCompared) as deployed (2 instances);
+# an out-of-band resize to 1 is drift on `InstanceCount` (exit 1); `drift
+# --revert` resizes it back in place (same group id, go-to-k/cdkd#6638), and
+# the row is clean again. Only the drifted run's exit is asserted: other rows
+# in this stack are not this phase's subject.
+echo "==> Phase 2b: drift compares the instance group (clean -> out-of-band resize -> --revert)"
 DRIFT_JSON="$(mktemp)"
-set +e
-node "${LOCAL_DIST}" drift "${STACK}" \
-  --state-bucket "${STATE_BUCKET}" --region "${REGION}" --json > "${DRIFT_JSON}"
-DRIFT_RC=$?
-set -e
-echo "    drift exited ${DRIFT_RC}"
-DRIFT_VERDICT="$(node -e '
+group_drift_verdict() { # sets VERDICT (OK:clean / OK:drifted:<paths> / the failure shape) and DRIFT_RC
+  set +e
+  node "${LOCAL_DIST}" drift "${STACK}" \
+    --state-bucket "${STATE_BUCKET}" --region "${REGION}" --json > "${DRIFT_JSON}"
+  DRIFT_RC=$?
+  set -e
+  echo "    drift exited ${DRIFT_RC}"
+  VERDICT="$(node -e '
 const t = process.argv[1];
 let r;
 try { r = JSON.parse(require("fs").readFileSync(process.argv[2], "utf8")); }
@@ -456,17 +569,220 @@ try {
   const rows = (k) => r.flatMap((s) => s[k] || []).filter((x) => x.type === t);
   const nc = rows("notCompared");
   if (nc.length) { process.stdout.write("NOTCOMPARED:" + nc.map((x) => x.cause).join(",")); process.exit(0); }
-  const ns = rows("notSupported").length;
-  const other = ["drifted", "deleted", "clean", "skipped"].map((k) => k + "=" + rows(k).length).join(",");
-  process.stdout.write(ns === 1 ? "OK" : "NOTSUPPORTED=" + ns + "," + other);
+  if (rows("notSupported").length) { process.stdout.write("NOTSUPPORTED"); process.exit(0); }
+  const drifted = rows("drifted");
+  if (drifted.length === 1) {
+    process.stdout.write("OK:drifted:" + drifted[0].changes.map((c) => c.path).sort().join(","));
+    process.exit(0);
+  }
+  const counts = ["drifted", "deleted", "clean", "skipped"].map((k) => k + "=" + rows(k).length).join(",");
+  process.stdout.write(rows("clean").length === 1 && drifted.length === 0 ? "OK:clean" : counts);
 } catch (e) { process.stdout.write("UNEXPECTED_SHAPE"); }
 ' "AWS::EMR::InstanceGroupConfig" "${DRIFT_JSON}")"
-rm -f "${DRIFT_JSON}"
-if [ "${DRIFT_VERDICT}" != "OK" ]; then
-  echo "FAIL [phase 2b]: expected exactly one AWS::EMR::InstanceGroupConfig row in notSupported and none in notCompared, got '${DRIFT_VERDICT}' (drift rc ${DRIFT_RC}; pre-fix this read NOTCOMPARED:readFailed, go-to-k/cdkd#5179)" >&2
+}
+requested_count() { # $1 = cluster id, $2 = group id
+  list_instance_groups_json "$1" | jq -r --arg gid "$2" '[.[] | select(.Id == $gid) | .RequestedInstanceCount] | first // empty'
+}
+
+group_drift_verdict
+if [ "${VERDICT}" != "OK:clean" ]; then
+  echo "FAIL [phase 2b]: expected the TaskGroup row clean (compared, no drift) as deployed, got '${VERDICT}' (drift rc ${DRIFT_RC}; before go-to-k/cdkd#6769 it was NOTSUPPORTED)" >&2
   exit 1
 fi
-echo "    instance group reported as drift unknown (notSupported), not as a read failure"
+echo "    instance group compared and clean as deployed"
+
+AWS_CLI_AUTO_PROMPT=off aws emr modify-instance-groups --region "${REGION}" --cluster-id "${CID_P1}" \
+  --instance-groups "InstanceGroupId=${GID_P2},InstanceCount=1"
+for _ in $(seq 1 20); do
+  [ "$(requested_count "${CID_P1}" "${GID_P2}")" = "1" ] && break
+  sleep 15
+done
+[ "$(requested_count "${CID_P1}" "${GID_P2}")" = "1" ] || { echo "FAIL [phase 2b]: premise: the out-of-band resize never read back as requested count 1" >&2; exit 1; }
+group_drift_verdict
+case "${VERDICT}" in
+  OK:drifted:*InstanceCount*) ;;
+  *)
+    echo "FAIL [phase 2b]: expected TaskGroup drifted on InstanceCount after the out-of-band resize, got '${VERDICT}' (go-to-k/cdkd#6769)" >&2
+    exit 1
+    ;;
+esac
+if [ "${DRIFT_RC}" -ne 1 ]; then
+  echo "FAIL [phase 2b]: drift exited ${DRIFT_RC} over a drifted group, expected 1 (go-to-k/cdkd#6769)" >&2
+  exit 1
+fi
+echo "    out-of-band resize reported (${VERDICT#OK:drifted:})"
+
+REVERT_WORK="$(mktemp -d)"
+revert_identity_snapshot "${REVERT_WORK}/revert-ids-before" "${STACK}" TaskGroup || exit 1
+REVERT_RC=0
+node "${LOCAL_DIST}" drift "${STACK}" --state-bucket "${STATE_BUCKET}" --region "${REGION}" \
+  --revert --yes > "${REVERT_WORK}/revert.log" 2>&1 || REVERT_RC=$?
+cat "${REVERT_WORK}/revert.log"
+revert_identity_verify "${REVERT_WORK}/revert-ids-before" "${REVERT_WORK}/revert-ids-after" 1 "${REVERT_WORK}/revert.log" || exit 1
+rm -rf "${REVERT_WORK}"
+[ "${REVERT_RC}" -eq 0 ] || { echo "FAIL [phase 2b]: drift --revert exited ${REVERT_RC} (go-to-k/cdkd#6769)" >&2; exit 1; }
+wait_group_running_count "${CID_P1}" "${GID_P2}" 2
+echo "    drift --revert resized the group back to 2 in place"
+group_drift_verdict
+rm -f "${DRIFT_JSON}"
+if [ "${VERDICT}" != "OK:clean" ]; then
+  echo "FAIL [phase 2b]: expected the TaskGroup row clean after the revert, got '${VERDICT}' (go-to-k/cdkd#6769)" >&2
+  exit 1
+fi
+echo "    instance group clean again after the revert"
+
+# --- Phase 2c: delete a TASK group carrying a scaling policy (go-to-k/cdkd#6806) ----
+# Scaling a TASK group to 0 succeeds with its AutoScalingPolicy attached, and
+# the policy's CloudWatch alarm and Application Auto Scaling target (min 1)
+# then outlive the group (live probe, go-to-k/cdkd#6751). cdkd's delete now
+# removes the declared policy first, as CloudFormation's handler does. The
+# group is deleted while the cluster stays up: a terminating cluster can end
+# the policy on its own, which would hide a delete that left it.
+echo "==> Phase 2c: add a TASK group with an AutoScalingPolicy (this takes ~5-10 min)"
+CDKD_TEST_UPDATE=true,scaled-group node "${LOCAL_DIST}" deploy "${STACK}" \
+  --state-bucket "${STATE_BUCKET}" --region "${REGION}" --yes
+SCALED_GID="$(state_json | jq -r '.state.resources.ScaledTaskGroup.physicalId // empty')"
+case "${SCALED_GID}" in
+  ig-?*) ;;
+  *) echo "FAIL [phase 2c]: no ScaledTaskGroup instance group id in state after its deploy (got '${SCALED_GID}')" >&2
+     exit 1 ;;
+esac
+echo "    scaled group id: ${SCALED_GID}"
+scaled_policy_state() {
+  list_instance_groups_json "${CID_P1}" \
+    | jq -r --arg gid "${SCALED_GID}" '[.[] | select(.Id == $gid) | .AutoScalingPolicy.Status.State // "<none>"] | first // "<no group>"'
+}
+POLICY_STATE=""
+for _ in $(seq 1 30); do
+  POLICY_STATE="$(scaled_policy_state)"
+  [ "${POLICY_STATE}" = "ATTACHED" ] && break
+  case "${POLICY_STATE}" in
+    FAILED|DETACHED|DETACHING|"<no group>")
+      echo "FAIL [phase 2c]: the scaled group's AutoScalingPolicy is '${POLICY_STATE}', expected it to reach ATTACHED" >&2
+      exit 1 ;;
+  esac
+  sleep 10
+done
+if [ "${POLICY_STATE}" != "ATTACHED" ]; then
+  echo "FAIL [phase 2c]: the scaled group's AutoScalingPolicy is '${POLICY_STATE}' after 5 minutes, expected ATTACHED" >&2
+  exit 1
+fi
+# Baseline: the target and the alarm(s) exist, so their absence below is the
+# delete's doing.
+SCALED_TARGET=""
+for _ in $(seq 1 18); do
+  SCALED_TARGET="$(scaled_target_ids "${CID_P1}" "${SCALED_GID}")"
+  SCALED_ALARMS="$(group_alarm_names "${CID_P1}" "${SCALED_GID}")"
+  [ -n "${SCALED_TARGET}" ] && [ -n "${SCALED_ALARMS}" ] && break
+  sleep 10
+done
+if [ -z "${SCALED_TARGET}" ] || [ -z "${SCALED_ALARMS}" ]; then
+  echo "FAIL [phase 2c]: the ATTACHED policy shows no Application Auto Scaling target ('${SCALED_TARGET}') or no CloudWatch alarm ('${SCALED_ALARMS}') after 3 minutes" >&2
+  exit 1
+fi
+echo "    policy ATTACHED: target ${SCALED_TARGET}, alarm(s) $(printf '%s' "${SCALED_ALARMS}" | tr '\n' ' ')"
+
+echo "==> Phase 2c: redeploy without the scaled group (cdkd deletes it, the cluster stays up)"
+CDKD_TEST_UPDATE=true node "${LOCAL_DIST}" deploy "${STACK}" \
+  --state-bucket "${STATE_BUCKET}" --region "${REGION}" --yes
+# The delete ran: the group was scaled to 0 (EMR keeps the empty group).
+SCALED_REQUESTED=""
+for _ in $(seq 1 12); do
+  SCALED_REQUESTED="$(list_instance_groups_json "${CID_P1}" \
+    | jq -r --arg gid "${SCALED_GID}" '[.[] | select(.Id == $gid) | .RequestedInstanceCount] | first // "<no group>"')"
+  [ "${SCALED_REQUESTED}" = "0" ] && break
+  sleep 10
+done
+if [ "${SCALED_REQUESTED}" != "0" ]; then
+  echo "FAIL [phase 2c]: the scaled group requests '${SCALED_REQUESTED}' instances 2 minutes after its delete, expected 0 (the delete did not run, or a policy that outlived it scaled the group back out)" >&2
+  exit 1
+fi
+# Policy removal is asynchronous (DETACHING, then DETACHED): poll.
+assert_scaling_gone() { # $1 = phase label
+  local target="" alarms="" left=""
+  for _ in $(seq 1 30); do
+    target="$(scaled_target_ids "${CID_P1}" "${SCALED_GID}")"
+    alarms="$(group_alarm_names "${CID_P1}" "${SCALED_GID}")"
+    left="$(alarms_remaining "${SCALED_ALARMS}")"
+    [ -z "${target}" ] && [ -z "${alarms}" ] && [ -z "${left}" ] && break
+    sleep 10
+  done
+  if [ -n "${target}" ] || [ -n "${alarms}" ] || [ -n "${left}" ]; then
+    echo "FAIL [$1]: the scaled group's policy outlived its delete: scalable target '${target}', alarm(s) '$(printf '%s %s' "${alarms}" "${left}" | tr '\n' ' ')' still exist after 5 minutes (go-to-k/cdkd#6806)" >&2
+    exit 1
+  fi
+}
+assert_scaling_gone "phase 2c"
+echo "    the policy's scalable target and alarm(s) are gone with the group (go-to-k/cdkd#6806)"
+
+# --- Phase 2d: removing InstanceCount is refused (go-to-k/cdkd#7538) -------
+# CloudFormation fails this update at execution ("required key [InstanceCount]
+# not found") with the group unchanged. cdkd used to send ModifyInstanceGroups
+# with 0 instances, so a pre-fix build lowers the requested count to 0 here.
+echo "==> Phase 2d: drop the TASK group's InstanceCount (expect a refusal)"
+CDKD_TEST_UPDATE=true,instancecount-removal node "${LOCAL_DIST}" synth --region "${REGION}" >/dev/null
+DECLARED_IC="$(jq -r '[.Resources[] | select(.Type == "AWS::EMR::InstanceGroupConfig" and .Properties.Name == "cdkd-integ-task-group") | .Properties | has("InstanceCount")] | map(tostring) | join(",")' "cdk.out/${STACK}.template.json")"
+if [ "${DECLARED_IC}" != "false" ]; then
+  echo "FAIL [phase 2d]: #7538 premise: the removal template's TASK group declares InstanceCount ('${DECLARED_IC}', expected 'false')" >&2
+  exit 1
+fi
+REQUESTED_BEFORE_2D="$(requested_count "${CID_P1}" "${GID_P2}")"
+if [ -z "${REQUESTED_BEFORE_2D}" ] || [ "${REQUESTED_BEFORE_2D}" = "0" ]; then
+  echo "FAIL [phase 2d]: premise: the TASK group requests '${REQUESTED_BEFORE_2D}' instances before the removal" >&2
+  exit 1
+fi
+DEPLOY_2D_LOG="$(mktemp)"
+if CDKD_TEST_UPDATE=true,instancecount-removal node "${LOCAL_DIST}" deploy "${STACK}" \
+  --state-bucket "${STATE_BUCKET}" --region "${REGION}" --yes >"${DEPLOY_2D_LOG}" 2>&1; then
+  echo "FAIL [phase 2d]: #7538: the deploy removing InstanceCount succeeded; CloudFormation fails it. Tail:" >&2
+  tail -30 "${DEPLOY_2D_LOG}" >&2
+  exit 1
+fi
+grep -qF "(AWS::EMR::InstanceGroupConfig): missing required property InstanceCount" "${DEPLOY_2D_LOG}" ||
+  { echo "FAIL [phase 2d]: #7538: the failed deploy does not name the missing InstanceCount. Tail:" >&2; tail -30 "${DEPLOY_2D_LOG}" >&2; exit 1; }
+rm -f "${DEPLOY_2D_LOG}"
+REQUESTED_AFTER_2D="$(requested_count "${CID_P1}" "${GID_P2}")"
+if [ "${REQUESTED_AFTER_2D}" != "${REQUESTED_BEFORE_2D}" ]; then
+  echo "FAIL [phase 2d]: #7538: the TASK group requests '${REQUESTED_AFTER_2D}' instances after the refused removal, want '${REQUESTED_BEFORE_2D}'" >&2
+  exit 1
+fi
+echo "    InstanceCount removal refused, the TASK group still requests ${REQUESTED_AFTER_2D}"
+
+# --- Phase 2e: removing the cluster's Instances is refused (go-to-k/cdkd#7538)
+# CloudFormation fails this update at execution ("required key [Instances] not
+# found") with the cluster unchanged. cdkd used to plan a replacement of the
+# whole cluster (refused only by the stateful-replacement guard).
+echo "==> Phase 2e: drop the cluster's Instances (expect a required-property refusal)"
+CDKD_TEST_UPDATE=true,instances-removal node "${LOCAL_DIST}" synth --region "${REGION}" >/dev/null
+DECLARED_INSTANCES="$(jq -r '[.Resources[] | select(.Type == "AWS::EMR::Cluster") | .Properties | has("Instances")] | map(tostring) | join(",")' "cdk.out/${STACK}.template.json")"
+if [ "${DECLARED_INSTANCES}" != "false" ]; then
+  echo "FAIL [phase 2e]: #7538 premise: the removal template's cluster declares Instances ('${DECLARED_INSTANCES}', expected 'false')" >&2
+  exit 1
+fi
+DEPLOY_2E_LOG="$(mktemp)"
+# --force-stateful-recreation: a pre-fix cdkd then attempts the replacement it
+# planned instead of stopping at the stateful guard, so the arm goes RED at the
+# message grep (and at the identity check if a replacement completes); the
+# required-property pre-flight refuses before any call regardless.
+if CDKD_TEST_UPDATE=true,instances-removal node "${LOCAL_DIST}" deploy "${STACK}" \
+  --state-bucket "${STATE_BUCKET}" --region "${REGION}" --yes --force-stateful-recreation >"${DEPLOY_2E_LOG}" 2>&1; then
+  echo "FAIL [phase 2e]: #7538: the deploy removing Instances succeeded; CloudFormation fails it. Tail:" >&2
+  tail -30 "${DEPLOY_2E_LOG}" >&2
+  exit 1
+fi
+grep -qF "(AWS::EMR::Cluster): missing required property Instances" "${DEPLOY_2E_LOG}" ||
+  { echo "FAIL [phase 2e]: #7538: the failed deploy does not name the missing Instances. Tail:" >&2; tail -30 "${DEPLOY_2E_LOG}" >&2; exit 1; }
+rm -f "${DEPLOY_2E_LOG}"
+STATE_AFTER_2E="$(cluster_state "${CID_P1}")"
+case "${STATE_AFTER_2E}" in
+  WAITING | RUNNING) ;;
+  *) echo "FAIL [phase 2e]: #7538: cluster ${CID_P1} is '${STATE_AFTER_2E}' after the refused removal" >&2; exit 1 ;;
+esac
+if [ "$(output_value ClusterId)" != "${CID_P1}" ]; then
+  echo "FAIL [phase 2e]: #7538: the recorded cluster changed after the refused removal" >&2
+  exit 1
+fi
+echo "    Instances removal refused, cluster ${CID_P1} still ${STATE_AFTER_2E}"
 
 # --- Phase 3: destroy ----------------------------------------------------
 echo "==> Phase 3: destroy (EMR termination takes a few minutes)"
@@ -486,7 +802,10 @@ if [ -n "${LEFTOVERS}" ]; then
 fi
 echo "    no active cluster with the fixture tag remains"
 
+assert_scaling_gone "phase 3"
+echo "    no scalable target or alarm of the scaled group remains (go-to-k/cdkd#6806)"
+
 assert_gone "state file ${STATE_KEY} still exists after destroy" aws s3api head-object --bucket "${STATE_BUCKET}" --key "${STATE_KEY}"
 echo "    cdkd state removed"
 
-echo "[verify] PASS — AWS::EMR::InstanceGroupConfig SDK provider: deploy + in-place resize + destroy (group released with cluster) all passed"
+echo "[verify] PASS — AWS::EMR::InstanceGroupConfig SDK provider: deploy + in-place resize + scaling-policy group delete + destroy (group released with cluster) all passed"

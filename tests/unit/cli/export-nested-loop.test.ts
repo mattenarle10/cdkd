@@ -466,6 +466,7 @@ describe('runPerStackImportLoop (issue #464 PR B2) — leaf-only happy path', ()
         lockManager,
         uploadOpts: { stateBucket: STATE_BUCKET },
         lockOwner: 'tester@host:1234',
+        publishAssets: async () => 0,
         ssmClient: UNUSED_SSM,
       },
       options: {
@@ -481,10 +482,17 @@ describe('runPerStackImportLoop (issue #464 PR B2) — leaf-only happy path', ()
     expect(result.importedStacks[0]!.cdkdStackName).toBe('Root');
     expect(result.importedStacks[0]!.cfnStackName).toBe('Root');
 
-    // Only ONE IMPORT changeset is submitted (no nested adoption for a leaf-only tree).
+    // ONE IMPORT changeset (no nested adoption for a leaf-only tree), then
+    // phase 2's UPDATE with nothing to create (go-to-k/cdkd#7436): it takes
+    // the injected `DeletionPolicy: Delete` back out of the stack's template.
     const createCalls = calls.filter((c) => c.name === 'CreateChangeSet');
-    expect(createCalls).toHaveLength(1);
-    expect(createCalls[0]!.input['ChangeSetType']).toBe('IMPORT');
+    expect(createCalls.map((c) => c.input['ChangeSetType'])).toEqual(['IMPORT', 'UPDATE']);
+    const bucketIn = (i: number) =>
+      (JSON.parse(String(createCalls[i]!.input['TemplateBody'])) as {
+        Resources: Record<string, Record<string, unknown>>;
+      }).Resources['MyBucket']!;
+    expect(bucketIn(0)['DeletionPolicy']).toBe('Delete');
+    expect(bucketIn(1)).not.toHaveProperty('DeletionPolicy');
     // No GetTemplate (no nested adoption) and no uploadCfnTemplate.
     expect(calls.find((c) => c.name === 'GetTemplate')).toBeUndefined();
     expect(uploadCfnTemplateMock).not.toHaveBeenCalled();
@@ -528,7 +536,7 @@ describe('runPerStackImportLoop (issue #464 PR B2) — leaf-only happy path', ()
     const { client: cfnClient } = buildCfnClient();
     const rootTemplate = {
       Resources: {
-        MyBucket: { Type: 'AWS::S3::Bucket', Properties: { BucketName: 'my-bucket-123' } },
+        MyBucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: { BucketName: 'my-bucket-123' } },
       },
     };
     const tree: CdkdStateStackTree = {
@@ -554,6 +562,7 @@ describe('runPerStackImportLoop (issue #464 PR B2) — leaf-only happy path', ()
         lockManager,
         uploadOpts: { stateBucket: STATE_BUCKET },
         lockOwner: 'tester@host:1234',
+        publishAssets: async () => 0,
         ssmClient: UNUSED_SSM,
       },
       options: {
@@ -639,7 +648,7 @@ describe('runPerStackImportLoop (issue #464 PR B2) — leaf-only happy path', ()
         tree: { stackName: name, region: 'us-east-1', state: root, nestedChildren: new Map() },
         rootTemplate: {
           Resources: {
-            MyBucket: { Type: 'AWS::S3::Bucket', Properties: { BucketName: 'my-bucket-123' } },
+            MyBucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: { BucketName: 'my-bucket-123' } },
           },
         },
         cfnStackNameOverrides: { root: 'RootCfn', childMap: new Map() },
@@ -650,6 +659,7 @@ describe('runPerStackImportLoop (issue #464 PR B2) — leaf-only happy path', ()
           lockManager,
           uploadOpts: { stateBucket: STATE_BUCKET },
           lockOwner: 'tester@host:1234',
+          publishAssets: async () => 0,
           ssmClient: UNUSED_SSM,
         },
         options: {
@@ -695,7 +705,7 @@ describe('runPerStackImportLoop (issue #464 PR B2) — leaf-only happy path', ()
       tree: { stackName: 'Root', region, state: root, nestedChildren: new Map() },
       rootTemplate: {
         Resources: {
-          MyBucket: { Type: 'AWS::S3::Bucket', Properties: { BucketName: 'my-bucket-123' } },
+          MyBucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: { BucketName: 'my-bucket-123' } },
         },
       },
       cfnStackNameOverrides: { childMap: new Map() },
@@ -706,6 +716,7 @@ describe('runPerStackImportLoop (issue #464 PR B2) — leaf-only happy path', ()
         lockManager,
         uploadOpts: { stateBucket: STATE_BUCKET },
         lockOwner: 'tester@host:1234',
+        publishAssets: async () => 0,
         ssmClient: UNUSED_SSM,
       },
       options: {
@@ -753,7 +764,7 @@ describe('runPerStackImportLoop (issue #464 PR B2) — leaf-only happy path', ()
       tree: { stackName: 'Root', region, state: root, nestedChildren: new Map() },
       rootTemplate: {
         Resources: {
-          MyBucket: { Type: 'AWS::S3::Bucket', Properties: { BucketName: 'my-bucket-123' } },
+          MyBucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: { BucketName: 'my-bucket-123' } },
         },
       },
       cfnStackNameOverrides: { childMap: new Map() },
@@ -764,6 +775,7 @@ describe('runPerStackImportLoop (issue #464 PR B2) — leaf-only happy path', ()
         lockManager,
         uploadOpts: { stateBucket: STATE_BUCKET },
         lockOwner: 'tester@host:1234',
+        publishAssets: async () => 0,
         ssmClient: UNUSED_SSM,
       },
       options: {
@@ -816,7 +828,7 @@ describe('runPerStackImportLoop (issue #464 PR B2) — leaf-only happy path', ()
       tree: { stackName: stack, region, state: root, nestedChildren: new Map() },
       rootTemplate: {
         Resources: {
-          MyBucket: { Type: 'AWS::S3::Bucket', Properties: { BucketName: 'my-bucket-123' } },
+          MyBucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: { BucketName: 'my-bucket-123' } },
         },
       },
       cfnStackNameOverrides: { root: 'RootCfn', childMap: new Map() },
@@ -827,6 +839,7 @@ describe('runPerStackImportLoop (issue #464 PR B2) — leaf-only happy path', ()
         lockManager,
         uploadOpts: { stateBucket: STATE_BUCKET },
         lockOwner: 'tester@host:1234',
+        publishAssets: async () => 0,
         ssmClient: UNUSED_SSM,
       },
       options: {
@@ -886,14 +899,16 @@ describe('runPerStackImportLoop (issue #464 PR B2) — parent + leaf', () => {
     return abs;
   }
 
-  it('imports leaf first, then parent with child-ARN adoption', async () => {
+  it('runs a CHILD stack\'s phase 2 for its Outputs alone, before its parent adopts it (go-to-k/cdkd#7436)', async () => {
     const childTemplate = {
       Resources: {
         ChildBucket: {
           Type: 'AWS::S3::Bucket',
+          DeletionPolicy: 'Retain',
           Properties: { BucketName: 'child-bucket-456' },
         },
       },
+      Outputs: { BucketName: { Value: { Ref: 'ChildBucket' } } },
     };
     const childPath = writeFixture('Child.nested.template.json', childTemplate);
 
@@ -925,6 +940,7 @@ describe('runPerStackImportLoop (issue #464 PR B2) — parent + leaf', () => {
       Resources: {
         ParentBucket: {
           Type: 'AWS::S3::Bucket',
+          DeletionPolicy: 'Retain',
           Properties: { BucketName: 'parent-bucket-789' },
         },
         Child: {
@@ -967,6 +983,127 @@ describe('runPerStackImportLoop (issue #464 PR B2) — parent + leaf', () => {
         lockManager,
         uploadOpts: { stateBucket: STATE_BUCKET },
         lockOwner: 'tester@host:1234',
+        publishAssets: async () => 0,
+        ssmClient: UNUSED_SSM,
+      },
+      options: {
+        dryRun: false,
+        yes: true,
+        includeNonImportable: false,
+        recreateImportUnsupported: true,
+      },
+    });
+
+    expect(result.outcome).toBe('success');
+    const createCalls = calls.filter((c) => c.name === 'CreateChangeSet');
+    expect(
+      createCalls.map((c) => `${String(c.input['StackName'])}:${String(c.input['ChangeSetType'])}`)
+    ).toEqual(['Root-Child:IMPORT', 'Root-Child:UPDATE', 'Root:IMPORT', 'Root:IMPORT']);
+    const bodyOf = (i: number) =>
+      JSON.parse(String(createCalls[i]!.input['TemplateBody'])) as Record<string, unknown>;
+    expect(bodyOf(0)).not.toHaveProperty('Outputs');
+    expect(bodyOf(1)['Outputs']).toEqual(childTemplate.Outputs);
+    // The parent reads the child's template only after the child's phase 2.
+    const childUpdate = calls.findIndex(
+      (c) => c.name === 'CreateChangeSet' && c.input['ChangeSetType'] === 'UPDATE'
+    );
+    expect(childUpdate).toBeGreaterThan(-1);
+    expect(calls.findIndex((c) => c.name === 'GetTemplate')).toBeGreaterThan(childUpdate);
+    const info = infoSpy.mock.calls.map((c) => String(c[0]));
+    expect(info).toContain(
+      "  ✓ Phase 2: stack 'Root-Child' updated to the full synthesized template, its Outputs included."
+    );
+    // The plan names it; the parent, whose template phase 1 submits whole, has none.
+    expect(info).toContain(
+      "  ['Root~Child'] → CFn stack 'Root-Child': 1 leaf import(s), a phase-2 UPDATE restoring its Outputs"
+    );
+    expect(info.filter((l) => l.includes('a phase-2 UPDATE restoring its Outputs'))).toHaveLength(1);
+  });
+
+  it('imports leaf first, then parent with child-ARN adoption', async () => {
+    const childTemplate = {
+      Resources: {
+        ChildBucket: {
+          Type: 'AWS::S3::Bucket',
+          DeletionPolicy: 'Retain',
+          Properties: { BucketName: 'child-bucket-456' },
+        },
+      },
+    };
+    const childPath = writeFixture('Child.nested.template.json', childTemplate);
+
+    const root = makeState({
+      stackName: 'Root',
+      region: 'us-east-1',
+      resources: {
+        ParentBucket: { resourceType: 'AWS::S3::Bucket', physicalId: 'parent-bucket-789' },
+        Child: { resourceType: 'AWS::CloudFormation::Stack', physicalId: 'arn:cdkd-local:...' },
+      },
+    });
+    const child = makeState({
+      stackName: 'Root~Child',
+      region: 'us-east-1',
+      resources: {
+        ChildBucket: { resourceType: 'AWS::S3::Bucket', physicalId: 'child-bucket-456' },
+      },
+      parentStack: 'Root',
+      parentLogicalId: 'Child',
+    });
+    const { backend: stateBackend, deleted, events } = buildStateBackend({
+      'Root|us-east-1': root,
+      'Root~Child|us-east-1': child,
+    });
+    const { manager: lockManager, acquired, released } = buildLockManager();
+    const { client: cfnClient, calls } = buildCfnClient();
+
+    const rootTemplate = {
+      Resources: {
+        ParentBucket: {
+          Type: 'AWS::S3::Bucket',
+          DeletionPolicy: 'Retain',
+          Properties: { BucketName: 'parent-bucket-789' },
+        },
+        Child: {
+          Type: 'AWS::CloudFormation::Stack',
+          Properties: { TemplateURL: 'https://cdk-asset/.../Child.template.json' },
+          Metadata: { 'aws:asset:path': 'Child.nested.template.json' },
+        },
+      },
+    };
+    const tree: CdkdStateStackTree = {
+      stackName: 'Root',
+      region: 'us-east-1',
+      state: root,
+      nestedChildren: new Map([
+        [
+          'Child',
+          {
+            stackName: 'Root~Child',
+            region: 'us-east-1',
+            state: child,
+            nestedChildren: new Map(),
+          },
+        ],
+      ]),
+    };
+
+    const result = await runPerStackImportLoop({
+      lockRecovery: { stateBucket: 'bkt' },
+      rootStackName: 'Root',
+      rootRegion: 'us-east-1',
+      rootStackInfoNestedTemplates: { Child: childPath },
+      rootTemplateFormat: 'json',
+      tree,
+      rootTemplate,
+      cfnStackNameOverrides: { childMap: new Map() },
+      rootParameters: [],
+      deps: {
+        cfnClient,
+        stateBackend,
+        lockManager,
+        uploadOpts: { stateBucket: STATE_BUCKET },
+        lockOwner: 'tester@host:1234',
+        publishAssets: async () => 0,
         ssmClient: UNUSED_SSM,
       },
       options: {
@@ -1041,6 +1178,11 @@ describe('runPerStackImportLoop (issue #464 PR B2) — parent + leaf', () => {
       bucket: STATE_BUCKET,
       stackName: 'Root__nested__Child',
     });
+    // Its transient upload is cleaned up exactly once, by the loop's
+    // `finally` (the cleanup is pushed inside the per-stack phases and drained
+    // by `runPerStackImportLoop`, so the two must share one list).
+    const successUpload = await uploadCfnTemplateMock.mock.results[0]!.value;
+    expect(successUpload.cleanup).toHaveBeenCalledTimes(1);
     // GetTemplate was called for the child stack post-IMPORT.
     expect(calls.filter((c) => c.name === 'GetTemplate')).toHaveLength(1);
 
@@ -1076,11 +1218,304 @@ describe('runPerStackImportLoop (issue #464 PR B2) — parent + leaf', () => {
     ]);
   });
 
+  it('drops a re-added nested row\'s DependsOn on a phase-2 resource from Phase 1B only (go-to-k/cdkd#7434)', async () => {
+    const childPath = writeFixture('Child.nested.template.json', {
+      Resources: {
+        ChildBucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: { BucketName: 'child-bucket-456' } },
+      },
+    });
+    const child2Path = writeFixture('Child2.nested.template.json', {
+      Resources: {
+        Child2Bucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: { BucketName: 'child2-bucket-1' } },
+      },
+    });
+    const root = makeState({
+      stackName: 'Root',
+      region: 'us-east-1',
+      resources: {
+        ParentBucket: { resourceType: 'AWS::S3::Bucket', physicalId: 'parent-bucket-789' },
+        Seed: { resourceType: 'Custom::Seed', physicalId: 'seed-1' },
+        Child: { resourceType: 'AWS::CloudFormation::Stack', physicalId: 'arn:cdkd-local:...' },
+        Child2: { resourceType: 'AWS::CloudFormation::Stack', physicalId: 'arn:cdkd-local:2' },
+      },
+    });
+    const child2 = makeState({
+      stackName: 'Root~Child2',
+      region: 'us-east-1',
+      resources: {
+        Child2Bucket: { resourceType: 'AWS::S3::Bucket', physicalId: 'child2-bucket-1' },
+      },
+      parentStack: 'Root',
+      parentLogicalId: 'Child2',
+    });
+    const child = makeState({
+      stackName: 'Root~Child',
+      region: 'us-east-1',
+      resources: {
+        ChildBucket: { resourceType: 'AWS::S3::Bucket', physicalId: 'child-bucket-456' },
+      },
+      parentStack: 'Root',
+      parentLogicalId: 'Child',
+    });
+    const { backend: stateBackend } = buildStateBackend({
+      'Root|us-east-1': root,
+      'Root~Child|us-east-1': child,
+      'Root~Child2|us-east-1': child2,
+    });
+    const { manager: lockManager } = buildLockManager();
+    const { client: cfnClient, calls } = buildCfnClient();
+    const rootTemplate = {
+      Resources: {
+        ParentBucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: { BucketName: 'parent-bucket-789' } },
+        Seed: { Type: 'Custom::Seed', Properties: { ServiceToken: 'arn:aws:lambda:us-east-1:1:function:f' } },
+        // CDK lifts a child's dependency on a parent resource onto the row.
+        Child: {
+          Type: 'AWS::CloudFormation::Stack',
+          Properties: { TemplateURL: 'https://cdk-asset/.../Child.template.json' },
+          Metadata: { 'aws:asset:path': 'Child.nested.template.json' },
+          DependsOn: ['ParentBucket', 'Seed', 'Child2'],
+        },
+        Child2: {
+          Type: 'AWS::CloudFormation::Stack',
+          Properties: { TemplateURL: 'https://cdk-asset/.../Child2.template.json' },
+          Metadata: { 'aws:asset:path': 'Child2.nested.template.json' },
+        },
+      },
+    };
+    const tree: CdkdStateStackTree = {
+      stackName: 'Root',
+      region: 'us-east-1',
+      state: root,
+      nestedChildren: new Map([
+        [
+          'Child',
+          { stackName: 'Root~Child', region: 'us-east-1', state: child, nestedChildren: new Map() },
+        ],
+        [
+          'Child2',
+          { stackName: 'Root~Child2', region: 'us-east-1', state: child2, nestedChildren: new Map() },
+        ],
+      ]),
+    };
+    const result = await runPerStackImportLoop({
+      lockRecovery: { stateBucket: 'bkt' },
+      rootStackName: 'Root',
+      rootRegion: 'us-east-1',
+      rootStackInfoNestedTemplates: { Child: childPath, Child2: child2Path },
+      rootTemplateFormat: 'json',
+      tree,
+      rootTemplate,
+      cfnStackNameOverrides: { childMap: new Map() },
+      rootParameters: [],
+      deps: {
+        cfnClient,
+        stateBackend,
+        lockManager,
+        uploadOpts: { stateBucket: STATE_BUCKET },
+        lockOwner: 'tester@host:1234',
+        publishAssets: async () => 0,
+        ssmClient: UNUSED_SSM,
+      },
+      options: { dryRun: false, yes: true, includeNonImportable: true, recreateImportUnsupported: true },
+    });
+    expect(result.outcome).toBe('success');
+    const bodies = calls
+      .filter((c) => c.name === 'CreateChangeSet' && c.input['StackName'] === 'Root')
+      .map((c) => JSON.parse(String(c.input['TemplateBody'])) as { Resources: Record<string, { DependsOn?: unknown }> });
+    // [parent 1A, parent 1B, parent phase 2]
+    expect(bodies).toHaveLength(3);
+    // A sibling nested row stays: Phase 1B adopts it too.
+    expect(bodies[1]!.Resources['Child']!.DependsOn).toEqual(['ParentBucket', 'Child2']);
+    expect(bodies[2]!.Resources['Child']!.DependsOn).toEqual(['ParentBucket', 'Seed', 'Child2']);
+  });
+
+  describe('a property reading a resource Phase 1A / 1B leaves out (go-to-k/cdkd#7445)', () => {
+    function fixture(
+      child2Parameters: Record<string, unknown>,
+      parentTagsRecorded = true,
+      dryRun = false
+    ) {
+      const childPath = writeFixture('Child.nested.template.json', {
+        Resources: {
+          ChildBucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: { BucketName: 'child-bucket-456' } },
+        },
+      });
+      const child2Path = writeFixture('Child2.nested.template.json', {
+        Resources: {
+          Child2Bucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: { BucketName: 'child2-bucket-1' } },
+        },
+      });
+      const root = makeState({
+        stackName: 'Root',
+        region: 'us-east-1',
+        resources: {
+          ParentBucket: { resourceType: 'AWS::S3::Bucket', physicalId: 'parent-bucket-789' },
+          Seed: { resourceType: 'Custom::CDKBucketDeployment', physicalId: 'seed-1' },
+          Child: { resourceType: 'AWS::CloudFormation::Stack', physicalId: 'arn:cdkd-local:...' },
+          Child2: { resourceType: 'AWS::CloudFormation::Stack', physicalId: 'arn:cdkd-local:2' },
+        },
+      });
+      root.resources['ParentBucket']!.properties = {
+        BucketName: 'parent-bucket-789',
+        ...(parentTagsRecorded && {
+          Tags: [
+            { Key: 'seed', Value: 'seed-name' },
+            { Key: 'child', Value: 'child-out' },
+          ],
+        }),
+      };
+      root.resources['Seed']!.attributes = { DestinationBucketArn: 'seed-name' };
+      root.resources['Child']!.attributes = { 'Outputs.Out': 'child-out' };
+      root.resources['Child2']!.properties = child2Parameters;
+      const child = makeState({
+        stackName: 'Root~Child',
+        region: 'us-east-1',
+        resources: { ChildBucket: { resourceType: 'AWS::S3::Bucket', physicalId: 'child-bucket-456' } },
+        parentStack: 'Root',
+        parentLogicalId: 'Child',
+      });
+      const child2 = makeState({
+        stackName: 'Root~Child2',
+        region: 'us-east-1',
+        resources: { Child2Bucket: { resourceType: 'AWS::S3::Bucket', physicalId: 'child2-bucket-1' } },
+        parentStack: 'Root',
+        parentLogicalId: 'Child2',
+      });
+      const { backend: stateBackend } = buildStateBackend({
+        'Root|us-east-1': root,
+        'Root~Child|us-east-1': child,
+        'Root~Child2|us-east-1': child2,
+      });
+      const { manager: lockManager } = buildLockManager();
+      const { client: cfnClient, calls } = buildCfnClient();
+      const seedName = { 'Fn::GetAtt': ['Seed', 'DestinationBucketArn'] };
+      const rootTemplate = {
+        Resources: {
+          ParentBucket: {
+            Type: 'AWS::S3::Bucket',
+            DeletionPolicy: 'Retain',
+            Properties: {
+              BucketName: 'parent-bucket-789',
+              Tags: [
+                { Key: 'seed', Value: seedName },
+                { Key: 'child', Value: { 'Fn::GetAtt': ['Child', 'Outputs.Out'] } },
+              ],
+            },
+          },
+          Seed: { Type: 'Custom::CDKBucketDeployment', Properties: { ServiceToken: 'arn:aws:lambda:us-east-1:1:function:f' } },
+          Child: {
+            Type: 'AWS::CloudFormation::Stack',
+            Properties: { TemplateURL: 'https://cdk-asset/.../Child.template.json' },
+            Metadata: { 'aws:asset:path': 'Child.nested.template.json' },
+          },
+          Child2: {
+            Type: 'AWS::CloudFormation::Stack',
+            Properties: {
+              TemplateURL: 'https://cdk-asset/.../Child2.template.json',
+              Parameters: { P: seedName },
+            },
+            Metadata: { 'aws:asset:path': 'Child2.nested.template.json' },
+          },
+        },
+      };
+      const tree: CdkdStateStackTree = {
+        stackName: 'Root',
+        region: 'us-east-1',
+        state: root,
+        nestedChildren: new Map([
+          ['Child', { stackName: 'Root~Child', region: 'us-east-1', state: child, nestedChildren: new Map() }],
+          ['Child2', { stackName: 'Root~Child2', region: 'us-east-1', state: child2, nestedChildren: new Map() }],
+        ]),
+      };
+      const run = () =>
+        runPerStackImportLoop({
+          lockRecovery: { stateBucket: 'bkt' },
+          rootStackName: 'Root',
+          rootRegion: 'us-east-1',
+          rootStackInfoNestedTemplates: { Child: childPath, Child2: child2Path },
+          rootTemplateFormat: 'json',
+          tree,
+          rootTemplate,
+          cfnStackNameOverrides: { childMap: new Map() },
+          rootParameters: [],
+          deps: {
+            cfnClient,
+            stateBackend,
+            lockManager,
+            uploadOpts: { stateBucket: STATE_BUCKET },
+            lockOwner: 'tester@host:1234',
+            publishAssets: async () => 0,
+            ssmClient: UNUSED_SSM,
+          },
+          options: { dryRun, yes: true, includeNonImportable: true, recreateImportUnsupported: true },
+        });
+      return { run, calls, seedName };
+    }
+
+    it('writes the recorded values into Phase 1A and 1B, and phase 2 puts the intrinsics back', async () => {
+      const { run, calls, seedName } = fixture({ Parameters: { P: 'seed-name' } });
+      const result = await run();
+      expect(result.outcome).toBe('success');
+      type Body = { Resources: Record<string, { Properties?: Record<string, unknown> }> };
+      const bodies = calls
+        .filter((c) => c.name === 'CreateChangeSet' && c.input['StackName'] === 'Root')
+        .map((c) => JSON.parse(String(c.input['TemplateBody'])) as Body);
+      // [parent 1A, parent 1B, parent phase 2]
+      expect(bodies).toHaveLength(3);
+      const literalTags = [
+        { Key: 'seed', Value: 'seed-name' },
+        { Key: 'child', Value: 'child-out' },
+      ];
+      expect(bodies[0]!.Resources['ParentBucket']!.Properties!['Tags']).toEqual(literalTags);
+      // 1B repeats 1A's copy: an IMPORT may not change a resource the stack holds.
+      expect(bodies[1]!.Resources['ParentBucket']!.Properties!['Tags']).toEqual(literalTags);
+      expect(bodies[1]!.Resources['Child2']!.Properties!['Parameters']).toEqual({ P: 'seed-name' });
+      expect(bodies[2]!.Resources['ParentBucket']!.Properties!['Tags']).toEqual([
+        { Key: 'seed', Value: seedName },
+        { Key: 'child', Value: { 'Fn::GetAtt': ['Child', 'Outputs.Out'] } },
+      ]);
+      expect(bodies[2]!.Resources['Child2']!.Properties!['Parameters']).toEqual({ P: seedName });
+    });
+
+    it('lists the positions on --dry-run, never the values, and submits nothing', async () => {
+      const { run, calls } = fixture({ Parameters: { P: 'seed-name' } }, true, true);
+      await run();
+      expect(calls.filter((c) => c.name === 'CreateChangeSet')).toEqual([]);
+      const listed = infoSpy.mock.calls
+        .map((c) => String(c[0]))
+        .filter((l) => l.includes('writes the value cdkd state records'));
+      expect(listed).toHaveLength(1);
+      expect(listed[0]).toContain("Stack 'Root': Phase 1 writes the value cdkd state records in place of 3 reference(s)");
+      expect(listed[0]).toContain('ParentBucket: Tags[0].Value (reads Seed.DestinationBucketArn)');
+      expect(listed[0]).toContain('Child2: Parameters.P (reads Seed.DestinationBucketArn)');
+      expect(listed[0]).not.toContain('seed-name');
+    });
+
+    it("refuses before any changeset when a parent leaf's reference has no recorded value", async () => {
+      // The child stacks are IMPORTed before their parent's Phase 1A, so a
+      // refusal left to the template build would leave the tree half-migrated.
+      const { run, calls } = fixture({ Parameters: { P: 'seed-name' } }, false);
+      await expect(run()).rejects.toThrow(
+        /ParentBucket \(AWS::S3::Bucket\): Tags reads Seed\.DestinationBucketArn, Child\.Outputs\.Out/
+      );
+      expect(calls.filter((c) => c.name === 'CreateChangeSet')).toEqual([]);
+    });
+
+    it('refuses before any changeset when a row parameter has no recorded value', async () => {
+      const { run, calls } = fixture({});
+      await expect(run()).rejects.toThrow(
+        /Child2 \(AWS::CloudFormation::Stack\): Parameters reads Seed\.DestinationBucketArn, which the phase-1 IMPORT template leaves out/
+      );
+      expect(calls.filter((c) => c.name === 'CreateChangeSet')).toEqual([]);
+    });
+  });
+
   it('honors per-child --cfn-child-stack-name override', async () => {
     const childTemplate = {
       Resources: {
         ChildBucket: {
           Type: 'AWS::S3::Bucket',
+          DeletionPolicy: 'Retain',
           Properties: { BucketName: 'child-bucket-456' },
         },
       },
@@ -1115,6 +1550,7 @@ describe('runPerStackImportLoop (issue #464 PR B2) — parent + leaf', () => {
       Resources: {
         ParentBucket: {
           Type: 'AWS::S3::Bucket',
+          DeletionPolicy: 'Retain',
           Properties: { BucketName: 'parent-bucket-789' },
         },
         Child: {
@@ -1160,6 +1596,7 @@ describe('runPerStackImportLoop (issue #464 PR B2) — parent + leaf', () => {
         lockManager,
         uploadOpts: { stateBucket: STATE_BUCKET },
         lockOwner: 'tester@host:1234',
+        publishAssets: async () => 0,
         ssmClient: UNUSED_SSM,
       },
       options: {
@@ -1182,6 +1619,219 @@ describe('runPerStackImportLoop (issue #464 PR B2) — parent + leaf', () => {
       'CustomRootName', // parent Phase 1A (leaves only)
       'CustomRootName', // parent Phase 1B (nested adoption)
     ]);
+  });
+});
+
+// go-to-k/cdkd#6887: each exported CloudFormation stack gets its stack tags. An
+// IMPORT change set refuses stack tags, so a non-root stack takes them with its
+// flip (which REPLACES the tag set) and the root with a tag-only update after
+// its last change set.
+describe('runPerStackImportLoop — stack tags (go-to-k/cdkd#6887)', () => {
+  let tmpRoot: string;
+  beforeEach(() => {
+    infoSpy.mockReset();
+    warnSpy.mockReset();
+    errorSpy.mockReset();
+    waitChangeSetCreate.mockReset();
+    waitChangeSetCreate.mockResolvedValue(undefined);
+    waitStackImport.mockReset();
+    waitStackImport.mockResolvedValue(undefined);
+    waitStackUpdate.mockReset();
+    waitStackUpdate.mockResolvedValue(undefined);
+    tmpRoot = mkdtempSync(join(tmpdir(), 'cdkd-export-stack-tags-'));
+  });
+  afterEach(() => {
+    rmSync(tmpRoot, { recursive: true, force: true });
+  });
+
+  async function run(
+    rowTags: unknown,
+    rootStackTags: Record<string, string> | undefined,
+    refused?: (error: Error) => void,
+    dryRun = false
+  ): Promise<SendCall[]> {
+    const childPath = join(tmpRoot, 'Child.nested.template.json');
+    writeFileSync(
+      childPath,
+      JSON.stringify({
+        Resources: {
+          ChildBucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: { BucketName: 'child-b' } },
+        },
+      }),
+      'utf-8'
+    );
+    const root = makeState({
+      stackName: 'Root',
+      region: 'us-east-1',
+      resources: {
+        ParentBucket: { resourceType: 'AWS::S3::Bucket', physicalId: 'parent-b' },
+        Child: { resourceType: 'AWS::CloudFormation::Stack', physicalId: 'arn:cdkd-local:...' },
+      },
+    });
+    const child = makeState({
+      stackName: 'Root~Child',
+      region: 'us-east-1',
+      resources: { ChildBucket: { resourceType: 'AWS::S3::Bucket', physicalId: 'child-b' } },
+      parentStack: 'Root',
+      parentLogicalId: 'Child',
+    });
+    const { backend: stateBackend } = buildStateBackend({
+      'Root|us-east-1': root,
+      'Root~Child|us-east-1': child,
+    });
+    const { manager: lockManager } = buildLockManager();
+    const { client: cfnClient, calls } = buildCfnClient();
+    let result: Awaited<ReturnType<typeof runPerStackImportLoop>>;
+    try {
+      result = await runPerStackImportLoop({
+      lockRecovery: { stateBucket: 'bkt' },
+      rootStackName: 'Root',
+      rootRegion: 'us-east-1',
+      rootStackInfoNestedTemplates: { Child: childPath },
+      rootTemplateFormat: 'json',
+      tree: {
+        stackName: 'Root',
+        region: 'us-east-1',
+        state: root,
+        nestedChildren: new Map([
+          [
+            'Child',
+            { stackName: 'Root~Child', region: 'us-east-1', state: child, nestedChildren: new Map() },
+          ],
+        ]),
+      },
+      rootTemplate: {
+        Resources: {
+          ParentBucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: { BucketName: 'parent-b' } },
+          Child: {
+            Type: 'AWS::CloudFormation::Stack',
+            Properties: {
+              TemplateURL: 'https://cdk-asset/.../Child.template.json',
+              ...(rowTags !== undefined && { Tags: rowTags }),
+            },
+            Metadata: { 'aws:asset:path': 'Child.nested.template.json' },
+          },
+        },
+      },
+      cfnStackNameOverrides: { childMap: new Map() },
+      rootParameters: [],
+      rootStackTags,
+      deps: {
+        cfnClient,
+        stateBackend,
+        lockManager,
+        uploadOpts: { stateBucket: STATE_BUCKET },
+        lockOwner: 'tester@host:1234',
+        publishAssets: async () => 0,
+        ssmClient: UNUSED_SSM,
+      },
+      options: {
+        dryRun,
+        yes: true,
+        includeNonImportable: false,
+        recreateImportUnsupported: true,
+      },
+    });
+    } catch (error) {
+      if (!refused) throw error;
+      refused(error as Error);
+      return calls;
+    }
+    expect(result.outcome).toBe('success');
+    return calls;
+  }
+
+  it("flips the child with its parent's tags and its row's own (the row winning), and tags the root after its adoption", async () => {
+    const calls = await run(
+      [
+        { Key: 'own', Value: 'row' },
+        { Key: 'rowOnly', Value: 'r' },
+      ],
+      { team: 'core', own: 'root' }
+    );
+
+    const updates = calls.filter((c) => c.name === 'UpdateStack');
+    expect(updates.map((c) => c.input['StackName'])).toEqual(['Root-Child', 'Root']);
+    const flipTags = updates[0]!.input['Tags'] as Array<{ Key: string; Value: string }>;
+    expect(flipTags.slice(0, -1)).toEqual([
+      { Key: 'team', Value: 'core' },
+      { Key: 'own', Value: 'row' },
+      { Key: 'rowOnly', Value: 'r' },
+    ]);
+    expect(flipTags.at(-1)!.Key).toBe('cdkd:nested-export-flip');
+    expect(updates[1]!.input).toMatchObject({
+      UsePreviousTemplate: true,
+      Tags: [
+        { Key: 'team', Value: 'core' },
+        { Key: 'own', Value: 'root' },
+      ],
+    });
+    // The root's tags go on AFTER its last change set (Phase 1B).
+    const order = calls
+      .filter((c) => c.name === 'UpdateStack' || c.name === 'CreateChangeSet')
+      .map((c) => `${c.name}:${String(c.input['StackName'])}`);
+    expect(order.at(-1)).toBe('UpdateStack:Root');
+    // No IMPORT change set carries stack tags: CloudFormation refuses them.
+    for (const create of calls.filter((c) => c.name === 'CreateChangeSet')) {
+      expect(create.input['Tags']).toBeUndefined();
+    }
+  });
+
+  it("flips a child whose row Tags are an intrinsic with its parent's tags alone, WARNED", async () => {
+    const calls = await run({ 'Fn::If': ['C', [], []] }, { team: 'core' });
+
+    const flip = calls.find(
+      (c) => c.name === 'UpdateStack' && c.input['StackName'] === 'Root-Child'
+    )!;
+    const flipTags = flip.input['Tags'] as Array<{ Key: string; Value: string }>;
+    expect(flipTags.slice(0, -1)).toEqual([{ Key: 'team', Value: 'core' }]);
+    expect(warnSpy.mock.calls.flat().join('\n')).toContain(
+      "The Tags of nested stack row Child in 'Root' are not literal"
+    );
+  });
+
+  // go-to-k/cdkd#6902: CloudFormation refuses more than 50 stack tags
+  // (`Tags must have length less than or equal to 50`, measured), and the flip
+  // adds one to the child's, so a child at 50 is refused before any changeset.
+  const nTags = (n: number): Record<string, string> =>
+    Object.fromEntries(Array.from({ length: n }, (_, i) => [`k${i}`, 'v']));
+  it('exports a child with 49 stack tags: its flip sends 50', async () => {
+    const calls = await run(undefined, nTags(49));
+    const flip = calls.find(
+      (c) => c.name === 'UpdateStack' && c.input['StackName'] === 'Root-Child'
+    )!;
+    expect((flip.input['Tags'] as unknown[]).length).toBe(50);
+  });
+  it.each([50, 51])('refuses a child with %i stack tags before any changeset, naming it', async (n) => {
+    let refusal: Error | undefined;
+    const calls = await run(undefined, nTags(n), (error) => {
+      refusal = error;
+    });
+    expect(refusal?.message).toContain(
+      `These nested stacks have no room for it: 'Root~Child' (${n} stack tags)`
+    );
+    expect(refusal?.message).toContain('Nothing was changed.');
+    expect(calls.filter((c) => c.name === 'CreateChangeSet' || c.name === 'UpdateStack')).toEqual([]);
+  });
+  it('refuses on --dry-run too: a plan that cannot run is not reported as one that can', async () => {
+    let refusal: Error | undefined;
+    await run(
+      undefined,
+      nTags(50),
+      (error) => {
+        refusal = error;
+      },
+      true
+    );
+    expect(refusal?.message).toContain("'Root~Child' (50 stack tags)");
+  });
+
+  it('makes no root tag update for a stack without stack tags', async () => {
+    const calls = await run(undefined, undefined);
+
+    const updates = calls.filter((c) => c.name === 'UpdateStack');
+    expect(updates.map((c) => c.input['StackName'])).toEqual(['Root-Child']);
+    expect((updates[0]!.input['Tags'] as unknown[]).length).toBe(1);
   });
 });
 
@@ -1223,7 +1873,7 @@ describe('runPerStackImportLoop (issue #464 PR B2) — gates and failure semanti
       },
       rootTemplate: {
         Resources: {
-          Bucket: { Type: 'AWS::S3::Bucket', Properties: { BucketName: 'b1' } },
+          Bucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: { BucketName: 'b1' } },
         },
       },
       cfnStackNameOverrides: { childMap: new Map() },
@@ -1234,6 +1884,7 @@ describe('runPerStackImportLoop (issue #464 PR B2) — gates and failure semanti
         lockManager,
         uploadOpts: { stateBucket: STATE_BUCKET },
         lockOwner: 'tester@host:1234',
+        publishAssets: async () => 0,
         ssmClient: UNUSED_SSM,
       },
       options: {
@@ -1279,7 +1930,7 @@ describe('runPerStackImportLoop (issue #464 PR B2) — gates and failure semanti
         },
         rootTemplate: {
           Resources: {
-            Bucket: { Type: 'AWS::S3::Bucket', Properties: { BucketName: 'b1' } },
+            Bucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: { BucketName: 'b1' } },
             CR: { Type: 'Custom::MyResource', Properties: {} },
           },
         },
@@ -1291,6 +1942,7 @@ describe('runPerStackImportLoop (issue #464 PR B2) — gates and failure semanti
           lockManager,
           uploadOpts: { stateBucket: STATE_BUCKET },
           lockOwner: 'tester@host:1234',
+          publishAssets: async () => 0,
           ssmClient: UNUSED_SSM,
         },
         options: {
@@ -1328,7 +1980,7 @@ describe('runPerStackImportLoop (issue #464 PR B2) — gates and failure semanti
         },
         rootTemplate: {
           Resources: {
-            Bucket: { Type: 'AWS::S3::Bucket', Properties: { BucketName: 'b1' } },
+            Bucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: { BucketName: 'b1' } },
           },
         },
         cfnStackNameOverrides: { childMap: new Map() },
@@ -1339,6 +1991,7 @@ describe('runPerStackImportLoop (issue #464 PR B2) — gates and failure semanti
           lockManager,
           uploadOpts: { stateBucket: STATE_BUCKET },
           lockOwner: 'tester@host:1234',
+          publishAssets: async () => 0,
           ssmClient: UNUSED_SSM,
         },
         options: {
@@ -1354,7 +2007,7 @@ describe('runPerStackImportLoop (issue #464 PR B2) — gates and failure semanti
   it('refuses when lock acquisition for a nested child fails', async () => {
     const childTemplate = {
       Resources: {
-        ChildBucket: { Type: 'AWS::S3::Bucket', Properties: { BucketName: 'b2' } },
+        ChildBucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: { BucketName: 'b2' } },
       },
     };
     const tmp = mkdtempSync(join(tmpdir(), 'cdkd-export-loop-lock-test-'));
@@ -1428,6 +2081,7 @@ describe('runPerStackImportLoop (issue #464 PR B2) — gates and failure semanti
             lockManager,
             uploadOpts: { stateBucket: STATE_BUCKET },
             lockOwner: 'tester@host:1234',
+            publishAssets: async () => 0,
             ssmClient: UNUSED_SSM,
           },
           options: {
@@ -1451,7 +2105,7 @@ describe('runPerStackImportLoop (issue #464 PR B2) — gates and failure semanti
   it('leaf IMPORT failure: error names imported (none) + remaining stacks; cdkd state preserved', async () => {
     const childTemplate = {
       Resources: {
-        ChildBucket: { Type: 'AWS::S3::Bucket', Properties: { BucketName: 'b3' } },
+        ChildBucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: { BucketName: 'b3' } },
       },
     };
     const tmp = mkdtempSync(join(tmpdir(), 'cdkd-export-loop-failure-test-'));
@@ -1531,6 +2185,7 @@ describe('runPerStackImportLoop (issue #464 PR B2) — gates and failure semanti
             lockManager,
             uploadOpts: { stateBucket: STATE_BUCKET },
             lockOwner: 'tester@host:1234',
+            publishAssets: async () => 0,
             ssmClient: UNUSED_SSM,
           },
           options: {
@@ -1554,7 +2209,7 @@ describe('runPerStackImportLoop (issue #464 PR B2) — gates and failure semanti
   it('Phase 1B failure (after Phase 1A succeeded): error names imported standalone stacks; cdkd state preserved', async () => {
     const childTemplate = {
       Resources: {
-        ChildBucket: { Type: 'AWS::S3::Bucket', Properties: { BucketName: 'b4' } },
+        ChildBucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: { BucketName: 'b4' } },
       },
     };
     const tmp = mkdtempSync(join(tmpdir(), 'cdkd-export-loop-1b-fail-test-'));
@@ -1608,6 +2263,7 @@ describe('runPerStackImportLoop (issue #464 PR B2) — gates and failure semanti
         Resources: {
           ParentBucket: {
             Type: 'AWS::S3::Bucket',
+            DeletionPolicy: 'Retain',
             Properties: { BucketName: 'parent-bucket' },
           },
           Child: {
@@ -1651,6 +2307,7 @@ describe('runPerStackImportLoop (issue #464 PR B2) — gates and failure semanti
             lockManager,
             uploadOpts: { stateBucket: STATE_BUCKET },
             lockOwner: 'tester@host:1234',
+            publishAssets: async () => 0,
             ssmClient: UNUSED_SSM,
           },
           options: {
@@ -1670,6 +2327,12 @@ describe('runPerStackImportLoop (issue #464 PR B2) — gates and failure semanti
       const matchingCalls = createChangeSetCallsByStack;
       expect(matchingCalls.get('Root-Child')).toBe(1);
       expect(matchingCalls.get('Root')).toBe(2);
+
+      // The child template uploaded for the failed adoption is still cleaned
+      // up, exactly once, on the failure path.
+      expect(uploadCfnTemplateMock).toHaveBeenCalledTimes(1);
+      const failedUpload = await uploadCfnTemplateMock.mock.results[0]!.value;
+      expect(failedUpload.cleanup).toHaveBeenCalledTimes(1);
 
       // cdkd state preserved across the entire tree (neither leaf nor
       // root state deleted; user re-runs after fixing the adoption cause).
@@ -1709,14 +2372,14 @@ describe('runPerStackImportLoop (issue #464 PR B2) — 3-level tree (post-Phase-
       // (sibling of middle template).
       const grandTemplate = {
         Resources: {
-          GrandBucket: { Type: 'AWS::S3::Bucket', Properties: { BucketName: 'grand-bucket' } },
+          GrandBucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: { BucketName: 'grand-bucket' } },
         },
       };
       const grandPath = join(tmp, 'Grandchild.nested.template.json');
       writeFileSync(grandPath, JSON.stringify(grandTemplate), 'utf-8');
       const middleTemplate = {
         Resources: {
-          MiddleBucket: { Type: 'AWS::S3::Bucket', Properties: { BucketName: 'middle-bucket' } },
+          MiddleBucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: { BucketName: 'middle-bucket' } },
           Grandchild: {
             Type: 'AWS::CloudFormation::Stack',
             Properties: { TemplateURL: 'https://cdk-asset/.../Grandchild.template.json' },
@@ -1728,7 +2391,7 @@ describe('runPerStackImportLoop (issue #464 PR B2) — 3-level tree (post-Phase-
       writeFileSync(middlePath, JSON.stringify(middleTemplate), 'utf-8');
       const rootTemplate = {
         Resources: {
-          RootBucket: { Type: 'AWS::S3::Bucket', Properties: { BucketName: 'root-bucket' } },
+          RootBucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: { BucketName: 'root-bucket' } },
           Middle: {
             Type: 'AWS::CloudFormation::Stack',
             Properties: { TemplateURL: 'https://cdk-asset/.../Middle.template.json' },
@@ -1816,6 +2479,7 @@ describe('runPerStackImportLoop (issue #464 PR B2) — 3-level tree (post-Phase-
           lockManager,
           uploadOpts: { stateBucket: STATE_BUCKET },
           lockOwner: 'tester@host:1234',
+          publishAssets: async () => 0,
           ssmClient: UNUSED_SSM,
         },
         options: {
@@ -1875,6 +2539,169 @@ describe('runPerStackImportLoop (issue #464 PR B2) — 3-level tree (post-Phase-
       rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it('go-to-k/cdkd#6887: BOTH of the middle stack\'s flips carry its tags, and the root\'s tag update re-supplies its Parameters', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'cdkd-export-loop-3level-tags-'));
+    try {
+      // CDK synth shape: root template has nested-stack row 'Middle'
+      // pointing at middle.nested.template.json; middle template has
+      // nested-stack row 'Grandchild' pointing at grand.nested.template.json
+      // (sibling of middle template).
+      const grandTemplate = {
+        Resources: {
+          GrandBucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: { BucketName: 'grand-bucket' } },
+        },
+      };
+      const grandPath = join(tmp, 'Grandchild.nested.template.json');
+      writeFileSync(grandPath, JSON.stringify(grandTemplate), 'utf-8');
+      const middleTemplate = {
+        Resources: {
+          MiddleBucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: { BucketName: 'middle-bucket' } },
+          Grandchild: {
+            Type: 'AWS::CloudFormation::Stack',
+            Properties: { TemplateURL: 'https://cdk-asset/.../Grandchild.template.json' },
+            Metadata: { 'aws:asset:path': 'Grandchild.nested.template.json' },
+          },
+        },
+      };
+      const middlePath = join(tmp, 'Middle.nested.template.json');
+      writeFileSync(middlePath, JSON.stringify(middleTemplate), 'utf-8');
+      const rootTemplate = {
+        Resources: {
+          RootBucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: { BucketName: 'root-bucket' } },
+          Middle: {
+            Type: 'AWS::CloudFormation::Stack',
+            Properties: {
+              TemplateURL: 'https://cdk-asset/.../Middle.template.json',
+              Tags: [{ Key: 'tier', Value: 'mid' }],
+            },
+            Metadata: { 'aws:asset:path': 'Middle.nested.template.json' },
+          },
+        },
+      };
+
+      const root = makeState({
+        stackName: 'Root',
+        region: 'us-east-1',
+        resources: {
+          RootBucket: { resourceType: 'AWS::S3::Bucket', physicalId: 'root-bucket' },
+          Middle: { resourceType: 'AWS::CloudFormation::Stack', physicalId: 'arn:cdkd-local:...' },
+        },
+      });
+      const middle = makeState({
+        stackName: 'Root~Middle',
+        region: 'us-east-1',
+        resources: {
+          MiddleBucket: { resourceType: 'AWS::S3::Bucket', physicalId: 'middle-bucket' },
+          Grandchild: {
+            resourceType: 'AWS::CloudFormation::Stack',
+            physicalId: 'arn:cdkd-local:...',
+          },
+        },
+        parentStack: 'Root',
+        parentLogicalId: 'Middle',
+      });
+      const grand = makeState({
+        stackName: 'Root~Middle~Grandchild',
+        region: 'us-east-1',
+        resources: { GrandBucket: { resourceType: 'AWS::S3::Bucket', physicalId: 'grand-bucket' } },
+        parentStack: 'Root~Middle',
+        parentLogicalId: 'Grandchild',
+      });
+      const { backend: stateBackend, deleted } = buildStateBackend({
+        'Root|us-east-1': root,
+        'Root~Middle|us-east-1': middle,
+        'Root~Middle~Grandchild|us-east-1': grand,
+      });
+      const { manager: lockManager, acquired, released } = buildLockManager();
+      const { client: cfnClient, calls } = buildCfnClient();
+
+      const tree: CdkdStateStackTree = {
+        stackName: 'Root',
+        region: 'us-east-1',
+        state: root,
+        nestedChildren: new Map([
+          [
+            'Middle',
+            {
+              stackName: 'Root~Middle',
+              region: 'us-east-1',
+              state: middle,
+              nestedChildren: new Map([
+                [
+                  'Grandchild',
+                  {
+                    stackName: 'Root~Middle~Grandchild',
+                    region: 'us-east-1',
+                    state: grand,
+                    nestedChildren: new Map(),
+                  },
+                ],
+              ]),
+            },
+          ],
+        ]),
+      };
+
+      const result = await runPerStackImportLoop({
+      lockRecovery: { stateBucket: 'bkt' },
+        rootStackName: 'Root',
+        rootRegion: 'us-east-1',
+        rootStackInfoNestedTemplates: { Middle: middlePath },
+        rootTemplateFormat: 'json',
+        tree,
+        rootTemplate,
+        cfnStackNameOverrides: { childMap: new Map() },
+        rootParameters: [{ ParameterKey: 'Stage', ParameterValue: 'prod' }],
+        rootStackTags: { team: 'core' },
+        deps: {
+          cfnClient,
+          stateBackend,
+          lockManager,
+          uploadOpts: { stateBucket: STATE_BUCKET },
+          lockOwner: 'tester@host:1234',
+          publishAssets: async () => 0,
+          ssmClient: UNUSED_SSM,
+        },
+        options: {
+          dryRun: false,
+          yes: true,
+          includeNonImportable: false,
+          recreateImportUnsupported: true,
+        },
+      });
+
+      expect(result.outcome).toBe('success');
+      const updates = calls.filter((c) => c.name === 'UpdateStack');
+      expect(updates.map((c) => c.input['StackName'])).toEqual([
+        'Root-Middle-Grandchild',
+        'Root-Middle',
+        'Root-Middle',
+        'Root',
+      ]);
+      const tagsOf = (i: number) =>
+        (updates[i]!.input['Tags'] as Array<{ Key: string; Value: string }>).filter(
+          (t) => t.Key !== 'cdkd:nested-export-flip'
+        );
+      // The grandchild inherits the middle stack's tags (its row declares none).
+      expect(tagsOf(0)).toEqual([
+        { Key: 'team', Value: 'core' },
+        { Key: 'tier', Value: 'mid' },
+      ]);
+      // Each middle flip REPLACES its tag set, so the post-1B one carries it too.
+      expect(tagsOf(1)).toEqual([
+        { Key: 'team', Value: 'core' },
+        { Key: 'tier', Value: 'mid' },
+      ]);
+      expect(tagsOf(2)).toEqual(tagsOf(1));
+      expect(updates[3]!.input).toMatchObject({
+        Tags: [{ Key: 'team', Value: 'core' }],
+        Parameters: [{ ParameterKey: 'Stage', ParameterValue: 'prod' }],
+      });
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('runPerStackImportLoop (issue #464 PR B2) — Phase 2 UPDATE per stack', () => {
@@ -1896,7 +2723,7 @@ describe('runPerStackImportLoop (issue #464 PR B2) — Phase 2 UPDATE per stack'
     try {
       const childTemplate = {
         Resources: {
-          ChildBucket: { Type: 'AWS::S3::Bucket', Properties: { BucketName: 'child-bucket-cr' } },
+          ChildBucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: { BucketName: 'child-bucket-cr' } },
         },
       };
       const childPath = join(tmp, 'Child.nested.template.json');
@@ -1932,6 +2759,7 @@ describe('runPerStackImportLoop (issue #464 PR B2) — Phase 2 UPDATE per stack'
         Resources: {
           ParentBucket: {
             Type: 'AWS::S3::Bucket',
+            DeletionPolicy: 'Retain',
             Properties: { BucketName: 'parent-bucket-cr' },
           },
           Child: {
@@ -1978,6 +2806,7 @@ describe('runPerStackImportLoop (issue #464 PR B2) — Phase 2 UPDATE per stack'
           lockManager,
           uploadOpts: { stateBucket: STATE_BUCKET },
           lockOwner: 'tester@host:1234',
+          publishAssets: async () => 0,
           ssmClient: UNUSED_SSM,
         },
         options: {
@@ -2115,7 +2944,7 @@ describe('runPerStackImportLoop (issue #589) — review-residual coverage', () =
   it('warns per-stack AND re-prints an aggregate summary for UNRESOLVABLE intrinsic Parameters', async () => {
     const childTemplate = {
       Resources: {
-        ChildBucket: { Type: 'AWS::S3::Bucket', Properties: { BucketName: 'child-589' } },
+        ChildBucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: { BucketName: 'child-589' } },
       },
     };
     const childPath = join(tmpRoot, 'Child.nested.template.json');
@@ -2145,7 +2974,7 @@ describe('runPerStackImportLoop (issue #589) — review-residual coverage', () =
 
     const rootTemplate = {
       Resources: {
-        ParentBucket: { Type: 'AWS::S3::Bucket', Properties: { BucketName: 'parent-589' } },
+        ParentBucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: { BucketName: 'parent-589' } },
         Child: {
           Type: 'AWS::CloudFormation::Stack',
           Properties: {
@@ -2190,6 +3019,7 @@ describe('runPerStackImportLoop (issue #589) — review-residual coverage', () =
         lockManager,
         uploadOpts: { stateBucket: STATE_BUCKET },
         lockOwner: 'tester@host:1234',
+        publishAssets: async () => 0,
         ssmClient: UNUSED_SSM,
       },
       options: {
@@ -2220,7 +3050,7 @@ describe('runPerStackImportLoop (issue #589) — review-residual coverage', () =
   it('resolves a parent-side {Ref: rootParam} child Parameter into the child IMPORT changeset', async () => {
     const childTemplate = {
       Resources: {
-        ChildBucket: { Type: 'AWS::S3::Bucket', Properties: { BucketName: 'child-resolve' } },
+        ChildBucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: { BucketName: 'child-resolve' } },
       },
     };
     const childPath = join(tmpRoot, 'Child.nested.template.json');
@@ -2289,6 +3119,7 @@ describe('runPerStackImportLoop (issue #589) — review-residual coverage', () =
         lockManager,
         uploadOpts: { stateBucket: STATE_BUCKET },
         lockOwner: 'tester@host:1234',
+        publishAssets: async () => 0,
         ssmClient: UNUSED_SSM,
       },
       options: {
@@ -2343,7 +3174,7 @@ describe('runPerStackImportLoop (issue #589) — review-residual coverage', () =
         rootTemplateFormat: 'json',
         tree: { stackName: 'Root', region: 'us-east-1', state: root, nestedChildren: new Map() },
         rootTemplate: {
-          Resources: { MyBucket: { Type: 'AWS::S3::Bucket', Properties: { BucketName: 'b-no-id' } } },
+          Resources: { MyBucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: { BucketName: 'b-no-id' } } },
         },
         cfnStackNameOverrides: { childMap: new Map() },
         rootParameters: [],
@@ -2353,6 +3184,7 @@ describe('runPerStackImportLoop (issue #589) — review-residual coverage', () =
           lockManager,
           uploadOpts: { stateBucket: STATE_BUCKET },
           lockOwner: 'tester@host:1234',
+          publishAssets: async () => 0,
           ssmClient: UNUSED_SSM,
         },
         options: {
@@ -2390,7 +3222,7 @@ describe('runPerStackImportLoop (issue #589) — review-residual coverage', () =
       rootTemplateFormat: 'json',
       tree: { stackName: 'Root', region: 'us-east-1', state: root, nestedChildren: new Map() },
       rootTemplate: {
-        Resources: { MyBucket: { Type: 'AWS::S3::Bucket', Properties: { BucketName: 'b-cancel' } } },
+        Resources: { MyBucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: { BucketName: 'b-cancel' } } },
       },
       cfnStackNameOverrides: { childMap: new Map() },
       rootParameters: [],
@@ -2400,6 +3232,7 @@ describe('runPerStackImportLoop (issue #589) — review-residual coverage', () =
         lockManager,
         uploadOpts: { stateBucket: STATE_BUCKET },
         lockOwner: 'tester@host:1234',
+        publishAssets: async () => 0,
         ssmClient: UNUSED_SSM,
       },
       options: {
@@ -2450,7 +3283,7 @@ describe('runPerStackImportLoop (issue #589) — review-residual coverage', () =
       rootTemplateFormat: 'json',
       tree: { stackName: 'Root', region: 'us-east-1', state: root, nestedChildren: new Map() },
       rootTemplate: {
-        Resources: { MyBucket: { Type: 'AWS::S3::Bucket', Properties: { BucketName: 'b-refuse' } } },
+        Resources: { MyBucket: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'Retain', Properties: { BucketName: 'b-refuse' } } },
       },
       cfnStackNameOverrides: { childMap: new Map() },
       rootParameters: [],
@@ -2460,6 +3293,7 @@ describe('runPerStackImportLoop (issue #589) — review-residual coverage', () =
         lockManager,
         uploadOpts: { stateBucket: STATE_BUCKET },
         lockOwner: 'tester@host:1234',
+        publishAssets: async () => 0,
         ssmClient: UNUSED_SSM,
       },
       options: {
@@ -2504,7 +3338,7 @@ describe('runPerStackImportLoop (issue #1791) — deps.ec2Client hand-off', () =
   const GROUP_ID = 'sg-0abc0def0';
 
   const INGRESS_TEMPLATE = {
-    Resources: { SshIn: { Type: 'AWS::EC2::SecurityGroupIngress', Properties: {} } },
+    Resources: { SshIn: { Type: 'AWS::EC2::SecurityGroupIngress', DeletionPolicy: 'Retain', Properties: {} } },
   };
 
   /** A root-only tree whose single ingress row carries NO recorded rule id. */
@@ -2586,6 +3420,7 @@ describe('runPerStackImportLoop (issue #1791) — deps.ec2Client hand-off', () =
         lockManager,
         uploadOpts: { stateBucket: STATE_BUCKET },
         lockOwner: 'tester@host:1234',
+        publishAssets: async () => 0,
         ssmClient: UNUSED_SSM,
       },
       options: {
@@ -2631,6 +3466,7 @@ describe('runPerStackImportLoop (issue #1791) — deps.ec2Client hand-off', () =
           lockManager,
           uploadOpts: { stateBucket: STATE_BUCKET },
           lockOwner: 'tester@host:1234',
+          publishAssets: async () => 0,
           ssmClient: UNUSED_SSM,
         },
         options: {

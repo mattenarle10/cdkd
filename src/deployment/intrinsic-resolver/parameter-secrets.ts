@@ -36,6 +36,7 @@ import {
   type ResolverContext,
   type ParameterDefinition,
   inheritedSecretsCarriedBy,
+  carriedWithRenderedSpelling,
   QUOTABLE_RENDER,
   quotedRender,
 } from './support.js';
@@ -174,7 +175,11 @@ export function recordInheritedParameterSecrets(
   // certified one, rather than the collapsed map's survivor. See the
   // "WHICH EXPRESSION" section of the doc above for why the survivor is the
   // wrong answer for an EMBEDDING leaf and what residual is left.
-  for (const [plaintext, expression] of inheritedSecretsCarriedBy(value, inherited)) {
+  for (const [plaintext, expression] of carriedWithRenderedSpelling(
+    value,
+    inherited,
+    parameterName
+  )) {
     // ASKED PER PLAINTEXT, not per VALUE (issue #2327). This bag is keyed by
     // PLAINTEXT, so the question it needs answered is "does THIS parameter
     // certify THIS plaintext" -- which `inheritedParameterExpression` answers
@@ -306,17 +311,18 @@ export function mirrorInheritedParameterReads(
  * [#4954](https://github.com/go-to-k/cdkd/issues/4954)) on the pass bag and
  * its persist mirror ({@link mirrorInheritedParameterReads}), as the
  * parameter reads are, so the walk persisting the leaf reads the branch.
- * Only in a nested child holding inherited secrets: its one reader,
- * `positionByParameterReread`, needs the inherited-reads record, which
- * {@link recordInheritedParameterSecrets} writes under the same condition, so
- * an ordinary stack skips the work.
+ * Recorded for every pass with a bag: `positionByParameterReread` reads it in
+ * a nested child (and needs its inherited-reads record too, so an ordinary
+ * stack's record changes nothing there), and `positionByLiteralRendering`
+ * spells an `Fn::If` leaf as its taken branch (go-to-k/cdkd#7037), so a
+ * literal branch whose text equals the other branch's secret is kept as the
+ * text the diff side also selects.
  */
 export function recordTakenIfBranchIn(
   context: ResolverContext,
   source: object,
   tookTrueBranch: boolean
 ): void {
-  if (!context.inheritedSecrets || context.inheritedSecrets.size === 0) return;
   const recorded = context.recordedSecretValues;
   if (recorded === undefined) return;
   recordTakenIfBranch(recorded, source, tookTrueBranch);

@@ -95,7 +95,11 @@ function stateFrom(tpl: CloudFormationTemplate, attributes: Record<string, unkno
   };
 }
 
-async function importOf(value: unknown, type?: string): Promise<ResourceState> {
+async function importOf(
+  value: unknown,
+  type?: string,
+  readbackOnly: Record<string, unknown> = {}
+): Promise<ResourceState> {
   const tpl = template(value, type);
   const state = stateFrom(tpl, { Value: value, Type: 'String' });
   const refusals = await resolveImportedProperties(
@@ -113,6 +117,7 @@ async function importOf(value: unknown, type?: string): Promise<ResourceState> {
           Type: 'String',
           Value: value,
           Description: 'plain-value',
+          ...readbackOnly,
         }),
       },
       provisionedBy: 'sdk',
@@ -152,12 +157,28 @@ describe('cdkd import positions a NoEcho parameter (go-to-k/cdkd#4043 Phase C)',
     expect(JSON.stringify(record)).not.toContain(`:${JSON.stringify(value)}`);
   });
 
-  it('writes no noEchoLeaves where no NoEcho source serves a leaf', async () => {
+  it('masks and names the value the readback echoes under a key the template lacks (go-to-k/cdkd#7158)', async () => {
+    const value = 'cdkd-import-noecho-7158-value';
+    const record = await importOf(value, 'String', { Echo: value, Label: `pre-${value}-post` });
+
+    expect(JSON.stringify(record)).not.toContain(value);
+    expect(record.observedProperties?.['Echo']).toBe('***');
+    expect(record.observedProperties?.['Label']).toBe('***');
+    expect(record.observedMaskedLeaves).toEqual([['Echo'], ['Label']]);
+  });
+
+  it('never learns the region as a needle (go-to-k/cdkd#7158)', async () => {
+    const record = await importOf('us-east-1', 'String', { Region: 'us-east-1' });
+    expect(record.observedProperties?.['Region']).toBe('us-east-1');
+    expect(record.observedMaskedLeaves).toBeUndefined();
+  });
+
+  it('writes an empty noEchoLeaves where no NoEcho source serves a leaf (go-to-k/cdkd#7194)', async () => {
     const tpl = template('x');
     (tpl.Resources['Param']!.Properties as Record<string, unknown>)['Value'] = 'literal';
     const state = stateFrom(tpl, {});
     await resolveImportedProperties(state, tpl, 'us-east-1', {} as never, getLogger());
-    expect(state.resources['Param']!.noEchoLeaves).toBeUndefined();
+    expect(state.resources['Param']!.noEchoLeaves).toEqual([]);
     expect(state.resources['Param']!.properties['Value']).toBe('literal');
   });
 

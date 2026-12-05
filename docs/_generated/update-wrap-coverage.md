@@ -12,13 +12,13 @@ For every SDK provider class declaring `update()`, walks from `update()` through
 
 ## Summary
 
-- Provider classes with `update()`: **91**
-- Wrapped: **84**
-- No AWS call in update(): **7**
+- Provider classes with `update()`: **103**
+- Wrapped: **95**
+- No AWS call in update(): **8**
 - **Unwrapped-send gaps (blocks CI): 0**
 - **Unguarded wraps (blocks CI): 0**
 - Allow-listed known gaps (does NOT block CI): **0**
-- Unresolved-callee (verdict not trustworthy): **0**
+- **Unresolved callees (verdict not trustworthy, blocks CI): 0**
 
 ## Gaps
 
@@ -35,6 +35,7 @@ None. Every provider `update()` either makes no AWS call or wraps every reachabl
 | `AgentCoreRuntimeProvider` | `agentcore-runtime-provider.ts` | wrapped |
 | `ApiGatewayProvider` | `apigateway-provider.ts` | wrapped |
 | `ApiGatewayV2Provider` | `apigatewayv2-provider.ts` | wrapped |
+| `AppConfigEnvironmentProvider` | `appconfig-environment-provider.ts` | wrapped |
 | `AppSyncProvider` | `appsync-provider.ts` | wrapped |
 | `ASGProvider` | `asg-provider.ts` | wrapped |
 | `BudgetsBudgetProvider` | `budgets-budget-provider.ts` | wrapped |
@@ -47,6 +48,7 @@ None. Every provider `update()` either makes no AWS call or wraps every reachabl
 | `CodeBuildProvider` | `codebuild-provider.ts` | wrapped |
 | `CodeCommitRepositoryProvider` | `codecommit-repository-provider.ts` | wrapped |
 | `CognitoUserPoolProvider` | `cognito-provider.ts` | wrapped |
+| `ConnectInstanceProvider` | `connect-instance-provider.ts` | wrapped |
 | `CustomResourceProvider` | `custom-resource-provider.ts` | wrapped |
 | `DLMLifecyclePolicyProvider` | `dlm-lifecycle-policy-provider.ts` | wrapped |
 | `DocDBProvider` | `docdb-provider.ts` | wrapped |
@@ -54,18 +56,23 @@ None. Every provider `update()` either makes no AWS call or wraps every reachabl
 | `DynamoDBGlobalTableProvider` | `dynamodb-globaltable-provider.ts` | wrapped |
 | `DynamoDBTableProvider` | `dynamodb-table-provider.ts` | wrapped |
 | `EC2Provider` | `ec2-provider.ts` | wrapped |
+| `EC2VPCEndpointProvider` | `ec2-vpc-endpoint-provider.ts` | wrapped |
+| `EC2VPNGatewayRoutePropagationProvider` | `ec2-vpn-gateway-route-propagation-provider.ts` | wrapped |
 | `ECRProvider` | `ecr-provider.ts` | wrapped |
 | `ECSProvider` | `ecs-provider.ts` | wrapped |
 | `EFSProvider` | `efs-provider.ts` | wrapped |
 | `ElastiCacheProvider` | `elasticache-provider.ts` | wrapped |
+| `ELBv2ListenerCertificateProvider` | `elbv2-listener-certificate-provider.ts` | wrapped |
 | `ELBv2Provider` | `elbv2-provider.ts` | wrapped |
 | `EMRClusterProvider` | `emr-cluster-provider.ts` | wrapped |
 | `EMRInstanceFleetConfigProvider` | `emr-instance-fleet-config-provider.ts` | wrapped |
 | `EMRInstanceGroupConfigProvider` | `emr-instance-group-config-provider.ts` | wrapped |
+| `EventBridgeArchiveProvider` | `eventbridge-archive-provider.ts` | wrapped |
 | `EventBridgeBusProvider` | `eventbridge-bus-provider.ts` | wrapped |
 | `EventBridgeRuleProvider` | `eventbridge-rule-provider.ts` | wrapped |
 | `FirehoseProvider` | `firehose-provider.ts` | wrapped |
 | `FSxFileSystemProvider` | `fsx-filesystem-provider.ts` | wrapped |
+| `GameLiftGameServerGroupProvider` | `gamelift-game-server-group-provider.ts` | wrapped |
 | `GlueConnectionProvider` | `glue-provider.ts` | wrapped |
 | `GlueCrawlerProvider` | `glue-provider.ts` | wrapped |
 | `GlueJobProvider` | `glue-provider.ts` | wrapped |
@@ -92,6 +99,10 @@ None. Every provider `update()` either makes no AWS call or wraps every reachabl
 | `LambdaUrlProvider` | `lambda-url-provider.ts` | wrapped |
 | `LambdaWebFunctionEndpointProvider` | `lambda-web-function-endpoint-provider.ts` | wrapped |
 | `LambdaWebFunctionRevisionProvider` | `lambda-web-function-revision-provider.ts` | no-aws |
+| `LightsailAlarmProvider` | `lightsail-alarm-provider.ts` | wrapped |
+| `LogsDeliveryDestinationProvider` | `logs-delivery-destination-provider.ts` | wrapped |
+| `LogsDeliveryProvider` | `logs-delivery-provider.ts` | wrapped |
+| `LogsDeliverySourceProvider` | `logs-delivery-source-provider.ts` | wrapped |
 | `LogsLogGroupProvider` | `logs-loggroup-provider.ts` | wrapped |
 | `NeptuneProvider` | `neptune-provider.ts` | wrapped |
 | `NestedStackProvider` | `nested-stack-provider.ts` | no-aws |
@@ -119,4 +130,5 @@ None. Every provider `update()` either makes no AWS call or wraps every reachabl
 | `StepFunctionsProvider` | `stepfunctions-provider.ts` | wrapped |
 | `WAFv2WebACLProvider` | `wafv2-provider.ts` | wrapped |
 | `WaitConditionHandleProvider` | `wait-condition-handle-provider.ts` | no-aws |
+| `WaitConditionProvider` | `wait-condition-provider.ts` | no-aws |
 

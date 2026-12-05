@@ -10,7 +10,7 @@
 # `stack + region + output key -> plaintext`, read back by
 # `NestedStackProvider.readChildOutputsAsAttributes` (a nested stack's
 # `Outputs.<Key>`, reported PER ATTRIBUTE via `noEchoAttributeNames`) and by
-# `reresolveCrossStackValue (intrinsic-resolver/cross-stack.ts)` (`Fn::ImportValue`).
+# `reresolveCrossStackValue (intrinsic-resolver/cross-stack/reresolve.ts)` (`Fn::ImportValue`).
 # Unit tests fence it with mocks that encode cdkd's own belief about the
 # ordering; this is the measurement.
 #
@@ -159,6 +159,7 @@ cd "$(dirname "$0")"
 # so proving the CURRENT state.json is masked says nothing about the versions
 # behind it; the version scan below reads each one.
 . ../s3-versions.sh
+. ../state-schema-version.sh
 
 PARENT="CdkdCrNoEchoNestedExample"
 CHILD="${PARENT}~Child"
@@ -760,7 +761,11 @@ assert_paramvalue_arm() { # assert_paramvalue_arm <label>
     "$(ssm_value "${CONSUMER_PARAMVALUE_PARAM}")" "${PARAMVALUE_TOKEN}"
 
   echo "  -- ${label}: NoEcho-parameter arm, in cdkd state (non-disclosure)"
-  assert_eq "paramvalue state.version" "$(printf '%s' "${stack}" | jq -r '.version')" "${LOCAL_SCHEMA_VERSION}"
+  # The expected version is derived from the record shape (state-schema-version.sh, #7147, #7178).
+  local expected_version
+  expected_version="$(printf '%s' "${stack}" | expected_state_schema_version -)"
+  assert_eq "paramvalue state.version (derived from the record shape: 18 versionsSent / 17 noEchoValueMacs / 16)" \
+    "$(printf '%s' "${stack}" | jq -r '.version')" "${expected_version}"
   assert_eq "paramvalue SameStackValue properties.Value" \
     "$(param_state_value "${stack}" "${PARAMVALUE_SAME_PARAM}")" "${SECRET_MASK}"
   assert_eq "paramvalue SameStackValue noEchoLeaves" \
@@ -1031,7 +1036,7 @@ if [[ "${REFUSE_OUT}" != *"${CONSUMER}"* ]]; then
   fail "Phase 7b: the output never names ${CONSUMER} — the capture is empty or the run never reached it"
 fi
 # The cross-stack remedy arm of the redacted-read refusal (src/deployment/
-# deploy-engine/masking.ts, refuseRedactedAttributeReads).
+# deploy-engine/masking/noecho-attributes.ts, refuseRedactedAttributeReads).
 for needle in "Cannot resolve" "must deploy in ONE run"; do
   if [[ "${REFUSE_OUT}" != *"${needle}"* ]]; then
     printf '%s\n' "${REFUSE_OUT}" >&2

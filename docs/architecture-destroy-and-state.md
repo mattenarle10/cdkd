@@ -66,6 +66,13 @@ The order comes from two sources:
 - **The recorded dependencies.** Each resource in state lists the logical ids
   it depends on. cdkd rebuilds the dependency graph from those lists and walks
   it in reverse, so a resource is deleted before the resources it depends on.
+  Every successful deploy rewrites those lists from the template it deployed,
+  including for resources it left unchanged, so a `DependsOn` change alone is
+  recorded too. In a nested stack, an unchanged resource first only loses the
+  ids its template no longer lists, and gains the new ones once the top-level
+  deploy succeeds. If the top-level deploy fails and its revert of the nested
+  stack completes, the removed ids come back. Neither change is written when
+  it would make the recorded dependencies circular.
 - **Rules by resource type.** AWS enforces some delete orders that no
   reference in the template expresses. For example, a Lambda function in a VPC
   leaves a network interface in its subnet for some time after the function is
@@ -115,7 +122,8 @@ A command that changes a stack first takes the stack's lock, so that two
 commands cannot change the same stack at the same time. The lock is the S3
 object `lock.json`, and cdkd writes it with conditional requests. S3 itself
 refuses the request when the condition does not hold, which is why no separate
-lock service is needed. The code is in `src/state/lock-manager.ts`.
+lock service is needed. The code is in `src/state/lock-manager.ts` and its
+`src/state/lock-manager/` modules.
 
 | Step | Request | Succeeds only when |
 | --- | --- | --- |

@@ -57,6 +57,19 @@ export const CALL_ROOTS: Record<string, CallRoots> = {
       PutNotificationConfigurationCommand: PER_ITEM('NotificationConfigurations', 'TopicARN'),
     },
   },
+  'AWS::EC2::Instance': {
+    repeated: {
+      // go-to-k/cdkd#5630.
+      AttachVolumeCommand: PER_ITEM('Volumes', 'VolumeId'),
+    },
+  },
+  'AWS::Connect::Instance': {
+    roots: {
+      // One call per Attributes member, naming it in AttributeType.
+      UpdateInstanceAttributeCommand: (input) =>
+        String(input['AttributeType']).toLowerCase().replaceAll('_', '-'),
+    },
+  },
   'AWS::DynamoDB::Table': {
     roots: {
       PutResourcePolicyCommand: tableOrStream,
@@ -89,9 +102,25 @@ export const CALL_ROOTS: Record<string, CallRoots> = {
         'a restore sends CloudFormation\'s own follow-up and the declared values it drops in separate calls, so a refusal of the second only warns',
     },
   },
+  'AWS::RDS::DBCluster': {
+    repeated: {
+      AddRoleToDBClusterCommand: PER_ITEM('AssociatedRoles', 'RoleArn'),
+    },
+  },
+  'AWS::RDS::DBInstance': {
+    repeated: {
+      AddRoleToDBInstanceCommand: PER_ITEM('AssociatedRoles', 'RoleArn'),
+    },
+  },
   'AWS::EC2::NatGateway': {
     repeated: {
       AssociateNatGatewayAddressCommand: PER_ITEM('AvailabilityZoneAddresses', 'address'),
+    },
+  },
+  'AWS::EC2::Subnet': {
+    repeated: {
+      ModifySubnetAttributeCommand:
+        'one call per attribute (MapPublicIpOnLaunch, EnableDns64), each sending only its own member, which the chain names',
     },
   },
   'AWS::EC2::VPC': {
@@ -136,6 +165,16 @@ export const CALL_ROOTS: Record<string, CallRoots> = {
       PutUserPolicyCommand: PER_ITEM('Policies', 'PolicyName'),
     },
   },
+  'AWS::ElasticLoadBalancingV2::ListenerCertificate': {
+    repeated: {
+      AddListenerCertificatesCommand: PER_ITEM('Certificates', 'CertificateArn'),
+    },
+  },
+  'AWS::EC2::VPNGatewayRoutePropagation': {
+    repeated: {
+      EnableVgwRoutePropagationCommand: PER_ITEM('RouteTableIds', 'RouteTableId'),
+    },
+  },
   'AWS::IAM::UserToGroupAddition': {
     repeated: {
       AddUserToGroupCommand: PER_ITEM('Users', 'UserName'),
@@ -169,6 +208,12 @@ export const CALL_ROOTS: Record<string, CallRoots> = {
       SetTopicAttributesCommand:
         'one call per attribute, each naming it in AttributeName, which the keyed-entry match requires the value to land under',
       SubscribeCommand: PER_ITEM('Subscription', 'Endpoint'),
+    },
+  },
+  'AWS::SNS::Subscription': {
+    repeated: {
+      SetSubscriptionAttributesCommand:
+        'one call per attribute (go-to-k/cdkd#7677 sends the scope beside the policy), each naming it in AttributeName, which the keyed-entry match requires the value to land under',
     },
   },
   'AWS::SNS::TopicPolicy': {

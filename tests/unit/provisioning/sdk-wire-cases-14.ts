@@ -25,7 +25,6 @@ import { ResourceUpdateNotSupportedError } from '../../../src/utils/error-handle
  */
 const fresh = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
 
-const SRC = 'lambda-eventsource-provider.ts';
 const UUID = '11111111-2222-3333-4444-555555555555';
 const SQS_ARN = `arn:aws:sqs:us-east-1:${ACCOUNT}:queue`;
 const DLQ_ARN = `arn:aws:sqs:us-east-1:${ACCOUNT}:dlq`;
@@ -121,7 +120,7 @@ const SELF_MANAGED_KAFKA_BAG: Bag = {
   ProvisionedPollerConfig: { MinimumPollers: 1, MaximumPollers: 3 },
 };
 
-/** Bisect on a Kafka mapping that leaves provisioned mode (#1160, the kept-with-warning arm). */
+/** Bisect on a Kafka mapping with no recorded ProvisionedPollerConfig: the removal resets it (go-to-k/cdkd#7727). */
 const SELF_MANAGED_KAFKA_ON_DEMAND_BAG: Bag = {
   FunctionName: 'fn',
   SelfManagedEventSource: { Endpoints: { KafkaBootstrapServers: ['b1:9092'] } },
@@ -164,32 +163,32 @@ const DOCUMENTDB_BAG: Bag = {
 
 /**
  * `update()` builds each of these blocks from the desired bag alone and sends
- * it whole (${SRC}:1113-1154, 1189-1202); the previous side is read only for
- * a removal of the WHOLE block (the reset arms, ${SRC}:1219-1243). So a
+ * it whole (lambda-eventsource/update.ts, applyUpdate); the previous side is read only for
+ * a removal of the WHOLE block (the reset arms in applyUpdate). So a
  * member dropped from inside a still-declared block reaches the wire through
  * `next` (its `update-add` probe observes it), and varying `prev` alone sends
  * the same request.
  */
 const wholeFromNext = (top: string): string =>
-  `${top} is sent whole from the desired bag (${SRC}:1113-1154, 1189-1202), so the removal reaches the wire through next, which update-add observes; prev is read only when the whole block is removed (${SRC}:1219-1243)`;
+  `${top} is sent whole from the desired bag (lambda-eventsource/update.ts, applyUpdate), so the removal reaches the wire through next, which update-add observes; prev is read only when the whole block is removed (the reset arms in applyUpdate)`;
 
 /** `update-remove:<path>` -> `wholeFromNext(top)` for every path under `top` in `bag`. */
 const underWhole = (bag: Bag, top: string): Record<string, string> =>
   Object.fromEntries(paths(bag[top], [top]).map((p) => [`update-remove:${p.join('.')}`, wholeFromNext(top)]));
 
 const FUNCTION_NAME_REQUIRED =
-  `FunctionName is required by the CloudFormation schema, so no template drops it; update() names the function from the desired bag only (${SRC}:1109-1112)`;
+  `FunctionName is required by the CloudFormation schema, so no template drops it; update() names the function from the desired bag only (lambda-eventsource/update.ts, applyUpdate)`;
 
 const NO_FUNCTION_NAME: Record<string, Throw> = {
   'create:FunctionName': {
-    why: `create() refuses a mapping with no FunctionName before any call (${SRC}:726-733)`,
+    why: `create() refuses a mapping with no FunctionName before any call (lambda-eventsource/create.ts, create)`,
     says: /FunctionName is required for event source mapping/,
   },
 };
 
 /** A Value-less tag is accepted (DBPROXY_TAG_OPTIONS); a Key-less one is refused (go-to-k/cdkd#3994). */
 const TAG_KEY_REFUSED: Throw = {
-  why: `a Tags entry without its Key is refused before any call (${SRC}:716-724, 1015-1023, go-to-k/cdkd#3994)`,
+  why: `a Tags entry without its Key is refused before any call (lambda-eventsource/create.ts, create; lambda-eventsource/update.ts, update; go-to-k/cdkd#3994)`,
   says: /is not a list of tags with a non-empty string Key/,
 };
 const TAG_KEY_THROWS: Record<string, Throw> = Object.fromEntries(
@@ -198,20 +197,47 @@ const TAG_KEY_THROWS: Record<string, Throw> = Object.fromEntries(
   )
 );
 
+const SOURCE_ACCESS_KEPT = `kept on removal: CloudFormation keeps the live list when the template removes it (real CloudFormation A/B on a self-managed Kafka mapping, go-to-k/cdkd#7538), so update() sends nothing; only a rollback revert puts back the observed list (lambda-eventsource/source-access-restore.ts)`;
+
+/** go-to-k/cdkd#7538: CloudFormation's handler re-creates the mapping for this removal and the create is refused (409). */
+const KAFKA_BLOCK_REFUSED = (key: string): Throw => ({
+  why: `removing ${key} with its ConsumerGroupId fails in CloudFormation (real A/B: the handler re-creates the mapping and the create is refused while it exists), so update() refuses it before any call (lambda-eventsource/update.ts, update; go-to-k/cdkd#7538)`,
+  says: new RegExp(`${key} \\(with its ConsumerGroupId\\) cannot be removed`),
+});
+
 const CONSUMER_GROUP_KEPT =
-  `ConsumerGroupId is sent on update only when declared and changed (${SRC}:366-368): UpdateEventSourceMapping refuses the member even unchanged (measured live, ${SRC}:337-342), so no request can carry its removal; CFn unmeasured for the removal`;
+  `ConsumerGroupId is sent on update only when declared and changed (lambda-eventsource/shared.ts, kafkaConfigForUpdate): UpdateEventSourceMapping refuses the member even unchanged (measured live, lambda-eventsource/shared.ts, kafkaConfigForUpdate), so no request can carry its removal; CFn unmeasured for the removal`;
 
 const DOCUMENTDB_UNCHANGEABLE = (member: string): string =>
-  `UpdateEventSourceMapping refuses DocumentDBEventSourceConfig.${member} even unchanged, and CloudFormation sends FullDocument alone, leaving it as it is (CloudFormation A/B, #1160, ${SRC}:377-399); update() sends the same and warns (${SRC}:1155-1165)`;
+  `UpdateEventSourceMapping refuses DocumentDBEventSourceConfig.${member} even unchanged, and CloudFormation sends FullDocument alone, leaving it as it is (CloudFormation A/B, #1160, lambda-eventsource/shared.ts, documentDbConfigForUpdate); update() sends the same and warns (lambda-eventsource/update.ts, applyUpdate)`;
+
+/**
+ * The settle wait after a create / update reads the mapping until it holds the
+ * state the call asked for (go-to-k/cdkd#7132): the fake answers `Disabled`
+ * once a call sent `Enabled: false`, else `Enabled`.
+ */
+function armSettledMapping(): void {
+  let enabled: boolean | undefined;
+  const noteEnabled = (input: Record<string, unknown>): Record<string, unknown> => {
+    if (typeof input['Enabled'] === 'boolean') enabled = input['Enabled'];
+    return {};
+  };
+  setOutputOverrides({
+    CreateEventSourceMappingCommand: noteEnabled,
+    UpdateEventSourceMappingCommand: noteEnabled,
+    GetEventSourceMappingCommand: () => ({ State: enabled === false ? 'Disabled' : 'Enabled' }),
+  });
+}
 
 const ESM_CASE: TypeCase = {
   resourceType: 'AWS::Lambda::EventSourceMapping',
   provider: () => new LambdaEventSourceMappingProvider(),
   physicalId: UUID,
+  arm: armSettledMapping,
   createOnly: new Set([...createOnlyOf('AWS::Lambda::EventSourceMapping'), ...UPDATE_REFUSED]),
   exempt: {},
   nestedExempt: {
-    'SelfManagedKafkaEventSourceConfig.ConsumptionMode': `UpdateEventSourceMapping refuses a change (measured live, ${SRC}:277-291, issue #3850), so update() refuses it before any call and never names the member; create sends it, pinned by lambda-eventsource-provider-consumption-mode.test.ts`,
+    'SelfManagedKafkaEventSourceConfig.ConsumptionMode': `UpdateEventSourceMapping refuses a change (measured live, lambda-eventsource/shared.ts, KAFKA_CONSUMPTION_MODE_KEY, issue #3850), so update() refuses it before any call and never names the member; create sends it, pinned by lambda-eventsource-provider-consumption-mode.test.ts`,
   },
   targets: [
     {
@@ -238,7 +264,8 @@ const ESM_CASE: TypeCase = {
         ...underWhole(SQS_BAG, 'MetricsConfig'),
         ...underWhole(SQS_BAG, 'ScalingConfig'),
         ...underWhole(SQS_BAG, 'ProvisionedPollerConfig'),
-        'update-remove:ProvisionedPollerConfig': `kept on an SQS mapping: CloudFormation sends nothing for the removal and the poller config stays (CloudFormation A/B, #1160, ${SRC}:1291-1292, 1386-1390)`,
+        'update-remove:ProvisionedPollerConfig': `kept on an SQS mapping: CloudFormation sends nothing for the removal and the poller config stays (CloudFormation A/B, #1160, lambda-eventsource/update.ts, applyUpdate)`,
+        'update-remove:KmsKeyArn': `kept on removal: CloudFormation keeps the live key when the template removes it (real CloudFormation A/B on an SQS mapping, go-to-k/cdkd#7538), so update() sends nothing; only a rollback revert puts back the observed value (lambda-eventsource/kms-restore.ts)`,
       },
       expectedRemovalThrows: { ...NO_FUNCTION_NAME, ...TAG_KEY_THROWS },
     },
@@ -247,7 +274,9 @@ const ESM_CASE: TypeCase = {
       bag: fresh(KINESIS_BAG),
       expectedSilent: {
         'update-remove:FunctionName': FUNCTION_NAME_REQUIRED,
-        ...underWhole(KINESIS_BAG, 'DestinationConfig'),
+        // DestinationConfig is not sent whole from next: a desired block naming
+        // no destination reads prev, which decides clear or omit (#6777), so its
+        // member removals reach the wire through update-remove.
         ...underWhole(KINESIS_BAG, 'FunctionResponseTypes'),
       },
       expectedRemovalThrows: NO_FUNCTION_NAME,
@@ -266,18 +295,21 @@ const ESM_CASE: TypeCase = {
         ...underWhole(SELF_MANAGED_KAFKA_BAG, 'LoggingConfig'),
         ...underWhole(SELF_MANAGED_KAFKA_BAG, 'ProvisionedPollerConfig'),
         ...underWhole(SELF_MANAGED_KAFKA_BAG, 'SourceAccessConfigurations'),
-        'update-remove:MaximumBatchingWindowInSeconds': `kept on a Kafka mapping: the 500 ms default cannot be restored through UpdateEventSourceMapping, and CloudFormation keeps the value (CloudFormation A/B, #1160, ${SRC}:1266-1278)`,
-        'update-remove:MaximumRetryAttempts': `kept on a Kafka mapping with a warning naming it (${SRC}:1346-1355, 1368-1377): the stream-numeric resets are gated to Kinesis / DynamoDB (${SRC}:1259-1264); CFn unmeasured`,
+        'update-remove:SourceAccessConfigurations': SOURCE_ACCESS_KEPT,
+        'update-remove:MaximumBatchingWindowInSeconds': `kept on a Kafka mapping: the 500 ms default cannot be restored through UpdateEventSourceMapping, and CloudFormation keeps the value (CloudFormation A/B, #1160, lambda-eventsource/update.ts, applyUpdate)`,
+        'update-remove:MaximumRetryAttempts': `kept on a Kafka mapping with a warning naming it (lambda-eventsource/update.ts, applyUpdate): the stream-numeric resets are gated to Kinesis / DynamoDB (lambda-eventsource/shared.ts, KINDS_WITH_STREAM_NUMERICS); CFn unmeasured`,
         'update-remove:SelfManagedKafkaEventSourceConfig.ConsumerGroupId': CONSUMER_GROUP_KEPT,
       },
-      expectedRemovalThrows: NO_FUNCTION_NAME,
+      expectedRemovalThrows: {
+        ...NO_FUNCTION_NAME,
+        'update-remove:SelfManagedKafkaEventSourceConfig': KAFKA_BLOCK_REFUSED('SelfManagedKafkaEventSourceConfig'),
+      },
     },
     {
       name: 'self-managed Kafka, on-demand mode',
       bag: fresh(SELF_MANAGED_KAFKA_ON_DEMAND_BAG),
       expectedSilent: {
         'update-remove:FunctionName': FUNCTION_NAME_REQUIRED,
-        'update-remove:BisectBatchOnFunctionError': `kept with a warning while the Kafka mapping declares no ProvisionedPollerConfig: Kafka takes it in provisioned mode only, so a reset could make AWS refuse the whole update (${SRC}:1310-1324); CFn unmeasured`,
       },
       expectedRemovalThrows: NO_FUNCTION_NAME,
     },
@@ -288,7 +320,10 @@ const ESM_CASE: TypeCase = {
         'update-remove:FunctionName': FUNCTION_NAME_REQUIRED,
         'update-remove:AmazonManagedKafkaEventSourceConfig.ConsumerGroupId': CONSUMER_GROUP_KEPT,
       },
-      expectedRemovalThrows: NO_FUNCTION_NAME,
+      expectedRemovalThrows: {
+        ...NO_FUNCTION_NAME,
+        'update-remove:AmazonManagedKafkaEventSourceConfig': KAFKA_BLOCK_REFUSED('AmazonManagedKafkaEventSourceConfig'),
+      },
     },
     {
       name: 'Amazon MQ',
@@ -296,6 +331,7 @@ const ESM_CASE: TypeCase = {
       expectedSilent: {
         'update-remove:FunctionName': FUNCTION_NAME_REQUIRED,
         ...underWhole(MQ_BAG, 'SourceAccessConfigurations'),
+        'update-remove:SourceAccessConfigurations': SOURCE_ACCESS_KEPT,
       },
       expectedRemovalThrows: NO_FUNCTION_NAME,
     },
@@ -305,6 +341,7 @@ const ESM_CASE: TypeCase = {
       expectedSilent: {
         'update-remove:FunctionName': FUNCTION_NAME_REQUIRED,
         ...underWhole(DOCUMENTDB_BAG, 'SourceAccessConfigurations'),
+        'update-remove:SourceAccessConfigurations': SOURCE_ACCESS_KEPT,
         'update-add:DocumentDBEventSourceConfig.DatabaseName': DOCUMENTDB_UNCHANGEABLE('DatabaseName'),
         'update-remove:DocumentDBEventSourceConfig.DatabaseName':
           DOCUMENTDB_UNCHANGEABLE('DatabaseName'),
@@ -315,8 +352,8 @@ const ESM_CASE: TypeCase = {
           DOCUMENTDB_UNCHANGEABLE('CollectionName'),
         'update-vary:DocumentDBEventSourceConfig.CollectionName':
           DOCUMENTDB_UNCHANGEABLE('CollectionName'),
-        'update-remove:DocumentDBEventSourceConfig.FullDocument': `kept with a warning: a block that drops FullDocument sends none, and CloudFormation keeps the live value (CloudFormation A/B, #1160, ${SRC}:388-391, 1166-1169)`,
-        'update-remove:DocumentDBEventSourceConfig': `kept with a warning: CloudFormation sends no DocumentDBEventSourceConfig when the block is removed, and the live block stays (CloudFormation A/B, #1160, ${SRC}:388-391, 1402-1409)`,
+        'update-remove:DocumentDBEventSourceConfig.FullDocument': `kept with a warning: a block that drops FullDocument sends none, and CloudFormation keeps the live value (CloudFormation A/B, #1160, lambda-eventsource/shared.ts, documentDbConfigForUpdate; lambda-eventsource/update.ts, applyUpdate)`,
+        'update-remove:DocumentDBEventSourceConfig': `kept with a warning: CloudFormation sends no DocumentDBEventSourceConfig when the block is removed, and the live block stays (CloudFormation A/B, #1160, lambda-eventsource/shared.ts, documentDbConfigForUpdate; lambda-eventsource/update.ts, applyUpdate)`,
       },
       expectedRemovalThrows: NO_FUNCTION_NAME,
     },

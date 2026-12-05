@@ -89,6 +89,10 @@
       "description": "DeletionPolicy: Snapshot pre-delete machinery for the CC-routed name-keyed snapshot APIs (issue #1353): Redshift Cluster CreateClusterSnapshot + ElastiCache ReplicationGroup CreateSnapshot, both waited to available before the delete."
     },
     {
+      "tag": "deploy-force-quit-rollback",
+      "description": "Force-quit (two SIGINTs) and a closed terminal (a killed pseudo-terminal: SIGHUP, then EIO on every write) mid-deploy (#6894) — while a custom resource's 90 s update is in flight, the deploy exits after writing an `interrupted` rollback-journal segment (the completed updates, plus the in-flight custom resource as a failed operation); `cdkd force-unlock` + `cdkd rollback --force` put the SSM parameter, the SQS queue's visibility timeout and the Lambda environment back to v1."
+    },
+    {
       "tag": "deployment-events",
       "description": "Structured deployment events to S3 + `cdkd events` command (issue #808): per-run `deployments/{runId}.jsonl` + `index.json` (separate key family from state.json, no schema bump), events survive `cdkd destroy`, and carry error + metadata ONLY (no resource properties / secrets)."
     },
@@ -99,6 +103,14 @@
     {
       "tag": "destroy-interrupt",
       "description": "Graceful SIGINT on destroy (#816 — first Ctrl-C drains in-flight deletes, flushes trimmed state, releases the lock, exits non-zero; no 30m stranded lock) + Custom Resource replay fail-fast on re-run (#804 — the CR delete does NOT stall ~10 minutes invoking GetFunction against the already-deleted backing Lambda; the re-run resumes cleanly and quickly)."
+    },
+    {
+      "tag": "destroy-manifest-dependents",
+      "description": "Destroy along the cloud assembly's stack dependencies (issue #6115): a dependency that is NOT an `Fn::ImportValue` -- a `crossRegionReferences` strong reference (CDK's `Custom::CrossRegionExportWriter` / `Reader`) or an explicit `addDependency()` -- widens `cdkd destroy <producer>` to the deployed dependents and destroys them first; `-e` / `--exclusively` keeps to the named stacks, and two named stacks are destroyed dependent first."
+    },
+    {
+      "tag": "destroy-targeted-region",
+      "description": "Destroy acts only in the region it targets (issue #7430): a stack pinned to `env.region`, or an env-agnostic stack with a named `--region`, whose name has state only in ANOTHER region is skipped with a warning and that deployment is left untouched, as `cdk destroy` finds no stack there; destroying from the deployed region still removes it."
     },
     {
       "tag": "docker-image-asset-ecr-publish",
@@ -305,6 +317,10 @@
       "description": "deploy-engine ROLLBACK path on a RICH multi-resource stack (VPC+SG+IAM Role+Lambda-in-VPC+SSM Parameter): a self-contained env-gated (`ROLLBACK_INTEG_FAIL`) failing SQS Queue (out-of-range messageRetentionPeriod) wired to depend on the fast siblings forces a deploy failure AFTER siblings complete; verify.sh asserts the completed siblings are rolled back (no orphan VPC/SG/ENI/Role/Lambda/SSM, state empty) and the #808 events captured RESOURCE_FAILED + ROLLBACK_* + RUN_FINISHED=FAILED."
     },
     {
+      "tag": "rollback-recreate-drift-baseline",
+      "description": "A rollback that RE-CREATES a resource records the re-created copy's drift baseline (issue #7129). A Route 53 CNAME renamed in a failing deploy is replaced delete-first inside the provider's update, so both the automatic rollback and `cdkd rollback` (from a --no-rollback journal) re-create the old record from its recorded properties, whose `TTL` CDK spells as the string \"300\". verify.sh asserts the reverse replacement ran (the premise), the live zone holds the old name only, the re-created record's `observedProperties.TTL` is the number 300, and `cdkd drift` is clean after each rollback."
+    },
+    {
       "tag": "rollback-replacement-updatereplacepolicy-retain",
       "description": "Replacement rollback under `UpdateReplacePolicy: Retain` keeps the replacement's NEW physical copy (issue #2598). A live CloudFormation A/B (us-east-1, 2026-09-05) settled which attribute governs that delete: `UpdateReplacePolicy` does (DELETE_SKIPPED, new copy orphaned OUT of the stack) and `DeletionPolicy` does not (DELETE_COMPLETE) — so the fixture carries THREE `AWS::SSM::Parameter` subjects, one per row: RetainParam (UpdateReplacePolicy Retain, no DeletionPolicy — new copy must SURVIVE), ControlParam (no policies — new copy must be DELETED), DeletionPolicyParam (DeletionPolicy Retain only — new copy must be DELETED too, the row that refutes 'DeletionPolicy governs it'). All three rename their create-only `Name` in one deploy whose failing SQS queue DependsOn all of them, so every replacement COMPLETES and the rollback classifies each as a replacement; `--force-stateful-recreation` is required because AWS::SSM::Parameter is in STATEFUL_TYPES (the Retain arm is exempt from that guard and unaffected by the flag). verify.sh asserts the deploy engine ORPHANED the old retain copy, the rollback took reverse-replacement-readopt, the new retain copy is ALIVE in SSM while both control copies are GONE, and state names every OLD copy and the survivor NOWHERE. The load-bearing assertion is on the DURABLE channel rather than the log: a rollback runs during an already-failing deploy, usually non-TTY with the log discarded, so `cdkd events --run <failed> --format json` must show the retained subject's ROLLBACK_RESOURCE_SUCCEEDED carrying the survivor's `physicalId`, a `reason` naming both ids, and `provisionedBy` — while BOTH control rows carry neither field (an unconditional physicalId would point a cleanup pass at the resource the rollback just deleted). The warn grep is kept as the interactive-user channel, with a sentinel so a reworded message fails loudly instead of going blind. Finally, `cdkd destroy` must remove the tracked copies while leaving the untracked survivor standing — which the fixture then deletes itself, since Retain means cdkd will not clean up after it. Distinct from `rollback-replay-effective-properties`, which reaches the same reverse-replacement branch but only ever in its DELETE polarity: no other rollback fixture declares UpdateReplacePolicy: Retain on a replaced resource."
     },
@@ -313,8 +329,12 @@
       "description": "Reverse-replacement rollback records the replay-CREATE's `effectiveProperties` (issue #1682). Distinct from `rollback-failure-injection`, which rolls back CREATEs (a delete): here the resource is REPLACED before the failure, so rollback re-creates the OLD one from `previousState.properties` — a cdkd STATE record, which can carry a malformed block an older binary wrote and which the provider WARNS about and SUBSTITUTES (the #1544 replayWarn downgrade) rather than refusing. Pre-fix the engine typed that call's result as `{physicalId, attributes?}` and rebuilt the record from `prev.properties`, discarding the substitution. The vehicle is `AWS::EC2::Route` rather than the `AWS::S3::Bucket` #1682 names, because a bucket's reverse-replacement re-create must re-acquire a just-deleted GLOBALLY unique name whose release is not immediate (flaky for an unrelated reason), while a route's `<RouteTableId>|<Destination>` identity is stack-scoped and deterministic; `createRoute`'s multi-destination warn arm is gated on the same `CreateContext.replayingState` flag, so the engine path is identical. verify.sh deploys v1, injects a second destination key into the state record, flips the create-only destination with a failure wired AFTER the route (so rollback classifies reverse-replacement, asserted via the substitution warning), then asserts the post-rollback record restored the v1 destination and DROPPED the injected key, that two consecutive `cdkd drift` runs converge, and that destroy leaves 0 orphans."
     },
     {
+      "tag": "rollback-restore-drift-baseline",
+      "description": "An automatic rollback that restores an UPDATED resource in place re-reads its drift baseline (issue #6526). An S3 bucket's lifecycle rule declared without an `Id` gets a fresh S3-generated id on the restore's re-PUT; verify.sh asserts the id changed (the premise), the restored record's `observedProperties` holds the new id, and `cdkd drift` after the rollback is clean."
+    },
+    {
       "tag": "rollback-reverse-replacement-explicit-name-rewrite",
-      "description": "`cdkd rollback` reverse-replacement of an EXPLICITLY named resource whose provider rewrites even a user-supplied name (IAM Role via `generateResourceNameWithFallback`), under the user-supplied-name prefix flag the failed deploy recorded in its journal segment (issue #4018). The re-create must ask AWS for exactly the name the deploy sent (the bare name by default, `<stack>-<name>` for a deploy with --prefix-user-supplied-names, whatever the rollback's own environment says), and a squatter already holding that name must be REFUSED by the rewritten-name holder proof with nothing deleted (issue #4010), then succeed once the squatter is gone; an in-place UPDATE revert of the same role must stay in place (same RoleId, no prefixed role). Pass condition = the journal segment's recorded flag read raw from S3, the refusal naming the sent name, and every restored/deleted role name read back from IAM."
+      "description": "`cdkd rollback` reverse-replacement of an EXPLICITLY named resource whose provider rewrites even a user-supplied name (IAM Role via `generateResourceNameWithFallback`), under the user-supplied-name prefix flag the failed deploy recorded in its journal segment (issue #4018). The re-create must ask AWS for exactly the name the deploy sent (the bare name by default, `<stack>-<name>` for a deploy with --prefix-user-supplied-names, whatever the rollback's own environment says); the old role, kept by the failed deploy until its cleanup phase (issue #6374), is deleted out of band first so the replay reaches the re-create; an automatic rollback re-adopts the kept role (same RoleId); an in-place UPDATE revert of the same role must stay in place (same RoleId, no prefixed role). Pass condition = the journal segment's recorded flag read raw from S3, the old role kept and recorded as superseded after the failed deploy, and every restored/deleted role name read back from IAM. A squatter role created out of band under the deleted old role's name (issue #4010) must be REFUSED, not re-adopted (issue #6393): the rollback compares the RoleId the stack recorded with the live one, exits non-zero naming the old role and saying its RoleId differs, and leaves the squatter (same RoleId), the new role, state and the journal untouched."
     },
     {
       "tag": "rollback-reverse-replacement-name-cooldown",
@@ -408,6 +428,11 @@
       "scenarios": []
     },
     {
+      "name": "alb-listener-rule-update",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
       "name": "api-cognito",
       "annotated": true,
       "scenarios": []
@@ -434,6 +459,16 @@
     {
       "name": "apigw-gateway-response",
       "annotated": true,
+      "scenarios": []
+    },
+    {
+      "name": "apigw-restapi-spec",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "apigw-stage-api-replacement",
+      "annotated": false,
       "scenarios": []
     },
     {
@@ -467,8 +502,33 @@
       "scenarios": []
     },
     {
+      "name": "appconfig-environment-delete-protection",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
       "name": "appsync",
       "annotated": true,
+      "scenarios": []
+    },
+    {
+      "name": "appsync-schema-update-drift",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "asg-destroy-running-instances",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "asg-rolling-signals",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "asg-update-policy",
+      "annotated": false,
       "scenarios": []
     },
     {
@@ -494,6 +554,16 @@
       ]
     },
     {
+      "name": "athena-workgroup-recursive-delete",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "athena-workgroup-update",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
       "name": "aws-custom-resource",
       "annotated": false,
       "scenarios": []
@@ -511,6 +581,11 @@
     {
       "name": "batch",
       "annotated": true,
+      "scenarios": []
+    },
+    {
+      "name": "batch-jobdefinition-ref",
+      "annotated": false,
       "scenarios": []
     },
     {
@@ -559,6 +634,11 @@
       "scenarios": []
     },
     {
+      "name": "budgets-action",
+      "annotated": true,
+      "scenarios": []
+    },
+    {
       "name": "cache-streaming",
       "annotated": true,
       "scenarios": []
@@ -579,6 +659,16 @@
       "scenarios": []
     },
     {
+      "name": "cc-api-lookup",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "cc-ec2-volume-iops",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
       "name": "cc-final-snapshot-handlers",
       "annotated": false,
       "scenarios": []
@@ -586,6 +676,21 @@
     {
       "name": "cc-getatt-readback",
       "annotated": true,
+      "scenarios": []
+    },
+    {
+      "name": "cc-glue-catalog-encryption",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "cc-nested-create-only-update",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "cc-patch-absent-key",
+      "annotated": false,
       "scenarios": []
     },
     {
@@ -604,7 +709,72 @@
       "scenarios": []
     },
     {
+      "name": "cc-scheduled-action-rhp-revert",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
       "name": "cc-to-sdk-reroute",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "cc-to-sdk-reroute-cloudfront-distribution",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "cc-to-sdk-reroute-common-types",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "cc-to-sdk-reroute-common-types-10",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "cc-to-sdk-reroute-common-types-11",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "cc-to-sdk-reroute-common-types-12",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "cc-to-sdk-reroute-common-types-2",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "cc-to-sdk-reroute-common-types-3",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "cc-to-sdk-reroute-common-types-4",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "cc-to-sdk-reroute-common-types-5",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "cc-to-sdk-reroute-common-types-6",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "cc-to-sdk-reroute-common-types-7",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "cc-to-sdk-reroute-common-types-8",
       "annotated": false,
       "scenarios": []
     },
@@ -624,7 +794,22 @@
       "scenarios": []
     },
     {
+      "name": "cc-to-sdk-reroute-rest-api",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "cc-to-sdk-reroute-vpc-endpoint",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
       "name": "cc-write-only-create-only",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "cc-write-only-secret-version",
       "annotated": false,
       "scenarios": []
     },
@@ -658,6 +843,11 @@
     {
       "name": "cloudwatch-anomaly-detector",
       "annotated": true,
+      "scenarios": []
+    },
+    {
+      "name": "cloudwatch-metric-stream-default-name",
+      "annotated": false,
       "scenarios": []
     },
     {
@@ -701,8 +891,18 @@
       "scenarios": []
     },
     {
+      "name": "cognito-remove-protection-temp-password",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
       "name": "cognito-resource-server",
       "annotated": true,
+      "scenarios": []
+    },
+    {
+      "name": "cognito-schema-rollback",
+      "annotated": false,
       "scenarios": []
     },
     {
@@ -737,12 +937,22 @@
       ]
     },
     {
+      "name": "connect-instance",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
       "name": "context-test",
       "annotated": true,
       "scenarios": []
     },
     {
       "name": "created-before-failure-revert",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "creation-policy-cfn-init",
       "annotated": false,
       "scenarios": []
     },
@@ -777,11 +987,26 @@
       ]
     },
     {
+      "name": "cross-stack-early-delete-consumer",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "cross-stack-export-in-use",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
       "name": "cross-stack-references",
       "annotated": true,
       "scenarios": [
         "multi-stack-getstackoutput"
       ]
+    },
+    {
+      "name": "cross-stack-replace-consumer-rollback",
+      "annotated": false,
+      "scenarios": []
     },
     {
       "name": "cross-stack-secret-import",
@@ -806,6 +1031,16 @@
     },
     {
       "name": "custom-resource-noecho-nested",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "custom-resource-payload-types",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "custom-resource-physid-replace",
       "annotated": false,
       "scenarios": []
     },
@@ -837,6 +1072,11 @@
     {
       "name": "data-pipeline",
       "annotated": true,
+      "scenarios": []
+    },
+    {
+      "name": "datasync-location-role",
+      "annotated": false,
       "scenarios": []
     },
     {
@@ -875,11 +1115,31 @@
       ]
     },
     {
+      "name": "depends-on-flip",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "deploy-first-force-quit",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "deploy-force-quit-rollback",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
       "name": "deployment-events",
       "annotated": true,
       "scenarios": [
         "deployment-events"
       ]
+    },
+    {
+      "name": "destroy-cr-provider-log-group",
+      "annotated": false,
+      "scenarios": []
     },
     {
       "name": "destroy-data-guard",
@@ -903,9 +1163,28 @@
       ]
     },
     {
+      "name": "destroy-manifest-deps",
+      "annotated": true,
+      "scenarios": [
+        "destroy-manifest-dependents"
+      ]
+    },
+    {
       "name": "destroy-nested-cross-region",
       "annotated": false,
       "scenarios": []
+    },
+    {
+      "name": "destroy-network-gaps",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "destroy-targeted-region",
+      "annotated": true,
+      "scenarios": [
+        "destroy-targeted-region"
+      ]
     },
     {
       "name": "diff-fail-on-destructive",
@@ -915,6 +1194,21 @@
     {
       "name": "diff-intrinsic-target-change",
       "annotated": true,
+      "scenarios": []
+    },
+    {
+      "name": "diff-orphan-retained-removal",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "diff-prefix-migration",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "diff-superseded-old-copy",
+      "annotated": false,
       "scenarios": []
     },
     {
@@ -950,6 +1244,21 @@
       ]
     },
     {
+      "name": "drift-cc-read-only-props",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "drift-ecs-capacity-association",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "drift-json-string-content",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
       "name": "drift-revert",
       "annotated": true,
       "scenarios": [
@@ -965,11 +1274,66 @@
       ]
     },
     {
+      "name": "drift-revert-autoscaling",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "drift-revert-batch-fargate",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "drift-revert-cloudfront-dependents",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "drift-revert-events-connection-basic",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "drift-revert-firehose",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "drift-revert-nested-write-only",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "drift-revert-readback-placeholders",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
       "name": "drift-revert-vpc",
       "annotated": true,
       "scenarios": [
         "drift-revert-roundtrip"
       ]
+    },
+    {
+      "name": "drift-rotation-schedule-revert",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "drift-sg-sibling-rules",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "drift-sns-sibling-subscription",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "drift-verbatim-readback",
+      "annotated": false,
+      "scenarios": []
     },
     {
       "name": "dsql",
@@ -1013,6 +1377,16 @@
       "scenarios": []
     },
     {
+      "name": "dynamodb-globaltable-unsettled-index-insights",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "dynamodb-globaltable-unsettled-replica-capacity",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
       "name": "dynamodb-gsi-update",
       "annotated": false,
       "scenarios": []
@@ -1038,12 +1412,27 @@
       "scenarios": []
     },
     {
+      "name": "dynamodb-table-policy-baseline",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
       "name": "dynamodb-tableclass-switch",
       "annotated": false,
       "scenarios": []
     },
     {
       "name": "dynamodb-ttl-attr-change",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "ec2-association-replace",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "ec2-eip-instance-association",
       "annotated": false,
       "scenarios": []
     },
@@ -1058,6 +1447,11 @@
       "scenarios": []
     },
     {
+      "name": "ec2-instance-volume-attachment-drift",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
       "name": "ec2-route-targets",
       "annotated": false,
       "scenarios": []
@@ -1068,8 +1462,18 @@
       "scenarios": []
     },
     {
+      "name": "ec2-subnet-dns64",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
       "name": "ec2-vpc",
       "annotated": true,
+      "scenarios": []
+    },
+    {
+      "name": "ec2-vpc-endpoint",
+      "annotated": false,
       "scenarios": []
     },
     {
@@ -1093,6 +1497,11 @@
       "scenarios": []
     },
     {
+      "name": "ecs-cluster-capacity-settings",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
       "name": "ecs-fargate",
       "annotated": true,
       "scenarios": []
@@ -1104,6 +1513,16 @@
     },
     {
       "name": "ecs-schedule-targets",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "ecs-service-circuit-breaker-rollback",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "ecs-service-default-desired-count",
       "annotated": false,
       "scenarios": []
     },
@@ -1172,6 +1591,11 @@
       "scenarios": []
     },
     {
+      "name": "esm-replacement-rollback",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
       "name": "event-driven",
       "annotated": true,
       "scenarios": []
@@ -1226,6 +1650,20 @@
       ]
     },
     {
+      "name": "export-common-shapes",
+      "annotated": true,
+      "scenarios": [
+        "export-to-cfn-handover"
+      ]
+    },
+    {
+      "name": "export-imported-bucket-notification",
+      "annotated": true,
+      "scenarios": [
+        "export-to-cfn-handover"
+      ]
+    },
+    {
       "name": "export-nested-stack",
       "annotated": false,
       "scenarios": []
@@ -1241,12 +1679,27 @@
       "scenarios": []
     },
     {
+      "name": "final-snapshot-delete-parameters",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
       "name": "firehose-iceberg-destination",
       "annotated": false,
       "scenarios": []
     },
     {
       "name": "firehose-msk-source",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "force-delete-options",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "foreign-holder-creates",
       "annotated": false,
       "scenarios": []
     },
@@ -1278,6 +1731,11 @@
       ]
     },
     {
+      "name": "gamelift-game-server-group",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
       "name": "gc-custom-asset-names",
       "annotated": true,
       "scenarios": [
@@ -1302,7 +1760,42 @@
       "scenarios": []
     },
     {
+      "name": "getatt-appsync-s3express-s3tables",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "getatt-asg-arn-rule-name",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "getatt-cache-kinesis-lambda-ec2",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "getatt-cloudtrail-appsync",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
       "name": "getatt-fallback-guard",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "getatt-iam-waf-s3vectors-evaluator",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "getatt-rds-docdb-attributes",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "getatt-vpc-managed-policy",
       "annotated": false,
       "scenarios": []
     },
@@ -1315,7 +1808,32 @@
       ]
     },
     {
+      "name": "global-cluster-and-force-options",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "globaltable-delete-protection-preflight",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
       "name": "globaltable-fix-forward-orphan",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "globaltable-keyschema-replace",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "globaltable-stream-view-type",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "globaltable-template-baseline-drift",
       "annotated": false,
       "scenarios": []
     },
@@ -1340,6 +1858,11 @@
       "scenarios": []
     },
     {
+      "name": "held-key-rename",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
       "name": "iam-access-key",
       "annotated": true,
       "scenarios": []
@@ -1350,8 +1873,18 @@
       "scenarios": []
     },
     {
+      "name": "iam-managed-policy-outside-principal",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
       "name": "iam-oidc-provider",
       "annotated": true,
+      "scenarios": []
+    },
+    {
+      "name": "iam-policy-foreign-holder",
+      "annotated": false,
       "scenarios": []
     },
     {
@@ -1392,7 +1925,17 @@
       "scenarios": []
     },
     {
+      "name": "iam-sibling-managed-policy-drift",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
       "name": "iam-user-group-fix-forward-orphan",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "imagebuilder-infra-update",
       "annotated": false,
       "scenarios": []
     },
@@ -1462,6 +2005,27 @@
     },
     {
       "name": "import-migrate-appsync",
+      "annotated": true,
+      "scenarios": [
+        "migrate-from-cfn-handover"
+      ]
+    },
+    {
+      "name": "import-migrate-custom-resource-stackid",
+      "annotated": true,
+      "scenarios": [
+        "migrate-from-cfn-handover"
+      ]
+    },
+    {
+      "name": "import-migrate-pending-change",
+      "annotated": true,
+      "scenarios": [
+        "migrate-from-cfn-handover"
+      ]
+    },
+    {
+      "name": "import-migrate-removed-resource",
       "annotated": true,
       "scenarios": [
         "migrate-from-cfn-handover"
@@ -1547,6 +2111,11 @@
       ]
     },
     {
+      "name": "iot-topic-rule-role",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
       "name": "kinesis-esm-filter",
       "annotated": false,
       "scenarios": []
@@ -1562,6 +2131,11 @@
       "scenarios": []
     },
     {
+      "name": "lakeformation-role-switch",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
       "name": "lambda",
       "annotated": true,
       "scenarios": [
@@ -1570,6 +2144,11 @@
         "lambda-vpc-subnet-sg-deletion-order",
         "vpc-lambda-eni-release"
       ]
+    },
+    {
+      "name": "lambda-accelerator-config",
+      "annotated": false,
+      "scenarios": []
     },
     {
       "name": "lambda-alias-provisioned-concurrency",
@@ -1652,6 +2231,11 @@
       "scenarios": []
     },
     {
+      "name": "lambda-runtime-config",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
       "name": "lambda-snapstart",
       "annotated": true,
       "scenarios": []
@@ -1666,6 +2250,16 @@
     {
       "name": "lambda-versioning",
       "annotated": true,
+      "scenarios": []
+    },
+    {
+      "name": "lambda-vpc-pending-consumers",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "lambda-vpc-update-while-pending",
+      "annotated": false,
       "scenarios": []
     },
     {
@@ -1693,7 +2287,27 @@
       ]
     },
     {
+      "name": "legacy-synthesizer-assets",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "lightsail-alarm-throttle",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
       "name": "list-parameters",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "listener-cert-vgw-propagation",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "local-aws-emulator",
       "annotated": false,
       "scenarios": []
     },
@@ -1794,6 +2408,13 @@
       ]
     },
     {
+      "name": "local-invoke-nested-stack-from-state",
+      "annotated": true,
+      "scenarios": [
+        "local-from-state-substitution"
+      ]
+    },
+    {
       "name": "local-invoke-provided",
       "annotated": true,
       "scenarios": [
@@ -1866,6 +2487,11 @@
       "scenarios": []
     },
     {
+      "name": "local-start-alb-cognito-from-state",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
       "name": "local-start-alb-from-state",
       "annotated": false,
       "scenarios": []
@@ -1891,6 +2517,11 @@
       "scenarios": [
         "local-apigateway-server"
       ]
+    },
+    {
+      "name": "local-start-api-user-pool-authorizer",
+      "annotated": false,
+      "scenarios": []
     },
     {
       "name": "local-start-api-websocket",
@@ -1962,7 +2593,17 @@
       "scenarios": []
     },
     {
+      "name": "logs-delivery",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
       "name": "logs-loggroup-fix-forward-orphan",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "logs-resource-policy-drift-order",
       "annotated": false,
       "scenarios": []
     },
@@ -2027,12 +2668,37 @@
       ]
     },
     {
+      "name": "neptune-cluster-port",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
       "name": "neptune-fix-forward-orphan",
       "annotated": false,
       "scenarios": []
     },
     {
       "name": "neptune-restore",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "nested-approval-order",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "nested-child-first-deploy-failure",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "nested-cleanup-at-root",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "nested-old-copy-retry",
       "annotated": false,
       "scenarios": []
     },
@@ -2076,6 +2742,16 @@
       ]
     },
     {
+      "name": "nested-stack-transform",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "network-firewall-keep-nat-gateways",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
       "name": "nlb-quic-server-id",
       "annotated": false,
       "scenarios": []
@@ -2083,6 +2759,21 @@
     {
       "name": "nlb-source-nat",
       "annotated": true,
+      "scenarios": []
+    },
+    {
+      "name": "no-wait-agentcore-runtime-endpoint",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "no-wait-cr-nat-egress",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "no-wait-getatt-rds-endpoint",
+      "annotated": false,
       "scenarios": []
     },
     {
@@ -2097,6 +2788,11 @@
     },
     {
       "name": "noecho-parameter-masking",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "noecho-restapi-body-mac",
       "annotated": false,
       "scenarios": []
     },
@@ -2150,6 +2846,11 @@
       "scenarios": []
     },
     {
+      "name": "pipes-input-template-removal",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
       "name": "profile-region-default",
       "annotated": false,
       "scenarios": []
@@ -2177,7 +2878,52 @@
       ]
     },
     {
+      "name": "rds-dbcluster-pitr-restore",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "rds-dbinstance-additional-storage-volumes",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
       "name": "rds-dbinstance-backfill",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "rds-dbinstance-backup-replication",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "rds-dbinstance-charset-timezone",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "rds-dbinstance-getatt-attributes",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "rds-dbinstance-param-group-storage-optimization",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "rds-dbinstance-processor-features",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "rds-dbinstance-snapshot-restore",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "rds-express-cluster",
       "annotated": false,
       "scenarios": []
     },
@@ -2194,6 +2940,16 @@
       ]
     },
     {
+      "name": "rds-multiaz-cluster",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "rds-option-group-revert",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
       "name": "recreate-mixed-direction",
       "annotated": false,
       "scenarios": []
@@ -2205,6 +2961,11 @@
     },
     {
       "name": "recreate-parent-child-permission",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "recreate-renamed-logs-delivery",
       "annotated": false,
       "scenarios": []
     },
@@ -2238,12 +2999,37 @@
       ]
     },
     {
+      "name": "ref-shape-compound-cc-ids",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "ref-shape-vector-namespace-attachment",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
       "name": "refactor-command",
       "annotated": false,
       "scenarios": []
     },
     {
+      "name": "refactor-lambda-version",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
       "name": "refactor-move",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "remote-nested-stack-refusal",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "removal-delete-failure-kept",
       "annotated": false,
       "scenarios": []
     },
@@ -2270,12 +3056,47 @@
       "scenarios": []
     },
     {
+      "name": "renamed-named-table-create-advice",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "replace-delete-first-failed-rollback",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "replace-predelete-snapshot-failed-rollback",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "replace-resource-flag",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "replace-snapshot-failed-rollback",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
       "name": "replace-squatter-refusal",
       "annotated": false,
       "scenarios": []
     },
     {
       "name": "replaced-delete-failed-rollback",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "replaced-queue-topic-failed-rollback",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "replaced-user-of-removed-resource",
       "annotated": false,
       "scenarios": []
     },
@@ -2302,12 +3123,27 @@
       "scenarios": []
     },
     {
+      "name": "resource-policy-fresh-principal",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
       "name": "retain-orphan-redeploy",
       "annotated": false,
       "scenarios": []
     },
     {
       "name": "retain-orphan-secret",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "role-arn-default-region",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "rollback-attribute-only-revert",
       "annotated": false,
       "scenarios": []
     },
@@ -2346,12 +3182,40 @@
       ]
     },
     {
+      "name": "rollback-inplace-revert-order",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "rollback-lost-copy-settle",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "rollback-minted-id-survivor",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
       "name": "rollback-nested-cross-region-secret",
       "annotated": true,
       "scenarios": [
         "dynamic-reference-resolution",
         "getstackoutput-cross-region"
       ]
+    },
+    {
+      "name": "rollback-observed-baseline-refresh",
+      "annotated": true,
+      "scenarios": [
+        "rollback-recreate-drift-baseline",
+        "rollback-restore-drift-baseline"
+      ]
+    },
+    {
+      "name": "rollback-regenerated-secret",
+      "annotated": false,
+      "scenarios": []
     },
     {
       "name": "rollback-replacement-retain",
@@ -2380,6 +3244,11 @@
       ]
     },
     {
+      "name": "rollback-skip-delete-first",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
       "name": "rollback-sqs-cooldown",
       "annotated": true,
       "scenarios": [
@@ -2393,6 +3262,16 @@
       "scenarios": []
     },
     {
+      "name": "route53-drift-import",
+      "annotated": true,
+      "scenarios": []
+    },
+    {
+      "name": "route53resolver-rule",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
       "name": "s3-analytics-inventory",
       "annotated": false,
       "scenarios": []
@@ -2403,6 +3282,16 @@
       "scenarios": [
         "s3-asset-deploy"
       ]
+    },
+    {
+      "name": "s3-autodelete-objects-disable",
+      "annotated": true,
+      "scenarios": []
+    },
+    {
+      "name": "s3-bucket-policy-existing",
+      "annotated": false,
+      "scenarios": []
     },
     {
       "name": "s3-cloudfront",
@@ -2464,6 +3353,16 @@
       "scenarios": []
     },
     {
+      "name": "sagemaker-domain-vpc",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "schedule-group-rename-rollback",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
       "name": "scheduled-task",
       "annotated": true,
       "scenarios": []
@@ -2496,6 +3395,27 @@
     },
     {
       "name": "schema-v14-to-v15-migration",
+      "annotated": true,
+      "scenarios": [
+        "state-schema-migration"
+      ]
+    },
+    {
+      "name": "schema-v15-to-v16-migration",
+      "annotated": true,
+      "scenarios": [
+        "state-schema-migration"
+      ]
+    },
+    {
+      "name": "schema-v16-to-v17-migration",
+      "annotated": true,
+      "scenarios": [
+        "state-schema-migration"
+      ]
+    },
+    {
+      "name": "schema-v17-to-v18-migration",
       "annotated": true,
       "scenarios": [
         "state-schema-migration"
@@ -2552,7 +3472,22 @@
       "scenarios": []
     },
     {
+      "name": "sdk-to-cc-identifier",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "sdk-unmodelled-nested-route",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
       "name": "secret-derived-immutable-names",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "secret-substring-literal",
       "annotated": false,
       "scenarios": []
     },
@@ -2587,12 +3522,22 @@
       "scenarios": []
     },
     {
+      "name": "select-out-of-bounds",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
       "name": "serverless-api",
       "annotated": true,
       "scenarios": []
     },
     {
       "name": "servicediscovery",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "servicediscovery-http-namespace-update",
       "annotated": false,
       "scenarios": []
     },
@@ -2612,6 +3557,21 @@
       "scenarios": [
         "sg-circular-dependency"
       ]
+    },
+    {
+      "name": "sg-ingress-secret-source",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "sg-ingress-source-replacement",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "sg-rule-description-update",
+      "annotated": false,
+      "scenarios": []
     },
     {
       "name": "shared-stackname-multi-region",
@@ -2641,12 +3601,27 @@
       "scenarios": []
     },
     {
+      "name": "sns-sqs-policy-rename",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
       "name": "sns-subscription-filter",
       "annotated": false,
       "scenarios": []
     },
     {
+      "name": "sns-subscription-replay-policy",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
       "name": "sns-subscription-update",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "sns-topic-attr-removal",
       "annotated": false,
       "scenarios": []
     },
@@ -2661,6 +3636,21 @@
       "scenarios": []
     },
     {
+      "name": "sqs-fifo-unnamed",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "ssm-document-replace",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "ssm-generated-name-grant",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
       "name": "ssm-secure-dynamic-ref",
       "annotated": true,
       "scenarios": [
@@ -2668,8 +3658,18 @@
       ]
     },
     {
+      "name": "ssm-typed-parameter-not-found",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
       "name": "stack-copy-create-tokens",
       "annotated": true,
+      "scenarios": []
+    },
+    {
+      "name": "stack-id-uuid",
+      "annotated": false,
       "scenarios": []
     },
     {
@@ -2710,12 +3710,37 @@
       ]
     },
     {
+      "name": "stepfunctions-removal-keep",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
       "name": "stepfunctions-s3-definition",
       "annotated": false,
       "scenarios": []
     },
     {
+      "name": "stepfunctions-sync-managed-rule",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
       "name": "stream-delete-redeploy",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "subnet-mappublicip-removal",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "superseded-sg-destroy-order",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "superseded-stage-equal-id",
       "annotated": false,
       "scenarios": []
     },
@@ -2730,6 +3755,11 @@
       "scenarios": [
         "stack-level-tag-propagation-multitype"
       ]
+    },
+    {
+      "name": "template-rules",
+      "annotated": false,
+      "scenarios": []
     },
     {
       "name": "termination-protection",
@@ -2752,6 +3782,11 @@
     },
     {
       "name": "unrecognized-key-autoroute",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "update-deleted-outside",
       "annotated": false,
       "scenarios": []
     },
@@ -2803,6 +3838,16 @@
       "scenarios": []
     },
     {
+      "name": "wafv2-sets-update",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "wait-condition-ec2-signal",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
       "name": "wait-condition-handle",
       "annotated": true,
       "scenarios": []
@@ -2814,6 +3859,11 @@
     },
     {
       "name": "wide-web-functions",
+      "annotated": false,
+      "scenarios": []
+    },
+    {
+      "name": "xray-unapplied-nested",
       "annotated": false,
       "scenarios": []
     }
@@ -2990,6 +4040,11 @@
       ]
     },
     {
+      "scenario": "deploy-force-quit-rollback",
+      "description": "Force-quit (two SIGINTs) and a closed terminal (a killed pseudo-terminal: SIGHUP, then EIO on every write) mid-deploy (#6894) — while a custom resource's 90 s update is in flight, the deploy exits after writing an `interrupted` rollback-journal segment (the completed updates, plus the in-flight custom resource as a failed operation); `cdkd force-unlock` + `cdkd rollback --force` put the SSM parameter, the SQS queue's visibility timeout and the Lambda environment back to v1.",
+      "fixtures": []
+    },
+    {
       "scenario": "deployment-events",
       "description": "Structured deployment events to S3 + `cdkd events` command (issue #808): per-run `deployments/{runId}.jsonl` + `index.json` (separate key family from state.json, no schema bump), events survive `cdkd destroy`, and carry error + metadata ONLY (no resource properties / secrets).",
       "fixtures": [
@@ -3009,6 +4064,20 @@
       "description": "Graceful SIGINT on destroy (#816 — first Ctrl-C drains in-flight deletes, flushes trimmed state, releases the lock, exits non-zero; no 30m stranded lock) + Custom Resource replay fail-fast on re-run (#804 — the CR delete does NOT stall ~10 minutes invoking GetFunction against the already-deleted backing Lambda; the re-run resumes cleanly and quickly).",
       "fixtures": [
         "destroy-interrupt"
+      ]
+    },
+    {
+      "scenario": "destroy-manifest-dependents",
+      "description": "Destroy along the cloud assembly's stack dependencies (issue #6115): a dependency that is NOT an `Fn::ImportValue` -- a `crossRegionReferences` strong reference (CDK's `Custom::CrossRegionExportWriter` / `Reader`) or an explicit `addDependency()` -- widens `cdkd destroy <producer>` to the deployed dependents and destroys them first; `-e` / `--exclusively` keeps to the named stacks, and two named stacks are destroyed dependent first.",
+      "fixtures": [
+        "destroy-manifest-deps"
+      ]
+    },
+    {
+      "scenario": "destroy-targeted-region",
+      "description": "Destroy acts only in the region it targets (issue #7430): a stack pinned to `env.region`, or an env-agnostic stack with a named `--region`, whose name has state only in ANOTHER region is skipped with a warning and that deployment is left untouched, as `cdk destroy` finds no stack there; destroying from the deployed region still removes it.",
+      "fixtures": [
+        "destroy-targeted-region"
       ]
     },
     {
@@ -3070,7 +4139,9 @@
       "scenario": "export-to-cfn-handover",
       "description": "cdkd → CloudFormation migration via 2-phase IMPORT changeset + phase-2 UPDATE.",
       "fixtures": [
-        "export"
+        "export",
+        "export-common-shapes",
+        "export-imported-bucket-notification"
       ]
     },
     {
@@ -3239,6 +4310,7 @@
       "description": "`cdkd local invoke|run-task --from-state` substitutes intrinsic-valued env/secret/role references against deployed cdkd state + AWS pseudo parameters.",
       "fixtures": [
         "local-invoke-from-state",
+        "local-invoke-nested-stack-from-state",
         "local-run-task-from-state"
       ]
     },
@@ -3294,6 +4366,9 @@
         "import-heal-prefix-record",
         "import-lambda-url-attributes",
         "import-migrate-appsync",
+        "import-migrate-custom-resource-stackid",
+        "import-migrate-pending-change",
+        "import-migrate-removed-resource",
         "import-migrate-vpc",
         "import-retain-destroy",
         "migrate-from-cfn"
@@ -3426,6 +4501,13 @@
       ]
     },
     {
+      "scenario": "rollback-recreate-drift-baseline",
+      "description": "A rollback that RE-CREATES a resource records the re-created copy's drift baseline (issue #7129). A Route 53 CNAME renamed in a failing deploy is replaced delete-first inside the provider's update, so both the automatic rollback and `cdkd rollback` (from a --no-rollback journal) re-create the old record from its recorded properties, whose `TTL` CDK spells as the string \"300\". verify.sh asserts the reverse replacement ran (the premise), the live zone holds the old name only, the re-created record's `observedProperties.TTL` is the number 300, and `cdkd drift` is clean after each rollback.",
+      "fixtures": [
+        "rollback-observed-baseline-refresh"
+      ]
+    },
+    {
       "scenario": "rollback-replacement-updatereplacepolicy-retain",
       "description": "Replacement rollback under `UpdateReplacePolicy: Retain` keeps the replacement's NEW physical copy (issue #2598). A live CloudFormation A/B (us-east-1, 2026-09-05) settled which attribute governs that delete: `UpdateReplacePolicy` does (DELETE_SKIPPED, new copy orphaned OUT of the stack) and `DeletionPolicy` does not (DELETE_COMPLETE) — so the fixture carries THREE `AWS::SSM::Parameter` subjects, one per row: RetainParam (UpdateReplacePolicy Retain, no DeletionPolicy — new copy must SURVIVE), ControlParam (no policies — new copy must be DELETED), DeletionPolicyParam (DeletionPolicy Retain only — new copy must be DELETED too, the row that refutes 'DeletionPolicy governs it'). All three rename their create-only `Name` in one deploy whose failing SQS queue DependsOn all of them, so every replacement COMPLETES and the rollback classifies each as a replacement; `--force-stateful-recreation` is required because AWS::SSM::Parameter is in STATEFUL_TYPES (the Retain arm is exempt from that guard and unaffected by the flag). verify.sh asserts the deploy engine ORPHANED the old retain copy, the rollback took reverse-replacement-readopt, the new retain copy is ALIVE in SSM while both control copies are GONE, and state names every OLD copy and the survivor NOWHERE. The load-bearing assertion is on the DURABLE channel rather than the log: a rollback runs during an already-failing deploy, usually non-TTY with the log discarded, so `cdkd events --run <failed> --format json` must show the retained subject's ROLLBACK_RESOURCE_SUCCEEDED carrying the survivor's `physicalId`, a `reason` naming both ids, and `provisionedBy` — while BOTH control rows carry neither field (an unconditional physicalId would point a cleanup pass at the resource the rollback just deleted). The warn grep is kept as the interactive-user channel, with a sentinel so a reworded message fails loudly instead of going blind. Finally, `cdkd destroy` must remove the tracked copies while leaving the untracked survivor standing — which the fixture then deletes itself, since Retain means cdkd will not clean up after it. Distinct from `rollback-replay-effective-properties`, which reaches the same reverse-replacement branch but only ever in its DELETE polarity: no other rollback fixture declares UpdateReplacePolicy: Retain on a replaced resource.",
       "fixtures": [
@@ -3440,8 +4522,15 @@
       ]
     },
     {
+      "scenario": "rollback-restore-drift-baseline",
+      "description": "An automatic rollback that restores an UPDATED resource in place re-reads its drift baseline (issue #6526). An S3 bucket's lifecycle rule declared without an `Id` gets a fresh S3-generated id on the restore's re-PUT; verify.sh asserts the id changed (the premise), the restored record's `observedProperties` holds the new id, and `cdkd drift` after the rollback is clean.",
+      "fixtures": [
+        "rollback-observed-baseline-refresh"
+      ]
+    },
+    {
       "scenario": "rollback-reverse-replacement-explicit-name-rewrite",
-      "description": "`cdkd rollback` reverse-replacement of an EXPLICITLY named resource whose provider rewrites even a user-supplied name (IAM Role via `generateResourceNameWithFallback`), under the user-supplied-name prefix flag the failed deploy recorded in its journal segment (issue #4018). The re-create must ask AWS for exactly the name the deploy sent (the bare name by default, `<stack>-<name>` for a deploy with --prefix-user-supplied-names, whatever the rollback's own environment says), and a squatter already holding that name must be REFUSED by the rewritten-name holder proof with nothing deleted (issue #4010), then succeed once the squatter is gone; an in-place UPDATE revert of the same role must stay in place (same RoleId, no prefixed role). Pass condition = the journal segment's recorded flag read raw from S3, the refusal naming the sent name, and every restored/deleted role name read back from IAM.",
+      "description": "`cdkd rollback` reverse-replacement of an EXPLICITLY named resource whose provider rewrites even a user-supplied name (IAM Role via `generateResourceNameWithFallback`), under the user-supplied-name prefix flag the failed deploy recorded in its journal segment (issue #4018). The re-create must ask AWS for exactly the name the deploy sent (the bare name by default, `<stack>-<name>` for a deploy with --prefix-user-supplied-names, whatever the rollback's own environment says); the old role, kept by the failed deploy until its cleanup phase (issue #6374), is deleted out of band first so the replay reaches the re-create; an automatic rollback re-adopts the kept role (same RoleId); an in-place UPDATE revert of the same role must stay in place (same RoleId, no prefixed role). Pass condition = the journal segment's recorded flag read raw from S3, the old role kept and recorded as superseded after the failed deploy, and every restored/deleted role name read back from IAM. A squatter role created out of band under the deleted old role's name (issue #4010) must be REFUSED, not re-adopted (issue #6393): the rollback compares the RoleId the stack recorded with the live one, exits non-zero naming the old role and saying its RoleId differs, and leaves the squatter (same RoleId), the new role, state and the journal untouched.",
       "fixtures": [
         "rollback-explicit-name-rewrite"
       ]
@@ -3512,6 +4601,9 @@
         "schema-v11-to-v12-migration",
         "schema-v12-to-v13-migration",
         "schema-v14-to-v15-migration",
+        "schema-v15-to-v16-migration",
+        "schema-v16-to-v17-migration",
+        "schema-v17-to-v18-migration",
         "schema-v5-to-v6-migration",
         "schema-v8-to-v9-migration",
         "schema-v9-to-v10-migration"
@@ -3572,74 +4664,153 @@
       ]
     }
   ],
-  "orphanScenarios": [],
+  "orphanScenarios": [
+    "deploy-force-quit-rollback"
+  ],
   "unannotatedFixtures": [
     "access-key-cloudmap-fix-forward-orphan",
     "acm-certificate",
+    "alb-listener-rule-update",
     "apigatewayv2-update-removal",
+    "apigw-restapi-spec",
+    "apigw-stage-api-replacement",
     "apigw-stage-props",
     "apigw-stage-throttling",
     "apigw-usage-plan-key",
     "apigw-vpclink-integration-target",
     "app-autoscaling-recreate",
     "appconfig",
+    "appconfig-environment-delete-protection",
+    "appsync-schema-update-drift",
+    "asg-destroy-running-instances",
+    "asg-rolling-signals",
+    "asg-update-policy",
+    "athena-workgroup-recursive-delete",
+    "athena-workgroup-update",
     "aws-custom-resource",
     "backup",
+    "batch-jobdefinition-ref",
     "bootstrap-free-region",
     "bucket-deployment",
     "cc-abandoned-create-resume",
     "cc-api-fallback",
     "cc-api-fallback-transitions",
+    "cc-api-lookup",
+    "cc-ec2-volume-iops",
     "cc-final-snapshot-handlers",
+    "cc-glue-catalog-encryption",
+    "cc-nested-create-only-update",
+    "cc-patch-absent-key",
     "cc-required-name-generation",
+    "cc-scheduled-action-rhp-revert",
     "cc-to-sdk-reroute",
+    "cc-to-sdk-reroute-cloudfront-distribution",
+    "cc-to-sdk-reroute-common-types",
+    "cc-to-sdk-reroute-common-types-10",
+    "cc-to-sdk-reroute-common-types-11",
+    "cc-to-sdk-reroute-common-types-12",
+    "cc-to-sdk-reroute-common-types-2",
+    "cc-to-sdk-reroute-common-types-3",
+    "cc-to-sdk-reroute-common-types-4",
+    "cc-to-sdk-reroute-common-types-5",
+    "cc-to-sdk-reroute-common-types-6",
+    "cc-to-sdk-reroute-common-types-7",
+    "cc-to-sdk-reroute-common-types-8",
     "cc-to-sdk-reroute-ecs-service",
     "cc-to-sdk-reroute-hosted-zone",
     "cc-to-sdk-reroute-mount-target",
+    "cc-to-sdk-reroute-rest-api",
+    "cc-to-sdk-reroute-vpc-endpoint",
     "cc-write-only-create-only",
+    "cc-write-only-secret-version",
     "cdk-cross-account-lookup-role",
     "cloudtrail-trail",
+    "cloudwatch-metric-stream-default-name",
     "codebuild-project",
     "codebuild-webhook",
     "codedeploy-lambda-deployment-group",
     "cognito-custom-attribute-add",
     "cognito-identity-pool",
     "cognito-lambda-triggers",
+    "cognito-remove-protection-temp-password",
+    "cognito-schema-rollback",
     "cognito-userpool-user-ref",
+    "connect-instance",
     "created-before-failure-revert",
+    "creation-policy-cfn-init",
     "cross-backend-same-stack",
     "cross-backend-same-stack-migration",
     "cross-region-concurrent-stacks",
+    "cross-stack-early-delete-consumer",
+    "cross-stack-export-in-use",
+    "cross-stack-replace-consumer-rollback",
     "custom-resource-noecho-nested",
+    "custom-resource-payload-types",
+    "custom-resource-physid-replace",
     "custom-resource-service-token-change",
+    "datasync-location-role",
+    "depends-on-flip",
+    "deploy-first-force-quit",
+    "deploy-force-quit-rollback",
+    "destroy-cr-provider-log-group",
     "destroy-failed-delete-keeps-dependencies",
     "destroy-nested-cross-region",
+    "destroy-network-gaps",
     "diff-fail-on-destructive",
+    "diff-orphan-retained-removal",
+    "diff-prefix-migration",
+    "diff-superseded-old-copy",
     "docdb-fix-forward-orphan",
     "docdb-global-cluster",
     "docdb-restore",
+    "drift-cc-read-only-props",
+    "drift-ecs-capacity-association",
+    "drift-json-string-content",
+    "drift-revert-autoscaling",
+    "drift-revert-batch-fargate",
+    "drift-revert-cloudfront-dependents",
+    "drift-revert-events-connection-basic",
+    "drift-revert-firehose",
+    "drift-revert-nested-write-only",
+    "drift-revert-readback-placeholders",
+    "drift-rotation-schedule-revert",
+    "drift-sg-sibling-rules",
+    "drift-sns-sibling-subscription",
+    "drift-verbatim-readback",
     "dynamodb-autoscaling",
     "dynamodb-fix-forward-orphan",
     "dynamodb-globaltable-implied-stream",
     "dynamodb-globaltable-replica-settings",
+    "dynamodb-globaltable-unsettled-index-insights",
+    "dynamodb-globaltable-unsettled-replica-capacity",
     "dynamodb-gsi-update",
     "dynamodb-ondemand",
     "dynamodb-sse",
     "dynamodb-stream-filter",
+    "dynamodb-table-policy-baseline",
     "dynamodb-tableclass-switch",
     "dynamodb-ttl-attr-change",
+    "ec2-association-replace",
+    "ec2-eip-instance-association",
     "ec2-instance-fanout",
+    "ec2-instance-volume-attachment-drift",
     "ec2-route-targets",
     "ec2-sg-source-group-name",
+    "ec2-subnet-dns64",
+    "ec2-vpc-endpoint",
     "ec2-vpc-ipam",
     "ecr-scanning",
+    "ecs-cluster-capacity-settings",
     "ecs-gateway-role-propagation",
     "ecs-schedule-targets",
+    "ecs-service-circuit-breaker-rollback",
+    "ecs-service-default-desired-count",
     "ecs-service-gateway-connectors",
     "ecs-taskdef-tags-launch-type",
     "efs-immutable-replacement",
     "elasticache-snapshot-arns",
     "elbv2-same-name-replacement",
+    "esm-replacement-rollback",
     "eventbridge-api-destination",
     "eventbridge-input-transformer",
     "eventbridge-pipes",
@@ -3648,28 +4819,52 @@
     "export-nested-stack",
     "fallback-recreate-children",
     "fifo-sqs-event-source",
+    "final-snapshot-delete-parameters",
     "firehose-iceberg-destination",
     "firehose-msk-source",
+    "force-delete-options",
+    "foreign-holder-creates",
+    "gamelift-game-server-group",
     "generated-name-security-group",
+    "getatt-appsync-s3express-s3tables",
+    "getatt-asg-arn-rule-name",
+    "getatt-cache-kinesis-lambda-ec2",
+    "getatt-cloudtrail-appsync",
     "getatt-fallback-guard",
+    "getatt-iam-waf-s3vectors-evaluator",
+    "getatt-rds-docdb-attributes",
+    "getatt-vpc-managed-policy",
+    "global-cluster-and-force-options",
+    "globaltable-delete-protection-preflight",
     "globaltable-fix-forward-orphan",
+    "globaltable-keyschema-replace",
+    "globaltable-stream-view-type",
+    "globaltable-template-baseline-drift",
     "glue-securityconfig-replace",
     "guardduty-detector-update",
     "healthimaging-stateful-update-fallback",
+    "held-key-rename",
     "iam-managed-policy",
+    "iam-managed-policy-outside-principal",
+    "iam-policy-foreign-holder",
     "iam-profile-policy-fix-forward-orphan",
     "iam-recreate-reattach",
     "iam-role-fix-forward-orphan",
     "iam-role-policies-drift-clean",
     "iam-role-prefixed-name-update",
     "iam-secret-derived-principals",
+    "iam-sibling-managed-policy-drift",
     "iam-user-group-fix-forward-orphan",
+    "imagebuilder-infra-update",
     "import-noecho-parameter",
     "import-reimport-masked-attrs",
     "import-secret-observed",
     "inplace-attr-propagation",
+    "iot-topic-rule-role",
     "kinesis-esm-filter",
     "kinesis-stream-mode-switch",
+    "lakeformation-role-switch",
+    "lambda-accelerator-config",
     "lambda-alias-provisioned-concurrency",
     "lambda-arch-switch",
     "lambda-capacity-provider-default-name",
@@ -3685,13 +4880,22 @@
     "lambda-microvm-image",
     "lambda-network-connector",
     "lambda-reserved-concurrency",
+    "lambda-runtime-config",
+    "lambda-vpc-pending-consumers",
+    "lambda-vpc-update-while-pending",
     "lambda-web-function-revision-replace",
     "launchtemplate-asg-inplace",
+    "legacy-synthesizer-assets",
+    "lightsail-alarm-throttle",
     "list-parameters",
+    "listener-cert-vgw-propagation",
+    "local-aws-emulator",
     "local-engine-role-identity",
     "local-start-agentcore",
     "local-start-alb",
+    "local-start-alb-cognito-from-state",
     "local-start-alb-from-state",
+    "local-start-api-user-pool-authorizer",
     "local-start-cloudfront",
     "local-start-cloudfront-from-state",
     "local-start-microvm",
@@ -3702,76 +4906,152 @@
     "loggroup-class-guard",
     "loggroup-kms-associate",
     "loggroup-never-expire-guard",
+    "logs-delivery",
     "logs-loggroup-fix-forward-orphan",
+    "logs-resource-policy-drift-order",
     "lost-child-after-failed-deploy",
+    "neptune-cluster-port",
     "neptune-fix-forward-orphan",
     "neptune-restore",
+    "nested-approval-order",
+    "nested-child-first-deploy-failure",
+    "nested-cleanup-at-root",
+    "nested-old-copy-retry",
     "nested-required-preflight",
     "nested-stack",
     "nested-stack-deep",
     "nested-stack-replace-guard",
     "nested-stack-rollback",
+    "nested-stack-transform",
+    "network-firewall-keep-nat-gateways",
     "nlb-quic-server-id",
+    "no-wait-agentcore-runtime-endpoint",
+    "no-wait-cr-nat-egress",
+    "no-wait-getatt-rds-endpoint",
     "nodejs-function",
     "noecho-named-producer",
     "noecho-parameter-masking",
+    "noecho-restapi-body-mac",
     "orphan-getatt-takeover",
     "partial-create-handback",
     "perf-cross-backend-check",
     "pipes-fix-forward-orphan",
+    "pipes-input-template-removal",
     "profile-region-default",
+    "rds-dbcluster-pitr-restore",
+    "rds-dbinstance-additional-storage-volumes",
     "rds-dbinstance-backfill",
+    "rds-dbinstance-backup-replication",
+    "rds-dbinstance-charset-timezone",
+    "rds-dbinstance-getatt-attributes",
+    "rds-dbinstance-param-group-storage-optimization",
+    "rds-dbinstance-processor-features",
+    "rds-dbinstance-snapshot-restore",
+    "rds-express-cluster",
     "rds-fix-forward-orphan",
+    "rds-multiaz-cluster",
+    "rds-option-group-revert",
     "recreate-mixed-direction",
     "recreate-nested-logical-id-collision",
     "recreate-parent-child-permission",
+    "recreate-renamed-logs-delivery",
     "recreate-target-readers",
     "recreate-via-cc-api",
     "recreate-via-sdk-provider",
+    "ref-shape-compound-cc-ids",
+    "ref-shape-vector-namespace-attachment",
     "refactor-command",
+    "refactor-lambda-version",
     "refactor-move",
+    "remote-nested-stack-refusal",
+    "removal-delete-failure-kept",
     "remove-protection-compensation",
     "remove-protection-journaled-orphan",
     "rename-refactor",
+    "renamed-named-table-create-advice",
+    "replace-delete-first-failed-rollback",
+    "replace-predelete-snapshot-failed-rollback",
+    "replace-resource-flag",
+    "replace-snapshot-failed-rollback",
     "replace-squatter-refusal",
     "replaced-delete-failed-rollback",
+    "replaced-queue-topic-failed-rollback",
+    "replaced-user-of-removed-resource",
     "replacement-immutable-name",
     "replacement-rename-onto-holder",
     "require-approval-broadening",
+    "resource-policy-fresh-principal",
     "retain-orphan-redeploy",
     "retain-orphan-secret",
+    "role-arn-default-region",
+    "rollback-attribute-only-revert",
     "rollback-command",
+    "rollback-inplace-revert-order",
+    "rollback-lost-copy-settle",
+    "rollback-minted-id-survivor",
+    "rollback-regenerated-secret",
     "rollback-replay-cc-generated-name",
+    "rollback-skip-delete-first",
+    "route53resolver-rule",
     "s3-analytics-inventory",
+    "s3-bucket-policy-existing",
     "s3-event-notification",
     "s3-fix-forward-orphan",
     "s3-lifecycle",
     "s3-object-lock",
     "s3-replication-and-filter",
     "s3-retry-own-bucket",
+    "sagemaker-domain-vpc",
+    "schedule-group-rename-rollback",
     "scheduler-custom-group",
     "schema-v6-to-v7-migration",
     "schema-v7-to-v8-migration",
     "sdk-to-cc-autoroute",
+    "sdk-to-cc-identifier",
+    "sdk-unmodelled-nested-route",
     "secret-derived-immutable-names",
+    "secret-substring-literal",
     "secrets-rotation-schedule",
     "secretsmanager-replica-rekey",
     "secretsmanager-update-value-source",
+    "select-out-of-bounds",
     "servicediscovery",
+    "servicediscovery-http-namespace-update",
+    "sg-ingress-secret-source",
+    "sg-ingress-source-replacement",
+    "sg-rule-description-update",
     "shared-stackname-multi-region",
     "sns-event-source",
     "sns-inline-subscription",
+    "sns-sqs-policy-rename",
     "sns-subscription-filter",
+    "sns-subscription-replay-policy",
     "sns-subscription-update",
+    "sns-topic-attr-removal",
     "sqs-esm-max-concurrency",
+    "sqs-fifo-unnamed",
+    "ssm-document-replace",
+    "ssm-generated-name-grant",
+    "ssm-typed-parameter-not-found",
+    "stack-id-uuid",
     "stack-lock-renewal",
     "stage-assets",
+    "stepfunctions-removal-keep",
     "stepfunctions-s3-definition",
+    "stepfunctions-sync-managed-rule",
     "stream-delete-redeploy",
+    "subnet-mappublicip-removal",
+    "superseded-sg-destroy-order",
+    "superseded-stage-equal-id",
     "synthetics-canary",
+    "template-rules",
     "termination-protection",
     "unrecognized-key-autoroute",
+    "update-deleted-outside",
+    "wafv2-sets-update",
+    "wait-condition-ec2-signal",
     "wide-independent",
-    "wide-web-functions"
+    "wide-web-functions",
+    "xray-unapplied-nested"
   ]
 }

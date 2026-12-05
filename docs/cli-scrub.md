@@ -180,19 +180,21 @@ earlier S3 versions of that file; see
 | `--dry-run` | off | Report what would change. Write nothing. |
 | `--fail` | off | Exit `1` when a finding remains. See [`--fail`](#fail). |
 | `--purge-history` | off | Also delete earlier S3 versions of state files the run examined but did not rewrite. Not allowed with `--dry-run`. |
+| `--mask-unpositioned` | off | Mask every string value of an orphan or superseded record whose `NoEcho` positions scrub cannot tell, and record those positions as `NoEcho`. Its values are lost from state. See [A leftover record has no known NoEcho positions](cli-scrub-findings.md#a-leftover-record-has-no-known-noecho-positions). |
 | `--stack <name>` | — | One stack name, as an alternative to the positional argument. |
 | `-a`, `--app <command>` | `cdk.json` / `CDKD_APP` | CDK app command, or a synthesized cloud assembly directory. |
 | `--output <path>` | `cdk.out` | Synthesis output directory. |
 | `--state-bucket <bucket>` | `CDKD_STATE_BUCKET` / `cdk.json` | S3 bucket that holds the state files. |
 | `--state-prefix <prefix>` | `cdkd` | S3 key prefix for state files. |
-| `-c`, `--context <key=value...>` | — | Context values, repeatable. |
+| `-c`, `--context <key=value>` | — | Context values, repeatable. |
+| `--lookups`, `--no-lookups` | on | With `--no-lookups`, synthesis fails when the app needs a context lookup, instead of calling AWS. |
 | `--profile <profile>` | — | AWS profile. |
 | `--role-arn <arn>` | `CDKD_ROLE_ARN` | IAM role to assume for AWS API calls. |
 | `-y`, `--yes` | off | Accepted so scripts can pass it to every command. Scrub never prompts, so it changes nothing. |
 | `--verbose` | off | Verbose logging, including why a stack was reported clean. |
 
-`--region` is deprecated in favour of `AWS_REGION` or your AWS profile. Scrub
-still honours it when you pass it.
+`--region <region>` picks the region, ahead of `AWS_REGION` and your AWS
+profile. See [Region resolution](cli-reference-region.md).
 
 Scrub needs the CDK app, which the `cdkd state ...` commands do not. A state
 file stores a value with no marker of whether it is a secret, so the template

@@ -28,7 +28,8 @@ cdkd list --long --json
 ```
 
 The command changes nothing in AWS, but it does call AWS. Synthesis resolves
-the account through STS and runs the context lookups the app asks for, so
+the account through STS and runs the context lookups the app asks for
+(unless `--no-lookups` is given), so
 `--profile` and `--role-arn` matter here too.
 
 ## Options
@@ -41,12 +42,13 @@ the account through STS and runs the context lookups the app asks for, so
 | `--json` | `false` | Encode the `--long` / `--show-dependencies` payload as JSON, not YAML. No effect on the default output. |
 | `-a`, `--app <command>` | `CDKD_APP`, then `cdk.json` | The CDK app command, or a path to a synthesized assembly directory. |
 | `--output <path>` | `cdk.out` | Directory to synthesize into. |
-| `-c`, `--context <key=value...>` | | Context values. Repeatable. |
+| `-c`, `--context <key=value>` | | Context values. Repeatable. |
+| `--lookups`, `--no-lookups` | on | With `--no-lookups`, synthesis fails when the app needs a context lookup, instead of calling AWS. |
 | `--profile <profile>` | | AWS profile. |
 | `--role-arn <arn>` | `CDKD_ROLE_ARN` | Role to assume before any AWS call. |
 | `--verbose` | `false` | Debug-level logging. |
 | `-y`, `--yes` | `false` | Accepted, but `cdkd list` asks no confirmation. |
-| `--region <region>` | | Deprecated and hidden. See [Region resolution](cli-reference-region.md). |
+| `--region <region>` | `AWS_REGION`, then your AWS profile | The region for a stack without `env.region`. See [Region resolution](cli-reference-region.md). |
 
 ## Selecting stacks
 
@@ -137,6 +139,50 @@ done
 
 `--long` and `--show-dependencies` print a structured document. It is YAML by
 default and JSON under `--json`.
+
+### The structured document
+
+`--long` and `--show-dependencies` print an array with one record per stack,
+in dependency order. The array is the whole of stdout. A run that selects no
+stack exits `1` and prints no array, so a successful run has at least one
+record.
+
+```json
+[
+  {
+    "id": "MyStage/Api",
+    "name": "MyStage-Api",
+    "environment": {
+      "account": "123456789012",
+      "region": "us-east-1"
+    },
+    "dependencies": ["MyStage-Db"]
+  }
+]
+```
+
+The fields depend on the flags:
+
+| Flags | Fields in each record |
+| --- | --- |
+| `--long` | `id`, `name`, `environment` |
+| `--long --show-dependencies` | `id`, `name`, `environment`, `dependencies` |
+| `--show-dependencies` | `id`, `dependencies` |
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `id` | string | Under `--long`, the stack's display name, which is its path in the CDK app (`MyStage/Api`), or the physical stack name when the assembly records no display name. Under `--show-dependencies` alone, the id as the default output prints it: `MyStage/Api (MyStage-Api)` when the path and the physical name differ, and the path alone when they match. |
+| `name` | string | The stack's physical CloudFormation name. |
+| `environment.account` | string | The AWS account id. It is the string `unknown-account` when the stack is environment-agnostic and has no account. |
+| `environment.region` | string | The region. It is the string `unknown-region` when the stack has none. |
+| `dependencies` | array of strings | The physical `stackName` of each stack this stack depends on, or that stack's artifact id when the assembly records no name. A dependency whose name equals this stack's own name and a dependency that is not a stack, such as an asset manifest, are left out. The array is empty for a stack with no dependency. |
+
+`dependencies` is present only when `--show-dependencies` is set. `name` and
+`environment` are present only under `--long`. A key that a flag combination
+does not select is absent, not `null`.
+
+`--json` changes only the encoding: the YAML document holds the same
+records, key for key.
 
 The listing goes to stdout, and everything else goes to stderr. That includes
 progress lines such as `Resolving missing context...`, the CDK app's own

@@ -67,6 +67,10 @@ const SCALING_NEEDS_CAPACITY: Throw = {
   why: 'FunctionScalingConfig without CapacityProviderConfig: refused before any call, as CloudFormation refuses it',
   says: /FunctionScalingConfig without CapacityProviderConfig/,
 };
+const ACCELERATOR_NOT_REMOVABLE: Throw = {
+  why: 'AcceleratorConfig has no reset payload, so update() refuses its removal before any call (go-to-k/cdkd#6352)',
+  says: /cannot lose its AcceleratorConfig/,
+};
 const ROLE_REQUIRED: Throw = {
   why: 'Role is required: create() refuses a function without it before any call',
   says: /Role is required/,
@@ -74,10 +78,22 @@ const ROLE_REQUIRED: Throw = {
 
 // Not a gap: Code is required by CloudFormation, so a template cannot remove
 // it; update() redeploys code only from a present next Code
-// (lambda-function-provider.ts:1449-1452) and lists Code in
-// removalHandledInUpdate as required (lambda-function-provider.ts:618-619).
+// (lambda-function/update.ts) and lists Code in
+// removalHandledInUpdate as required (lambda-function-provider.ts).
 const CODE_REQUIRED_ON_UPDATE =
-  'Code is required by CloudFormation, so its removal is not a template transition; update() redeploys only a present next Code (lambda-function-provider.ts:618-619, 1449-1452)';
+  'Code is required by CloudFormation, so its removal is not a template transition; update() redeploys only a present next Code (removalHandledInUpdate in lambda-function-provider.ts, lambda-function/update.ts)';
+
+// go-to-k/cdkd#7538: CloudFormation keeps the live handler on a Handler
+// removal (measured), so update() sends nothing for it
+// (lambda-function/handler-restore.ts).
+const HANDLER_KEPT =
+  'a removed Handler keeps the live handler, as CloudFormation does (go-to-k/cdkd#7538, lambda-function/handler-restore.ts)';
+// A DurableConfig presence toggle replaces the function before update() runs
+// (durableConfigPresenceToggled in replacement-rules), as CloudFormation
+// replaces it (go-to-k/cdkd#7038, re-measured go-to-k/cdkd#7538), and an
+// absent member changes nothing, so update() sends nothing for the removal.
+const DURABLE_CONFIG_REPLACES =
+  'a DurableConfig removal replaces the function (replacement-rules, CloudFormation replaces it: go-to-k/cdkd#7038, go-to-k/cdkd#7538), so update() sends nothing for it';
 
 /** Every zip-package property, the code an S3 object (#5305's members included). */
 const FUNCTION_FULL: Bag = {
@@ -145,6 +161,11 @@ const FUNCTION_FULL: Bag = {
     KMSKeyArn: `arn:aws:kms:us-east-1:${ACCOUNT}:key/k3`,
   },
   TenancyConfig: { TenantIsolationMode: 'PER_TENANT' },
+  // AWS pairs it with Runtime 'custom' only; this bag checks the wire, not that rule.
+  RuntimeConfig: {
+    RuntimeArn: `arn:aws:lambda:us-east-1:${ACCOUNT}:runtime/rt1`,
+    RuntimeAlias: 'stable',
+  },
   Tags: [
     { Key: 'k1', Value: 'v1' },
     { Key: 'k2', Value: 'v2' },
@@ -192,12 +213,8 @@ const FUNCTION_CASE: TypeCase = {
       variants: { 'Code.S3ObjectStorageMode': 'COPY' },
       expectedSilent: {
         'update-remove:Code': CODE_REQUIRED_ON_UPDATE,
-        // Not a gap: a removed RecursiveLoop keeps its live value by design,
-        // and is the one config property left out of removalHandledInUpdate so
-        // the engine names the removal (lambda-function-provider.ts:610-613,
-        // 1483-1485).
-        'update-remove:RecursiveLoop':
-          'a removed RecursiveLoop keeps its live value; left out of removalHandledInUpdate so the engine names it (lambda-function-provider.ts:610-613, 1483-1485)',
+        'update-remove:Handler': HANDLER_KEPT,
+        'update-remove:DurableConfig': DURABLE_CONFIG_REPLACES,
         'create-vary:PackageType':
           'varied to Image, refused before any call beside CodeSigningConfigArn and RuntimeManagementConfig (refuseImageFunctionUnsupported); the container image bag varies it',
       },
@@ -222,14 +239,20 @@ const FUNCTION_CASE: TypeCase = {
           },
         },
         FunctionScalingConfig: { MinExecutionEnvironments: 1, MaxExecutionEnvironments: 2 },
+        // AWS takes it on a GPU capacity provider only; this bag checks the wire.
+        AcceleratorConfig: { AcceleratorMemorySize: 12 },
       },
-      expectedSilent: { 'update-remove:Code': CODE_REQUIRED_ON_UPDATE },
+      expectedSilent: {
+        'update-remove:Code': CODE_REQUIRED_ON_UPDATE,
+        'update-remove:Handler': HANDLER_KEPT,
+      },
       expectedRemovalThrows: {
         'create:Code': CODE_REQUIRED,
         'create:Role': ROLE_REQUIRED,
         'create:CapacityProviderConfig': SCALING_NEEDS_CAPACITY,
         'update-add:CapacityProviderConfig': SCALING_NEEDS_CAPACITY,
         'update-remove:CapacityProviderConfig': SCALING_NEEDS_CAPACITY,
+        'update-remove:AcceleratorConfig': ACCELERATOR_NOT_REMOVABLE,
       },
     },
     {
@@ -255,8 +278,21 @@ const FUNCTION_CASE: TypeCase = {
         Handler: 'index.handler',
         Runtime: 'python3.12',
       },
-      expectedSilent: { 'update-remove:Code': CODE_REQUIRED_ON_UPDATE },
-      expectedRemovalThrows: { 'create:Code': CODE_REQUIRED, 'create:Role': ROLE_REQUIRED },
+      expectedSilent: {
+        'update-remove:Code': CODE_REQUIRED_ON_UPDATE,
+        'update-remove:Handler': HANDLER_KEPT,
+      },
+      expectedRemovalThrows: {
+        'create:Code': CODE_REQUIRED,
+        'create:Role': ROLE_REQUIRED,
+        // go-to-k/cdkd#7538: CloudFormation fails this removal (a ZipFile
+        // needs a runtime); the template path refuses it before any call
+        // (lambda-function/runtime-removal.ts).
+        'update-remove:Runtime': {
+          why: 'an inline ZipFile function without Runtime is refused, as CloudFormation fails it (#7538)',
+          says: /removes Runtime while Code is an inline ZipFile/,
+        },
+      },
     },
   ],
 };

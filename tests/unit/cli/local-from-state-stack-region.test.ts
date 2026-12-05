@@ -33,7 +33,7 @@ vi.mock('../../../src/cli/config-loader.js', () => ({
 }));
 
 vi.mock('../../../src/state/s3-state-backend.js', () => ({
-  S3StateBackend: vi.fn().mockImplementation(() => ({
+  S3StateBackend: vi.fn(() => ({
     destroyClient: vi.fn(),
     verifyBucketExists: mocks.verifyBucketExistsMock,
     listStacks: mocks.listStacksMock,
@@ -45,7 +45,7 @@ vi.mock('../../../src/utils/aws-clients.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../../src/utils/aws-clients.js')>();
   return {
     ...actual,
-    AwsClients: vi.fn().mockImplementation((config: unknown) => {
+    AwsClients: vi.fn((config: unknown) => {
       mocks.awsClientsCtorMock(config);
       return { s3: {}, destroy: (): void => {} };
     }),
@@ -84,7 +84,7 @@ function optionsAsEngineCommandLeavesThem(rawStackRegion: string): Record<string
 }
 
 const buildProvider = (options: Record<string, unknown>): LocalStateProvider => {
-  const provider = cdkdExtraStateProviders.fromState!(options as never);
+  const provider = cdkdExtraStateProviders.fromState!(options as never, {});
   if (!provider) throw new Error('expected the --from-state factory to build a provider');
   return provider as unknown as LocalStateProvider;
 };
@@ -124,7 +124,7 @@ describe('cdkd local --from-state: --stack-region exact match is reachable (issu
     const loaded = await provider.load('MyStack', undefined);
 
     expect(loaded?.region).toBe('US-EAST-1');
-    expect(mocks.getStateMock).toHaveBeenCalledWith('MyStack', 'US-EAST-1');
+    expect(mocks.getStateMock).toHaveBeenCalledWith('MyStack', 'US-EAST-1', { readOnly: true });
     // The pre-round-3 production behavior, stated as the shape a regression
     // restores: the OTHER record, reported as the exact spelling.
     expect(mocks.getStateMock).not.toHaveBeenCalledWith('MyStack', 'us-east-1');
@@ -136,7 +136,7 @@ describe('cdkd local --from-state: --stack-region exact match is reachable (issu
     const loaded = await provider.load('MyStack', undefined);
 
     expect(loaded?.region).toBe('us-east-1');
-    expect(mocks.getStateMock).toHaveBeenCalledWith('MyStack', 'us-east-1');
+    expect(mocks.getStateMock).toHaveBeenCalledWith('MyStack', 'us-east-1', { readOnly: true });
     expect(mocks.getStateMock).not.toHaveBeenCalledWith('MyStack', 'US-EAST-1');
   });
 
@@ -158,7 +158,7 @@ describe('cdkd local --from-state: --stack-region exact match is reachable (issu
     const loaded = await provider.load('MyStack', undefined);
 
     expect(loaded?.region).toBe('US-EAST-1');
-    expect(mocks.getStateMock).toHaveBeenCalledWith('MyStack', 'US-EAST-1');
+    expect(mocks.getStateMock).toHaveBeenCalledWith('MyStack', 'US-EAST-1', { readOnly: true });
   });
 
   it('still recovers a case MISMATCH — the exact rule is not a strict compare', async () => {
@@ -170,7 +170,7 @@ describe('cdkd local --from-state: --stack-region exact match is reachable (issu
     const loaded = await provider.load('MyStack', undefined);
 
     expect(loaded?.region).toBe('US-EAST-1');
-    expect(mocks.getStateMock).toHaveBeenCalledWith('MyStack', 'US-EAST-1');
+    expect(mocks.getStateMock).toHaveBeenCalledWith('MyStack', 'US-EAST-1', { readOnly: true });
   });
 
   it('still folds the value that reaches the S3 CLIENT, which must stay canonical', async () => {

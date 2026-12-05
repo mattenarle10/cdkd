@@ -191,6 +191,14 @@ import { Construct } from 'constructs';
  *    printed `port:m8`; #3114 masked them through the log twin the parent
  *    registered, since the carry refused the frame. Since #3156 the carry
  *    records a whole-value entry for it and the lines are masked whole.
+ *  - `Child` row `Tags` — THE #6893 ARM. The row carries ONE tag whose value
+ *    is a LITERAL frame around a 2-character secret
+ *    (`tag:{{resolve:...:pintag::}}` -> `tag:w4`). Since #6871 the row's tags
+ *    become the child's stack tags on every child resource; below
+ *    `MIN_NEEDLE_LENGTH` the provider's substring carry could not turn
+ *    `tag:w4` back into its expression, so the child persisted it. The
+ *    parent's recorder now certifies the spelling by position, and the child
+ *    gets (and persists) the frame.
  *  - `ParentConsumer` (parent) — reads the child's OUTPUT through
  *    `Fn::GetAtt: [Child, 'Outputs.ChildSecretOutput']`. Since PR #1899 the
  *    child persists that output REDACTED, so before #2055 the parent shipped
@@ -374,6 +382,21 @@ class SecretBearingChild extends cdk.NestedStack {
       expression: cdk.Fn.conditionEquals(cdk.Fn.join('', ['x-', subFloorPinSsm.valueAsString]), 'never'),
     });
     pinSsmCondition.overrideLogicalId('PinSsmNeverMatches');
+    // THE #7077 ARM's input: a parameter MIXING a secret reference with other
+    // text (`<Sep7077>/{{resolve:ssm-secure:...}}`), whose other text is the
+    // sub-floor `PIN_SSM_VALUE` -- another secret's plaintext. A piece of it
+    // (`Fn::Select` over `Fn::Split`) is below the value scan's floor, so the
+    // resolver's `--verbose` lines mask it by provenance. Consumed ONLY by a
+    // condition, as `SubFloorPinSsm` is: a condition persists nothing.
+    const mixed7077 = new cdk.CfnParameter(this, 'Mixed7077', { type: 'String' });
+    mixed7077.overrideLogicalId('Mixed7077');
+    const piece7077Condition = new cdk.CfnCondition(this, 'Piece7077NeverMatches', {
+      expression: cdk.Fn.conditionEquals(
+        cdk.Fn.select(0, cdk.Fn.split('/', mixed7077.valueAsString)),
+        'never'
+      ),
+    });
+    piece7077Condition.overrideLogicalId('Piece7077NeverMatches');
 
     const stageParam = new ssm.StringParameter(this, 'StageParam', {
       parameterName: names.stageParamName,
@@ -1145,6 +1168,17 @@ export class NestedStackSecretStack extends cdk.Stack {
       cdk.Aws.ACCOUNT_ID,
       '}}',
     ]);
+    // THE #7077 SEPARATOR: the parent's own parameter, its DEFAULT the
+    // sub-floor `PIN_SSM_VALUE` (kept in sync with verify.sh), so the text
+    // beside the reference in `Mixed7077` equals another secret's plaintext.
+    const sep7077 = new cdk.CfnParameter(this, 'Sep7077', { type: 'String', default: 'm8' });
+    sep7077.overrideLogicalId('Sep7077');
+    const mixed7077Reference = cdk.Fn.join('', [
+      sep7077.valueAsString,
+      '/{{resolve:ssm-secure:cdkd-nested-pinssm-',
+      cdk.Aws.ACCOUNT_ID,
+      '}}',
+    ]);
     // THE #3079 TWIN. A SIXTH JSON key holding the SAME two characters as
     // `pin`, in the SAME `port:` frame -- two tokens, one middle, one frame.
     // Kept in sync with verify.sh's secret JSON (`pintwin`).
@@ -1236,9 +1270,37 @@ export class NestedStackSecretStack extends cdk.Stack {
           SubFloorPinJoin: pinJoinReference,
           // The #3114 frame: an `Fn::Join` around an `ssm` SecureString token.
           SubFloorPinSsm: pinSsmReference,
+          // The #7077 mixed value: the sub-floor separator beside a reference.
+          Mixed7077: mixed7077Reference,
         },
       }
     );
+
+    // THE #6893 ARM: the row's own `Tags`, one LITERAL frame around an
+    // EIGHTH JSON key (`pintag`) holding its OWN 2-character value. Its own
+    // value for the reason `pinJoinReference` gives: an equal framed value
+    // would be redacted by another arm's whole-value entry. An override, not
+    // `cdk.Tags.of(child)`: that tags the child's resources from INSIDE the
+    // child template, where the row's tag carry is not involved. Kept in
+    // sync with verify.sh's `PIN_TAG_*` and its secret JSON.
+    // A SECOND tag spells its own 2-character value (`pintagjoin`) the CDK
+    // `secretValueFromJson` way, an `Fn::Join` with the account `Ref` inside
+    // the token (`pinJoinReference`'s shape): the provider takes its spelling
+    // from the join's own resolution record rather than a literal.
+    (child.nestedStackResource as cdk.CfnResource).addPropertyOverride('Tags', [
+      {
+        Key: 'cdkd-pintag',
+        Value: `tag:{{resolve:secretsmanager:${secretName}:SecretString:pintag::}}`,
+      },
+      {
+        Key: 'cdkd-pintagjoin',
+        Value: cdk.Fn.join('', [
+          'tagj:{{resolve:secretsmanager:cdkd-nested-secret-',
+          cdk.Aws.ACCOUNT_ID,
+          ':SecretString:pintagjoin::}}',
+        ]),
+      },
+    ]);
 
     const parentConsumer = new ssm.StringParameter(this, 'ParentConsumer', {
       parameterName: `cdkd-nested-parent-consumer-${account}`,

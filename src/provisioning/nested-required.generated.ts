@@ -14,6 +14,14 @@ export const NESTED_REQUIRED: ReadonlyMap<string, ReadonlyMap<string, readonly s
   ReadonlyMap<string, readonly string[]>
 >([
   [
+    'AWS::ApiGateway::Authorizer',
+    new Map<string, readonly string[]>([
+      ['JwtConfiguration', ['DefaultAlgorithms', 'Issuers']],
+      ['JwtConfiguration.Issuers', ['Audiences', 'Issuer']],
+      ['JwtConfiguration.Issuers.AdditionalClaims', ['ClaimName', 'Format']],
+    ]),
+  ],
+  [
     'AWS::ApiGateway::Deployment',
     new Map<string, readonly string[]>([['StageDescription.Tags', ['Key', 'Value']]]),
   ],
@@ -25,10 +33,18 @@ export const NESTED_REQUIRED: ReadonlyMap<string, ReadonlyMap<string, readonly s
       ['MethodResponses', ['StatusCode']],
     ]),
   ],
+  ['AWS::ApiGateway::RestApi', new Map<string, readonly string[]>([['Tags', ['Key', 'Value']]])],
   ['AWS::ApiGateway::Stage', new Map<string, readonly string[]>([['Tags', ['Key', 'Value']]])],
   [
     'AWS::ApiGatewayV2::Route',
     new Map<string, readonly string[]>([['RequestParameters', ['Required']]]),
+  ],
+  [
+    'AWS::AppConfig::Environment',
+    new Map<string, readonly string[]>([
+      ['Monitors', ['AlarmArn']],
+      ['Tags', ['Key', 'Value']],
+    ]),
   ],
   [
     'AWS::AppSync::DataSource',
@@ -155,10 +171,15 @@ export const NESTED_REQUIRED: ReadonlyMap<string, ReadonlyMap<string, readonly s
       ['CapacityProviderConfiguration', ['CapacityProviderArn']],
       ['FilesystemConfigurations.CapacityProviderVolume', ['MountPath', 'VolumeName']],
       ['FilesystemConfigurations.EfsAccessPoint', ['AccessPointArn', 'MountPath']],
+      ['FilesystemConfigurations.S3BucketMount', ['Bucket', 'MountPath']],
       ['FilesystemConfigurations.S3FilesAccessPoint', ['AccessPointArn', 'MountPath']],
       ['FilesystemConfigurations.SessionStorage', ['MountPath']],
+      ['HooksConfiguration.Build.Warmup', ['Action']],
+      ['HooksConfiguration.Build.Warmup.Action', ['HttpPost']],
+      ['HooksConfiguration.Build.Warmup.Action.HttpPost', ['Path']],
       ['NetworkConfiguration', ['NetworkMode']],
       ['NetworkConfiguration.NetworkModeConfig', ['SecurityGroups', 'Subnets']],
+      ['ResourceConfigurations', ['MinimumMemoryInMiB']],
       ['WorkloadIdentityDetails', ['WorkloadIdentityArn']],
     ]),
   ],
@@ -323,6 +344,13 @@ export const NESTED_REQUIRED: ReadonlyMap<string, ReadonlyMap<string, readonly s
     ]),
   ],
   [
+    'AWS::Connect::Instance',
+    new Map<string, readonly string[]>([
+      ['Attributes', ['InboundCalls', 'OutboundCalls']],
+      ['Tags', ['Key', 'Value']],
+    ]),
+  ],
+  [
     'AWS::DLM::LifecyclePolicy',
     new Map<string, readonly string[]>([
       ['Exclusions.ExcludeTags', ['Key', 'Value']],
@@ -484,6 +512,7 @@ export const NESTED_REQUIRED: ReadonlyMap<string, ReadonlyMap<string, readonly s
   ],
   ['AWS::EC2::Subnet', new Map<string, readonly string[]>([['Tags', ['Key', 'Value']]])],
   ['AWS::EC2::VPC', new Map<string, readonly string[]>([['Tags', ['Key', 'Value']]])],
+  ['AWS::EC2::VPCEndpoint', new Map<string, readonly string[]>([['Tags', ['Key', 'Value']]])],
   [
     'AWS::ECR::Repository',
     new Map<string, readonly string[]>([
@@ -544,6 +573,7 @@ export const NESTED_REQUIRED: ReadonlyMap<string, ReadonlyMap<string, readonly s
       ['ContainerDefinitions.Ulimits', ['HardLimit', 'Name', 'SoftLimit']],
       ['PlacementConstraints', ['Type']],
       ['ProxyConfiguration', ['ContainerName']],
+      ['TrustedExecutionConfiguration', ['IsolationMode']],
       ['Volumes.EFSVolumeConfiguration', ['FilesystemId']],
       ['Volumes.FSxWindowsFileServerVolumeConfiguration', ['FileSystemId', 'RootDirectory']],
       [
@@ -781,6 +811,7 @@ export const NESTED_REQUIRED: ReadonlyMap<string, ReadonlyMap<string, readonly s
         'ManagedScalingPolicy.ComputeLimits',
         ['MaximumCapacityUnits', 'MinimumCapacityUnits', 'UnitType'],
       ],
+      ['MonitoringConfiguration.CloudWatchLogConfiguration', ['Enabled']],
       ['PlacementGroupConfigs', ['InstanceRole']],
       ['Steps', ['HadoopJarStep', 'Name']],
       ['Steps.HadoopJarStep', ['Jar']],
@@ -850,6 +881,14 @@ export const NESTED_REQUIRED: ReadonlyMap<string, ReadonlyMap<string, readonly s
         ['FileAccessAuditLogLevel', 'FileShareAccessAuditLogLevel'],
       ],
       ['WindowsConfiguration.FsrmConfiguration', ['FsrmServiceEnabled']],
+    ]),
+  ],
+  [
+    'AWS::GameLift::GameServerGroup',
+    new Map<string, readonly string[]>([
+      ['AutoScalingPolicy', ['TargetTrackingConfiguration']],
+      ['AutoScalingPolicy.TargetTrackingConfiguration', ['TargetValue']],
+      ['InstanceDefinitions', ['InstanceType']],
     ]),
   ],
   [
@@ -1129,6 +1168,7 @@ export const NESTED_REQUIRED: ReadonlyMap<string, ReadonlyMap<string, readonly s
   [
     'AWS::Lambda::Function',
     new Map<string, readonly string[]>([
+      ['AcceleratorConfig', ['AcceleratorMemorySize']],
       ['CapacityProviderConfig', ['LambdaManagedInstancesCapacityProviderConfig']],
       [
         'CapacityProviderConfig.LambdaManagedInstancesCapacityProviderConfig',
@@ -1137,6 +1177,7 @@ export const NESTED_REQUIRED: ReadonlyMap<string, ReadonlyMap<string, readonly s
       ['DurableConfig', ['ExecutionTimeout']],
       ['EphemeralStorage', ['Size']],
       ['FileSystemConfigs', ['Arn', 'LocalMountPath']],
+      ['RuntimeConfig', ['RuntimeAlias', 'RuntimeArn']],
       ['RuntimeManagementConfig', ['UpdateRuntimeOn']],
       ['SnapStart', ['ApplyOn']],
       ['Tags', ['Key']],
@@ -1165,6 +1206,7 @@ export const NESTED_REQUIRED: ReadonlyMap<string, ReadonlyMap<string, readonly s
         'Configuration.VpcEgressConfiguration',
         ['AssociatedComputeResourceTypes', 'NetworkProtocol', 'SecurityGroupIds', 'SubnetIds'],
       ],
+      ['Configuration.VpcEgressConfiguration.ElasticIpConfiguration', ['Type']],
       ['Tags', ['Key']],
     ]),
   ],
@@ -1182,6 +1224,12 @@ export const NESTED_REQUIRED: ReadonlyMap<string, ReadonlyMap<string, readonly s
       ['ServiceConfig', ['ExecutionRoleArn']],
     ]),
   ],
+  ['AWS::Logs::Delivery', new Map<string, readonly string[]>([['Tags', ['Key', 'Value']]])],
+  [
+    'AWS::Logs::DeliveryDestination',
+    new Map<string, readonly string[]>([['Tags', ['Key', 'Value']]]),
+  ],
+  ['AWS::Logs::DeliverySource', new Map<string, readonly string[]>([['Tags', ['Key', 'Value']]])],
   ['AWS::Logs::LogGroup', new Map<string, readonly string[]>([['Tags', ['Key', 'Value']]])],
   [
     'AWS::Neptune::DBCluster',
@@ -1261,6 +1309,7 @@ export const NESTED_REQUIRED: ReadonlyMap<string, ReadonlyMap<string, readonly s
   [
     'AWS::Route53::HostedZone',
     new Map<string, readonly string[]>([
+      ['HostedZoneFeatures.ChangeGuardrails', ['Name', 'Status']],
       ['HostedZoneTags', ['Key', 'Value']],
       ['QueryLoggingConfig', ['CloudWatchLogsLogGroupArn']],
       ['VPCs', ['VPCId', 'VPCRegion']],
@@ -1269,8 +1318,18 @@ export const NESTED_REQUIRED: ReadonlyMap<string, ReadonlyMap<string, readonly s
   [
     'AWS::Route53::RecordSet',
     new Map<string, readonly string[]>([
+      ['AZAffinity', ['LocationId', 'LocationType']],
       ['AliasTarget', ['DNSName', 'HostedZoneId']],
       ['CidrRoutingConfig', ['CollectionId', 'LocationName']],
+    ]),
+  ],
+  [
+    'AWS::Route53::RecordSetGroup',
+    new Map<string, readonly string[]>([
+      ['RecordSets', ['Name', 'Type']],
+      ['RecordSets.AliasTarget', ['DNSName', 'HostedZoneId']],
+      ['RecordSets.CidrRoutingConfig', ['CollectionId', 'LocationName']],
+      ['RecordSets.GeoProximityLocation.Coordinates', ['Latitude', 'Longitude']],
     ]),
   ],
   [
@@ -1409,6 +1468,9 @@ export const NESTED_REQUIRED: ReadonlyMap<string, ReadonlyMap<string, readonly s
   [
     'AWS::S3Tables::TableBucket',
     new Map<string, readonly string[]>([
+      ['LoggingConfiguration', ['TargetBucket', 'TargetObjectKeyFormat', 'TargetPrefix']],
+      ['LoggingConfiguration.TargetObjectKeyFormat', ['PartitionedPrefix']],
+      ['LoggingConfiguration.TargetObjectKeyFormat.PartitionedPrefix', ['PartitionDateSource']],
       ['ReplicationConfiguration', ['Role', 'Rules']],
       ['ReplicationConfiguration.Rules', ['Destinations']],
       ['ReplicationConfiguration.Rules.Destinations', ['DestinationTableBucketARN']],
@@ -1428,6 +1490,7 @@ export const NESTED_REQUIRED: ReadonlyMap<string, ReadonlyMap<string, readonly s
       ['Target.EcsParameters.CapacityProviderStrategy', ['CapacityProvider']],
       ['Target.EcsParameters.NetworkConfiguration.AwsvpcConfiguration', ['Subnets']],
       ['Target.EventBridgeParameters', ['DetailType', 'Source']],
+      ['Target.EventBridgePutEventsV2Parameters', ['DetailType', 'Source']],
       ['Target.KinesisParameters', ['PartitionKey']],
       ['Target.SageMakerPipelineParameters.PipelineParameterList', ['Name', 'Value']],
     ]),
@@ -1480,6 +1543,7 @@ export const NESTED_REQUIRED: ReadonlyMap<string, ReadonlyMap<string, readonly s
   [
     'AWS::WAFv2::WebACL',
     new Map<string, readonly string[]>([
+      ['AnalyticsConfig', ['Mode']],
       ['ApplicationConfig', ['Attributes']],
       ['ApplicationConfig.Attributes', ['Name', 'Values']],
       ['CaptchaConfig.ImmunityTimeProperty', ['ImmunityTime']],
@@ -1491,6 +1555,9 @@ export const NESTED_REQUIRED: ReadonlyMap<string, ReadonlyMap<string, readonly s
       ['DefaultAction.Allow.CustomRequestHandling.InsertHeaders', ['Name', 'Value']],
       ['DefaultAction.Block.CustomResponse', ['ResponseCode']],
       ['DefaultAction.Block.CustomResponse.ResponseHeaders', ['Name', 'Value']],
+      ['MonetizationConfig.ConnectedAccountConfigs', ['ConnectedAccountArn', 'PaymentNetworks']],
+      ['MonetizationConfig.ConnectedAccountConfigs.PaymentNetworks', ['Chain', 'Prices']],
+      ['MonetizationConfig.ConnectedAccountConfigs.PaymentNetworks.Prices', ['Amount', 'Currency']],
       ['MonetizationConfig.CryptoConfig', ['PaymentNetworks']],
       ['MonetizationConfig.CryptoConfig.PaymentNetworks', ['Chain', 'Prices', 'WalletAddress']],
       ['MonetizationConfig.CryptoConfig.PaymentNetworks.Prices', ['Amount', 'Currency']],

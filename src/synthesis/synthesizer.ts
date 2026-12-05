@@ -1,20 +1,30 @@
 import { existsSync, mkdirSync, statSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { basename, resolve } from 'node:path';
 import { GetCallerIdentityCommand, STSClient } from '@aws-sdk/client-sts';
 import { AppExecutor } from './app-executor.js';
 import { AssemblyReader, type StackInfo } from './assembly-reader.js';
-import { ContextStore } from './context-store.js';
+import { rememberSynthesizedStacks } from './synthesized-stacks.js';
+import { ContextStore, isTransientContextValue } from './context-store.js';
+import { failedLookupsError, type FailedLookup } from './failed-lookups.js';
 import { ContextProviderRegistry } from './context-providers/index.js';
+import { withoutStaleCcApiContext } from './context-providers/cc-api-provider.js';
 import { containsMacro, enumerateMacros } from './macro-detector.js';
 import { expandMacros, type ExpandMacrosOptions } from './macro-expander.js';
+import {
+  expandNestedTemplateMacros,
+  macroCarryingNestedTemplates,
+  nestedTemplateBytes,
+} from './nested-macro-expansion.js';
 import type { AssemblyManifest } from '../types/assembly.js';
 import { loadCdkJson, loadUserCdkJson } from '../cli/config-loader.js';
 import { getLogger } from '../utils/logger.js';
 import { SynthesisError } from '../utils/error-handler.js';
 import { awsClientDefaults } from '../utils/aws-client-defaults.js';
 import { ambientClientDefaults } from '../utils/ambient-client-defaults.js';
-import { displaySafe, displayStackName } from '../utils/display-safe.js';
+import { displaySafe, displayStackName, safeMsg } from '../utils/display-safe.js';
+import { displayAssemblyPath } from '../utils/assembly-path.js';
 import { plainOrDescribed } from '../utils/pasteable-command.js';
+import { defineOwnKey, nullPrototypeRecord } from '../utils/own-keys.js';
 
 /**
  * Every manifest- or template-derived value this module RENDERS goes through
@@ -125,6 +135,28 @@ export interface SynthesisOptions {
    * export, publish-assets, local).
    */
   deferMacroExpansion?: boolean;
+
+  /**
+   * The caller refuses a failed context lookup itself, for the stacks it
+   * selected: `synth` / `deploy` through the error annotation the app adds
+   * (`processStackMessages`, where `--ignore-errors` then decides), every other
+   * selecting command through `refuseFailedLookups` with the result's
+   * `failedLookups`, and `list` not at all, as in the AWS CDK CLI (go-to-k/cdkd#5807).
+   * Unset, a lookup that failed and is still missing when resolution stops
+   * making progress is a `SynthesisError` here, so a caller that cannot tell
+   * which stacks it uses never runs on the lookup's dummy value
+   * (go-to-k/cdkd#5805).
+   */
+  failedLookupsCheckedByCaller?: boolean;
+
+  /**
+   * `--lookups` / `--no-lookups` (go-to-k/cdkd#6883); unset means `true`. A
+   * `lookups` key in cdk.json is NOT read: the AWS CDK CLI's flag defaults to
+   * `true` and the command line overrides cdk.json, so `cdk` ignores it too.
+   * Disabled, missing context fails synthesis before any context-provider
+   * call, and cdk.context.json is not written.
+   */
+  lookups?: boolean;
 }
 
 /**
@@ -143,6 +175,14 @@ export interface SynthesisResult {
    * [#3507](https://github.com/go-to-k/cdkd/issues/3507)).
    */
   stacks: StackInfo[];
+
+  /**
+   * Lookups that failed and were still missing when context resolution stopped.
+   * Non-empty only for a caller that set `failedLookupsCheckedByCaller`; it
+   * passes its selected stacks and this list to `refuseFailedLookups`. Absent
+   * is equivalent to empty.
+   */
+  failedLookups?: FailedLookup[];
 }
 
 /**
@@ -174,9 +214,15 @@ export class Synthesizer {
     // as a pre-synthesized cloud assembly and skip subprocess execution.
     // See aws-cdk/lib/cxapp/exec.ts: "bypass 'synth' if app points to a cloud assembly".
     const appPath = resolve(options.app);
+    const lookups = options.lookups ?? true;
     if (isPreSynthesizedAssembly(options.app)) {
       this.logger.debug(`Using pre-synthesized cloud assembly at ${appPath}`);
       const manifest = this.assemblyReader.readManifest(appPath);
+      // The AWS CDK CLI runs a directory's assembly through the same
+      // missing-context loop, so `--no-lookups` refuses it here too.
+      if (!lookups && manifest.missing && manifest.missing.length > 0) {
+        throw lookupsDisabledError(new Set(manifest.missing.map((m) => m.key)));
+      }
       const { stacks } = this.assemblyReader.readAssembly(appPath, manifest);
       // The pre-synth branch may still hit the macro-expander when an
       // assembly built elsewhere contains a `Transform` block.
@@ -188,7 +234,8 @@ export class Synthesizer {
         await this.expandMacrosForStacks(stacks, options);
       }
       this.logger.debug(`Loaded ${stacks.length} stack(s) from pre-synthesized assembly`);
-      return { manifest, assemblyDir: appPath, stacks };
+      rememberSynthesizedStacks(stacks);
+      return { manifest, assemblyDir: appPath, stacks, failedLookups: [] };
     }
 
     const outputDir = resolve(options.output || 'cdk.out');
@@ -241,6 +288,13 @@ export class Synthesizer {
 
     // Context provider loop
     let previousMissingKeys: Set<string> | undefined;
+    // Lookup results `ContextStore.save` does not persist (a failed lookup's
+    // `$providerError`). They still reach the app's NEXT run, as in the AWS
+    // CDK CLI, where `ContextProvider.getValue` turns one into an error
+    // annotation on the stack that asked; dropped, the app would only report
+    // the key missing again and the failure would vanish (go-to-k/cdkd#5805).
+    const transientContext = nullPrototypeRecord();
+    let failedLookups: FailedLookup[] = [];
     const contextProviderRegistry = new ContextProviderRegistry({
       ...(region && { region }),
       ...(options.profile && { profile: options.profile }),
@@ -248,15 +302,19 @@ export class Synthesizer {
 
     // eslint-disable-next-line no-constant-condition
     while (true) {
-      // Load cdk.context.json (re-read each iteration — providers may have updated it)
-      const cdkContextJson = this.contextStore.load();
+      // Load cdk.context.json (re-read each iteration — providers may have
+      // updated it), minus the object-shaped cc-api-provider values an older
+      // cdkd stored, which re-resolve (go-to-k/cdkd#6542)
+      const cdkContextJson = withoutStaleCcApiContext(this.contextStore.load());
 
-      // Merge context: defaults < ~/.cdk.json < cdk.json < cdk.context.json < CLI -c (CLI wins)
+      // Merge context: defaults < ~/.cdk.json < cdk.json < cdk.context.json
+      // < this run's unsaved lookup results < CLI -c (CLI wins)
       const mergedContext: Record<string, unknown> = {
         ...cdkDefaults,
         ...userContext,
         ...cdkJsonContext,
         ...cdkContextJson,
+        ...transientContext,
         ...cliContext,
       };
 
@@ -273,52 +331,64 @@ export class Synthesizer {
       // Read manifest
       const manifest = this.assemblyReader.readManifest(outputDir);
 
-      // Check for missing context
-      if (!manifest.missing || manifest.missing.length === 0) {
-        // Synthesis complete — but BEFORE returning, expand any
-        // CloudFormation macros / Fn::Transform via a transient CFn
-        // changeset round-trip so the analyzer / provisioner pipeline
-        // never sees an unexpanded Transform node. See
-        // docs/design/463-cfn-macros.md. Selection-aware callers set
-        // `deferMacroExpansion` and expand after stack selection
-        // instead (issue #1150).
-        const { stacks } = this.assemblyReader.readAssembly(outputDir, manifest);
-        if (!options.deferMacroExpansion) {
-          await this.expandMacrosForStacks(stacks, options, {
-            region: explicitRegion,
-            ...(accountId && { accountId }),
-          });
+      // Missing context: look it up and run the app again, until the app
+      // reports nothing missing OR the same keys as on the previous round. The
+      // second case is not an error (go-to-k/cdkd#5805): it is what an app that
+      // reports a key on EVERY synth looks like (a construct that calls
+      // `reportMissingContextKey` unconditionally so its lookup is never
+      // cached), and a lookup that failed has already been handed back as
+      // `$providerError`, which `ContextProvider.getValue` turns into an error
+      // annotation the app's own stack carries. The AWS CDK CLI does the same:
+      // it logs "Not making progress ... Giving up." at debug level and uses
+      // that assembly.
+      if (manifest.missing && manifest.missing.length > 0) {
+        const missingKeys = new Set(manifest.missing.map((m) => m.key));
+        if (!lookups) throw lookupsDisabledError(missingKeys);
+        if (!previousMissingKeys || !setsEqual(missingKeys, previousMissingKeys)) {
+          previousMissingKeys = missingKeys;
+          this.logger.debug(`Missing context: ${manifest.missing.length} value(s)`);
+          this.logger.info('Resolving missing context...');
+          const resolved = await contextProviderRegistry.resolve(manifest.missing);
+          this.contextStore.save(resolved);
+          for (const [key, value] of Object.entries(resolved)) {
+            if (isTransientContextValue(value)) defineOwnKey(transientContext, key, value);
+            else delete transientContext[key];
+          }
+          this.logger.debug('Re-synthesizing with resolved context...');
+          continue;
         }
-        this.logger.debug(`Synthesis complete: ${stacks.length} stack(s)`);
-
-        return { manifest, assemblyDir: outputDir, stacks };
-      }
-
-      // Missing context detected
-      const missingKeys = new Set(manifest.missing.map((m) => m.key));
-      this.logger.debug(`Missing context: ${manifest.missing.length} value(s)`);
-
-      // Check for no progress (same missing keys as last iteration)
-      if (previousMissingKeys && setsEqual(missingKeys, previousMissingKeys)) {
-        throw new SynthesisError(
-          'Context resolution made no progress. ' +
-            // Each key SEPARATELY, so the `, ` separator stays byte-exact — see
-            // the module header for why that, and not safety, is the reason.
-            `Missing context keys: ${[...missingKeys].map((k) => displaySafe(k)).join(', ')}. ` +
-            'Ensure cdk.context.json is correctly configured or required AWS permissions are granted.'
+        failedLookups = [...missingKeys].flatMap((key) => {
+          const error = providerErrorOf(transientContext[key]);
+          return error === undefined ? [] : [{ key, error }];
+        });
+        if (failedLookups.length > 0 && !options.failedLookupsCheckedByCaller) {
+          throw failedLookupsError(failedLookups);
+        }
+        // Each key SEPARATELY, so the `, ` separator stays byte-exact — see the
+        // module header for why that, and not safety, is the reason.
+        this.logger.debug(
+          safeMsg`Context resolution made no further progress; using this synthesis. Still missing: ${[...missingKeys].map((k) => displaySafe(k)).join(', ')}`
         );
       }
-      previousMissingKeys = missingKeys;
 
-      // Resolve missing context via providers
-      this.logger.info('Resolving missing context...');
-      const resolved = await contextProviderRegistry.resolve(manifest.missing);
+      // Synthesis complete — but BEFORE returning, expand any
+      // CloudFormation macros / Fn::Transform via a transient CFn
+      // changeset round-trip so the analyzer / provisioner pipeline
+      // never sees an unexpanded Transform node. See
+      // docs/design/463-cfn-macros.md. Selection-aware callers set
+      // `deferMacroExpansion` and expand after stack selection
+      // instead (issue #1150).
+      const { stacks } = this.assemblyReader.readAssembly(outputDir, manifest);
+      if (!options.deferMacroExpansion) {
+        await this.expandMacrosForStacks(stacks, options, {
+          region: explicitRegion,
+          ...(accountId && { accountId }),
+        });
+      }
+      this.logger.debug(`Synthesis complete: ${stacks.length} stack(s)`);
+      rememberSynthesizedStacks(stacks);
 
-      // Save resolved values to cdk.context.json
-      this.contextStore.save(resolved);
-
-      // Loop: re-execute CDK app with updated context
-      this.logger.debug('Re-synthesizing with resolved context...');
+      return { manifest, assemblyDir: outputDir, stacks, failedLookups };
     }
   }
 
@@ -359,7 +429,16 @@ export class Synthesizer {
     options: SynthesisOptions,
     resolved?: { region: string | undefined; accountId?: string | undefined }
   ): Promise<void> {
-    const stacksWithMacros = stacks.filter((s) => containsMacro(s.template));
+    // go-to-k/cdkd#6395: a nested template's own Transform counts too; its
+    // file is expanded beside the original (`nested-macro-expansion.ts`).
+    const nestedWithMacros = new Map<StackInfo, string[]>();
+    for (const s of stacks) {
+      const nested = macroCarryingNestedTemplates(s);
+      if (nested.length > 0) nestedWithMacros.set(s, nested);
+    }
+    const stacksWithMacros = stacks.filter(
+      (s) => containsMacro(s.template) || nestedWithMacros.has(s)
+    );
     if (stacksWithMacros.length === 0) return;
 
     // Resolve a region for the CFn client. Priority: explicit caller
@@ -436,10 +515,21 @@ export class Synthesizer {
       // template (≤ 51,200 bytes) → the bucket isn't consulted. Probe
       // sizes here and only hard-error when at least one stack would
       // actually need TemplateURL.
-      const oversize = stacksWithMacros.find((s) => JSON.stringify(s.template).length > 51_200);
+      const oversize = stacksWithMacros.find(
+        (s) =>
+          (containsMacro(s.template) && JSON.stringify(s.template).length > 51_200) ||
+          (nestedWithMacros.get(s) ?? []).some((p) => nestedTemplateBytes(p) > 51_200)
+      );
       if (oversize) {
+        const nestedOversize =
+          containsMacro(oversize.template) && JSON.stringify(oversize.template).length > 51_200
+            ? undefined
+            : (nestedWithMacros.get(oversize) ?? []).find((p) => nestedTemplateBytes(p) > 51_200);
         throw new SynthesisError(
-          `Stack ${plainOrDescribed(oversize.stackName, 'stack name')} uses CloudFormation macros AND its serialized ` +
+          `Stack ${plainOrDescribed(oversize.stackName, 'stack name')} uses CloudFormation macros AND ` +
+            (nestedOversize === undefined
+              ? `its serialized `
+              : safeMsg`its nested template ${basename(nestedOversize)} serialized as a `) +
             `template exceeds the 51,200-byte inline TemplateBody limit, so cdkd must ` +
             `upload the template to S3 for the transient expansion changeset. cdkd could ` +
             `not resolve a state bucket: STS GetCallerIdentity failed AND --state-bucket ` +
@@ -455,29 +545,50 @@ export class Synthesizer {
       stateBucket = undefined;
     }
 
+    const expandOptions = {
+      region,
+      ...(stateBucket !== undefined && { stateBucket }),
+      ...(options.macroExpandS3ClientOpts && {
+        s3ClientOpts: options.macroExpandS3ClientOpts,
+      }),
+    };
     for (const stack of stacksWithMacros) {
-      const macros = enumerateMacros(stack.template);
-      this.logger.info(
-        `[macros] Expanding CloudFormation macros for stack ${displayStackName(stack.stackName)} ` +
-          `via CFn round-trip (transforms: ${macros.map((m) => displaySafe(m)).join(', ')}; ` +
-          `may take 30-60s)...`
-      );
-      const before = Date.now();
-      const expanded = await expandMacros(stack.template, {
-        region,
-        ...(stateBucket !== undefined && { stateBucket }),
-        ...(options.macroExpandS3ClientOpts && {
-          s3ClientOpts: options.macroExpandS3ClientOpts,
-        }),
+      if (containsMacro(stack.template)) {
+        const macros = enumerateMacros(stack.template);
+        this.logger.info(
+          `[macros] Expanding CloudFormation macros for stack ${displayStackName(stack.stackName)} ` +
+            `via CFn round-trip (transforms: ${macros.map((m) => displaySafe(m)).join(', ')}; ` +
+            `may take 30-60s)...`
+        );
+        const before = Date.now();
+        const expanded = await expandMacros(stack.template, expandOptions);
+        // Mutate the stack in place — downstream consumers iterate
+        // `stacks[].template`.
+        stack.template = expanded;
+        const elapsedSec = Math.round((Date.now() - before) / 1000);
+        this.logger.info(
+          `[macros]   ... done in ${elapsedSec}s ` +
+            `(${Object.keys(expanded.Resources ?? {}).length} resources after expansion).`
+        );
+      }
+      if (!nestedWithMacros.has(stack)) continue;
+      await expandNestedTemplateMacros(stack, async (template, templatePath) => {
+        const macros = enumerateMacros(template);
+        const name = displayAssemblyPath(basename(templatePath));
+        const stackName = displayStackName(stack.stackName);
+        const transforms = macros.map((m) => displaySafe(m)).join(', ');
+        this.logger.info(
+          safeMsg`[macros] Expanding CloudFormation macros for nested template ${name} of stack ${stackName} via CFn round-trip (transforms: ${transforms}; may take 30-60s)...`
+        );
+        const before = Date.now();
+        const expanded = await expandMacros(template, expandOptions);
+        const elapsedSec = Math.round((Date.now() - before) / 1000);
+        const count = Object.keys(expanded.Resources ?? {}).length;
+        this.logger.info(
+          safeMsg`[macros]   ... done in ${elapsedSec}s (${count} resources after expansion).`
+        );
+        return expanded;
       });
-      // Mutate the stack in place — downstream consumers iterate
-      // `stacks[].template`.
-      stack.template = expanded;
-      const elapsedSec = Math.round((Date.now() - before) / 1000);
-      this.logger.info(
-        `[macros]   ... done in ${elapsedSec}s ` +
-          `(${Object.keys(expanded.Resources ?? {}).length} resources after expansion).`
-      );
     }
   }
 }
@@ -518,4 +629,23 @@ function setsEqual<T>(a: Set<T>, b: Set<T>): boolean {
     if (!b.has(item)) return false;
   }
   return true;
+}
+
+/**
+ * The `--no-lookups` refusal, worded as the AWS CDK CLI's
+ * `ContextLookupsDisabled`. Each key is sanitized SEPARATELY, as above.
+ */
+function lookupsDisabledError(missingKeys: ReadonlySet<string>): SynthesisError {
+  return new SynthesisError(
+    'Context lookups have been disabled. ' +
+      "Make sure all necessary context is already in 'cdk.context.json' by running 'cdkd synth' on a machine with sufficient AWS credentials and committing the result. " +
+      `Missing context keys: '${[...missingKeys].map((k) => displaySafe(k)).join(', ')}'`
+  );
+}
+
+/** A failed lookup's `$providerError` text, as `ContextProviderRegistry` stores it. */
+function providerErrorOf(value: unknown): string | undefined {
+  if (typeof value !== 'object' || value === null) return undefined;
+  const error = (value as Record<string, unknown>)['$providerError'];
+  return typeof error === 'string' ? error : undefined;
 }

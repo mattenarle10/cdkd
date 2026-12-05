@@ -19,6 +19,9 @@
 #      Also: the VPN gateway attachment's state record is the SDK provider's
 #      (`provisionedBy` sdk, physicalId `<vgwId>|<vpcId>`), AWS reports it
 #      `attached`, and the route through the VPN gateway exists.
+#   1a. Issue #7356: re-point the TGW route at the IGW out of band; `cdkd
+#      drift` reports it, `drift --revert` puts the TGW target back (before the
+#      fix AWS refused ReplaceRoute with both targets), and drift is clean.
 #   1b. OdbNetworkArn REJECTION PROBE (issue #5631, CDKD_TEST_ODB_PROBE=true):
 #      re-deploy the Phase 1 template plus a route targeting a well-formed but
 #      NONEXISTENT ODB network ARN. A read-back is impossible: the test account
@@ -36,6 +39,9 @@
 #      attachment to a second VPN gateway in place (issue #5216): one
 #      DetachVpnGateway + one AttachVpnGateway, the record names the new
 #      gateway, and AWS reports it attached and the old one detached.
+#      go-to-k/cdkd#7007: the update also adds a prefix-list entry in place,
+#      which bumps the list's Version; the SSM parameter reading it must hold
+#      the live Version (before the fix it stayed NO_CHANGE on the old one).
 #   3. Destroy + assert the TGW attachment, TGW, prefix list, VPN gateway, and VPC are gone
 #      and the cdkd state file is removed.
 #
@@ -83,6 +89,7 @@ STACK="CdkdEc2RouteTargetsExample"
 REGION="${AWS_REGION:-us-east-1}"
 STATE_KEY="cdkd/${STACK}/${REGION}/state.json"
 PL_NAME="cdkd-route-targets-pl"
+PL_VERSION_PARAM="cdkd-route-targets-pl-version"
 TGW_TAG="cdkd-route-targets-tgw"
 TGW_ATTACHMENT_TAG="cdkd-route-targets-tgw-attachment"
 VPC_TAG="cdkd-route-targets-vpc"
@@ -104,6 +111,7 @@ cleanup() {
 
   # Best-effort direct sweeps by deterministic tag/name, for the case where
   # state-based destroy could not run (state already gone, partial deploy).
+  aws ssm delete-parameter --region "${REGION}" --name "${PL_VERSION_PARAM}" >/dev/null 2>&1
   # TGW attachment first (blocks TGW + VPC deletion), then TGW, prefix list,
   # and the VPC family.
   local att_id
@@ -228,6 +236,14 @@ fi
 echo "==> Pre-run cleanup"
 cleanup
 
+# go-to-k/cdkd#7009: the stack's `<Key>` output and the named record's
+# `AttachmentType` attribute, as "<output> <attribute>".
+attachment_type_of() {
+  node "${LOCAL_DIST}" state show "${STACK}" --state-bucket "${STATE_BUCKET}" \
+    --region "${REGION}" --json 2>/dev/null \
+    | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const j=JSON.parse(s).state;const r=j.resources;const k=Object.keys(r).find(x=>x.startsWith(process.argv[1]));const a=(k&&r[k].attributes)||{};process.stdout.write(`${(j.outputs||{})[process.argv[2]]??"<absent>"} ${a.AttachmentType??"<absent>"}`)})' "$1" "$2"
+}
+
 # --- Phase 1: deploy baseline (pl-route -> IGW, cidr-route -> TGW) ----------
 echo "==> Phase 1: deploy (prefix-list route -> IGW, CIDR route -> TGW)"
 env -u CDKD_TEST_UPDATE -u CDKD_TEST_ODB_PROBE node "${LOCAL_DIST}" deploy "${STACK}" \
@@ -253,12 +269,29 @@ IGW_ID="$(aws ec2 describe-internet-gateways --region "${REGION}" \
   --filters "Name=tag:Name,Values=cdkd-route-targets-igw" \
   --query 'InternetGateways[0].InternetGatewayId' --output text)"
 echo "    rtb=${RTB_ID} pl=${PL_ID} tgw=${TGW_ID} igw=${IGW_ID}"
+# go-to-k/cdkd#7007: the SSM parameter reading the prefix list's Version.
+# It holds `v<Version>`: SSM takes no number, so the stack joins a prefix.
+pl_version_reader() {
+  local v
+  v="$(aws ssm get-parameter --region "${REGION}" --name "${PL_VERSION_PARAM}" \
+    --query Parameter.Value --output text)" || return 1
+  printf '%s' "${v#v}"
+}
 for v in "${RTB_ID}" "${PL_ID}" "${TGW_ID}" "${IGW_ID}"; do
   if [ -z "${v}" ] || [ "${v}" = "None" ]; then
     echo "FAIL: a Phase 1 resource lookup came back empty" >&2
     exit 1
   fi
 done
+# After the empty check: an empty PL_ID would make the read below fail silently.
+PL_VERSION_P1="$(aws ec2 describe-managed-prefix-lists --region "${REGION}" \
+  --prefix-list-ids "${PL_ID}" --query 'PrefixLists[0].Version' --output text)"
+PL_READER_P1="$(pl_version_reader)"
+# Premise: the reader starts equal to the live Version, so a move shows.
+if [ "${PL_READER_P1}" != "${PL_VERSION_P1}" ]; then
+  echo "FAIL: premise: the Version reader holds '${PL_READER_P1}', the live Version is '${PL_VERSION_P1}'" >&2
+  exit 1
+fi
 
 # Bounded re-read: DescribeRouteTables is eventually consistent right after
 # CreateRoute, so one read can miss a route the deploy just created. Both
@@ -331,6 +364,13 @@ if [ "${VGW_ROUTE_TARGET}" != "${VGW_ID}" ]; then
   exit 1
 fi
 echo "    VPN gateway attached and routed (10.210.0.0/16 -> ${VGW_ID})"
+IGW_ATT_TYPE="$(attachment_type_of IgwAttachment IgwAttachmentType)"
+VGW_ATT_TYPE="$(attachment_type_of VgwAttachment VgwAttachmentType)"
+if [ "${IGW_ATT_TYPE}" != "IGW IGW" ] || [ "${VGW_ATT_TYPE}" != "VGW VGW" ]; then
+  echo "FAIL: AttachmentType (output attribute) expected 'IGW IGW' / 'VGW VGW', got '${IGW_ATT_TYPE}' / '${VGW_ATT_TYPE}' (issue #7009)" >&2
+  exit 1
+fi
+echo "    AttachmentType resolves as CloudFormation answers it (IGW / VGW)"
 
 # The prefix-list route's state record must be keyed on the pl- destination.
 PL_PHYSICAL_ID="$(node "${LOCAL_DIST}" state show "${STACK}" --state-bucket "${STATE_BUCKET}" \
@@ -349,6 +389,29 @@ esac
 echo "==> Phase 1: drift read-back (expect no drift)"
 node "${LOCAL_DIST}" drift "${STACK}" --state-bucket "${STATE_BUCKET}" --region "${REGION}"
 echo "    drift clean after deploy"
+
+# --- Phase 1a: drift --revert of a target swapped to another KIND (#7356) ----
+# Re-point the TGW route at the IGW out of band. The revert's desired bag is the
+# AWS snapshot (GatewayId) with the recorded TransitGatewayId overlaid; before
+# #7356 ReplaceRoute received both and AWS refused it (InvalidParameterCombination).
+echo "==> Phase 1a: swap the TGW route's target to the IGW out of band, then drift --revert"
+aws ec2 replace-route --region "${REGION}" --route-table-id "${RTB_ID}" \
+  --destination-cidr-block 10.200.0.0/16 --gateway-id "${IGW_ID}"
+DRIFT_RC=0
+node "${LOCAL_DIST}" drift "${STACK}" --state-bucket "${STATE_BUCKET}" --region "${REGION}" || DRIFT_RC=$?
+if [ "${DRIFT_RC}" != "1" ]; then
+  echo "FAIL: cdkd drift expected exit 1 (drift) after the out-of-band target swap, got ${DRIFT_RC}" >&2
+  exit 1
+fi
+node "${LOCAL_DIST}" drift "${STACK}" --state-bucket "${STATE_BUCKET}" --region "${REGION}" --revert --yes
+SWAPPED_BACK="$(aws ec2 describe-route-tables --region "${REGION}" --route-table-ids "${RTB_ID}" \
+  --query "RouteTables[0].Routes[?DestinationCidrBlock=='10.200.0.0/16'].[TransitGatewayId,GatewayId] | [0]" --output text)"
+if [ "${SWAPPED_BACK}" != "${TGW_ID}	None" ]; then
+  echo "FAIL: after drift --revert the route expected TransitGatewayId=${TGW_ID} and no GatewayId, got '${SWAPPED_BACK}' (issue #7356)" >&2
+  exit 1
+fi
+node "${LOCAL_DIST}" drift "${STACK}" --state-bucket "${STATE_BUCKET}" --region "${REGION}"
+echo "    drift --revert restored the TGW target (one target sent) and drift is clean"
 
 # Every Route record that exists is the SDK provider's: the routing guard the
 # #5631 backfill keeps (the ODB probe route itself never gets a record).
@@ -527,6 +590,27 @@ if [ "${VGW2_STATE}" != "attached" ] || [ "${VGW1_LIVE}" != "0" ]; then
   exit 1
 fi
 echo "    VPN gateway attachment swapped in place (${VGW_ID} -> ${VGW2_ID})"
+VGW_ATT_TYPE_P2="$(attachment_type_of VgwAttachment VgwAttachmentType)"
+if [ "${VGW_ATT_TYPE_P2}" != "VGW VGW" ]; then
+  echo "FAIL: after the in-place swap, AttachmentType (output attribute) expected 'VGW VGW', got '${VGW_ATT_TYPE_P2}' (issue #7009)" >&2
+  exit 1
+fi
+
+# go-to-k/cdkd#7007: the in-place entries edit moved the prefix list's
+# Version; its reader must follow.
+PL_VERSION_P2="$(aws ec2 describe-managed-prefix-lists --region "${REGION}" \
+  --prefix-list-ids "${PL_ID}" --query 'PrefixLists[0].Version' --output text)"
+PL_READER_P2="$(pl_version_reader)"
+echo "    prefix list Version: phase 1 ${PL_VERSION_P1}, phase 2 ${PL_VERSION_P2}, reader ${PL_READER_P2}"
+if [ "${PL_VERSION_P2}" = "${PL_VERSION_P1}" ]; then
+  echo "FAIL: premise: the entries edit did not move the prefix list Version (${PL_VERSION_P1})" >&2
+  exit 1
+fi
+if [ "${PL_READER_P2}" != "${PL_VERSION_P2}" ]; then
+  echo "FAIL: the Version reader holds '${PL_READER_P2}', the live Version is '${PL_VERSION_P2}' (issue #7007)" >&2
+  exit 1
+fi
+echo "    the prefix-list Version reader follows the in-place update"
 
 echo "==> Phase 2: drift read-back (expect no drift)"
 node "${LOCAL_DIST}" drift "${STACK}" --state-bucket "${STATE_BUCKET}" --region "${REGION}"
@@ -572,6 +656,8 @@ if [ "${VPC_LEFT}" != "0" ]; then
   exit 1
 fi
 echo "    TGW attachment, TGW, prefix list, VPN gateway, and VPC all gone"
+assert_gone "SSM parameter ${PL_VERSION_PARAM} still exists after destroy" \
+  aws ssm get-parameter --region "${REGION}" --name "${PL_VERSION_PARAM}"
 
 assert_gone "state file ${STATE_KEY} still exists after destroy" aws s3api head-object --bucket "${STATE_BUCKET}" --key "${STATE_KEY}"
 echo "    cdkd state removed"

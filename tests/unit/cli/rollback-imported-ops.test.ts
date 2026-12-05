@@ -35,7 +35,7 @@ const provider = vi.hoisted(() => ({
   delete: vi.fn(),
 }));
 vi.mock('../../../src/provisioning/provider-registry.js', () => ({
-  ProviderRegistry: vi.fn().mockImplementation(() => ({
+  ProviderRegistry: vi.fn(() => ({
     getProviderFor: () => ({ provider, provisionedBy: 'sdk' }),
     setCustomResourceResponseBucket: vi.fn(),
   })),
@@ -48,7 +48,7 @@ vi.mock('../../../src/cli/commands/deployment-events-run.js', () => ({
   }),
 }));
 vi.mock('../../../src/utils/aws-clients.js', () => ({
-  AwsClients: vi.fn().mockImplementation(() => ({ destroy: vi.fn() })),
+  AwsClients: vi.fn(() => ({ destroy: vi.fn() })),
   setAwsClients: vi.fn(),
   runWithStackAwsClients: (_c: unknown, fn: () => unknown) => fn(),
   getAwsClients: vi.fn(() => ({})),
@@ -576,6 +576,30 @@ describe('cdkd rollback leaves a resource cdkd import adopted after the deploy a
     expect(
       infoLines().some((l) =>
         l.includes('replaced old-phys and may have kept it (its delete was not confirmed)')
+      )
+    ).toBe(true);
+  });
+
+  // go-to-k/cdkd#6374: an old resource whose delete waits for the deploy's
+  // cleanup phase may be left running too: the clause says why.
+  it('a replacement UPDATE whose NEW resource the import took, old delete deferred, warns naming the old', async () => {
+    install({ Topic: { ...topicRecord('imported'), physicalId: 'new-phys' } }, [
+      {
+        operations: [{ ...replacementOp(false), oldResourceMaySurvive: 'deferred' }],
+        importedResources: [{ ...MARK, physicalId: 'new-phys' }],
+      },
+    ]);
+
+    const thrown = await rollbackCommand(STACK, opts()).catch((e: unknown) => e);
+
+    expect(thrown).toBeInstanceOf(Error);
+    expect(provider.create).not.toHaveBeenCalled();
+    expect(provider.delete).not.toHaveBeenCalled();
+    expect(
+      infoLines().some((l) =>
+        l.includes(
+          'replaced old-phys and may have kept it (its delete waits for the deploy to succeed)'
+        )
       )
     ).toBe(true);
   });

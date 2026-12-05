@@ -58,6 +58,9 @@
 #       a UpdateTimeToLive call. Deferring TTL to the end keeps the only
 #       TTL state changes to enable-here → disable-at-step-13.)
 #  12g. assert TTL is now ENABLED and the UpdateTest tag is present
+#       12g-6609 (#6609): the local replica's observed baseline Tags hold
+#       UpdateTest; an out-of-band untag is reported by drift and restored
+#       in place by `drift --revert`, then drift is clean.
 #  13. cdkd deploy with CDKD_TEST_UPDATE= (cleared, baseline)
 #  13j. issues #1733 / #1738: with BillingMode REMOVED from the state record,
 #       a template declaring PAY_PER_REQUEST must resolve its baseline from
@@ -101,8 +104,8 @@
 #            the destroy with an autoscaled eu-west-1 replica.
 #     12e1-4 OnDemandReplicaTable (PAY_PER_REQUEST): add a replica with an
 #            on-demand ceiling, CHANGE it, then DROP it — the last asserting
-#            the live value is UNCHANGED and cdkd warned, since AWS offers
-#            no way to clear a replica-level override.
+#            the override is CLEARED, as CloudFormation clears it
+#            (go-to-k/cdkd#7749).
 #   Budget ~45-75 min total and ~$0.10-0.20 in cross-region replication.
 #   The default `bash verify.sh` invocation does NOT run any of this — it
 #   stays under 8 min as before. Runs BEFORE the TTL toggle so the
@@ -222,6 +225,9 @@ STACK="CdkdDynamoDBGlobalTableExample"
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 TEST_DIR="${REPO_ROOT}/tests/integration/dynamodb-globaltable"
 CLI="node ${REPO_ROOT}/dist/cli.js"
+# revert_identity_* : prove a drift --revert kept every resource it touched (#6639).
+# shellcheck source=../revert-identity.sh
+. "${REPO_ROOT}/tests/integration/revert-identity.sh"
 
 ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text)"
 STATE_BUCKET="${STATE_BUCKET:-cdkd-state-${ACCOUNT_ID}}"
@@ -372,16 +378,16 @@ STATE_JSON="$(aws s3 cp "s3://${STATE_BUCKET}/${STATE_KEY}" -)"
 # The stack deploys THREE AWS::DynamoDB::GlobalTable resources (the original
 # HistoryTable plus the two Issue #1387 GSI fixtures), so select by logical-id
 # prefix rather than "first GlobalTable in state".
-table_name_for() { # $1 = construct id prefix -> physical table name
+table_name_for() { # $1 = construct id prefix [, $2 = resource type] -> physical table name
   echo "${STATE_JSON}" | python3 -c '
 import json, sys
 prefix = sys.argv[1]
 state = json.load(sys.stdin)
 for logical_id, resource in state.get("resources", {}).items():
-    if resource.get("resourceType") == "AWS::DynamoDB::GlobalTable" and logical_id.startswith(prefix):
+    if resource.get("resourceType") == sys.argv[2] and logical_id.startswith(prefix):
         print(resource["physicalId"])
         break
-' "$1"
+' "$1" "${2:-AWS::DynamoDB::GlobalTable}"
 }
 TABLE_NAME="$(table_name_for HistoryTable)"
 STREAM_RECOVERY_TABLE="$(table_name_for StreamRecoveryTable)"
@@ -391,6 +397,8 @@ GSI_FLIP_TABLE="$(table_name_for GsiFlipTable)"
 OD_REPLICA_TABLE="$(table_name_for OnDemandReplicaTable)"
 WARM_COERCION_TABLE="$(table_name_for WarmCoercionTable)"
 GSI_DELETE_RETRY_TABLE="$(table_name_for GsiDeleteRetryTable)"
+UNAPPLIED_EDITS_TABLE="$(table_name_for UnappliedEditsTable)"
+UNAPPLIED_EDITS_PLAIN_TABLE="$(table_name_for UnappliedEditsPlainTable AWS::DynamoDB::Table)"
 if [ -z "${WARM_COERCION_TABLE}" ] || [ -z "${GSI_DELETE_RETRY_TABLE}" ]; then
   echo "FAIL: issues #1857 / #1830 — WarmCoercionTable / GsiDeleteRetryTable missing from cdkd state (got '${WARM_COERCION_TABLE}' / '${GSI_DELETE_RETRY_TABLE}')" >&2
   exit 1
@@ -651,6 +659,32 @@ if [ "${PROV_TABLE_WRITE}" != "1" ]; then
   exit 1
 fi
 echo "[verify] step 4c ok: table-level write capacity created at MinCapacity (${PROV_TABLE_WRITE})"
+
+echo "[verify] step 4f2 (go-to-k/cdkd#7749): a replica read capacity removed from a PROVISIONED table is refused before any call"
+# CloudFormation fails it ("You must specify ReadCapacityUnits or
+# ReadCapacityAutoScalingSettings for each global table replica ...",
+# measured 2026-12-05); cdkd used to send nothing, keep the capacity and
+# record the removal. The record must keep the capacity (1) afterwards.
+RR_LOG="$(mktemp)"
+set +e
+CDKD_TEST_UPDATE=drop-replica-read ${CLI} deploy "${STACK}" --state-bucket "${STATE_BUCKET}" > "${RR_LOG}" 2>&1
+RR_RC=$?
+set -e
+if [ "${RR_RC}" -eq 0 ] || ! grep -q "ReadProvisionedThroughputSettings no longer declares a read capacity, but every replica of a PROVISIONED table must declare its read capacity" "${RR_LOG}" \
+  || ! grep -q "Nothing was applied to the table; fix the template value" "${RR_LOG}"; then
+  tail -30 "${RR_LOG}" | sed 's/^/  /'
+  rm -f "${RR_LOG}"
+  echo "[verify] FAIL (#7749): removing the replica read capacity was not refused before any call (rc=${RR_RC})" >&2
+  exit 1
+fi
+rm -f "${RR_LOG}"
+RR_RECORDED="$(aws s3 cp "s3://${STATE_BUCKET}/${STATE_KEY}" - \
+  | jq -c '[.resources | to_entries[] | select(.key | startswith("GsiDeleteRetryTable")) | .value.properties.Replicas[0].ReadProvisionedThroughputSettings.ReadCapacityUnits][0]')"
+if [ "${RR_RECORDED}" != "1" ]; then
+  echo "[verify] FAIL (#7749): the refused removal changed the record's replica read capacity (got ${RR_RECORDED}, expected 1)" >&2
+  exit 1
+fi
+echo "[verify] step 4f2 ok: refused, and the record keeps the replica read capacity"
 
 echo "[verify] step 4g (#5570): a declared DisassociationProtectionEnabled on a single-region table is refused before any call"
 # DynamoDB applies the member only to a replica of a multi-Region (MREC) global
@@ -1229,28 +1263,38 @@ for logical_id, resource in json.load(sys.stdin).get("resources", {}).items():
   fi
   echo "[verify] step 12e2 ok: the Update action applied OnDemandThroughputOverride = 40"
 
-  echo "[verify] step 12e3 (Issue #1512): DROP the ceiling — must stay 40 and WARN"
-  # AWS offers no way to clear a replica-level override: a -1 sentinel is
-  # stored literally and an empty block wedges the table in UPDATING (both
-  # live-probed, issue #1436). So cdkd deliberately leaves the old value in
-  # effect and says so. Asserting the value is UNCHANGED is what pins that
-  # decision; asserting the warning is what pins the user being told.
+  echo "[verify] step 12e3 (Issue #1512, go-to-k/cdkd#7749): DROP the ceiling — the override must be CLEARED"
+  # CloudFormation clears a dropped replica ceiling by sending
+  # `OnDemandThroughputOverride: { MaxReadRequestUnits: -1 }` (CloudTrail,
+  # us-east-1 + us-west-2, 2026-12-05), and the override then reads back
+  # absent. cdkd used to keep the old value and warn STILL IN EFFECT.
   OD_DROP_LOG="$(mktemp)"
   CDKD_TEST_UPDATE=deletion-protection,autoscaling,cross-region-ondemand-dropped ${CLI} deploy "${STACK}" --state-bucket "${STATE_BUCKET}" --verbose 2>&1 | tee "${OD_DROP_LOG}"
-  OD_AFTER_DROP="$(od_override_from_source)"
-  OD_AFTER_DROP_REP="$(od_override_from_replica)"
-  if [ "${OD_AFTER_DROP}" != "40" ] || [ "${OD_AFTER_DROP_REP}" != "40" ]; then
+  OD_CLEARED=0
+  for _ in $(seq 1 60); do
+    OD_LAST_SRC="$(od_override_from_source 2>/dev/null || true)"
+    OD_LAST_REP="$(od_override_from_replica 2>/dev/null || true)"
+    # The source table's replica entry is what CloudFormation's run read back
+    # absent; the replica's own table-level reading is checked to have moved
+    # off 40 and to be a real read (an empty one is a failed describe).
+    if [ "${OD_LAST_SRC}" = "None" ] && [ -n "${OD_LAST_REP}" ] && [ "${OD_LAST_REP}" != "40" ]; then
+      OD_CLEARED=1
+      break
+    fi
+    sleep 10
+  done
+  if [ "${OD_CLEARED}" != "1" ]; then
     rm -f "${OD_DROP_LOG}"
-    echo "[verify] FAIL: dropping the ceiling changed the live override (source='${OD_AFTER_DROP}' replica='${OD_AFTER_DROP_REP}'), expected both to stay 40 (AWS cannot clear it; cdkd must not try)"
+    echo "[verify] FAIL: go-to-k/cdkd#7749 — dropping the ceiling did not clear the override (source='${OD_LAST_SRC}' replica='${OD_LAST_REP}'), as CloudFormation does"
     exit 1
   fi
-  if ! grep -q "STILL IN EFFECT" "${OD_DROP_LOG}"; then
+  if grep -q "STILL IN EFFECT" "${OD_DROP_LOG}"; then
     rm -f "${OD_DROP_LOG}"
-    echo "[verify] FAIL: dropping the ceiling did not emit the 'STILL IN EFFECT' warning — the user is not told the old override survives"
+    echo "[verify] FAIL: go-to-k/cdkd#7749 — cdkd still warned that the dropped override stays in effect"
     exit 1
   fi
   rm -f "${OD_DROP_LOG}"
-  echo "[verify] step 12e3 ok: dropped override left at 40 and cdkd warned STILL IN EFFECT"
+  echo "[verify] step 12e3 ok: dropped override cleared (source='${OD_LAST_SRC}' replica='${OD_LAST_REP}')"
 
   # Carry the replica declaration forward through every remaining deploy (see
   # the OD_MODE_SUFFIX comment above). `-dropped` is the right token: it keeps
@@ -1322,6 +1366,108 @@ if [ "${TAG_VALUE}" != "true" ]; then
   exit 1
 fi
 echo "[verify] step 12g ok: UpdateTest tag present"
+
+# go-to-k/cdkd#6609 slice E: ListTagsOfResource answered the previous tags for
+# up to ~2.5 s after a TagResource (measured), and the deploy recorded that
+# answer as the local replica's Tags baseline, so drift reported an untouched
+# table and --revert removed the tag again.
+echo "[verify] step 12g-6609: the local replica's baseline Tags hold UpdateTest, and drift --revert restores an out-of-band untag in place"
+GT6609_STATE="$(aws s3 cp "s3://${STATE_BUCKET}/${STATE_KEY}" -)"
+GT6609_LID="$(jq -r --arg n "${TABLE_NAME}" '[.resources | to_entries[]
+  | select(.value.resourceType == "AWS::DynamoDB::GlobalTable" and .value.physicalId == $n) | .key]
+  | if length == 1 then .[0] else "" end' <<<"${GT6609_STATE}")"
+if [ -z "${GT6609_LID}" ]; then
+  echo "[verify] FAIL (#6609): expected exactly one GlobalTable record holding ${TABLE_NAME}" >&2
+  exit 1
+fi
+gt6609_baseline_tags() { # the local replica's user tags in the observed baseline, sorted
+  aws s3 cp "s3://${STATE_BUCKET}/${STATE_KEY}" - | jq -c --arg id "${GT6609_LID}" --arg r "${REGION}" \
+    '[.resources[$id].observedProperties.Replicas[]? | select(.Region == $r) | .Tags // []] | first // null
+     | if . == null then null else map(select(.Key | startswith("aws:") | not)) | sort_by(.Key) end'
+}
+gt6609_live_tags() {
+  aws dynamodb list-tags-of-resource --resource-arn "${TABLE_ARN}" --region "${REGION}" --output json \
+    | jq -c '.Tags | map(select(.Key | startswith("aws:") | not)) | sort_by(.Key)'
+}
+gt6609_await_live() { # $1 = jq predicate over the sorted user tags, $2 = label; 3 reads in a row
+  local seen=0 got=""
+  for _ in $(seq 1 30); do
+    got="$(gt6609_live_tags 2>/dev/null)" || got="read-failed"
+    if [ "${got}" != read-failed ] && jq -e "$1" <<<"${got}" >/dev/null; then seen=$((seen + 1)); else seen=0; fi
+    [ "${seen}" -ge 3 ] && return 0
+    sleep 2
+  done
+  echo "[verify] FAIL (#6609): $2: the live tags never matched $1 (last: ${got})" >&2
+  exit 1
+}
+GT6609_HAS_PROBE='any(.[]; .Key == "UpdateTest" and .Value == "true")'
+GT6609_BASE="$(gt6609_baseline_tags)"
+if ! jq -e "${GT6609_HAS_PROBE}" <<<"${GT6609_BASE}" >/dev/null 2>&1; then
+  echo "[verify] FAIL (#6609): the local replica's baseline Tags lack UpdateTest=true (got ${GT6609_BASE}): the pre-write tags were recorded" >&2
+  exit 1
+fi
+GT6609_LIVE="$(gt6609_live_tags)"
+if [ "${GT6609_BASE}" != "${GT6609_LIVE}" ]; then
+  echo "[verify] FAIL (#6609): the local replica's baseline Tags ${GT6609_BASE} differ from the live ${GT6609_LIVE}" >&2
+  exit 1
+fi
+echo "[verify] step 12g-6609 ok: baseline Tags = live Tags = ${GT6609_BASE}"
+
+aws dynamodb untag-resource --resource-arn "${TABLE_ARN}" --region "${REGION}" --tag-keys UpdateTest >/dev/null
+gt6609_await_live "${GT6609_HAS_PROBE} | not" "after the out-of-band untag"
+set +e
+GT6609_DRIFT="$(${CLI} drift "${STACK}" --state-bucket "${STATE_BUCKET}" --region "${REGION}" --json)"
+set -e
+# Only this table may have drifted: --revert pushes EVERY drifted resource.
+GT6609_DRIFTED="$(jq -c '[.[].drifted[].logicalId] | unique' <<<"${GT6609_DRIFT}")" || {
+  echo "[verify] FAIL (#6609): could not parse cdkd drift --json" >&2
+  printf '%s\n' "${GT6609_DRIFT}" >&2
+  exit 1
+}
+if [ "${GT6609_DRIFTED}" != "[\"${GT6609_LID}\"]" ]; then
+  echo "[verify] FAIL (#6609): expected drift on ${GT6609_LID} alone, got ${GT6609_DRIFTED}" >&2
+  printf '%s\n' "${GT6609_DRIFT}" >&2
+  exit 1
+fi
+# A replica's Tags drift is reported on the `Replicas` path (the replica list is
+# compared as a whole), so accept that path when the replicas' Tags differ
+# between the baseline and the live read, or any path naming Tags.
+if ! jq -e --arg id "${GT6609_LID}" '
+  [.[].drifted[] | select(.logicalId == $id) | .changes[]
+    | select((.path | test("Tags"))
+      or ((.path | test("^Replicas")) and
+          (([.stateValue[]? | .Tags] | tojson) != ([.awsValue[]? | .Tags] | tojson))))]
+  | length > 0' \
+  <<<"${GT6609_DRIFT}" >/dev/null; then
+  echo "[verify] FAIL (#6609): drift on ${GT6609_LID} does not name a Tags path" >&2
+  printf '%s\n' "${GT6609_DRIFT}" >&2
+  exit 1
+fi
+# The global table's identity: the state physical id plus the TableId of every
+# replica region the record lists (revert-identity.sh's GlobalTable probe).
+GT6609_DIR="$(mktemp -d)"
+revert_identity_snapshot "${GT6609_DIR}/ids-before" "${STACK}" "${GT6609_LID}" || exit 1
+GT6609_RC=0
+${CLI} drift "${STACK}" --state-bucket "${STATE_BUCKET}" --region "${REGION}" --revert --yes \
+  >"${GT6609_DIR}/revert.log" 2>&1 || GT6609_RC=$?
+revert_identity_verify "${GT6609_DIR}/ids-before" "${GT6609_DIR}/ids-after" 1 "${GT6609_DIR}/revert.log" || exit 1
+if [ "${GT6609_RC}" -ne 0 ]; then
+  echo "[verify] FAIL (#6609): cdkd drift --revert exited ${GT6609_RC}" >&2
+  cat "${GT6609_DIR}/revert.log" >&2
+  exit 1
+fi
+rm -rf "${GT6609_DIR}"
+gt6609_await_live "${GT6609_HAS_PROBE}" "after drift --revert"
+set +e
+GT6609_AFTER="$(${CLI} drift "${STACK}" --state-bucket "${STATE_BUCKET}" --region "${REGION}" --json)"
+set -e
+if ! jq -e --arg id "${GT6609_LID}" '([.[].clean[] | select(.logicalId == $id)] | length) == 1 and ([.[].drifted[]] | length) == 0' \
+  <<<"${GT6609_AFTER}" >/dev/null; then
+  echo "[verify] FAIL (#6609): the stack is not drift-clean after --revert" >&2
+  printf '%s\n' "${GT6609_AFTER}" >&2
+  exit 1
+fi
+echo "[verify] step 12g-6609 ok: --revert restored UpdateTest on the same table; drift clean"
 
 echo "[verify] step 13: cdkd deploy with CDKD_TEST_UPDATE=ttl,tags (structural teardown — flip deletion-protection back to false, flip BillingMode back to PAY_PER_REQUEST, tear down autoscaling)"
 # KEEP ttl,tags ON in step 13. AWS's DynamoDB TTL rate limit allows
@@ -2312,6 +2458,241 @@ if [ "${SEED_LIVE_AFTER_FLIP}" != "PAY_PER_REQUEST" ]; then
 fi
 echo "    issue #1733 ok: an absent recorded mode resolved from AWS and the flip applied"
 
+echo "[verify] step 13j2: issues #7743 / #7744 — edits DynamoDB cannot apply are refused; SSEType dropped beside a key keeps KMS"
+UE_BASE="${GSI_RECOVERY_MODES},gsi-state-recovery,billing-seed-flip"
+if [ -z "${UNAPPLIED_EDITS_TABLE}" ]; then
+  echo "FAIL: issue #7743 — UnappliedEditsTable missing from cdkd state" >&2
+  exit 1
+fi
+ue_live() { # prints "<projection type>:<sorted non-key attrs>|<ttl status>:<ttl attr>|<sse type>"
+  local proj ttl sse
+  proj="$(aws dynamodb describe-table --table-name "${UNAPPLIED_EDITS_TABLE}" --region "${REGION}" \
+    --query 'Table.GlobalSecondaryIndexes[0].Projection' --output json </dev/null | python3 -c '
+import json, sys
+p = json.load(sys.stdin) or {}
+print(p.get("ProjectionType", "") + ":" + ",".join(sorted(p.get("NonKeyAttributes", []))))')" || return 1
+  ttl="$(aws dynamodb describe-time-to-live --table-name "${UNAPPLIED_EDITS_TABLE}" --region "${REGION}" \
+    --query '[TimeToLiveDescription.TimeToLiveStatus,TimeToLiveDescription.AttributeName]' --output text </dev/null | tr '\t' ':')" || return 1
+  sse="$(aws dynamodb describe-table --table-name "${UNAPPLIED_EDITS_TABLE}" --region "${REGION}" \
+    --query 'Table.SSEDescription.SSEType' --output text </dev/null)" || return 1
+  printf '%s|%s|%s' "${proj}" "${ttl}" "${sse}"
+}
+UE_EXPECTED="INCLUDE:a,b|ENABLED:expiresAt|KMS"
+UE_BEFORE="$(ue_live)"
+if [ "${UE_BEFORE}" != "${UE_EXPECTED}" ]; then
+  echo "FAIL: issue #7743 — UnappliedEditsTable precondition: expected ${UE_EXPECTED}, got ${UE_BEFORE}" >&2
+  exit 1
+fi
+# Each removal must reach the template: synth the removal modes and read the
+# keys ABSENT (an L1 renders what it is given, but the arms rest on it).
+UE_SYNTH_DIR="$(mktemp -d)"
+CDKD_TEST_UPDATE="${UE_BASE},ue-drop-nonkey,ue-drop-ttl-name,ue-drop-ssetype" CDK_OUTDIR="${UE_SYNTH_DIR}" node bin/app.ts >/dev/null
+UE_SYNTH="$(find "${UE_SYNTH_DIR}" -name '*.template.json' -print0 | xargs -0 python3 -c '
+import json, sys
+for path in sys.argv[1:]:
+    for lid, r in json.load(open(path)).get("Resources", {}).items():
+        if lid.startswith("UnappliedEditsTable"):
+            p = r["Properties"]
+            print("|".join([
+                ",".join(p["GlobalSecondaryIndexes"][0]["Projection"]["NonKeyAttributes"]),
+                str("AttributeName" in p["TimeToLiveSpecification"]),
+                str("SSEType" in p["SSESpecification"]),
+            ]))
+')"
+rm -rf "${UE_SYNTH_DIR}"
+if [ "${UE_SYNTH}" != "a|False|False" ]; then
+  echo "FAIL: issue #7743 — the removal modes did not synth the removals (got '${UE_SYNTH}')" >&2
+  exit 1
+fi
+REFUSE_LOG="$(mktemp)"
+set +e
+CDKD_TEST_UPDATE="${UE_BASE},ue-drop-nonkey" ${CLI} deploy "${STACK}" --state-bucket "${STATE_BUCKET}" > "${REFUSE_LOG}" 2>&1
+REFUSE_RC=$?
+set -e
+check_template_refusal "${REFUSE_LOG}" "${REFUSE_RC}" \
+  "GlobalTable UnappliedEditsTable.*: GlobalSecondaryIndexes byGpk: KeySchema or Projection changed"
+UE_AFTER="$(ue_live)"
+if [ "${UE_AFTER}" != "${UE_EXPECTED}" ]; then
+  echo "FAIL: issue #7743 — ue-drop-nonkey: the refused deploy changed the live table: ${UE_AFTER}" >&2
+  exit 1
+fi
+REFUSE_LOG="$(mktemp)"
+set +e
+CDKD_TEST_UPDATE="${UE_BASE},ue-drop-ttl-name" ${CLI} deploy "${STACK}" --state-bucket "${STATE_BUCKET}" > "${REFUSE_LOG}" 2>&1
+REFUSE_RC=$?
+set -e
+check_template_refusal "${REFUSE_LOG}" "${REFUSE_RC}" \
+  "GlobalTable UnappliedEditsTable.*TimeToLiveSpecification enables TimeToLive without an AttributeName"
+UE_AFTER="$(ue_live)"
+if [ "${UE_AFTER}" != "${UE_EXPECTED}" ]; then
+  echo "FAIL: issue #7743 — ue-drop-ttl-name: the refused deploy changed the live table: ${UE_AFTER}" >&2
+  exit 1
+fi
+echo "    issue #7743 ok: the NonKeyAttributes and TTL AttributeName removals were refused, the live table unchanged"
+SSE_LOG="$(mktemp)"
+set +e
+CDKD_TEST_UPDATE="${UE_BASE},ue-drop-ssetype" ${CLI} deploy "${STACK}" --state-bucket "${STATE_BUCKET}" > "${SSE_LOG}" 2>&1
+SSE_RC=$?
+set -e
+if [ "${SSE_RC}" -ne 0 ]; then
+  tail -30 "${SSE_LOG}" | sed 's/^/  /'
+  rm -f "${SSE_LOG}"
+  echo "FAIL: issue #7744 — dropping SSEType beside the kept replica key failed the deploy (CloudFormation keeps KMS)" >&2
+  exit 1
+fi
+rm -f "${SSE_LOG}"
+UE_AFTER="$(ue_live)"
+if [ "${UE_AFTER}" != "${UE_EXPECTED}" ]; then
+  echo "FAIL: issue #7744 — expected ${UE_EXPECTED} after the SSEType drop, got ${UE_AFTER}" >&2
+  exit 1
+fi
+echo "    issue #7744 ok: SSEType dropped beside the key deployed, SSE stays KMS"
+
+# go-to-k/cdkd#7743 heal: a record an older cdkd wrote after SKIPPING the two
+# edits (projection [a], TTL without its name) while AWS kept [a,b] / expiresAt.
+# Restoring the template to what AWS holds must deploy: the GSI shape is no
+# change against the live index, and re-enabling the live TTL attribute meets
+# "TimeToLive is already enabled", which is the goal.
+UE_PATCH="$(mktemp)"
+aws s3 cp "s3://${STATE_BUCKET}/${STATE_KEY}" - | python3 -c '
+import json, sys
+state = json.load(sys.stdin)
+for logical_id, resource in state.get("resources", {}).items():
+    if logical_id.startswith("UnappliedEditsTable"):
+        props = resource.setdefault("properties", {})
+        props["GlobalSecondaryIndexes"][0]["Projection"]["NonKeyAttributes"] = ["a"]
+        props["TimeToLiveSpecification"] = {"Enabled": True}
+        break
+else:
+    sys.exit("no UnappliedEditsTable in cdkd state")
+json.dump(state, sys.stdout)
+' > "${UE_PATCH}"
+aws s3 cp "${UE_PATCH}" "s3://${STATE_BUCKET}/${STATE_KEY}"
+rm -f "${UE_PATCH}"
+HEAL_LOG="$(mktemp)"
+set +e
+CDKD_TEST_UPDATE="${UE_BASE}" ${CLI} deploy "${STACK}" --state-bucket "${STATE_BUCKET}" --verbose > "${HEAL_LOG}" 2>&1
+HEAL_RC=$?
+set -e
+if [ "${HEAL_RC}" -ne 0 ] || grep -q "GSI 'byGpk'.*UpdateTable cannot express" "${HEAL_LOG}"; then
+  tail -30 "${HEAL_LOG}" | sed 's/^/  /'
+  rm -f "${HEAL_LOG}"
+  echo "FAIL: issue #7743 — restoring the live GSI shape / TTL name over a stale record did not deploy cleanly (rc=${HEAL_RC})" >&2
+  exit 1
+fi
+rm -f "${HEAL_LOG}"
+UE_AFTER="$(ue_live)"
+if [ "${UE_AFTER}" != "${UE_EXPECTED}" ]; then
+  echo "FAIL: issue #7743 — the heal deploy changed the live table: ${UE_AFTER}" >&2
+  exit 1
+fi
+echo "    issue #7743 ok: a stale record healed by restoring the live shape and TTL name"
+
+# go-to-k/cdkd#7743: a CREATE enabling TTL with no AttributeName, refused on
+# both table types before CreateTable (CloudFormation fails both creates).
+# Counted by the stack-name prefix every generated table name starts with
+# (step 1 asserts it), so the check does not depend on how a logical id is
+# spelled inside the name. One page holds this account's test tables.
+UE_TABLES_BEFORE="$(aws dynamodb list-tables --region "${REGION}" --query "length(TableNames[?starts_with(@, '${STACK}-')])" --output text </dev/null)"
+CREATE_LOG="$(mktemp)"
+set +e
+CDKD_TEST_UPDATE="${UE_BASE},ue-create-ttl-gt" ${CLI} deploy "${STACK}" --state-bucket "${STATE_BUCKET}" > "${CREATE_LOG}" 2>&1
+CREATE_RC=$?
+set -e
+if [ "${CREATE_RC}" -eq 0 ] || ! grep -q "TimeToLiveSpecification enables TimeToLive without an AttributeName" "${CREATE_LOG}" \
+  || ! grep -q "Nothing was created" "${CREATE_LOG}"; then
+  tail -30 "${CREATE_LOG}" | sed 's/^/  /'
+  rm -f "${CREATE_LOG}"
+  echo "FAIL: issue #7743 — ue-create-ttl-gt: the name-less TTL create was not refused (rc=${CREATE_RC})" >&2
+  exit 1
+fi
+rm -f "${CREATE_LOG}"
+CREATE_LOG="$(mktemp)"
+set +e
+CDKD_TEST_UPDATE="${UE_BASE},ue-create-ttl-tb" ${CLI} deploy "${STACK}" --state-bucket "${STATE_BUCKET}" > "${CREATE_LOG}" 2>&1
+CREATE_RC=$?
+set -e
+if [ "${CREATE_RC}" -eq 0 ] || ! grep -q "TimeToLiveSpecification enables TimeToLive without an AttributeName" "${CREATE_LOG}" \
+  || ! grep -q "Nothing was created" "${CREATE_LOG}"; then
+  tail -30 "${CREATE_LOG}" | sed 's/^/  /'
+  rm -f "${CREATE_LOG}"
+  echo "FAIL: issue #7743 — ue-create-ttl-tb: the name-less TTL create was not refused (rc=${CREATE_RC})" >&2
+  exit 1
+fi
+rm -f "${CREATE_LOG}"
+UE_TABLES_AFTER="$(aws dynamodb list-tables --region "${REGION}" --query "length(TableNames[?starts_with(@, '${STACK}-')])" --output text </dev/null)"
+if [ "${UE_TABLES_AFTER}" != "${UE_TABLES_BEFORE}" ]; then
+  echo "FAIL: issue #7743 — a refused create left a table behind (${UE_TABLES_BEFORE} -> ${UE_TABLES_AFTER} tables named ${STACK}-*)" >&2
+  exit 1
+fi
+echo "    issue #7743 ok: name-less TTL creates refused on GlobalTable and Table, nothing created"
+
+# The AWS::DynamoDB::Table twins on UnappliedEditsPlainTable.
+tb_live() { # "<ttl status>:<ttl attr>|<sse type>"
+  local ttl sse
+  ttl="$(aws dynamodb describe-time-to-live --table-name "${UNAPPLIED_EDITS_PLAIN_TABLE}" --region "${REGION}" \
+    --query '[TimeToLiveDescription.TimeToLiveStatus,TimeToLiveDescription.AttributeName]' --output text </dev/null | tr '\t' ':')" || return 1
+  sse="$(aws dynamodb describe-table --table-name "${UNAPPLIED_EDITS_PLAIN_TABLE}" --region "${REGION}" \
+    --query 'Table.SSEDescription.SSEType' --output text </dev/null)" || return 1
+  printf '%s|%s' "${ttl}" "${sse}"
+}
+TB_EXPECTED="ENABLED:expiresAt|KMS"
+if [ -z "${UNAPPLIED_EDITS_PLAIN_TABLE}" ] || [ "$(tb_live)" != "${TB_EXPECTED}" ]; then
+  echo "FAIL: issue #7743 — UnappliedEditsPlainTable precondition: expected ${TB_EXPECTED}, got '$(tb_live)'" >&2
+  exit 1
+fi
+REFUSE_LOG="$(mktemp)"
+set +e
+CDKD_TEST_UPDATE="${UE_BASE},ue-tb-drop-ttl-name" ${CLI} deploy "${STACK}" --state-bucket "${STATE_BUCKET}" > "${REFUSE_LOG}" 2>&1
+REFUSE_RC=$?
+set -e
+check_template_refusal "${REFUSE_LOG}" "${REFUSE_RC}" \
+  "AWS::DynamoDB::Table UnappliedEditsPlainTable.* TimeToLiveSpecification enables TimeToLive without an AttributeName"
+SSE_LOG="$(mktemp)"
+set +e
+CDKD_TEST_UPDATE="${UE_BASE},ue-tb-drop-ssetype" ${CLI} deploy "${STACK}" --state-bucket "${STATE_BUCKET}" > "${SSE_LOG}" 2>&1
+SSE_RC=$?
+set -e
+if [ "${SSE_RC}" -ne 0 ]; then
+  tail -30 "${SSE_LOG}" | sed 's/^/  /'
+  rm -f "${SSE_LOG}"
+  echo "FAIL: issue #7744 — Table: dropping SSEType beside the kept alias key failed the deploy (CloudFormation keeps KMS)" >&2
+  exit 1
+fi
+rm -f "${SSE_LOG}"
+# Heal: a Table record an older cdkd wrote without the TTL name AWS kept.
+TB_PATCH="$(mktemp)"
+aws s3 cp "s3://${STATE_BUCKET}/${STATE_KEY}" - | python3 -c '
+import json, sys
+state = json.load(sys.stdin)
+for logical_id, resource in state.get("resources", {}).items():
+    if logical_id.startswith("UnappliedEditsPlainTable"):
+        resource.setdefault("properties", {})["TimeToLiveSpecification"] = {"Enabled": True}
+        break
+else:
+    sys.exit("no UnappliedEditsPlainTable in cdkd state")
+json.dump(state, sys.stdout)
+' > "${TB_PATCH}"
+aws s3 cp "${TB_PATCH}" "s3://${STATE_BUCKET}/${STATE_KEY}"
+rm -f "${TB_PATCH}"
+HEAL_LOG="$(mktemp)"
+set +e
+CDKD_TEST_UPDATE="${UE_BASE}" ${CLI} deploy "${STACK}" --state-bucket "${STATE_BUCKET}" > "${HEAL_LOG}" 2>&1
+HEAL_RC=$?
+set -e
+if [ "${HEAL_RC}" -ne 0 ]; then
+  tail -30 "${HEAL_LOG}" | sed 's/^/  /'
+  rm -f "${HEAL_LOG}"
+  echo "FAIL: issue #7743 — Table: re-adding the TTL name AWS kept over a stale record failed (rc=${HEAL_RC})" >&2
+  exit 1
+fi
+rm -f "${HEAL_LOG}"
+if [ "$(tb_live)" != "${TB_EXPECTED}" ]; then
+  echo "FAIL: issue #7743 / #7744 — UnappliedEditsPlainTable changed: expected ${TB_EXPECTED}, got '$(tb_live)'" >&2
+  exit 1
+fi
+echo "    issues #7743 / #7744 ok (Table): name-less TTL refused, SSEType drop kept KMS, stale TTL record healed"
+
 echo "[verify] step 13k: issue #1738 — kept-PAY_PER_REQUEST retains the previous provisioned capacity"
 # The mirror of the kept-PROVISIONED arm asserted at step 13g. The table is now
 # PAY_PER_REQUEST, the template hands it an unusable BillingMode (so the mode is
@@ -2537,7 +2918,9 @@ assert_gone "table '${GSI_PROV_RECOVERY_TABLE}' still exists after destroy" aws 
 assert_gone "table '${STREAM_RECOVERY_TABLE}' still exists after destroy" aws dynamodb describe-table --table-name "${STREAM_RECOVERY_TABLE}" --region "${REGION}"
 assert_gone "table '${WARM_COERCION_TABLE}' still exists after destroy" aws dynamodb describe-table --table-name "${WARM_COERCION_TABLE}" --region "${REGION}"
 assert_gone "table '${GSI_DELETE_RETRY_TABLE}' still exists after destroy" aws dynamodb describe-table --table-name "${GSI_DELETE_RETRY_TABLE}" --region "${REGION}"
-echo "[verify] step 16a ok: all nine tables deleted"
+assert_gone "table '${UNAPPLIED_EDITS_TABLE}' still exists after destroy" aws dynamodb describe-table --table-name "${UNAPPLIED_EDITS_TABLE}" --region "${REGION}"
+assert_gone "table '${UNAPPLIED_EDITS_PLAIN_TABLE}' still exists after destroy" aws dynamodb describe-table --table-name "${UNAPPLIED_EDITS_PLAIN_TABLE}" --region "${REGION}"
+echo "[verify] step 16a ok: all eleven tables deleted"
 
 # Issue #1512: the on-demand replica table is the one whose eu-west-1 replica
 # is never removed by an update — teardown relies entirely on `cdkd destroy`

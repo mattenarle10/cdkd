@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vite-plus/test';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { setStdinIsTty } from '../../../stdin-tty.js';
 import type { StackState } from '../../../../src/types/state.js';
 
@@ -16,14 +16,18 @@ vi.mock('../../../../src/provisioning/register-providers.js', () => ({
 // A ProviderRegistry stub whose getProviderFor returns a shared spyable
 // provider so the replay path (CREATE delete / UPDATE update) can be driven.
 const replayProvider = {
-  delete: vi.fn().mockResolvedValue(undefined),
-  update: vi.fn().mockResolvedValue({ physicalId: 'p' }),
+  delete: vi.fn(async (_logicalId: string, ..._rest: unknown[]): Promise<void> => undefined),
+  update: vi.fn(
+    async (_logicalId: string, ..._rest: unknown[]): Promise<{ physicalId: string; wasReplaced?: boolean }> => ({
+      physicalId: 'p',
+    })
+  ),
   // go-to-k/cdkd#4658: a journaled orphan's live identity matches its token.
   // Offered only for the types whose real provider implements it (below).
   resourceIdentity: vi.fn(async (): Promise<unknown> => 'created-token'),
 };
 vi.mock('../../../../src/provisioning/provider-registry.js', () => ({
-  ProviderRegistry: vi.fn().mockImplementation(() => ({
+  ProviderRegistry: vi.fn(() => ({
     getProviderFor: ({ resourceType }: { resourceType: string }) => ({
       provider: [
         'AWS::Kinesis::Stream',
@@ -49,7 +53,13 @@ vi.mock('../../../../src/provisioning/provider-registry.js', () => ({
 vi.mock('../../../../src/provisioning/final-snapshot.js', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('../../../../src/provisioning/final-snapshot.js')>();
-  return { ...actual, createPreDeleteFinalSnapshot: vi.fn(async () => 'snap-unit') };
+  return {
+    ...actual,
+    createPreDeleteFinalSnapshot: vi.fn(async () => 'snap-unit'),
+    // go-to-k/cdkd#6047: the live read-replica read, stubbed so no case
+    // reaches a real RDS client (it answers "not a replica": refuse as before).
+    ccRoutedInstanceTakesNoSnapshot: vi.fn(async () => false),
+  };
 });
 
 const nestedCtx = vi.hoisted(() => ({ last: undefined as Record<string, unknown> | undefined }));
@@ -130,6 +140,8 @@ interface FakeBackend {
   setRollbackJournalFailedOperations: ReturnType<typeof vi.fn>;
   deleteState: ReturnType<typeof vi.fn>;
   deleteRollbackJournal: ReturnType<typeof vi.fn>;
+  readOwnStateWrite: ReturnType<typeof vi.fn>;
+  stackRef: ReturnType<typeof vi.fn>;
   listTopLevelPrefixes?: ReturnType<typeof vi.fn>;
   getRegistryMarker?: ReturnType<typeof vi.fn>;
   claimRegistryMarker?: ReturnType<typeof vi.fn>;
@@ -171,7 +183,13 @@ function installSetup(backend: Partial<FakeBackend>): FakeBackend {
     popRollbackJournalSegment: vi.fn().mockResolvedValue(0),
     setRollbackJournalFailedOperations: vi.fn().mockResolvedValue(undefined),
     deleteState: vi.fn().mockResolvedValue(undefined),
+    // go-to-k/cdkd#7704: no ledger, so nothing holds the emptied record.
+    loadCreateTokenLedger: vi.fn(async () => null),
     deleteRollbackJournal: vi.fn().mockResolvedValue(undefined),
+    // go-to-k/cdkd#7523: a failed save's retry finds this run's own write
+    // (the lost-response case), unless a case says otherwise.
+    readOwnStateWrite: vi.fn().mockResolvedValue({ kind: 'own', etag: 'etag-own' }),
+    stackRef: vi.fn((stack: string, region: string) => `${stack} (${region})`),
     ...backend,
   };
   setupMock.mockResolvedValue({
@@ -194,7 +212,33 @@ function installSetup(backend: Partial<FakeBackend>): FakeBackend {
 const baseOpts = { statePrefix: 'cdkd', verbose: false, force: true };
 
 /**
- * `safeStack` renders in `src/cli/commands/rollback.ts`: every place a cdkd
+ * `cdkd rollback`'s source: `rollback.ts` plus every module under `rollback/`
+ * (go-to-k/cdkd#5835), read recursively, with the import and re-export
+ * statements the split added removed, so a reference total still counts uses
+ * and declarations rather than the modules' wiring. Order-free: the fences
+ * below count and match; none reads an order.
+ */
+function rollbackFamilySource(): string {
+  const entry = new URL('../../../../src/cli/commands/rollback.ts', import.meta.url);
+  const dir = new URL('../../../../src/cli/commands/rollback/', import.meta.url);
+  const modules = readdirSync(dir, { recursive: true, encoding: 'utf8' })
+    .filter((name) => name.endsWith('.ts'))
+    .map((name) => new URL(name.split('\\').join('/'), dir));
+  // Floor: a derivation that lost the directory would read the entry alone.
+  expect(modules.length).toBeGreaterThan(2);
+  return [entry, ...modules]
+    .map((file) => {
+      const text = readFileSync(file, 'utf8');
+      // Per-file floor: a module read as nothing cannot pass for one read.
+      expect(text.trim().length, String(file)).toBeGreaterThan(0);
+      return text.replace(/^(?:import|export) (?:type )?\{[^}]*\} from '[^']+';$/gm, '');
+    })
+    .join('\n');
+}
+
+/**
+ * `safeStack` renders in `src/cli/commands/rollback.ts` and the modules under
+ * `rollback/`: every place a cdkd
  * state-record STACK NAME reaches a message. A LITERAL, not a number derived
  * from the file it guards -- a population computed from the subject cannot
  * notice the subject shrinking.
@@ -288,7 +332,22 @@ const EXPECTED_STACK_NAME_RENDERS = 5;
 //
 // 49 -> 50 (go-to-k/cdkd#2631): the plan label for a replacement whose old
 // delete was not confirmed renders the op's logical id, as its siblings do.
-const EXPECTED_SAFE_REFERENCES = 50;
+//
+// 50 -> 49 with no render change (go-to-k/cdkd#5835): the one-file count also
+// matched the `'../../utils/display-safe.js'` import path, and the split's
+// family read drops import statements (`rollbackFamilySource`), so that
+// non-reference no longer counts. Every `safe` reference is where it was.
+//
+// 49 -> 51 (go-to-k/cdkd#6101): the `restore-policies` plan label renders the
+// op's logical id and type, as the `revert` row does.
+//
+// 51 -> 52 (go-to-k/cdkd#7421): the first-deploy refusal renders the logical
+// ids of the in-flight creates whose outcome is unknown.
+//
+// 52 -> 53 (go-to-k/cdkd#7726): the `skip-failed-mismatch` plan label renders
+// the op's change type (a failed UPDATE takes it too now), as the
+// `skip-failed-noop` row does.
+const EXPECTED_SAFE_REFERENCES = 53;
 
 /**
  * Bare `safeRoleArn` references -- 1 declaration plus the role-ARN renders of
@@ -733,7 +792,7 @@ describe('rollbackCommand', () => {
       // does its job — it now pins the flag's PRESENCE here as tightly as it
       // pinned its absence before, and `deploy-engine-provider-secret-masker`
       // carries the matching negative control for the template path.
-      { maskSecrets: expect.any(Function), expectedRegion: 'us-east-1', replayingState: true, recordedAttributes: {}, removedProperties: new Set() }
+      { maskSecrets: expect.any(Function), maskStackSecretNames: expect.any(Function), expectedRegion: 'us-east-1', replayingState: true, recordedAttributes: {}, removedProperties: new Set() }
     );
     expect(backend.saveState).toHaveBeenCalled();
     expect(backend.popRollbackJournalSegment).toHaveBeenCalled();
@@ -962,7 +1021,7 @@ describe('rollbackCommand — DeletionPolicy: Snapshot wiring (#1358)', () => {
       /** A failed in-flight op recorded beside the completed one. */
       failedOperations?: unknown[];
       /** go-to-k/cdkd#2631: the deploy did not confirm the old delete. */
-      oldResourceMaySurvive?: 'kept' | 'unconfirmed';
+      oldResourceMaySurvive?: 'kept' | 'unconfirmed' | 'deferred';
     }): void {
       const op = {
         logicalId: 'R',
@@ -1082,6 +1141,9 @@ describe('rollbackCommand — DeletionPolicy: Snapshot wiring (#1358)', () => {
       ['kept' as const, 'Retain' as const, 'new one RETAINED (UpdateReplacePolicy: Retain) and left untracked]'],
       ['unconfirmed' as const, undefined, 'delete new]'],
       ['unconfirmed' as const, 'Retain' as const, 'new one RETAINED (UpdateReplacePolicy: Retain) and left untracked]'],
+      // go-to-k/cdkd#6374: a delete left for the deploy's cleanup phase.
+      ['deferred' as const, undefined, 'delete new]'],
+      ['deferred' as const, 'Retain' as const, 'new one RETAINED (UpdateReplacePolicy: Retain) and left untracked]'],
     ])('an old delete the deploy did not confirm (%s, new copy policy %s) names its outcomes', async (verdict, policy, tail) => {
       installReplacementStack({
         oldResourceRetained: false,
@@ -1094,7 +1156,9 @@ describe('rollbackCommand — DeletionPolicy: Snapshot wiring (#1358)', () => {
         '[the deploy did not confirm deleting the old resource: re-create it if AWS reports it gone, ' +
           (verdict === 'kept'
             ? 're-adopt it if AWS still has it (its delete was refused or never sent), '
-            : 'REFUSED if AWS still has it (its delete may still be running, or only partly ran), ') +
+            : verdict === 'deferred'
+              ? 're-adopt it if AWS still has it (its delete waits for the deploy to succeed), '
+              : 'REFUSED if AWS still has it (its delete may still be running, or only partly ran), ') +
           'REFUSED if cdkd cannot tell; ' +
           tail
       );
@@ -1631,11 +1695,17 @@ describe('rollbackCommand — plan preview vs the refusal matrix (#1366)', () =>
     const lines = await planLines('AWS::RDS::DBInstance', 'cc-api', 'completed');
     expect(lines.some((l) => /will REFUSE it/.test(l))).toBe(true);
     expect(lines.some((l) => /final snapshot, then delete/.test(l))).toBe(false);
+    // go-to-k/cdkd#6047: the replay reads the instance live and deletes a
+    // replica or cluster member without a snapshot, so the label names it.
+    expect(
+      lines.some((l) => /REFUSE it unless AWS reports a read replica or cluster member/.test(l))
+    ).toBe(true);
   });
 
   it('completed CREATE, a type cdkd cannot snapshot at all: the plan says it will REFUSE', async () => {
     const lines = await planLines('AWS::S3::Bucket', 'sdk', 'completed');
     expect(lines.some((l) => /will REFUSE it/.test(l))).toBe(true);
+    expect(lines.some((l) => /unless AWS reports/.test(l))).toBe(false);
   });
 
   it('completed CREATE, a snapshottable shape: the plan still promises the snapshot', async () => {
@@ -1652,7 +1722,8 @@ describe('rollbackCommand — plan preview vs the refusal matrix (#1366)', () =>
       'phys-D',
       'D',
       expect.anything(),
-      expect.anything()
+      expect.anything(),
+      { attemptStartedAt: expect.any(Number) }
     );
   });
 
@@ -2047,6 +2118,49 @@ describe('rollbackCommand — a planted journal cannot forge a plan row (#3064)'
     expect(note).not.toContain('De');
     expect(forgedRowCount(lines)).toBe(0);
   });
+
+  // go-to-k/cdkd#7367: a create AWS refused for a taken name made nothing, so
+  // the plan names no --revert-failed for it and names the record holding the
+  // name as not to be deleted; an op without the verdict keeps the old line.
+  it('a failed CREATE AWS refused for a taken name is left as-is without --revert-failed advice (go-to-k/cdkd#7367)', async () => {
+    const base = { logicalId: 'TableB', resourceType: 'AWS::DynamoDB::Table', changeType: 'CREATE', physicalId: undefined };
+    const lines = await forgedPlanLines('failed', {}, { ...base, nameTakenAtCreate: true, nameHeldBy: 'TableA' });
+    expect(lines.findLast((l) => l.includes('(left as-is)'))).toBe(
+      '  - (left as-is) TableB (AWS::DynamoDB::Table) — its CREATE FAILED mid-deploy: AWS refused its create ' +
+        'because another resource already holds its name, so nothing was created and there is nothing of it to ' +
+        "revert or delete. This stack's TableA holds that name — a construct moved or renamed keeps its explicit " +
+        "name under a new logical id. Do not delete or import that resource: it is already this stack's. Keep " +
+        "the construct's old logical id, or give the new resource another name"
+    );
+    const control = await forgedPlanLines('failed', {}, base);
+    expect(control.findLast((l) => l.includes('(left as-is)'))).toBe(
+      '  - (left as-is) TableB (AWS::DynamoDB::Table) — its CREATE FAILED mid-deploy; pass --revert-failed to attempt reverting it'
+    );
+    // No holder of the stack's own: the row asks to confirm the holder, and
+    // still suggests no --revert-failed (it has nothing to act on).
+    const unknown = await forgedPlanLines('failed', {}, { ...base, nameTakenAtCreate: true });
+    const unknownRow = unknown.findLast((l) => l.includes('(left as-is)'));
+    expect(unknownRow).toContain('confirm who holds the name before deleting it');
+    expect(unknownRow).not.toContain('nothing was created');
+    expect(unknownRow).not.toContain('pass --revert-failed');
+  }, 120_000);
+
+  // go-to-k/cdkd#7367: the `--revert-failed` plan's skip row, through the command.
+  it('the --revert-failed plan row of a create AWS refused for a taken name carries the name-taken advice (go-to-k/cdkd#7367)', async () => {
+    const base = { logicalId: 'TableB', resourceType: 'AWS::DynamoDB::Table', changeType: 'CREATE', physicalId: undefined };
+    const held = await forgedPlanLines('failed', { revertFailed: true }, { ...base, nameTakenAtCreate: true, nameHeldBy: 'TableA' });
+    const heldRow = held.findLast((l) => l.includes('- skip     TableB'));
+    expect(heldRow).toContain('— failed CREATE: AWS refused its create because another resource already holds its name, so nothing was created');
+    expect(heldRow).toContain("This stack's TableA holds that name");
+    const unknown = await forgedPlanLines('failed', { revertFailed: true }, { ...base, nameTakenAtCreate: true });
+    const unknownRow = unknown.findLast((l) => l.includes('- skip     TableB'));
+    expect(unknownRow).toContain('confirm who holds the name before deleting it');
+    expect(unknownRow).not.toContain('nothing was created');
+    const control = await forgedPlanLines('failed', { revertFailed: true }, base);
+    expect(control.findLast((l) => l.includes('- skip     TableB'))).toBe(
+      '  - skip     TableB (AWS::DynamoDB::Table) — failed CREATE recorded no physical id'
+    );
+  }, 120_000);
 
   it('a payload id, type, change type or role ARN is described beside --revert-failed / --role-arn (go-to-k/cdkd#4214)', async () => {
     for (const { value: payload } of PASTE_PAYLOADS) {
@@ -2485,10 +2599,7 @@ describe('rollbackCommand — a planted journal cannot forge a plan row (#3064)'
     // The working shape counts BARE references against an EXACT total. An alias
     // or an object property is still a reference and still counts, so every
     // evasion above moves the number instead of slipping past a pattern.
-    const src = readFileSync(
-      new URL('../../../../src/cli/commands/rollback.ts', import.meta.url),
-      'utf8'
-    );
+    const src = rollbackFamilySource();
     const code = src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/[^\n]*/g, '$1');
 
     // Prove the scan SAW its input first: a stripper that ate the code as well
@@ -2561,10 +2672,7 @@ describe('rollbackCommand — a planted journal cannot forge a plan row (#3064)'
     // journal field that escaped the predicate. The `previewState[op.logicalId]`
     // LOOKUPS are bracket access, not `${...}`, so they are not matched -- and
     // must not be.
-    const src = readFileSync(
-      new URL('../../../../src/cli/commands/rollback.ts', import.meta.url),
-      'utf8'
-    );
+    const src = rollbackFamilySource();
     const bare = src.match(/\$\{(?:op|fop)\.(?:logicalId|resourceType|changeType)\}/g) ?? [];
 
     expect(bare).toEqual([]);
@@ -2596,6 +2704,45 @@ describe('rollbackCommand — a planted journal cannot forge a plan row (#3064)'
     expect(line).toContain('caf\u00e9');
     expect(line).toContain('- delete   RealDatabase');
   });
+
+  // go-to-k/cdkd#7523: the retry after a lost conditional save writes only
+  // over this run's own write; any other record is left, with the journal.
+  it('retries a lost save over its OWN write under the re-read ETag and pops the segment', async () => {
+    const backend = installOneCreateSegment();
+    backend.saveState.mockRejectedValueOnce(new Error('PreconditionFailed')).mockResolvedValue('etag-2');
+    await rollbackCommand('S', { ...baseOpts });
+    expect(backend.readOwnStateWrite).toHaveBeenCalledTimes(1);
+    expect(backend.saveState.mock.calls[1]![3]).toEqual({ expectedEtag: 'etag-own' });
+    expect(backend.popRollbackJournalSegment).toHaveBeenCalledTimes(1);
+  });
+
+  for (const [label, read] of [
+    ['another process wrote the record', { kind: 'foreign' }],
+    ['the record cannot be re-read', { kind: 'unreadable', error: new Error('SlowDown') }],
+  ] as const) {
+    it(`does not overwrite the record when ${label}: journal kept, exits partial`, async () => {
+      const { getLogger } = await import('../../../../src/utils/logger.js');
+      const warn = getLogger().warn as unknown as ReturnType<typeof vi.fn>;
+      const backend = installOneCreateSegment();
+      backend.saveState.mockRejectedValueOnce(new Error('PreconditionFailed')).mockResolvedValue('etag-2');
+      backend.readOwnStateWrite.mockResolvedValue(read);
+      const thrown = await rollbackCommand('S', { ...baseOpts }).catch((e: unknown) => e);
+      // Only the lost first attempt: no retry and no later save landed.
+      expect(backend.saveState).toHaveBeenCalledTimes(1);
+      expect(backend.popRollbackJournalSegment).not.toHaveBeenCalled();
+      expect(backend.deleteState).not.toHaveBeenCalled();
+      expect((thrown as Error).constructor.name).toBe('PartialFailureError');
+      expect((thrown as Error).message).toContain(
+        "Rollback stopped: the state record could not be confirmed as this run's own write"
+      );
+      expect((thrown as Error).message).toContain(
+        'wait for any other cdkd process on this stack to finish, then re-run the rollback.'
+      );
+      const lines = warn.mock.calls.map((c) => String(c[0])).join('\n');
+      expect(lines).toContain('Did not persist state after a rollback operation: Did not overwrite the state');
+      expect(lines).not.toContain('Failed to persist state');
+    });
+  }
 
   it('the failed-persist warning renders the S3 error through the DENYLIST too', async () => {
     // The second free-form render. `saveState` is retried once against a fresh
@@ -3174,7 +3321,7 @@ describe('rollbackCommand — nested-stack rows (issue #3754)', () => {
     info.mockClear();
     replayProvider.update.mockReset();
     replayProvider.update.mockResolvedValue({ physicalId: 'arn:child', wasReplaced: false });
-    installSetup({
+    const backend = installSetup({
       listStacks: vi.fn().mockResolvedValue([{ stackName: 'S', region: 'us-east-1' }]),
       getState: vi.fn().mockImplementation(async (name: string) =>
         name === 'S'
@@ -3225,6 +3372,8 @@ describe('rollbackCommand — nested-stack rows (issue #3754)', () => {
     expect(lines.some((l) => l.includes('Db'))).toBe(true);
     // The r9 segment has no child record: the plan says the revert will fail.
     expect(lines.some((l) => l.includes('no journal record for this run'))).toBe(true);
+    // The child preview reads the child's record read-only (#6440).
+    expect(backend.getState).toHaveBeenCalledWith('S~Child', 'us-east-1', { readOnly: true });
   });
 
   it('the nested-child plan lists an op of an id cdkd import adopted as left alone (go-to-k/cdkd#4523)', async () => {

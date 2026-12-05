@@ -28,16 +28,23 @@ const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..'
 /** Every file in `src/` that constructs a listing command. Derived, not listed. */
 const LISTING_FILES = [
   'src/state/s3-state-backend.ts',
+  // The backend's other listings, moved out of `s3-state-backend.ts` (go-to-k/cdkd#5835).
+  'src/state/s3-state-backend/listing.ts',
   'src/state/s3-noncurrent-version-purge.ts',
+  // The wait-condition signal versions (go-to-k/cdkd#6694).
+  'src/provisioning/wait-condition-signal-versions.ts',
   'src/state/earlier-state-versions.ts',
-  'src/cli/commands/gc.ts',
+  // `cdkd gc`'s listings, moved out of `gc.ts` (go-to-k/cdkd#5835).
+  'src/cli/commands/gc/candidates.ts',
   'src/cli/commands/bootstrap-destroy.ts',
   'src/cli/commands/state-migrate.ts',
   'src/cli/config-loader.ts',
-  'src/provisioning/providers/s3-bucket-provider.ts',
-  'src/provisioning/providers/s3-directory-bucket-provider.ts',
+  'src/provisioning/providers/s3-bucket/update-delete.ts',
+  // `emptyBucket`, moved out of `s3-directory-bucket-provider.ts` (go-to-k/cdkd#5835).
+  'src/provisioning/providers/s3-directory-bucket/delete.ts',
   'src/deployment/recreate-targets/probe.ts',
-  'src/cli/commands/state.ts',
+  // `cdkd state info`'s listings, moved out of `state.ts` (go-to-k/cdkd#5835).
+  'src/cli/commands/state/info.ts',
   'src/state/state-bucket-lifecycle.ts',
 ];
 

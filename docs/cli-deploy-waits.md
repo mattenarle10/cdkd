@@ -1,6 +1,6 @@
 ---
 title: "cdkd deploy: wait mode details"
-description: "What cdkd deploy --no-wait leaves unfinished for each resource type, how the default waits for an ECS service, what --full-wait adds for CloudFront, and the waits a destroy always performs."
+description: "What cdkd deploy --no-wait leaves unfinished for each resource type, how the default waits for an ECS service, what --full-wait adds for CloudFront, RDS Multi-AZ DB clusters and Route 53 changes, and the waits a destroy always performs."
 ---
 
 # cdkd deploy: wait mode details
@@ -22,12 +22,90 @@ Under `--no-wait`, cdkd returns as soon as AWS accepts the create call. AWS
 finishes the resource in the background, and the resource is fully functional
 once that work is done. Until then, the cases below need care.
 
+### When the deploy needs a resource it did not wait for
+
+A skipped wait still runs, later in the same deploy, in three cases:
+
+- **A value.** A `Fn::GetAtt` of an attribute that exists only once the
+  resource is ready waits for it, then reads the resource again. Examples are
+  the `Endpoint.Address` of an RDS, DocumentDB or Neptune cluster or instance,
+  an ElastiCache endpoint, and an EC2 instance's `PrivateIp`. An attribute
+  that exists at once, such as an ARN, does not wait.
+- **Code that runs during the deploy.** Before cdkd invokes a custom
+  resource's handler, it waits for every such resource upstream of the custom
+  resource and of its handler function, through `DependsOn`, `Ref` and
+  `Fn::GetAtt`, transitively. That covers a handler in a VPC that reaches
+  the internet through a NAT gateway, which the CDK expresses only through
+  the subnet's default route.
+
+- **A call AWS refuses until the resource is ready.** This case is added per
+  type, only where AWS was measured to refuse the call:
+  - associating an Elastic IP with an instance this deploy launched or
+    restarted (an update that stopped and started it) waits for the instance
+    to be `running`;
+  - creating or updating an `AWS::BedrockAgentCore::RuntimeEndpoint` waits for
+    its runtime to be `READY`. AWS refuses it before then: `Agent version 1
+    must be in READY status. Current status: CREATING.`
+
+  Measured and not waited for, because AWS accepts the call or no resource
+  makes it:
+  - an `AWS::RDS::DBProxyTargetGroup` registers a DB instance or Aurora
+    cluster that is still `creating` (its target reads `REGISTERING`);
+  - no CloudFormation resource uses an `AWS::Lambda::MicrovmImage`; a microVM
+    is started from it with `RunMicrovm`, outside the template, and a custom
+    resource that starts one waits for the image as above;
+  - an `AWS::CertificateManager::Certificate` still `PENDING_VALIDATION` is
+    not waited for, even by the CloudFront distribution or listener that
+    uses it. That is deliberate: `--no-wait` exists to keep such a
+    certificate while you add its DNS validation records, and waiting for
+    `ISSUED` would remove that.
+
+A resource that only depends on a skipped-wait resource, through `DependsOn`
+or a reference, does not wait for it. A resource that nothing needs this way
+costs nothing.
+
+Each resource's wait runs once, however many references or custom resources
+need it, and is the same wait the default mode runs, bounded by that type's
+`--resource-timeout`. A resource that ends failed fails the deploy, as it does
+in the default mode. The resource that needed it is not created, and the
+rollback deletes the failed resource. Ctrl-C stops the wait.
+
+The resource types that take part are the ones in the
+[wait table](cli-deploy.md#wait-behaviour-by-resource-type): ECS services
+(steady state), ACM certificates, RDS, DocumentDB and Neptune clusters and
+instances, ElastiCache cache clusters, NAT gateways, EC2 instances (also after
+an update's stop and start), load balancers (`active`), Lambda MicroVM images,
+Bedrock AgentCore runtimes, EventBridge archives, Connect instances, GameLift
+game server groups and VPC endpoints, on create and, where the update skips the wait, on update. These waits stay
+skipped:
+
+- an RDS, DocumentDB or Neptune update's waits for a changed setting to apply
+  or read back: the database stays available while the change applies. The
+  exception is a value the change moves: an update that changes an RDS DB
+  instance's `Port`, `CACertificateIdentifier` or `MultiAZ` records the
+  attribute it moves (`Endpoint.Port`, `CertificateDetails`,
+  `SecondaryAvailabilityZone`)
+  only once AWS reports the change applied. A CA certificate rotated without
+  `CertificateRotationRestart: true` is waited for only when the engine
+  version rotates certificates without a restart (the instance switches
+  within seconds). Otherwise nothing waits for it, as in CloudFormation, and
+  the certificate the instance reports (the one in use) is recorded, as
+  CloudFormation returns it. Otherwise, until the
+  change applies, a `Fn::GetAtt` of it
+  waits for the change, then reads the resource again, so it never gets the
+  old value, and a custom resource downstream of the resource waits for the
+  change before its handler runs;
+- a load balancer's capacity reservation: the load balancer serves at once;
+- an Auto Scaling group's instance refresh: the group keeps serving while it
+  replaces instances.
+
 ### NAT gateway
 
 Routes that need only the gateway's ID are created while the gateway is still
-`pending`. That is safe when nothing in the deploy needs to reach the internet
-through the gateway. A Lambda function that is invoked during the deploy and
-calls an external service is an example of something that does.
+`pending`. A custom resource whose handler runs in a subnet routed through
+the gateway waits for it to become available before the handler is invoked
+(see [above](#when-the-deploy-needs-a-resource-it-did-not-wait-for)), so a
+handler that calls an external service reaches it.
 
 A NAT gateway's `RouteTableId` and `EniId` exist only once it is `available`.
 A `Fn::GetAtt` of either, or of `AutoProvisionZones` / `AutoScalingIps`, on a
@@ -37,11 +115,34 @@ pays for that wait. When no value comes, the reference is refused with the
 cause rather than answered with the gateway's ID: the gateway stayed
 `pending`, it failed, or AWS reports none, as for a regional gateway's `EniId`.
 
+### VPC endpoint
+
+An Interface endpoint is `pending` for 30 to 50 seconds after the create call
+returns. Resources that need only its ID, its DNS names or its network
+interfaces are created at once: all three are in the create call's answer. A
+custom resource the endpoint is upstream of, such as one in the VPC that
+reads a secret through it, waits for it to be `available` before its handler
+is invoked (see
+[above](#when-the-deploy-needs-a-resource-it-did-not-wait-for)). Another
+resource that calls the service through the endpoint during the deploy can
+still fail until it is `available`.
+
+An update that changes the subnets, security groups, policy, private DNS,
+DNS options or IP address type returns the endpoint to `pending`. A
+`Fn::GetAtt` of `DnsEntries` or `NetworkInterfaceIds` after such an update
+waits for it to become available, through the same shared wait, and then
+reads the value from AWS. An endpoint an earlier `--no-wait` deploy left
+`pending` is waited for directly, up to 10 minutes.
+
 ### EC2 instance
 
 cdkd normally checks that the instance's `IamInstanceProfile` was attached.
 Under `--no-wait` it skips that check and prints a warning that names the
-instance.
+instance. An instance that declares `Volumes` or `SsmAssociations` is the
+exception: attaching a volume needs a `running` instance, and an SSM
+association needs the instance profile this check confirms, so it waits for
+`running` and gets the check too. The association itself is not waited on:
+the deploy returns while it is still `Pending`, as CloudFormation does.
 
 The check exists because `RunInstances` attaches an instance profile
 asynchronously, and can finish with none attached when the profile was created
@@ -54,12 +155,19 @@ aws ec2 describe-iam-instance-profile-associations \
 ```
 
 A public address that AWS has not assigned yet is left out of state. cdkd
-reads it from AWS again when something refers to it.
+reads it from AWS again when something refers to it, and a `Fn::GetAtt` of an
+address on an instance this deploy launched waits for it to be `running`
+first.
 
 ### Elastic IP attached to an instance of the same deploy
 
 This case is an Elastic IP whose `InstanceId` is an instance that the same
-deploy creates. Under `--no-wait`:
+deploy creates. AWS refuses to associate an address with an instance that is
+not `running`, so under `--no-wait` the association waits for the instance's
+skipped `running` wait (see
+[below](#when-the-deploy-needs-a-resource-it-did-not-wait-for)), then
+associates. Only an instance whose wait was not skipped in this deploy keeps
+the earlier behavior:
 
 - On create, cdkd allocates the address and skips the association.
 - On update, cdkd attempts the association and warns if AWS rejects it.
@@ -99,6 +207,77 @@ the failure still validate the next attempt. Use `--no-wait` to keep a
 cdkd returns while the image is `CREATING`. The image's ARN is available
 first, so stack outputs that use it still work.
 
+### `AWS::BedrockAgentCore::Runtime`
+
+cdkd returns while the runtime is `CREATING` or `UPDATING`, so a runtime that
+ends in `CREATE_FAILED` or `UPDATE_FAILED` does not fail the deploy. Its id
+and ARN are available first. A later delete of the runtime, by `cdkd destroy`
+or a replacement, waits for it to leave `CREATING` / `UPDATING` first, in
+every mode. A runtime endpoint created or updated on it in the same deploy
+waits for it to be `READY`, which AWS requires (see
+[above](#when-the-deploy-needs-a-resource-it-did-not-wait-for)).
+
+### `AWS::Events::Archive`
+
+cdkd returns while the archive is `CREATING` or `UPDATING`, so an archive
+that ends in `CREATE_FAILED` or `UPDATE_FAILED` does not fail the deploy, and
+events sent before it is `ENABLED` are not archived. Its name and ARN are
+available first.
+
+### `AWS::Connect::Instance`
+
+cdkd returns while the instance is still `CREATION_IN_PROGRESS`: once it
+accepts dependent calls, about 20 s after `CreateInstance`, and cdkd has
+written the declared `Attributes`. One case waits longer: when the template
+declares `false` for one of the members the instance turns on by itself
+(`ContactLens`, `EarlyMedia`, `AutoResolveBestVoices`, `MultiPartyConference`,
+`MultiPartyChatConference`, `EnhancedContactMonitoring`,
+`EnhancedChatMonitoring`, `MessageStreaming`). cdkd then waits until those
+defaults have landed (about 40 s), because a `false` written earlier would be
+overwritten by them. A `true`, or any other member, is written at once.
+Storage configs, contact flows, Lambda associations and the other resources
+that reference the instance are created then, and they stay in place when
+the instance turns `ACTIVE`. The instance can still end `CREATION_FAILED`
+after the deploy returns, and that does not fail the deploy. Its ID and ARN
+are available first. A `Fn::GetAtt` of `ServiceRole` still waits for
+`ACTIVE`, up to 10 minutes, because the role exists only then. Only an instance whose `ServiceRole` something references
+pays for that wait.
+
+### `AWS::GameLift::GameServerGroup`
+
+cdkd returns once GameLift accepts the group, while it is `NEW` or
+`ACTIVATING` and GameLift is still building its Auto Scaling group. A group
+that ends in `ERROR` does not fail the deploy. Its name and ARN are available
+first. A `Fn::GetAtt` of `AutoScalingGroupArn` still waits for `ACTIVE`
+(about 35 s), because the Auto Scaling group exists only then.
+
+### Auto Scaling group instance refresh
+
+With `--update-policy`, an Auto Scaling group whose `AutoScalingRollingUpdate`
+or `AutoScalingInstanceRefresh` policy applies to the update starts an
+instance refresh. Under `--no-wait`, cdkd returns once AWS accepts
+`StartInstanceRefresh`. The refresh keeps replacing instances in the
+background, and a refresh that fails does not fail the deploy. To wait
+manually:
+
+```bash
+aws autoscaling describe-instance-refreshes --auto-scaling-group-name <group>
+```
+
+An `AutoScalingReplacingUpdate` still waits under `--no-wait`: cdkd deletes
+the old group only once the new group's instances are in service, since
+deleting it earlier would leave the group's capacity at zero.
+
+### Lambda alias CodeDeploy deployment
+
+With `--update-policy`, a Lambda alias whose `CodeDeployLambdaAliasUpdate`
+policy applies to the update shifts its traffic to the new version through a
+CodeDeploy deployment. cdkd waits for that deployment under `--no-wait` too:
+the alias serves the previous version until the shift ends, and the same
+deploy can delete that version (a CDK `currentVersion` without a `RETAIN`
+removal policy is a new resource on every code change), which would cut off
+the traffic still routed to it.
+
 ### ECS service
 
 cdkd returns once `CreateService` or `UpdateService` is accepted, and prints
@@ -116,19 +295,86 @@ a fast iteration loop, or a pipeline that runs its own health check.
 
 ### The waits `--no-wait` never skips
 
+A custom resource's handler function in a VPC keeps CDK's ordering in every
+mode: it is created only once the private subnet's default route exists. cdkd
+normally drops that `DependsOn` for speed (see
+[`--no-aggressive-vpc-parallel`](cli-deploy-tuning.md#no-aggressive-vpc-parallel)),
+but not for a function upstream of a custom resource or a nested stack,
+because the handler runs during the deploy and may reach the internet through
+the route.
+
+An `AWS::EC2::Subnet` with `Ipv6CidrBlock` or `Ipv6IpamPoolId` waits in every
+mode. On create, cdkd waits for the IPv6 association to be `associated` before
+the `ModifySubnetAttribute` wiring (DNS64, `AssignIpv6AddressOnCreation`,
+`PrivateDnsNameOptionsOnLaunch`) and observed-state capture. For a block
+allocated from an IPAM pool, when the create response names no association,
+cdkd first reads the subnet for it, up to 10 times about 2 seconds apart. In-place CIDR changes wait for both
+disassociation and association. Each wait polls at most 30 times and honors
+interrupts and resource deadlines. A failed create wait enters the cleanup for
+the newly created subnet.
+
 A Lambda-backed custom resource is one wait that every mode keeps. Just before
 cdkd invokes the Lambda function behind an
 `AWS::CloudFormation::CustomResource`, it waits for the function to be
 `Active` with `LastUpdateStatus: Successful`. Without that wait the invoke
 fails with `The function is currently in the following state: Pending`.
 
+The same invoke also waits for IAM to propagate the permissions this deploy
+wrote upstream of the custom resource: an `AWS::IAM::Role`, `AWS::IAM::Policy`
+or `AWS::IAM::ManagedPolicy` created or updated in the deploy holds the invoke
+until 10 seconds after its write, and only for what remains of that time. IAM
+accepts a write at once but applies it later, and a handler that runs before
+then is denied. Under the CDK `Provider` framework that denial costs up to five
+minutes, because its `onEvent` waits for the user handler before giving up.
+Nothing else waits for
+an IAM write: a function using the role, or a `Fn::GetAtt` of its `Arn`,
+proceeds at once. The custom resource that starts a wait with time still left
+prints one `Waiting for IAM to propagate` line naming those writes; a write
+whose 10 seconds have already passed holds nothing and is not named.
+
 The wait belongs to that invoke only. An ordinary Lambda create or update
-returns as soon as the API call returns. A Lambda Managed Instances function is
+returns as soon as the API call returns. When a deploy updates a function that
+is still `Pending` from its create, AWS refuses the change, so cdkd then waits
+for the function to be `Active` and sends the change again. The wait takes at
+most 10 minutes and happens only after that refusal. A Lambda Managed Instances function is
 the other wait every mode keeps, on create, update and delete: the version it
 publishes launches its capacity, and AWS refuses the next call until that
-settles. A Lambda function in a VPC that
-nothing invokes therefore does not hold the deploy for the 5 to 10 minutes its
-network interface takes to attach.
+settles.
+
+A resource whose properties name a function the deploy created and left
+`Pending` waits for the function to be `Active` before cdkd creates or
+updates it, as CloudFormation does: AWS refuses some such calls until then,
+for example publishing an `AWS::Lambda::Version` or creating an
+`AWS::Logs::SubscriptionFilter` that delivers to the function. Only the types
+known to accept a `Pending` function skip that wait:
+
+| Accepts a `Pending` function | Types |
+| --- | --- |
+| Lambda | `Permission`, `Url`, `EventInvokeConfig`, `EventSourceMapping` |
+| Event sources and APIs | `AWS::Events::Rule`, `AWS::SNS::Subscription`, `AWS::ApiGateway::Method`, `AWS::ApiGatewayV2::Integration`, `AWS::Cognito::UserPool`, `AWS::StepFunctions::StateMachine` |
+| Other | `AWS::CloudWatch::Alarm`, `AWS::IAM::Policy`, `AWS::IAM::ManagedPolicy`, `AWS::IAM::Role` |
+
+So a Lambda function in a VPC whose dependents are all of those types does
+not hold the deploy for the 5 to 10 minutes its network interface takes to
+attach.
+
+An `AWS::RDS::DBProxy` and an `AWS::RDS::DBProxyEndpoint` wait in every mode
+too. A create returns only once the proxy or endpoint is `available`, and so
+does an update that calls `ModifyDBProxy` or `ModifyDBProxyEndpoint`; a
+tag-only change returns at once. RDS refuses the next modify or delete
+of a proxy or endpoint that is still `modifying`. That includes the call a
+rollback replays, so returning early would only move the failure later.
+
+An `AWS::AppSync::GraphQLSchema` waits in every mode as well. AppSync applies
+a schema asynchronously, so a create or a schema change returns only once
+`GetSchemaCreationStatus` leaves `PROCESSING`; the rollback of a schema change
+and a `cdkd drift --revert` wait the same way. This is the resource's own
+completion, not a readiness wait: until then the API still serves the previous
+schema, which the drift baseline would record, and a schema AppSync refuses
+reads `FAILED`, which fails the resource as CloudFormation does (AWS's reason
+is in the `--verbose` output). The wait polls up to 15 minutes (an explicit
+`--resource-timeout` below 30 minutes lowers it to half of that value), and
+honors Ctrl-C.
 
 ### `AWS::Lambda::NetworkConnector`
 
@@ -207,8 +453,11 @@ waits for a service whose `DeploymentController` is `CODE_DEPLOY` or
 
 ## What `--full-wait` adds
 
-`--full-wait` adds one wait that CloudFormation performs and cdkd skips by
-default: a CloudFront distribution reaching `Deployed`.
+`--full-wait` adds four waits that CloudFormation performs and cdkd skips by
+default: a CloudFront distribution reaching `Deployed`, a Multi-AZ RDS DB
+cluster reaching `available` after an instance class or storage change, an RDS
+DB instance reaching `available` before and after its parameter group reboot,
+and a Route 53 change reaching `INSYNC`.
 
 ```bash
 cdkd deploy MyStack --full-wait
@@ -244,6 +493,86 @@ is still `InProgress` is slow and not broken, and failing would make the
 automatic rollback disable and delete a healthy distribution. cdkd warns,
 prints the manual wait command, and continues.
 
+### `AWS::RDS::DBCluster` (Multi-AZ): `available` after a class or storage change
+
+After an update changes a Multi-AZ DB cluster's `DBClusterInstanceClass`,
+`AllocatedStorage`, `Iops` or `StorageType`, the default waits until the new
+class and storage read back with no storage change pending. The cluster can be
+`available` or `storage-optimization` at that point. RDS can keep a cluster in
+`storage-optimization` for hours after the change is in place, and the cluster
+serves on its new class and storage meanwhile.
+
+RDS rolls a class change across the cluster's three instances one at a time,
+with a failover, which can take longer than 30 minutes. So a DB cluster update
+gets the larger of 90 minutes and a bare `--resource-timeout`. A
+`TYPE=DURATION` value for `AWS::RDS::DBCluster` replaces that limit, so
+`AWS::RDS::DBCluster=20m` gives 20 minutes.
+
+`--full-wait` also waits for `available`, as CloudFormation does. A storage
+optimization can run past 90 minutes, so raise the limit for the type when you
+use `--full-wait` on such an update:
+
+```bash
+cdkd deploy MyStack --full-wait \
+  --resource-timeout AWS::RDS::DBCluster=6h
+```
+
+A wait that runs out fails the update.
+
+### `AWS::RDS::DBInstance`: parameter group settle and reboot
+
+When an instance's parameter group reads `applying` or `pending-reboot` after
+an update, cdkd waits for the group to settle. A group left `pending-reboot`
+is then rebooted, and cdkd waits for it to read `in-sync`. Both waits accept
+an instance in `storage-optimization` as well as `available`. A storage change
+in the same update can hold the instance in `storage-optimization` for hours
+after the new size is in place, and the instance serves meanwhile. The same
+waits after a read replica's or restored instance's create still require
+`available`.
+
+`--full-wait` waits for `available`, as CloudFormation does. Raise the limit
+for the type when a storage change rides the same update:
+
+```bash
+cdkd deploy MyStack --full-wait \
+  --resource-timeout AWS::RDS::DBInstance=6h
+```
+
+An `AWS::DynamoDB::GlobalTable` update that changes a Kinesis streaming
+destination's `ApproximateCreationDateTimePrecision` first waits, in every
+mode, while that destination reads `UPDATING` or `ENABLING`: a `--no-wait`
+deploy can leave it so, and AWS refuses the update until it is `ACTIVE`
+(`Updates are only allowed in ACTIVE state`). A wait that runs out fails the
+update without sending it, and the deploy may retry it.
+
+The waits after a delete, such as a Bedrock AgentCore runtime's, are listed
+under [Destroy always waits](#destroy-always-waits); a deploy that deletes or
+replaces a resource runs them too.
+
+### Route 53: `INSYNC`
+
+Every hosted zone create and delete, record set and record set group change,
+and private-zone VPC association or disassociation returns a change that is
+`PENDING` until every Route 53 DNS server has it. By default cdkd returns while
+it is `PENDING`:
+
+| What | Usable at once | Time to `INSYNC` |
+| --- | --- | --- |
+| Hosted zone create | Yes: records can be added at once | 24-30 s (CloudFormation 42-51 s) |
+| Hosted zone delete | Yes: the zone is gone at once | 24-28 s (CloudFormation about 42 s) |
+| Record change | Yes: drift and later calls read it at once | 26-37 s (CloudFormation 32-43 s) |
+| Record delete | Yes | About 26 s (CloudFormation about 32 s) |
+| VPC association or disassociation | Yes | 78-81 s (CloudFormation's update about 103 s) |
+
+Route 53 has no failure state for a `PENDING` change, so the wait changes only
+when DNS resolvers see the change. Use `--full-wait` when a step right after
+the deploy resolves the name. Under `--full-wait`, a wait that runs out warns
+and the deploy continues, with the command to wait manually:
+
+```text
+aws route53 wait resource-record-sets-changed --id <change-id>
+```
+
 ## Destroy always waits
 
 `cdkd destroy` has no wait flags. These waits run on every destroy:
@@ -251,23 +580,53 @@ prints the manual wait command, and continues.
 | Resource | Wait |
 | --- | --- |
 | NAT gateway | Until `deleted` |
+| VPC endpoint | Until it is gone (an Interface endpoint about 2 minutes) |
 | CloudFront distribution | Disable, then wait |
 | Kinesis stream, Firehose delivery stream | Until the stream is gone |
+| Kinesis stream consumer | Until the consumer is gone (3-4 s) |
+| Step Functions state machine with a running execution | Until it is gone, up to 10 minutes |
 | Lambda network connector | Until the connector is gone |
+| Amazon Connect instance | Until `DeleteInstance` is accepted: an instance refuses it for its first 20 s or so. The instance is gone from `DescribeInstance` at once, but its alias stays reserved for a few seconds more, so a create that reuses the alias waits for it to be released, up to 3 minutes |
 | ECS service | Until `INACTIVE` |
+| GameLift game server group | Until it is gone (about 90 s while GameLift removes its Auto Scaling group, unless `DeleteOption: RETAIN` keeps it) |
 | DynamoDB table, DynamoDB global table and its replicas | Until the table is gone, in every replica region |
 | RDS, DocumentDB and Neptune cluster or instance, ElastiCache cache cluster | Until it is gone |
 | VPC whose CIDR came from an IPAM pool | Until the pool releases the VPC's allocation (about 18 minutes) |
+| Subnet whose CIDR came from an IPAM pool | Until the pool releases the subnet's allocation (about 19 minutes for an IPv4 block, about 25 for an IPv6 one) |
+| IPAM pool CIDR refused while deleted resources' allocations remain | Until the pool releases them, then delete again |
+| Bedrock AgentCore runtime still `CREATING` or `UPDATING` | Until it leaves that status, then delete (up to 30 minutes) |
+| Bedrock AgentCore runtime after its delete | Until it is gone (about 3 minutes) |
 
 Each wait is there for a reason:
 
+- A Bedrock AgentCore runtime that a `--no-wait` or interrupted deploy left
+  `CREATING` or `UPDATING` is waited out before the delete. If the wait runs
+  out, or the runtime cannot be read, cdkd sends the delete anyway.
+- A Bedrock AgentCore runtime stays `DELETING` for about 3 minutes and keeps
+  its name, so a deploy right after the destroy, or a replacement, would fail
+  with `ConflictException`. cdkd waits until it is gone, as CloudFormation
+  does, for up to 10 minutes. If this wait runs out, cdkd warns and moves on.
 - A NAT gateway that is still `deleting` blocks the deletes of its subnet,
   internet gateway and VPC with `DependencyViolation`.
+- A VPC endpoint that is still `deleting` keeps its network interfaces, which
+  block the deletes of its subnets, security groups and VPC with
+  `DependencyViolation`.
 - The CloudFront API requires a distribution to be disabled before it can be
   deleted.
 - A Kinesis or Firehose stream keeps its name while it is `DELETING`, so a
   deploy right after the destroy would fail with `already exists`. If this
   wait runs out, cdkd warns and moves on.
+- A Kinesis stream consumer keeps its name on the stream while it is
+  `DELETING`, so registering it again right away fails with `already exists`.
+  cdkd waits until it is gone, as CloudFormation does.
+- A Step Functions state machine stays `DELETING` until its running
+  executions end, keeping its name, so a deploy that adds it back fails with
+  `StateMachineDeleting`. Its role would also be deleted while those
+  executions still run. cdkd checks for a running execution before the delete
+  and, when there is one, waits until the state machine is gone, as
+  CloudFormation does, for up to 10 minutes. If this wait runs out, cdkd warns
+  and moves on; `aws stepfunctions stop-execution` ends it sooner. With no
+  running execution, cdkd does not wait.
 - A Lambda network connector reports `DELETING` before it is gone, so cdkd
   waits until AWS no longer returns it, about 3 seconds, before reporting it
   deleted. A connector that ends in `DELETE_FAILED` fails the destroy.
@@ -287,10 +646,26 @@ Each wait is there for a reason:
   after `DeleteVpc` returns, and until then the pool refuses to deprovision
   its CIDR (`The CIDR has one or more allocations.`). So destroying a VPC
   whose CIDR came from an IPAM pool takes that long. cdkd waits for the pool
-  to stop listing the allocation, as CloudFormation must too, for up to
-  25 minutes. If this wait runs out, or the role cannot call
-  `ec2:GetIpamPoolAllocations`, cdkd warns and moves on, and a destroy that
-  then stops at the pool CIDR can be re-run.
+  to stop listing the allocation for up to 25 minutes. If this wait runs out,
+  or the role cannot call `ec2:GetIpamPoolAllocations`, cdkd warns and moves
+  on.
+- An IPAM pool CIDR whose delete is refused with
+  `The CIDR has one or more allocations.` waits too, when the pool still lists
+  allocations of VPCs or subnets that are already deleted, in your account and
+  the stack's region. cdkd waits up to another 25 minutes (or half the
+  `--resource-timeout` you set for the type) for AWS to release them, then
+  deletes the pool CIDR again. An allocation held by a live resource fails the
+  delete at once, as CloudFormation's own pool CIDR delete does. If the wait
+  runs out, or the role cannot call `ec2:GetIpamPoolAllocations`, cdkd warns,
+  the destroy stops at the pool CIDR, and it can be re-run.
+- A subnet whose IPv4 or IPv6 CIDR came from an IPAM pool holds its
+  allocation past the delete the same way, so cdkd waits for each pool the
+  subnet names to stop listing it. An IPv4 and an IPv6 pool share one
+  25-minute cap, with the same warning. AWS releases an IPv4 allocation about
+  19 minutes after `DeleteSubnet` returns, and an IPv6 one about 25 minutes
+  after (1523 seconds, measured in us-east-1 on 2026-11-07), past that cap: the
+  subnet delete then warns and moves on, and the pool CIDR's delete above
+  waits out the rest.
 
 - An RDS, DocumentDB or Neptune cluster or instance, or an ElastiCache cache
   cluster, can take ten minutes or more to delete. cdkd waits for it to be

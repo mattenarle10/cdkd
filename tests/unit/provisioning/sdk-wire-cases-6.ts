@@ -373,7 +373,10 @@ const ACL_FULL: Bag = {
   CaptchaConfig: { ImmunityTimeProperty: { ImmunityTime: 300 } },
   ChallengeConfig: { ImmunityTimeProperty: { ImmunityTime: 600 } },
   TokenDomains: ['a.example.com', 'b.example.com'],
-  AssociationConfig: { RequestBody: { CLOUDFRONT: { DefaultSizeInspectionLimit: 'KB_16' } } },
+  AssociationConfig: {
+    RequestBody: { CLOUDFRONT: { DefaultSizeInspectionLimit: 'KB_16' } },
+    ChallengeJavascriptSdkInjection: { CLOUDFRONT: {} },
+  },
   // Issue #2762.
   DataProtectionConfig: {
     DataProtections: [
@@ -410,6 +413,7 @@ const ACL_FULL: Bag = {
     },
     CurrencyMode: 'TEST',
   },
+  AnalyticsConfig: { Mode: 'DISABLED' },
   Tags: TAGS,
 };
 
@@ -433,14 +437,34 @@ const BLOCK_DEFAULT: Bag = {
   },
 };
 
+/**
+ * The connected-account settlement, the alternative to ACL_FULL's
+ * `CryptoConfig` wallets (a config carries one or the other).
+ */
+const CONNECTED_ACCOUNT: Bag = {
+  ...BLOCK_DEFAULT,
+  MonetizationConfig: {
+    ConnectedAccountConfigs: [
+      {
+        ConnectedAccountArn: `arn:aws:payments::${ACCOUNT}:connected-account/ca1`,
+        PaymentNetworks: [
+          { Chain: 'BASE', Prices: [{ Amount: '0.001', Currency: 'USDC' }] },
+          { Chain: 'SOLANA', Prices: [{ Amount: '0.002', Currency: 'USDC' }] },
+        ],
+      },
+    ],
+    CurrencyMode: 'REAL',
+  },
+};
+
 // Not a gap: `Rules` reaches the SDK as one document. `toSdkRules` /
-// `toSdkStatement` (in wafv2-provider.ts) spread each rule and statement
+// `toSdkStatement` (in wafv2/shared.ts) spread each rule and statement
 // and rewrite only `ByteMatchStatement.SearchStringBase64`, the three
 // reference statements' `Arn` and the five recursion points, all carried in
 // RULES above. Every other member rides through untouched, so its delivery is
 // argued by a delivered sibling under the same parent. What no bag observes
 // is its key SPELLING against the SDK model: the provider's own diff of the
-// CFn keys (`ARN_REFERENCE_STATEMENT_KEYS` in wafv2-provider.ts) is the only evidence there.
+// CFn keys (`ARN_REFERENCE_STATEMENT_KEYS` in wafv2/shared.ts) is the only evidence there.
 const RULES_VERBATIM =
   'passed through verbatim inside the Rules document, as its carried siblings are; its spelling against the SDK model is not observed by a bag';
 
@@ -522,6 +546,7 @@ const WAFV2_CASES: TypeCase[] = [
         expectedRemovalThrows: TAG_THROWS(ALL_DIRECTIONS, 2),
       },
       { name: 'a Block default', bag: BLOCK_DEFAULT },
+      { name: 'a connected-account monetization config', bag: CONNECTED_ACCOUNT },
     ],
   },
 ];
@@ -529,6 +554,8 @@ const WAFV2_CASES: TypeCase[] = [
 // --- AWS::Pipes::Pipe ----------------------------------------------------------
 
 const PIPE = 'p';
+const PIPE_KEPT_ON_REMOVAL =
+  'a removed KmsKeyIdentifier / LogConfiguration keeps its live value, as CloudFormation does (go-to-k/cdkd#7538)';
 const PIPE_ARN = `arn:aws:pipes:us-east-1:${ACCOUNT}:pipe/${PIPE}`;
 const ROLE = `arn:aws:iam::${ACCOUNT}:role/pipe`;
 const QUEUE = `arn:aws:sqs:us-east-1:${ACCOUNT}:q`;
@@ -789,6 +816,10 @@ const PIPES_CASES: TypeCase[] = [
       {
         name: 'every top-level property, a Kinesis source',
         bag: PIPE_FULL,
+        expectedSilent: {
+          'update-remove:KmsKeyIdentifier': PIPE_KEPT_ON_REMOVAL,
+          'update-remove:LogConfiguration': PIPE_KEPT_ON_REMOVAL,
+        },
         variants: {
           'SourceParameters.KinesisStreamParameters.StartingPositionTimestamp':
             '2026-01-02T00:00:00Z',

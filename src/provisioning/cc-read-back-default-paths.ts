@@ -1,0 +1,314 @@
+import { isDeepStrictEqual } from 'node:util';
+import type { JsonPatchOp } from './json-patch-generator.js';
+
+/** One measured read-back default: where it sits and the exact value refused. */
+export interface CcReadBackDefault {
+  /** Property path segments, from the top-level key down. */
+  readonly path: readonly string[];
+  /** The exact value seen refused. */
+  readonly value?: unknown;
+  /**
+   * Instead of `value`: AWS computes the path from a declared member, so ANY
+   * live value is removed, and only while `desired` lacks the path. A
+   * declared value is the user's and is sent as before.
+   */
+  readonly anyValueWhenUndeclared?: true;
+  /**
+   * The listed value is one the update ALWAYS refuses (a placeholder model
+   * validation rejects), so an ancestor op carrying it is pruned whatever the
+   * live model holds. Without it the prune also needs the live model to hold
+   * the value: a real setting such as OpenSearch's `"false"` may be a value the
+   * template is changing TO, which a prune would silently drop.
+   */
+  readonly pruneWhateverLive?: true;
+  /**
+   * For `cdkd drift --revert`, whose desired bag is the AWS read-back and so
+   * always holds the path: the path is removed, and any op on it dropped, when
+   * desired's value at `path` (`absent` where desired lacks it) is not one of
+   * `supporting`, because the update refuses the path beside such a value
+   * whatever it holds. Where an `add` / `replace` op on an ANCESTOR carries
+   * the path (a nested path: the patch generator replaces a top-level
+   * property whole), the path is pruned from a copy of the op's value
+   * instead. A deploy's desired bag is the template, and a value it declares
+   * is sent as before.
+   */
+  readonly revertRefusedUnless?: {
+    readonly path: readonly string[];
+    readonly supporting: readonly unknown[];
+    readonly absent: unknown;
+  };
+}
+
+/**
+ * Per type: values the Cloud Control read model fills in although the
+ * template never declared them, and which the service's update API then
+ * refuses (go-to-k/cdkd#6676).
+ *
+ * Cloud Control applies an update patch on top of the model its read handler
+ * returns, so a patch that never mentions such a path still sends its value,
+ * and every update fails although the template did not change it:
+ *
+ * - `AWS::OpenSearchService::Domain`: a domain created without them reads back
+ *   `AdvancedOptions.override_main_response_version: "false"` and `AIMLOptions`
+ *   with both features disabled. `UpdateDomainConfig` refuses each on an
+ *   OpenSearch 2.x `t3` domain ("Unrecognized advanced option
+ *   'override_main_response_version'", then "S3 Vectors Engine features are
+ *   only supported with Opensearch Optimized instance types", then "Serverless
+ *   Vector Acceleration features are supported from OS 3.1"). The same update
+ *   with both removed succeeds, and AWS still reports the same values.
+ * - `AWS::Connect::User`: a user created without it reads back (and
+ *   `DescribeUser` reports) `VoiceEnhancementConfigs: [{ Channel: "VOICE" }]`,
+ *   which lacks the `VoiceEnhancementMode` the schema requires, so Cloud
+ *   Control's model validation refuses every update ("#/VoiceEnhancementConfigs/0:
+ *   required key [VoiceEnhancementMode] not found", go-to-k/cdkd#6820). The same
+ *   update with it removed succeeds, and AWS still reports the same value.
+ * - `AWS::EC2::Volume`: a volume created without `Iops` reads back the IOPS
+ *   AWS computed (a gp2 volume's baseline, 3 per GiB and at least 100; a gp3
+ *   volume's 3000), and a gp3 volume its default `Throughput` (125).
+ *   `ModifyVolume` refuses `Iops` beside gp2, standard, st1 or sc1 and
+ *   `Throughput` beside gp2, io1 or standard (each measured; AWS documents
+ *   `Throughput` as gp3-only) ("The parameter iops is not supported
+ *   for gp2 volumes", go-to-k/cdkd#7237), so every update of a gp2 volume
+ *   failed, and so did a type change. The values follow the size and type, so
+ *   any undeclared one is removed; AWS then keeps or recomputes it, as after
+ *   CloudFormation's update. `drift --revert`'s desired bag always holds both
+ *   (they are in the read-back baseline), so there they are removed by the
+ *   type the revert restores (an out-of-band gp2 -> gp3 change reverted).
+ * - `AWS::Glue::DataCatalogEncryptionSettings`: the read model keeps
+ *   `EncryptionAtRest.SseAwsKmsKeyId` beside `SSE-KMS`, and
+ *   `ConnectionPasswordEncryption.KmsKeyId` beside
+ *   `ReturnConnectionPasswordEncrypted: true`. `PutDataCatalogEncryptionSettings`
+ *   refuses the first beside `DISABLED` ("EncryptionMode is NONE but KmsKeyId
+ *   is specified") and the second beside `false` (an `InvalidInputException`
+ *   with no message; both measured, go-to-k/cdkd#7241). `drift --revert` of an
+ *   out-of-band SSE-KMS (or password encryption) replaces the whole
+ *   `DataCatalogEncryptionSettings` with the read-back snapshot, the key
+ *   included, beside the `DISABLED` (`false`) it restores, so it failed; with
+ *   the key pruned it succeeds. A deploy replaces the property with the
+ *   template's, which omits the key. `CatalogEncryptionServiceRole` beside
+ *   `DISABLED` is not measured: a service role needs a customer-managed key.
+ * - `AWS::AutoScaling::ScheduledAction` (CDK `scaleOnSchedule`): an action
+ *   created without an end time reads back `EndTime: "null"` (a STRING), and
+ *   the handler refuses every update carrying it ("Text 'null' could not be
+ *   parsed at index 0", go-to-k/cdkd#7212). Its `StartTime`, when the
+ *   template omits it, is what AWS computed from `Recurrence` (the next run;
+ *   AWS advances it after each run), so re-sending it pins a changed
+ *   recurrence to the OLD schedule's next run, or is refused once past
+ *   ("Given start time is in the past"). CloudFormation's update omits both,
+ *   and AWS computes the new `StartTime` (measured).
+ * - `AWS::CloudFront::ResponseHeadersPolicy`: a policy declaring only some
+ *   security headers reads back an empty object for each of the others, which
+ *   Cloud Control's model validation refuses ("required key [Override] not
+ *   found", go-to-k/cdkd#7212). A deploy's patch replaces the config with the
+ *   template's, which has none; `cdkd drift --revert`'s replace carries the
+ *   read-back placeholders, so they are pruned from inside that op too.
+ *
+ * A path joins by measurement, never by reading its schema, with the exact
+ * value seen refused: a different value is something the user or AWS chose,
+ * and it is sent as before. `CC_READ_BACK_EMPTY_KEYS`
+ * (`cc-read-back-empty-keys.ts`) is the sibling table for an EMPTY top-level
+ * read-back.
+ */
+export const CC_READ_BACK_DEFAULT_PATHS: Readonly<Record<string, readonly CcReadBackDefault[]>> = {
+  'AWS::AutoScaling::ScheduledAction': [
+    { path: ['EndTime'], value: 'null' },
+    { path: ['StartTime'], anyValueWhenUndeclared: true },
+  ],
+  'AWS::CloudFront::ResponseHeadersPolicy': [
+    'ContentSecurityPolicy',
+    'ContentTypeOptions',
+    'ReferrerPolicy',
+    'StrictTransportSecurity',
+    'XSSProtection',
+  ].map((member) => ({
+    path: ['ResponseHeadersPolicyConfig', 'SecurityHeadersConfig', member],
+    value: {},
+    pruneWhateverLive: true as const,
+  })),
+  'AWS::Connect::User': [{ path: ['VoiceEnhancementConfigs'], value: [{ Channel: 'VOICE' }] }],
+  'AWS::EC2::Volume': [
+    {
+      path: ['Iops'],
+      anyValueWhenUndeclared: true,
+      revertRefusedUnless: {
+        path: ['VolumeType'],
+        supporting: ['gp3', 'io1', 'io2'],
+        absent: 'gp2',
+      },
+    },
+    {
+      path: ['Throughput'],
+      anyValueWhenUndeclared: true,
+      revertRefusedUnless: { path: ['VolumeType'], supporting: ['gp3'], absent: 'gp2' },
+    },
+  ],
+  'AWS::Glue::DataCatalogEncryptionSettings': [
+    {
+      path: ['DataCatalogEncryptionSettings', 'EncryptionAtRest', 'SseAwsKmsKeyId'],
+      revertRefusedUnless: {
+        path: ['DataCatalogEncryptionSettings', 'EncryptionAtRest', 'CatalogEncryptionMode'],
+        supporting: ['SSE-KMS', 'SSE-KMS-WITH-SERVICE-ROLE'],
+        absent: 'DISABLED',
+      },
+    },
+    {
+      path: ['DataCatalogEncryptionSettings', 'ConnectionPasswordEncryption', 'KmsKeyId'],
+      revertRefusedUnless: {
+        path: [
+          'DataCatalogEncryptionSettings',
+          'ConnectionPasswordEncryption',
+          'ReturnConnectionPasswordEncrypted',
+        ],
+        supporting: [true],
+        absent: false,
+      },
+    },
+  ],
+  'AWS::OpenSearchService::Domain': [
+    { path: ['AdvancedOptions', 'override_main_response_version'], value: 'false' },
+    {
+      path: ['AIMLOptions'],
+      value: {
+        S3VectorsEngine: { Enabled: false },
+        ServerlessVectorAcceleration: { Enabled: false },
+      },
+    },
+  ],
+};
+
+/** Whether `resourceType` has paths in {@link CC_READ_BACK_DEFAULT_PATHS}. */
+export function hasCcReadBackDefaultPaths(resourceType: string): boolean {
+  return Object.prototype.hasOwnProperty.call(CC_READ_BACK_DEFAULT_PATHS, resourceType);
+}
+
+const ABSENT = Symbol('absent');
+
+function valueAt(bag: unknown, path: readonly string[]): unknown {
+  let cur: unknown = bag;
+  for (const segment of path) {
+    if (cur === null || typeof cur !== 'object' || Array.isArray(cur)) return ABSENT;
+    if (!Object.prototype.hasOwnProperty.call(cur, segment)) return ABSENT;
+    cur = (cur as Record<string, unknown>)[segment];
+  }
+  return cur;
+}
+
+/**
+ * Extend a Cloud Control update patch with `remove` for each listed path of
+ * the type when ALL hold:
+ *
+ * - no op of the patch is on the path, an ancestor or a descendant: the
+ *   generator's op already decides what is sent there, and a `remove` under a
+ *   replaced or removed ancestor would fail the whole patch (RFC 6902);
+ * - `liveModel` (the Cloud Control read model the patch is applied to) holds
+ *   exactly the listed value there (any value, for an `anyValueWhenUndeclared`
+ *   path);
+ * - `desired` lacks the path or holds that same value (lacks it, for an
+ *   `anyValueWhenUndeclared` path). A deploy's desired bag is the template,
+ *   which omits it; `cdkd drift --revert`'s is the AWS snapshot, which carries
+ *   the read-back value. Either way the request then omits it, as a
+ *   CloudFormation update does, and AWS keeps what it holds.
+ *
+ * Where an `add` / `replace` op on an ANCESTOR carries the listed value at the
+ * path (`drift --revert` replacing a whole config with its read-back snapshot,
+ * go-to-k/cdkd#7212), the path is pruned from a copy of the op's value instead
+ * when the live model holds that value too, or whatever it holds for a
+ * `pruneWhateverLive` entry (a header enabled out of band must still be
+ * reverted).
+ *
+ * With `desiredFromAwsReadback` (`cdkd drift --revert`), a
+ * `revertRefusedUnless` entry whose desired sibling value is outside its
+ * supporting set drops every op on the path and removes the live value, or,
+ * under an ancestor `add` / `replace` op, is pruned from that op's value.
+ *
+ * Every other type, an empty patch, or nothing to change returns the same
+ * array.
+ */
+export function withCcReadBackDefaultRemovals(
+  resourceType: string,
+  patch: JsonPatchOp[],
+  desired: Record<string, unknown>,
+  liveModel: Record<string, unknown> | undefined,
+  desiredFromAwsReadback = false
+): JsonPatchOp[] {
+  const defaults = hasCcReadBackDefaultPaths(resourceType)
+    ? CC_READ_BACK_DEFAULT_PATHS[resourceType]!
+    : [];
+  if (defaults.length === 0 || patch.length === 0 || liveModel === undefined) return patch;
+  let out = patch;
+  const extra: JsonPatchOp[] = [];
+  for (const entry of defaults) {
+    const { path } = entry;
+    const pointer = `/${path.map(escapeJsonPointer).join('/')}`;
+    const ancestor = out.findIndex((op) => pointer.startsWith(`${op.path}/`));
+    if (ancestor === -1 && desiredFromAwsReadback && refusedBeside(entry, desired)) {
+      const kept = out.filter((op) => op.path !== pointer && !op.path.startsWith(`${pointer}/`));
+      if (kept.length !== out.length) out = kept;
+      if (valueAt(liveModel, path) !== ABSENT) extra.push({ op: 'remove', path: pointer });
+      continue;
+    }
+    if (ancestor !== -1) {
+      const op = out[ancestor]!;
+      if (op.op !== 'add' && op.op !== 'replace') continue;
+      const rest = path.slice(pointerSegments(op.path).length);
+      if (desiredFromAwsReadback && refusedBeside(entry, desired)) {
+        if (valueAt(op.value, rest) === ABSENT) continue;
+        const pruned: JsonPatchOp = { ...op, value: withoutPath(op.value, rest) };
+        out = out.map((o, i) => (i === ancestor ? pruned : o));
+        continue;
+      }
+      if (entry.anyValueWhenUndeclared) continue;
+      if (!isDeepStrictEqual(valueAt(op.value, rest), entry.value)) continue;
+      if (!entry.pruneWhateverLive && !isDeepStrictEqual(valueAt(liveModel, path), entry.value)) {
+        continue;
+      }
+      const pruned: JsonPatchOp = { ...op, value: withoutPath(op.value, rest) };
+      out = out.map((o, i) => (i === ancestor ? pruned : o));
+      continue;
+    }
+    if (out.some((op) => op.path === pointer || op.path.startsWith(`${pointer}/`))) continue;
+    const live = valueAt(liveModel, path);
+    if (live === ABSENT) continue;
+    if (!entry.anyValueWhenUndeclared && !isDeepStrictEqual(live, entry.value)) continue;
+    const declared = valueAt(desired, path);
+    if (entry.anyValueWhenUndeclared) {
+      if (declared !== ABSENT) continue;
+    } else if (declared !== ABSENT && !isDeepStrictEqual(declared, entry.value)) {
+      continue;
+    }
+    extra.push({ op: 'remove', path: pointer });
+  }
+  return extra.length === 0 && out === patch ? patch : [...out, ...extra];
+}
+
+/** Whether `entry.revertRefusedUnless` refuses its path beside `desired`'s sibling value. */
+function refusedBeside(entry: CcReadBackDefault, desired: Record<string, unknown>): boolean {
+  const rule = entry.revertRefusedUnless;
+  if (rule === undefined) return false;
+  const sibling = valueAt(desired, rule.path);
+  const value = sibling === ABSENT ? rule.absent : sibling;
+  return !rule.supporting.some((s) => isDeepStrictEqual(s, value));
+}
+
+/** A JSON pointer's unescaped segments (RFC 6901). */
+function pointerSegments(pointer: string): string[] {
+  return pointer
+    .slice(1)
+    .split('/')
+    .map((seg) => seg.replace(/~1/g, '/').replace(/~0/g, '~'));
+}
+
+/** A copy of `value` without the member at `path` (which `valueAt` found). */
+function withoutPath(value: unknown, path: readonly string[]): unknown {
+  if (path.length === 0 || value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return value;
+  }
+  const [head, ...rest] = path as [string, ...string[]];
+  const { [head]: child, ...others } = value as Record<string, unknown>;
+  return rest.length === 0 ? others : { ...others, [head]: withoutPath(child, rest) };
+}
+
+/** RFC 6901, as `json-patch-generator.ts` spells the paths it emits. */
+function escapeJsonPointer(key: string): string {
+  return key.replace(/~/g, '~0').replace(/\//g, '~1');
+}

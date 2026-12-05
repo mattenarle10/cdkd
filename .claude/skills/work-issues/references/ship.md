@@ -14,12 +14,18 @@ to `AskUserQuestion`, never a reworded retry (#4059); only
 `/run-integ` step 9's one retry (marker set or ledger push) is exempt.
 Ship from a SECOND sibling on the PR's branch while that tree holds a follow-up
 (`git -C <MAIN_CHECKOUT> worktree add <MAIN_CHECKOUT>/.claude/worktrees/<name> <branch>`),
-running BOTH the integ and the merge there. A fix
-round DURING that tree's integ edits a `--detach` sibling, pushes
-`HEAD:<branch>` (bash reads `verify.sh` live), and fast-forwards that tree
-before the marker, re-running an integ the fix touches (#4561). Never two
+running BOTH the integ and the merge there. No fix brief goes to a lane whose
+tree runs an integ: queue it until `verify.sh rc=` prints (a lane's `verify.sh`
+edit voided its final run). A `src/**` fix
+round DURING an integ edits a `--detach` sibling, never the integ's tree, not
+even commit-without-push (the marker hashes that tree's delta, not the sha its
+`dist/` ran, #6475), pushes
+`HEAD:<branch>` (bash reads `verify.sh` live), and fast-forwards the integ's tree
+before the marker, re-running an integ the fix touches. Never two
 merges at once, nor two integs on the SAME fixture (one stack name, one state
-prefix): queue the later lane behind the earlier one's merge and rebase it. A
+prefix; another REGION is no isolation: cdkd refuses
+"state in multiple regions", #6048): queue
+the later lane behind the earlier one's merge and rebase it. A
 merge during another lane's integ is allowed, but it moves `main` under that
 lane (#4864): before ITS merge, re-read its marker per `verify.md` §8-b and
 re-run when main changed a scoped file it changes or code its fixture
@@ -27,41 +33,66 @@ exercises. A turn blocked on a fixture fix never blocks the other lanes.
 **Every integ in flight across lanes is ONE parallel set under `/run-integ`
 step 4**, whichever lane owns it — its isolation rules are not per-lane:
 - a `SAFETY NOTE` fixture gets its OWN region;
-- a `cdkd gc` fixture waits until no other lane's integ is running, and none
-  starts during it;
+- a `cdkd gc` or `custom-resource-provider` fixture runs ALONE (`/run-integ` step 4);
+- `local-*` fixtures run one per HOST: `/run-integ` step 10 and many `verify.sh`
+  traps remove EVERY `cdkd-local-*` container, run-task pins a subnet (#6353);
 - a rollback-journal reader or `cdkd rollback` caller gets its own state
   bucket (#5104);
 - cap fixtures in flight per region at what the account's VPC / EIP / NAT
-  quotas carry, else spread them across regions.
+  quotas carry, else spread across regions;
+- a building fixture runs alone in its tree (`/run-integ` step 1's grep,
+  re-run on each fixture ADDED, #6438).
 
-The PARENT checks all four before granting each further lane's integ. ANY
-turn holding HOURS tells the user its ETA and queue. A subagent running a turn's
+The PARENT checks all six before granting each further lane's integ. For ANY
+wait the user can see (CI, integ, a lane), tell the user its ETA and queue
+unasked, at its start and every ~30 min, not only an HOURS-long turn (#6762).
+A subagent running a turn's
 integs, marker and ledger has no interim report: a handback ENDS it until a `SendMessage` resumes
 it (#5245); the `.live` Monitor below is the only progress signal. Its brief
-(the runner never reads this file) makes marker and ledger due once the last PID
-exits, has it run `/run-integ` step 5's block per fixture AS WRITTEN under the
-budget the PARENT computed with that block, named per fixture in the brief
-(never the runner's own, #5657), take each
-verdict from that fixture's stdout file's `verify.sh rc=` line (no driver of
-its own, #5519) and wait on ONE command exiting with that PID (no per-line
-Monitor: each line re-ends it, #5413), bans attribution
-lines in the ledger commit (#5104), relaunches only after `pgrep -f verify.sh`
-plus each PID's cwd (`lsof -a -p <pid> -d cwd`) shows no `tests/integration/<fixture>` (a duplicate set FAILed,
-#5695), and STOPs on an unreadable state record, never purging (`/run-integ` step 7). A FAIL names the file EMITTING its message (`grep -rlF` a `${}`-free fragment over `src/`
-and the fixture): the PR is blamed when that file is in its diff, cleared when
-the grep hits only outside it, else UNATTRIBUTED (#4981). Size it for ONE
-context (§8-d probe alone, then fixture batches), each run's fixture,
-`pid=<N>` (bare digits, #5248), log, state
+(runners never read this file) makes marker and ledger due once the last PID
+exits — a no-edit brief still names the ledger row it owes (#6332); while the
+lane's branch holds UNPUSHED commits the runner commits nothing and writes the
+rows to `<scratch>/integ-<PR>.rows` by step 11's `printf` alone (TAB-joined,
+the MEASURED `duration_s`: a space-joined name or a `0` fails the normalize at
+merge, #6852 run); the parent appends them per `/run-integ` step 11 (normalize,
+commit) after its own push (#6610) —
+names only fixtures `ls tests/integration/` lists in the PR's OWN repo, PASTES `/run-integ` step 5's block
+with its `<region>` / `<bucket>` filled — PASTES, never names: launchers dropped
+`STATE_BUCKET` four times, and a brief naming the block a fifth (#5150; #6852 and #7538 runs) —
+for the runner to run AS WRITTEN and UNWRAPPED in ONE launch call per fixture (its `wait` works only in the
+shell that ran the `&`), never step 5's SET loop (zsh leaves `set -- $p` unsplit;
+the brief QUOTES this ban, #6438) under the budget the PARENT computed with that block, named per
+fixture in the brief (never the runner's own, #5657), take each
+verdict from that fixture's stdout file's `verify.sh rc=` line
+(#5519), wait on ONE command exiting with that PID — hand back only after
+every wait it started (integ, rx, CI) exits, re-sent repeatedly in the #7506
+run — and stop every
+background Monitor before the final report (#5413), bans attribution
+lines in the ledger commit (#5104), sets no env var beyond `AWS_REGION`,
+`STATE_BUCKET` and what the fixture's `verify.sh` header documents, relaunches (stdout under a NEW name, `.run2.log`; never `rm` by glob)
+only after `pgrep -f verify.sh`
+plus each PID's cwd (`lsof -a -p <pid> -d cwd`) shows no `tests/integration/<fixture>` (#5695), and STOPs on an unreadable state record (`/run-integ` step 7). A FAIL names the file EMITTING its message (`grep -rlF` a `${}`-free fragment over `src/`
+and the fixture): the PR is blamed when that file is in its diff — unless that file
+only WRAPS an AWS error code, naming the call, not the cause (AWS's text: CloudTrail
+`errorMessage` (lags), else a `--region` replay, deleting what it makes, #6079): CloudTrail's
+create/delete sequence for that resource decides blamed vs cleared (a race
+already on `main`, #5744) — cleared when the grep hits only outside the diff,
+else UNATTRIBUTED (#4981). Size it for ONE context (§8-d probe alone, then
+fixture batches), each run's fixture,
+`pid=<N>` (bare digits), log, state
 prefix appended as a line to `<scratch>/integ-<PR>.live` at launch. BEFORE
 dispatching, the PARENT runs `/run-integ` step 4's live-lock check and lists
 open PRs touching each fixture: a held one gets a lock watcher, not a runner
-(#5190). The PARENT Monitors those PIDs (`timeout_ms` 1800000,
+(#5190). An open peer PR changing `src/` the lane's new arm RELIES ON or exercises
+merges first, and the lane rebases before its integ (#6673; #6872's arm needed #6857). The PARENT Monitors those PIDs (`timeout_ms` 1800000,
 re-armed on expiry; in `bash -c`: zsh won't split `$pids`),
-read only from each line's `pid=` field (`grep -oE 'pid=[0-9]+'`: a bare-digit
-grep matches a `mktemp` path's zeroes),
+read only from each line's `pid=` field (`grep -oE 'pid=[0-9]+'`),
 `SendMessage`s the runner as each exits, and alarms when no PID has run for 15
-min unreported (#5135).
+min unreported.
 A stand-down lands on the NEXT tool round: `TaskStop` it once its PIDs exit.
+The PARENT fixes a cleared FAIL whose fixture main outgrew (a narrowed IAM
+policy missing a call main added) in its OWN PR from a sibling worktree, merged
+first; the lane then rebases and re-runs (#6782).
 
 - The `integ-destroy` marker is read from the tree the command runs in, so a
   merge from the main tree consults the WRONG store (#2363); read
@@ -73,11 +104,15 @@ A stand-down lands on the NEXT tool round: `TaskStop` it once its PIDs exit.
   (#4183), run the set as ONE parallel batch (building fixtures per
   `/run-integ` step 1), then set the marker, record, push and merge without
   starting other work between them (the Merge bullets below still apply).
+  Set the `tla-sync` marker (`/tla-sync`) in its OWN call before
+  `gh pr merge`: the gate judges before the command runs, so a marker set in
+  the same command is refused (#7538).
 
 ### Flatten, then rebase
 
 **FLATTEN BEFORE YOU REBASE — the default step, not a remedy.** Every integ lane adds
-a ledger row at the same place, so a per-commit rebase re-conflicts on each
+a ledger row at the same place (and a `specs/tla/*.tla` citation list, e.g.
+`CdkdObservedRestore.tla`'s, #7538), so a per-commit rebase re-conflicts on each
 commit; squash merges mean flattening loses nothing. Both rewrite a PUSHED branch,
 so FIRST push plainly until `git rev-list origin/<branch>..HEAD` is empty (a
 denied plain push is re-authorized, never routed round through the arm). Then,
@@ -115,29 +150,43 @@ git rebase origin/main   # its OWN call, then `git status`: at most one conflict
   merged it CLEANLY**: take upstream's copy whole — the generator's BASELINE —
   re-run the generator, commit ITS output before the push (#4460). Take it with
   `git show origin/main:<file> > <file>`: mid-rebase `checkout -- <file>` hits
-  `dirty-path-restore-gate` on the staged copy.
+  `dirty-path-restore-gate` on the staged copy. `tests/fixtures/cfn-schemas/_todo-backfill.json`
+  is no `gen:all-matrices` output, so re-running gen will not restore it: merge
+  it by hand (#5829).
+- **A peer SPLIT a file you changed** (refactor waves do not read claims,
+  #5879): take `main`'s copy whole, re-apply your hunk where it moved, and
+  add the new path to your claim (an addendum comment, #5946); on an
+  `integ-destroy`-scoped file that stales the marker, so the integ re-runs —
+  budget it (#5873).
 - **The integ ledger is the exception**: its rows record real-AWS RUNS, so
   upstream-whole drops this lane's row. GitHub ignores its `merge=union`, so
-  each `main` ledger row re-CONFLICTS the PR: rebase locally, normalize (Merge).
+  a `main` row for the SAME or a name-ADJACENT fixture re-CONFLICTS the PR
+  (other fixtures' rows merged clean: seven PRs armed at once, #7328-#7335), as
+  does each peer's `docs/cli-flag-coverage.md` regen (that run's one conflict,
+  #7331 vs #7335): rebase locally, normalize (Merge).
   Once every other pre-merge step (Merge's up-to-date suite too) is done
   and the post-rebase push leaves `git status --porcelain` empty, arm
-  `gh pr merge <n> --squash --delete-branch --auto` to land before the next peer
-  merge (#4966). It merges whatever head goes green, so `--disable-auto` before
-  any push or body edit, and re-run that suite before re-arming; the turn holds
-  to `MERGED`.
+  `gh pr merge <n> --squash --delete-branch --auto --match-head-commit <sha>`
+  (`<sha>` = the pushed `HEAD`) AT ONCE to land before the next peer merge
+  (#4966). A later push sinks that pin, so before any
+  push or body edit run `--disable-auto` in its OWN call, only when `gh pr view <n> --json
+  autoMergeRequest` is non-null: `integ-destroy-gate` refuses it on a
+  deletion-touching PR's stale marker, sinking a chained push (#5744). Re-run that suite before re-arming;
+  the turn holds to `MERGED`.
 
 ### Merge
 
 ```bash
+# Must print EXACTLY the issues this PR closes; fix the body first (#6766: a rewrite dropped it)
+gh pr view <n> -R <owner>/<repo> --json closingIssuesReferences -q '[.closingIssuesReferences[].number]'
 gh pr merge <n> -R <owner>/<repo> --squash --delete-branch
 # -R on every gh call below too: "Could not resolve to a PullRequest" is no permissions error
 ```
 
 - **Read the merge state before you watch CI** — at `CONFLICTING` CI never
   fires, and `--watch` returns at once while no check EXISTS. Wait with THIS, not
-  a hand-written loop. It re-reads the state every pass and ends non-zero on
-  anything but green CI; the merge verdict is still `CLEAN` (next bullet), not
-  the watch's exit:
+  a hand-written loop; it ends non-zero on anything but green CI, and the merge
+  verdict is still `CLEAN` (next bullet):
 
   ```bash
   R=<owner>/<repo>; N=<n>; rc=1; i=0
@@ -145,7 +194,9 @@ gh pr merge <n> -R <owner>/<repo> --squash --delete-branch
     m=$(gh pr view $N -R $R --json state,mergeable -q '.state+" "+.mergeable') || m=ERR
     case "$m" in
       'OPEN MERGEABLE') [ "$(gh pr checks $N -R $R --json state -q length 2>/dev/null || echo 0)" -gt 0 ] \
-        && { gh pr checks $N -R $R --watch; rc=$?; break; } ;;
+        && { gh pr checks $N -R $R --watch; rc=$?   # a network error ends it early
+             [ "$(gh pr checks $N -R $R --json bucket -q 'map(select(.bucket=="pending"))|length' 2>/dev/null || echo 1)" = 0 ] \
+               && break; rc=1; } ;;
       'OPEN CONFLICTING') echo 'CONFLICTING: CI never fires; rebase (above), push, re-run'; break ;;
       'OPEN UNKNOWN'|ERR) ;;   # ERR to the end: a wrong N/R or dead auth
       *) echo "$m: not open"; break ;;
@@ -153,16 +204,34 @@ gh pr merge <n> -R <owner>/<repo> --squash --delete-branch
   done; echo "m=$m rc=$rc"; [ $rc = 0 ]
   ```
 
+  **A push can get NO `pull_request` CI run at all** — only the content
+  checks (about 7), so the PR sits `BLOCKED`. When
+  `gh api "repos/$R/actions/runs?head_sha=<sha>" -q '[.workflow_runs[].name]'`
+  still lacks `CI` a few minutes after the push (`<sha>` = the FULL
+  `git rev-parse HEAD`: a short one returns `[]`), push
+  `git commit --allow-empty -m 'chore: retrigger CI'` (#7613).
+
   **PUSH FIRST, then run the post-rebase suite while CI drains** — so its ledger
-  test runs only after the push: re-run `vp install --frozen-lockfile` (on a
-  stale install gen exits 1), then `vp run gen:all-matrices && vp run format`
-  (it ends in the ledger normalize) after EVERY rebase; push once
-  `git status --porcelain` is empty (`docs/cli-flag-coverage.md` is outside `_generated/`).
+  test runs only after the push: re-run `vp install --frozen-lockfile &&
+  vp run build` (left stale, gen exits 1 and `version.test.ts` fails), then `vp run gen:all-matrices && vp run format`
+  (it ends in the ledger normalize) after EVERY rebase, then `vp run build` AGAIN
+  before any integ: gen rewrites `src/provisioning/property-coverage.generated.ts`,
+  which `dist/` bundles (#5829: a pre-regen `dist/` routed the PR's own type to
+  cc-api and FAILED its arm); push once
+  `git status --porcelain` is empty (`docs/cli-flag-coverage.md` is outside `_generated/`),
+  as `git push --force-with-lease origin <branch>` (a branch rebuilt with
+  `switch -C <b> origin/main` tracks `origin/main`, and a bare push then never
+  reaches the PR), and confirm `gh pr view <n> --json headRefOid` equals the
+  local `HEAD` before arming auto-merge or reading CI: twice the PR stayed on its
+  old head (#6871: CI read green on it; #7213: it stayed CONFLICTING).
 - **A bot can push onto the PR's own branch mid-merge** (#5123): merge with
-  `--match-head-commit <the sha you verified>`, take a head you did not author
+  `--match-head-commit <the sha you verified>` (all 40 hex, e.g.
+  `gh pr view <N> --json headRefOid`: a short sha is refused), take a head you did not author
   by the MERGE ARM, never a force-push, and approve its runs —
-  `gh run list --branch <b> --status action_required`, then
-  `gh api -X POST repos/<R>/actions/runs/<id>/approve`; until then
+  `gh run list --branch <b> --status action_required --json databaseId,headSha`,
+  then `gh api -X POST repos/<R>/actions/runs/<id>/approve` ONLY where `headSha`
+  is `gh pr view <N> --json headRefOid`'s (approving a stale head's run
+  cancelled the current head's, release 0.348.0); until then
   `gh pr checks` says `no checks reported`.
 - **A body edit RE-RUNS four required checks** (`on: edited`), green or
   not: merge only at `gh pr view <N> --json mergeStateStatus` = `CLEAN` (else
@@ -176,15 +245,22 @@ gh pr merge <n> -R <owner>/<repo> --squash --delete-branch
   a SUCCESS.
 - **A lane that fixes a full-suite flake merges FIRST**, and the others rebase
   onto it. A RED check may be a peer's just-merged content: fetch, rebase,
-  re-run. A GREEN one may predate a peer's new ratchet (no up-to-date branch is
-  required): with `baseRefOid` behind `origin/main`, `vp test run` the PR merged
-  onto it first (#5685).
+  re-run. A GREEN one may predate a peer's new ratchet or changed behaviour (no
+  up-to-date branch is required): with `baseRefOid` behind `origin/main`, `vp
+  test run` the PR merged onto it first (#5685; #7755's test broke on #7751's).
 
-- **An OUTSIDE reporter's issue is thanked after the RELEASE, not the merge**:
-  merge the release PR, confirm the npm version, then thank them in English
-  with that version (#3624).
+- **Merge the release PR from `<MAIN_CHECKOUT>`**, or any tree whose branch
+  delta against `origin/main` is empty: `integ-destroy-gate` judges the TREE's
+  delta, so a lane tree touching its scope refuses it (#6470). An OUTSIDE
+  reporter's issue is thanked after that RELEASE, not the fix PR's merge:
+  confirm the npm version, then thank them in English with that version (#3624).
 
 ### Pull, then rebuild the linked binary
+
+A workflow that never STARTS shows in no `gh pr checks`: after each merge run
+`gh run list -R <owner>/<repo> --status startup_failure --created
+'>=<the previous merge's ISO time>' --json name,event,headSha`, and name and FILE
+each workflow it lists (#7628: GitHub restricted `pull_request_target` mid-run).
 
 The linked binary is the main checkout's `dist/cli.js`. MAIN-CHECKOUT (SKILL.md
 "Launch mode") — run THIS block, and not the next one:
@@ -274,4 +350,6 @@ done
 Every `OPEN` needs a comment saying the issue is now UNCLAIMED, what the merged
 PR closed, and what remains and why, carrying forward anything expensive the
 lane measured. **Write it AFTER the merge, or state the PR's ACTUAL state.**
-Then go on to §10.
+A `backfill-type` body is rewritten by the coverage sync when the merged PR
+moves the coverage map, so its
+classification lines need no hand restore (#5795). Then go on to §10.

@@ -8,6 +8,7 @@ import {
 } from '@aws-sdk/client-lambda';
 import { getLogger } from '../../utils/logger.js';
 import { lambdaFunctionNameForMask } from '../../utils/lambda-function-name.js';
+import { isDriftRevert, revertReplacementRefusal } from '../revert-no-replace.js';
 import { safeMsg } from '../../utils/display-safe.js';
 import { getAwsClients } from '../../utils/aws-clients.js';
 import { LambdaCreateClientCache } from './lambda-create-client.js';
@@ -29,8 +30,14 @@ import type {
   ResourceImportResult,
   UpdateContext,
   ResourceNotFound,
+  ReadCurrentStateContext,
 } from '../../types/resource.js';
 import { RESOURCE_NOT_FOUND } from '../../types/resource.js';
+import {
+  lambdaPermissionMatchesDeclared,
+  OWN_WRITE_REREAD_DELAYS_MS,
+  reReadUntilSettled,
+} from '../settle-after-own-write.js';
 import {
   createMaskedLogSinks,
   maskerOrIdentity,
@@ -113,6 +120,8 @@ export class LambdaPermissionProvider implements ResourceProvider {
   /** `AddPermission` goes through this client, which refuses the SDK retry of a 5xx (issue #4639). */
   private readonly createClient = new LambdaCreateClientCache(() => this.lambdaClient);
   private logger = getLogger().child('LambdaPermissionProvider');
+  /** Re-read schedule of the post-write baseline capture; tests set it to zeros. */
+  protected ownWriteRereadDelaysMs: readonly number[] = OWN_WRITE_REREAD_DELAYS_MS;
   handledProperties = new Map<string, ReadonlySet<string>>([
     [
       'AWS::Lambda::Permission',
@@ -182,30 +191,23 @@ export class LambdaPermissionProvider implements ResourceProvider {
     return error instanceof Error ? markRedactedCause(wrapped) : wrapped;
   }
 
-  /**
-   * Create a Lambda permission.
-   *
-   * `context` is read for its masker only (issue #2177).
-   */
-  async create(
+  /** `create()`'s pre-flight, run before a destroy-then-create replacement's delete (go-to-k/cdkd#7627). */
+  refuseCreate(
     logicalId: string,
     resourceType: string,
     properties: Record<string, unknown>,
     context?: CreateContext
-  ): Promise<ResourceCreateResult> {
-    // Issue #2177: every create() line and failure goes through this one sink
-    // set.
-    const desiredFunction = stringOrUndefined(properties['FunctionName']);
-    const log = this.operationSinks(context?.maskSecrets, [
-      [properties['FunctionName'], desiredFunction],
-      // The bare name too: AWS may quote the function by name, not by ARN.
-      [
-        properties['FunctionName'],
-        desiredFunction === undefined ? undefined : lambdaFunctionNameForMask(desiredFunction),
-      ],
-    ]);
-    log.debug(`Creating Lambda permission ${logicalId}`);
+  ): void {
+    this.createPreflight(logicalId, resourceType, properties, context);
+  }
 
+  /** Every check `create()` makes on the bag before its first AWS call. */
+  private createPreflight(
+    logicalId: string,
+    resourceType: string,
+    properties: Record<string, unknown>,
+    _context?: CreateContext
+  ): { functionName: string; action: string; principal: string } {
     const functionName = properties['FunctionName'] as string;
     if (!functionName) {
       throw new ProvisioningError(
@@ -232,7 +234,39 @@ export class LambdaPermissionProvider implements ResourceProvider {
         logicalId
       );
     }
+    return { functionName, action, principal };
+  }
 
+  /**
+   * Create a Lambda permission.
+   *
+   * `context` is read for its masker only (issue #2177).
+   */
+  async create(
+    logicalId: string,
+    resourceType: string,
+    properties: Record<string, unknown>,
+    context?: CreateContext
+  ): Promise<ResourceCreateResult> {
+    // Issue #2177: every create() line and failure goes through this one sink
+    // set.
+    const desiredFunction = stringOrUndefined(properties['FunctionName']);
+    const log = this.operationSinks(context?.maskSecrets, [
+      [properties['FunctionName'], desiredFunction],
+      // The bare name too: AWS may quote the function by name, not by ARN.
+      [
+        properties['FunctionName'],
+        desiredFunction === undefined ? undefined : lambdaFunctionNameForMask(desiredFunction),
+      ],
+    ]);
+    log.debug(`Creating Lambda permission ${logicalId}`);
+
+    const { functionName, action, principal } = this.createPreflight(
+      logicalId,
+      resourceType,
+      properties,
+      context
+    );
     const statementId = permissionStatementId(logicalId);
 
     try {
@@ -323,6 +357,20 @@ export class LambdaPermissionProvider implements ResourceProvider {
     ]);
     log.debug(`Updating Lambda permission ${logicalId}: ${physicalId}`);
 
+    // go-to-k/cdkd#6638: a permission has no update API, so this remove + add
+    // re-creates the statement: it is absent from the function's policy
+    // between the calls (an invoke is refused), and a Cloud Control-shaped id
+    // (`<function>|<statementId>`) becomes the bare statement id. Every
+    // property is create-only, so a deploy replaces through the engine and
+    // never routes a template change here; a revert never re-creates it.
+    if (isDriftRevert(context)) {
+      throw revertReplacementRefusal(
+        resourceType,
+        logicalId,
+        'a Lambda permission has no update API and is changed only by removing and re-adding its statement'
+      );
+    }
+
     try {
       // Remove old permission
       const oldFunctionName =
@@ -410,7 +458,7 @@ export class LambdaPermissionProvider implements ResourceProvider {
     // Object]` comes back ResourceNotFoundException and the idempotent arm
     // below then reports the statement DELETED, while `['my-fn']` coerces to a
     // bare name nothing validated and can succeed against the WRONG function.
-    // Mirrors the same guard in iam-policy-provider.ts.
+    // Mirrors the same guard in iam-policy/delete.ts.
     // go-to-k/cdkd#3952: a redacted FunctionName names no function, so it is
     // treated as absent here and the physicalId below gets its turn.
     const recordedFunctionName = properties?.['FunctionName'];
@@ -563,6 +611,9 @@ export class LambdaPermissionProvider implements ResourceProvider {
    *   - `Condition.ArnLike.AWS:SourceArn` → `SourceArn`.
    *   - `Condition.StringEquals.AWS:SourceAccount` → `SourceAccount`.
    *   - `Condition.StringEquals.aws:PrincipalOrgID` → `PrincipalOrgID`.
+   *   - `Condition.StringEquals.lambda:EventSourceToken` → `EventSourceToken`.
+   *   - `Condition.StringEquals.lambda:FunctionUrlAuthType` →
+   *     `FunctionUrlAuthType`.
    *   - `Condition.Bool.lambda:InvokedViaFunctionUrl == "true"` →
    *     `InvokedViaFunctionUrl: true` (AWS encodes the CFn boolean by
    *     injecting a `Bool` condition keyed on the `lambda:InvokedViaFunctionUrl`
@@ -573,12 +624,45 @@ export class LambdaPermissionProvider implements ResourceProvider {
    *     to "absent" matching CFn's default.
    *   - `Condition.ArnLike.AWS:SourceAccount` is left alone — drift on the
    *     condition operator key would be confusing here.
+   *
+   * The baseline capture right after cdkd's own write (`afterOwnWrite`,
+   * go-to-k/cdkd#6609): a just-added statement can still read back missing,
+   * or as the statement an update replaced. It is re-asked until every key
+   * above reads as declared. A statement still missing captures no baseline
+   * (drift then compares against the template); another statement is
+   * recorded as read (`settle-after-own-write.ts` says why). Every other read
+   * takes the first answer.
    */
   async readCurrentState(
     physicalId: string,
     _logicalId: string,
     _resourceType: string,
-    properties?: Record<string, unknown>
+    properties?: Record<string, unknown>,
+    context?: ReadCurrentStateContext
+  ): Promise<Record<string, unknown> | ResourceNotFound | undefined> {
+    // No function name: the read answers `undefined` however often it is asked.
+    if (context?.afterOwnWrite !== true || typeof properties?.['FunctionName'] !== 'string') {
+      return this.readPermission(physicalId, properties);
+    }
+    const { answer, settled } = await reReadUntilSettled(
+      () => this.readPermission(physicalId, properties),
+      (read) =>
+        read !== undefined &&
+        read !== RESOURCE_NOT_FOUND &&
+        lambdaPermissionMatchesDeclared(read, properties),
+      this.ownWriteRereadDelaysMs
+    );
+    if (settled || (answer !== undefined && answer !== RESOURCE_NOT_FOUND)) return answer;
+    this.logger.debug(
+      safeMsg`No drift baseline captured for permission ${physicalId}: its function policy still read back no such statement after the write`
+    );
+    return undefined;
+  }
+
+  /** One read of {@link readCurrentState}, the answer taken as AWS gives it. */
+  private async readPermission(
+    physicalId: string,
+    properties: Record<string, unknown> | undefined
   ): Promise<Record<string, unknown> | ResourceNotFound | undefined> {
     const functionName = properties?.['FunctionName'] as string | undefined;
     if (!functionName) return undefined;
@@ -651,6 +735,17 @@ export class LambdaPermissionProvider implements ResourceProvider {
       const orgId = condition['StringEquals']?.['aws:PrincipalOrgID'];
       if (orgId !== undefined) {
         result['PrincipalOrgID'] = Array.isArray(orgId) ? orgId[0] : orgId;
+      }
+      // go-to-k/cdkd#6758: `AddPermission` writes these two as `StringEquals`
+      // conditions on the `lambda:` context keys (the AWS Lambda developer
+      // guide's function URL and Alexa skill permission examples).
+      const token = condition['StringEquals']?.['lambda:EventSourceToken'];
+      if (token !== undefined) {
+        result['EventSourceToken'] = Array.isArray(token) ? token[0] : token;
+      }
+      const urlAuthType = condition['StringEquals']?.['lambda:FunctionUrlAuthType'];
+      if (urlAuthType !== undefined) {
+        result['FunctionUrlAuthType'] = Array.isArray(urlAuthType) ? urlAuthType[0] : urlAuthType;
       }
       // AWS encodes `InvokedViaFunctionUrl: true` by injecting a
       // `Bool` condition keyed on `lambda:InvokedViaFunctionUrl` into the

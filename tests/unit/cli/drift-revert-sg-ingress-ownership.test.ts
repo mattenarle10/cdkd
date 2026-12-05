@@ -1,4 +1,11 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vite-plus/test';
+
+// go-to-k/cdkd#7025 step 6: this file's fake AWS keeps answering the drifted
+// read after an update, so the post-revert re-read is stubbed out here; it is
+// covered by `tests/unit/cli/drift-revert-verify-7025.test.ts`.
+vi.mock('../../../src/cli/commands/drift/revert-verify.js', () => ({
+  verifyRevertedStack: vi.fn(async () => ({ notApplied: 0, unverified: 0 })),
+}));
 import type { StackState } from '../../../src/types/state.js';
 
 /**
@@ -32,7 +39,7 @@ vi.mock('../../../src/cli/config-loader.js', () => ({
 
 const mockEc2Send = vi.hoisted(() => vi.fn());
 vi.mock('../../../src/utils/aws-clients.ts', () => ({
-  AwsClients: vi.fn().mockImplementation(() => ({
+  AwsClients: vi.fn(() => ({
     get s3() {
       return {};
     },
@@ -52,7 +59,7 @@ const mockSaveState = vi.hoisted(() => vi.fn(async (..._args: unknown[]) => '"et
 const mockGetState = vi.fn<() => Promise<{ state: StackState; etag: string } | null>>();
 const mockListStacks = vi.fn<() => Promise<Array<{ stackName: string; region?: string }>>>();
 vi.mock('../../../src/state/s3-state-backend.js', () => ({
-  S3StateBackend: vi.fn().mockImplementation(() => ({
+  S3StateBackend: vi.fn(() => ({
     destroyClient: vi.fn(),
     getState: mockGetState,
     listStacks: mockListStacks,
@@ -62,7 +69,7 @@ vi.mock('../../../src/state/s3-state-backend.js', () => ({
 }));
 
 vi.mock('../../../src/state/lock-manager.js', () => ({
-  LockManager: vi.fn().mockImplementation(() => ({
+  LockManager: vi.fn(() => ({
     acquireLock: vi.fn(async () => true),
     getLockInfo: vi.fn(async () => null),
     releaseLock: vi.fn(async () => undefined),
@@ -71,7 +78,7 @@ vi.mock('../../../src/state/lock-manager.js', () => ({
 
 const mockGetProvider = vi.hoisted(() => vi.fn());
 vi.mock('../../../src/provisioning/provider-registry.js', () => ({
-  ProviderRegistry: vi.fn().mockImplementation(() => ({
+  ProviderRegistry: vi.fn(() => ({
     getProvider: (type: string) => mockGetProvider(type),
     getProviderFor: (input: { resourceType: string }) => ({
       provider: mockGetProvider(input.resourceType),
@@ -88,7 +95,7 @@ vi.mock('../../../src/provisioning/register-providers.js', () => ({
 }));
 
 vi.mock('../../../src/provisioning/cloud-control-provider.js', () => ({
-  CloudControlProvider: vi.fn().mockImplementation(() => ({
+  CloudControlProvider: vi.fn(() => ({
     readCurrentState: vi.fn(async () => undefined),
   })),
 }));
@@ -335,6 +342,46 @@ describe('drift --revert on a standalone SG ingress rule matched by identity (go
     await revert();
 
     expect(writes()).toEqual([]);
+  });
+
+  // go-to-k/cdkd#7198: both reads answered nothing, so `cdkd drift` exited 2
+  // ("drift unknown") on every freshly deployed stack holding such a pair.
+  it('reads both records of a shared rule clean, so drift exits 0', async () => {
+    stubEc2(OUR_ID, 'first');
+    mockGetState.mockResolvedValue(
+      stackState({
+        First: ingressRecord('first', OUR_ID),
+        Second: ingressRecord('second', OUR_ID),
+      })
+    );
+
+    const verdict = await detect();
+
+    expect(verdict.clean.sort()).toEqual(['First', 'Second']);
+    expect(verdict.drifted).toEqual([]);
+    expect(verdict.notSupported).toEqual([]);
+    expect(verdict.thrown).toBeUndefined();
+  });
+
+  it('reports a description neither sharing record declares on both', async () => {
+    stubEc2(OUR_ID, 'edited in the console');
+    mockGetState.mockResolvedValue(
+      stackState({
+        First: ingressRecord('first', OUR_ID),
+        Second: ingressRecord('second', OUR_ID),
+      })
+    );
+
+    const verdict = await detect();
+
+    expect(verdict.drifted.sort()).toEqual(['First', 'Second']);
+    expect(verdict.notSupported).toEqual([]);
+
+    // The revert restores a sharing record's description in place and never
+    // revokes the shared rule; the last write leaves one both read clean.
+    await revert();
+    expect(writes().length).toBeGreaterThan(0);
+    expect(new Set(writes())).toEqual(new Set(['UpdateSecurityGroupRuleDescriptionsIngressCommand']));
   });
 });
 

@@ -153,46 +153,107 @@ const OBSERVED_ASSIGNMENT = /(?<![\w$])observedProperties[ \t]*(?:\?\?|\|\||&&)?
 
 /** `path -> { sites, why }`. The COUNT is part of the contract, not just the file. */
 const EXPECTED: Readonly<Record<string, { readonly sites: number; readonly why: string }>> = {
-  'src/cli/commands/import.ts': {
+  'src/cli/commands/import/observed-capture.ts': {
     sites: 1,
     why:
       "`captureObservedForImportedResources` — the issue #2828 site. Serves BOTH " +
       'import call sites (the root walk and the recursive ' +
       '`--migrate-from-cloudformation` child walk), which is why one row covers two.',
   },
-  'src/cli/commands/state.ts': {
+  'src/cli/commands/state/refresh-observed-stack.ts': {
     sites: 1,
     why: '`cdkd state refresh-observed` — the issue #1926 site, the first of this class.',
   },
-  'src/deployment/secret-redaction/redact-state.ts': {
+  'src/deployment/secret-redaction/off-template-echo.ts': {
+    sites: 1,
+    why:
+      '`withOffTemplateEchoesMasked` (go-to-k/cdkd#7158) — writes back the bag it was handed, ' +
+      'already redacted by its caller, with more leaves masked: it adds no leaf, only removes ' +
+      'secrets echoed under keys the template lacks.',
+  },
+  'src/deployment/secret-redaction/stored-reference-positions.ts': {
+    sites: 1,
+    why:
+      '`withStoredReferencePositionsMasked` (go-to-k/cdkd#7167) — writes back an orphan or ' +
+      'superseded record\'s own stored bag with each leaf at a position its `properties` hold a ' +
+      'secret reference at put back on that reference text or masked: it adds no other value.',
+  },
+  'src/deployment/secret-redaction/redact-state/scrub-record.ts': {
     sites: 1,
     why:
       '`scrubResourceRecord` — the redactor itself, shared by the deploy persist ' +
       'choke point and `cdkd scrub`. Redacts by construction.',
   },
   'src/deployment/deploy-engine/observed-capture.ts': {
-    sites: 1,
+    sites: 4,
     why:
       '`drainObservedCaptures`, a method of the engine\'s `ObservedCapture` collaborator ' +
       '— the one ASSIGNMENT site that legitimately does NOT redact at the call ' +
-      'site; see UNREDACTED_AT_SITE below.',
+      'site; see UNREDACTED_AT_SITE below — plus a `:`-form WRITE in ' +
+      '`pruneMembersSiblingsStoppedWriting` (go-to-k/cdkd#6343), which drops IAM list ' +
+      'members from a bag already on the record and so adds no leaf, and its twin ' +
+      'for security-group rules (go-to-k/cdkd#6420), which likewise only drops rules, ' +
+      'and its table-driven twin (go-to-k/cdkd#6610), which drops or empties a member list; ' +
+      "the record persists through the same engine choke point.",
   },
-  'src/cli/commands/drift.ts': {
-    sites: 3,
-    why:
-      "Two `:`-form WRITES — `--accept`'s new baseline (redacted into " +
-      '`redactedBaseline` one statement earlier) and the issue #1644 revert ' +
-      'narrowing (redacted into `delta` before it reaches `newBaseline`) — plus ' +
-      'one `:`-form READ, the ternary picking the revert baseline, which the ' +
-      'pattern cannot tell from a key and which is listed rather than excused by ' +
-      'a cleverer regex.',
-  },
-  'src/cli/commands/scrub.ts': {
+  'src/deployment/stack-records-scope.ts': {
     sites: 2,
+    why:
+      '`observedDropper` (`StackRecordsView.recordObservedDropped`, go-to-k/cdkd#7538) — a `:`-form ' +
+      "WRITE of the record's own bag minus one key, after a delete detached the value AWS held " +
+      "there (a stage's kept client certificate) — and its twin `observedEntriesDropper` " +
+      "(`recordObservedEntriesDropped`), the record's own bag with entries filtered out of one " +
+      "list (an ECS service's kept target group): neither adds a leaf. The deploy view persists " +
+      'through the engine choke point; the replay view of a standalone `cdkd rollback` saves ' +
+      'without a scrub, and is safe because the result is a subset of a bag already redacted ' +
+      'at load or per op. Drop-only is pinned in removed-referents-7538.test.ts and ' +
+      'ecs-service-referent-detach-7538.test.ts.',
+  },
+  'src/cli/commands/drift/accept.ts': {
+    sites: 1,
+    why:
+      "A `:`-form WRITE — `--accept`'s new baseline (redacted into " +
+      '`redactedBaseline` one statement earlier).',
+  },
+  'src/cli/commands/drift/revert.ts': {
+    sites: 2,
+    why:
+      'A `:`-form WRITE — the issue #1644 revert narrowing (redacted into ' +
+      '`delta` before it reaches `newBaseline`) — plus one `:`-form READ, the ' +
+      'ternary picking the revert baseline, which the pattern cannot tell from a ' +
+      'key and which is listed rather than excused by a cleverer regex.',
+  },
+  'src/cli/commands/scrub/noecho.ts': {
+    sites: 1,
     why:
       '`applyScrubNoEcho` (go-to-k/cdkd#4043 Phase C) masks the `NoEcho` positions of ' +
       'a bag `scrubResourceRecord` already redacted, as the deploy\'s ' +
-      '`applyNoEchoPersist` does. And, ' +
+      '`applyNoEchoPersist` does.',
+  },
+  'src/cli/commands/scrub/unpositioned.ts': {
+    sites: 1,
+    why:
+      'A `:`-form WRITE that keeps no value at all: `--mask-unpositioned` ' +
+      '(go-to-k/cdkd#7194) replaces EVERY string leaf of an orphan or superseded ' +
+      "record's readback with the mask, over a record scrub cannot position.",
+  },
+  'src/cli/commands/scrub/twin-references.ts': {
+    sites: 1,
+    why:
+      'A `:`-form WRITE over the bag `scrubResourceRecord` just redacted: ' +
+      '`withObservedTwinsPositioned` puts an observed leaf on its own expression only where ' +
+      'this pass\'s resolution of that text is the stored leaf exactly (go-to-k/cdkd#7154).',
+  },
+  'src/cli/commands/scrub/stack-rewrite.ts': {
+    sites: 1,
+    why:
+      'A `:`-form WRITE over the bag `scrubResourceRecord` just redacted: ' +
+      '`keepTemplateLiteralLeaves` puts back only a leaf equal to the TEMPLATE\'s own ' +
+      'plain literal and to no recorded plaintext (go-to-k/cdkd#6303).',
+  },
+  'src/cli/commands/scrub/stack-resolve.ts': {
+    sites: 1,
+    why:
       'NOT a write: the READ that feeds a rollback-orphan record\'s third bag into ' +
       "the needle-learning resolve (issue go-to-k/cdkd#2943). `scrubResourceRecord` " +
       'scrubs `observedProperties` as well as `properties` and `attributes`, so a ' +
@@ -201,17 +262,51 @@ const EXPECTED: Readonly<Record<string, { readonly sites: number; readonly why: 
       'own. The rewrite that follows goes through `scrubResourceRecord`, which is ' +
       'listed in its own entry.',
   },
-  'src/deployment/rollback-executor/replay-reverse-replacement.ts': {
+  'src/deployment/rollback-executor/replay-reverse-replacement/finish.ts': {
     sites: 1,
     why:
       'NOT a write: the destructuring rename that STRIPS `observedProperties` off a ' +
       'previous-generation record before a reverse-replacement replay re-adopts it.',
+  },
+  'src/deployment/rollback-executor/replay-failed-replaced-deleted.ts': {
+    sites: 1,
+    why:
+      'NOT a write: the destructuring rename that STRIPS `observedProperties` off the ' +
+      'journaled record before a failed delete-first replacement re-creates the old resource ' +
+      '(go-to-k/cdkd#6958), as the reverse replacement does.',
+  },
+  'src/deployment/rollback-executor/replay-observed-refresh.ts': {
+    sites: 2,
+    why:
+      '`withRefreshedObservedBaseline` (go-to-k/cdkd#6526), two `:`-form sites: the ' +
+      "rollback revert's readback handed to `scrubResourceRecord` as its input, and " +
+      'the record taking the bag that call returned. Nothing reaches the record ' +
+      'unscrubbed; the redaction is `tests/unit/deployment/' +
+      "rollback-revert-observed-refresh-6526.test.ts`'s to pin.",
+  },
+  'src/deployment/rollback-executor/revision-readers.ts': {
+    sites: 2,
+    why:
+      '`withRevisionReaderProperties` (go-to-k/cdkd#7292) and `readersToRepoint` ' +
+      "(go-to-k/cdkd#7723): an in-memory copy of a journaled op's STORED " +
+      '`previousState.observedProperties`, or of an unreached reader\'s CURRENT record ' +
+      "bag (both state bags, redacted when they were written), with only a moved " +
+      'revision ARN, public address or physical id leaf rewritten. No pair is built ' +
+      'from a masked or `{{resolve:` value (an unmatchable id moves nothing), so no mask ' +
+      'or reference is replaced, and the replay records both through `redactRollbackRecord`.',
   },
   'src/deployment/deploy-engine/noecho.ts': {
     sites: 1,
     why:
       '`applyNoEchoPersist` (go-to-k/cdkd#4043): masks the `NoEcho` coordinates of a ' +
       'bag `scrubResourceRecord` already redacted, on the same persist choke point.',
+  },
+  'src/deployment/ssm-slashed-name-heal.ts': {
+    sites: 1,
+    why:
+      'A `:`-form WRITE that re-spells only the `Name` key of a stored, already ' +
+      'redacted bag to the cdkd-generated parameter name (go-to-k/cdkd#6274); the ' +
+      "record then persists through the deploy's redacting choke point.",
   },
   'src/provisioning/stateful-types.ts': {
     sites: 3,
@@ -303,9 +398,24 @@ describe('observedProperties write population (issue #2828)', () => {
     // record's `observedProperties` reaching the needle-learning resolve — for
     // 12 across 8; go-to-k/cdkd#4043 added the NoEcho mask over the scrubbed
     // record, for 13 across 9; its Phase C added scrub's twin of it, for 14.
+    // Splitting `drift.ts` into `drift/*.ts` moved its 3 into two files: 14
+    // across 10. Splitting `scrub.ts` into `scrub/*.ts` moved its 2 into two
+    // files: 14 across 11. go-to-k/cdkd#6274's SSM name heal added one: 15
+    // across 12. go-to-k/cdkd#6303 added scrub's template-literal
+    // keep over the redacted observed bag: 16 across 13. go-to-k/cdkd#6343's
+    // sibling-member prune in `observed-capture.ts` added one: 17 across 13.
+    // go-to-k/cdkd#6420's security-group twin of it added one: 18 across 13.
+    // go-to-k/cdkd#6526's rollback baseline refresh added two: 20 across 14.
+    // go-to-k/cdkd#6610's table-driven sibling prune added one: 21 across 14.
+    // go-to-k/cdkd#6958's failed-op re-create strip added one: 22 across 15.
+    // go-to-k/cdkd#7158's off-template echo mask added one: 23 across 16.
+    // go-to-k/cdkd#7154's observed twin positioning added one: 24 across 17.
+    // go-to-k/cdkd#7167's stored reference put-back added one: 25 across 18.
+    // go-to-k/cdkd#7292's revision-reader copy of a stored bag added one: 27 across 20.
+    // go-to-k/cdkd#7538's observed-key drop after a detach added one: 28 across 21.
     const actual = scanPopulation();
-    expect(Object.values(actual).reduce((a, b) => a + b, 0)).toBe(14);
-    expect(Object.keys(EXPECTED)).toHaveLength(9);
+    expect(Object.values(actual).reduce((a, b) => a + b, 0)).toBe(30);
+    expect(Object.keys(EXPECTED)).toHaveLength(21);
   });
 
   it('every ASSIGNMENT-form site redacts at the call site, or is allow-listed', () => {
@@ -348,8 +458,17 @@ describe('observedProperties write population (issue #2828)', () => {
     // ...and the reason it gives must still be TRUE: the engine's persist choke
     // point is what makes the bare assignment safe, so assert the choke point
     // is still wired rather than trusting the paragraph.
+    // The host's `withParentInfo` / `redactStateForPersist` delegate to their
+    // bodies in `deploy-engine/state-persist.ts` (go-to-k/cdkd#5835): each hop
+    // of the choke point is asserted in the file that holds it.
     const engine = readFileSync(join(REPO_ROOT, 'src/deployment/deploy-engine.ts'), 'utf-8');
-    expect(engine).toContain('this.redactStateForPersist(state)');
-    expect(engine).toContain('scrubResourceRecord');
+    expect(engine).toContain('return withParentInfo.call(this, state);');
+    expect(engine).toContain('return redactStateForPersist.call(this, state);');
+    const persist = readFileSync(
+      join(REPO_ROOT, 'src/deployment/deploy-engine/state-persist.ts'),
+      'utf-8'
+    );
+    expect(persist).toContain('this.redactStateForPersist(state)');
+    expect(persist).toContain('scrubResourceRecord');
   });
 });

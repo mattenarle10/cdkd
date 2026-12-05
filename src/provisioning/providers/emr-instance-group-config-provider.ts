@@ -12,7 +12,8 @@ import {
   type InstanceRoleType,
   type AddInstanceGroupsCommandOutput,
 } from '@aws-sdk/client-emr';
-import { getLogger } from '../../utils/logger.js';
+import { getLogger, type ConsoleLogger } from '../../utils/logger.js';
+import { deployReplaceCommand } from '../../utils/pasteable-command.js';
 import { describeAwsFailure, describeAwsStatusReason } from '../../utils/aws-failure-text.js';
 import { ProvisioningError, ResourceUpdateNotSupportedError } from '../../utils/error-handler.js';
 import { assertRegionMatch, type DeleteContext } from '../region-check.js';
@@ -38,12 +39,21 @@ import type {
   ResourceCreateResult,
   ResourceUpdateResult,
   UpdateContext,
+  ResourceNotFound,
 } from '../../types/resource.js';
 import { ambientClientDefaults } from '../../utils/ambient-client-defaults.js';
 import { ambientRegion } from '../../utils/stack-aws-scope.js';
 import { isRedactedRecordedValue } from '../redacted-delete-address.js';
 import { unchangedBehindSecretReference } from '../secret-reference-immutable.js';
 import { safeMsg } from '../../utils/display-safe.js';
+import { removeScalingPolicyForDelete } from './emr-instance-group-config/remove-scaling-policy.js';
+import { readCurrentState as readGroupState } from './emr-instance-group-config/read-state.js';
+import { findGroupForPoll } from './emr-instance-group-config/find-group.js';
+import { createPreflight } from './emr-instance-group-config/create-preflight.js';
+import {
+  scalingPolicyWaitBudget,
+  waitForAutoScalingPolicySettled,
+} from './emr-instance-group-config/scaling-policy-wait.js';
 import { markCreatedBeforeFailure } from '../auxiliary-failure.js';
 import { reportCreatedResource, retractCreatedResource } from '../created-resource-sink.js';
 import {
@@ -51,6 +61,7 @@ import {
   markRedactedCause,
   relayedNameCollision,
 } from '../../deployment/retryable-errors.js';
+import { rethrowIfThrottled } from '../../deployment/guard-read-retry.js';
 
 /**
  * Default polling budget for an instance group reaching RUNNING. Adding a
@@ -121,10 +132,10 @@ const MOVING_GROUP_STATES: ReadonlySet<string> = new Set([
  *
  * This type adds a standalone instance group (MASTER / CORE / TASK) to an
  * EXISTING EMR cluster (referenced by `JobFlowId`), rather than declaring the
- * group inline in `AWS::EMR::Cluster.Instances`. It is
- * `ProvisioningType: NON_PROVISIONABLE` in the CFn registry, so Cloud Control
- * cannot handle it — pre-flight would otherwise reject it via
- * `unsupported-types.generated.ts`.
+ * group inline in `AWS::EMR::Cluster.Instances`. It was
+ * `ProvisioningType: NON_PROVISIONABLE` when this provider landed; AWS has
+ * since given it Cloud Control handlers, so a property this provider does not
+ * handle routes the resource through Cloud Control.
  *
  * Lifecycle:
  *  - `create` → `AddInstanceGroups` (one group per call) + poll
@@ -158,20 +169,10 @@ const MOVING_GROUP_STATES: ReadonlySet<string> = new Set([
  * does not require `--resource-timeout`.
  */
 export class EMRInstanceGroupConfigProvider implements ResourceProvider {
-  /**
-   * Cloud Control has NO handlers for this type
-   * (`ProvisioningType: NON_PROVISIONABLE`), so the deploy engine's #614
-   * SDK-unwired auto-route MUST NOT send an unhandled-property template to CC
-   * — it would fail at provisioning time with an opaque
-   * UnsupportedActionException. With this opt-out the ProviderRegistry rejects
-   * such templates pre-flight with a clear error instead.
-   */
-  readonly disableCcApiFallback = true;
-
   private client: EMRClient | undefined;
   private createClient: EMRClient | undefined;
   private readonly providerRegion = ambientRegion();
-  private logger = getLogger().child('EMRInstanceGroupConfigProvider');
+  logger: ConsoleLogger = getLogger().child('EMRInstanceGroupConfigProvider');
 
   private readonly pollIntervalMs: number;
   private readonly maxWaitMs: number;
@@ -271,7 +272,7 @@ export class EMRInstanceGroupConfigProvider implements ResourceProvider {
     ],
   ]);
 
-  private getClient(): EMRClient {
+  getClient(): EMRClient {
     if (!this.client) {
       this.client = new EMRClient({
         ...ambientClientDefaults(),
@@ -306,28 +307,23 @@ export class EMRInstanceGroupConfigProvider implements ResourceProvider {
 
   // ─── CREATE ────────────────────────────────────────────────────────
 
+  /** `create()`'s pre-flight, run before a destroy-then-create replacement's delete (go-to-k/cdkd#7627). */
+  refuseCreate(
+    logicalId: string,
+    resourceType: string,
+    properties: Record<string, unknown>,
+    context?: CreateContext
+  ): string {
+    return createPreflight(logicalId, resourceType, properties, context);
+  }
+
   async create(
     logicalId: string,
     resourceType: string,
     properties: Record<string, unknown>,
     context?: CreateContext
   ): Promise<ResourceCreateResult> {
-    if (resourceType !== 'AWS::EMR::InstanceGroupConfig') {
-      throw new ProvisioningError(
-        `Unsupported resource type: ${resourceType}`,
-        resourceType,
-        logicalId
-      );
-    }
-
-    const jobFlowId = properties['JobFlowId'] as string | undefined;
-    if (!jobFlowId) {
-      throw new ProvisioningError(
-        `EMR InstanceGroupConfig ${logicalId} is missing JobFlowId (the parent cluster id)`,
-        resourceType,
-        logicalId
-      );
-    }
+    const jobFlowId = createPreflight(logicalId, resourceType, properties, context);
 
     this.logger.debug(`Adding EMR instance group ${logicalId} to cluster ${jobFlowId}`);
 
@@ -424,6 +420,17 @@ export class EMRInstanceGroupConfigProvider implements ResourceProvider {
         false,
         context?.maskSecrets
       );
+      // go-to-k/cdkd#7132: a policy added with the group answers PENDING.
+      if (group.AutoScalingPolicy !== undefined) {
+        await this.waitForAutoScalingPolicySettled(
+          jobFlowId,
+          groupId,
+          logicalId,
+          resourceType,
+          context?.maskSecrets,
+          scalingPolicyWaitBudget(this.maxWaitMs)
+        );
+      }
 
       this.logger.debug(`Successfully added EMR instance group ${logicalId}: ${groupId}`);
       return { physicalId: groupId, attributes: { Id: groupId, InstanceGroupId: groupId } };
@@ -541,7 +548,7 @@ export class EMRInstanceGroupConfigProvider implements ResourceProvider {
         throw new ResourceUpdateNotSupportedError(
           resourceType,
           logicalId,
-          `AWS EMR InstanceGroupConfig ${key} is immutable on AWS — it is fixed when the instance group is created. Re-deploy with cdkd deploy --replace, or destroy + redeploy the stack.`
+          `AWS EMR InstanceGroupConfig ${key} is immutable on AWS — it is fixed when the instance group is created. Re-deploy with ${deployReplaceCommand()}, or destroy + redeploy the stack.`
         );
       }
     }
@@ -621,14 +628,29 @@ export class EMRInstanceGroupConfigProvider implements ResourceProvider {
           | undefined;
         context?.markUnsettled?.('AutoScalingPolicy');
         if (policy) {
-          await this.getClient().send(
+          const put = await this.getClient().send(
             new PutAutoScalingPolicyCommand({
               ClusterId: jobFlowId,
               InstanceGroupId: physicalId,
               AutoScalingPolicy: policy,
             })
           );
+          // go-to-k/cdkd#7132: the Put answers PENDING; CloudFormation
+          // completes only once the policy reads ATTACHED.
+          const answered = put.AutoScalingPolicy?.Status?.State;
+          await this.waitForAutoScalingPolicySettled(
+            jobFlowId,
+            physicalId,
+            logicalId,
+            resourceType,
+            context?.maskSecrets,
+            {
+              ...scalingPolicyWaitBudget(this.maxWaitMs),
+              ...(answered !== undefined ? { answeredState: answered } : {}),
+            }
+          );
         } else {
+          // DETACHING -> DETACHED is not waited on (unmeasured, #7132).
           await this.getClient().send(
             new RemoveAutoScalingPolicyCommand({
               ClusterId: jobFlowId,
@@ -694,6 +716,24 @@ export class EMRInstanceGroupConfigProvider implements ResourceProvider {
           `parent cluster terminates`
       );
     } else if (role === 'TASK' && jobFlowId) {
+      if (properties?.['AutoScalingPolicy'] !== undefined) {
+        try {
+          await removeScalingPolicyForDelete(this.getClient(), jobFlowId, physicalId);
+        } catch (error) {
+          // A cluster or group already gone: the scale-in below meets the same
+          // InvalidRequestException and owns the region check, so stay quiet here.
+          if (error instanceof InvalidRequestException) {
+            this.logger.debug(
+              safeMsg`EMR instance group ${physicalId} policy removal skipped (cluster/group gone)`
+            );
+          } else {
+            // Best effort like the scale-in below: the cluster's termination ends it too.
+            const head = safeMsg`Removing the automatic scaling policy of EMR instance group ${physicalId} failed: `;
+            const text = this.cleanupFailureText(head, error, context?.maskSecrets);
+            this.logger.warn(maskerOrIdentity(context?.maskSecrets)(safeMsg`${head}${text}`));
+          }
+        }
+      }
       try {
         await this.getClient().send(
           new ModifyInstanceGroupsCommand({
@@ -853,12 +893,16 @@ export class EMRInstanceGroupConfigProvider implements ResourceProvider {
     );
   }
 
-  /**
-   * `ListInstanceGroups` (paginated) for the cluster, returning the single
-   * group whose `Id` matches. Absorbs up to `maxConsecutiveTransient`
-   * consecutive transient errors (throttle / 5xx / reset) so a single blip
-   * during a 10-minute poll does not spuriously fail the create.
-   */
+  /** Drift read-back (go-to-k/cdkd#6769): `emr-instance-group-config/read-state.ts`. */
+  readCurrentState(
+    physicalId: string,
+    _logicalId: string,
+    resourceType: string,
+    properties?: Record<string, unknown>
+  ): Promise<Record<string, unknown> | ResourceNotFound | undefined> {
+    return readGroupState.call(this, physicalId, resourceType, properties);
+  }
+
   /**
    * go-to-k/cdkd#5487: the group's mutable properties as AWS holds them, for
    * the engine's convergence step. `InstanceCount` is the RUNNING count — what
@@ -918,57 +962,27 @@ export class EMRInstanceGroupConfigProvider implements ResourceProvider {
       return state !== undefined && MOVING_GROUP_STATES.has(state)
         ? new Set(['InstanceCount'])
         : new Set();
-    } catch {
+    } catch (error) {
+      // go-to-k/cdkd#7269: a throttle is thrown, for the caller to ask again.
+      rethrowIfThrottled(error);
       return new Set(['InstanceCount']);
     }
   }
 
-  private async findGroupForPoll(
+  /** `emr-instance-group-config/scaling-policy-wait.ts`. */
+  waitForAutoScalingPolicySettled(
+    ...args: Parameters<typeof waitForAutoScalingPolicySettled>
+  ): ReturnType<typeof waitForAutoScalingPolicySettled> {
+    return waitForAutoScalingPolicySettled.call(this, ...args);
+  }
+
+  /** `emr-instance-group-config/find-group.ts`. */
+  findGroupForPoll(
     clusterId: string,
     groupId: string,
     transientState: { count: number },
-    maxConsecutiveTransient = 5
+    maxConsecutiveTransient?: number
   ): Promise<InstanceGroup | undefined> {
-    try {
-      let marker: string | undefined;
-      do {
-        const resp = await this.getClient().send(
-          new ListInstanceGroupsCommand({
-            ClusterId: clusterId,
-            ...(marker && { Marker: marker }),
-          })
-        );
-        const found = (resp.InstanceGroups ?? []).find((g) => g.Id === groupId);
-        if (found) {
-          transientState.count = 0;
-          return found;
-        }
-        marker = resp.Marker;
-      } while (marker);
-      transientState.count = 0;
-      return undefined;
-    } catch (error) {
-      const name = error instanceof Error ? error.name : '';
-      // `.detail`, never `.summary`: the substring test below is what keeps this
-      // degradation alive, and it matches AWS's OWN wording. Byte-identical to
-      // the ternary it replaced, minus that ternary's throw.
-      const msg = describeAwsFailure(error).detail;
-      const transient =
-        name === 'ThrottlingException' ||
-        name === 'InternalServerException' ||
-        name === 'InternalServerError' ||
-        name === 'TimeoutError' ||
-        /rate exceeded|too many requests|throttl|timed? ?out|ECONNRESET|EPIPE|socket hang up/i.test(
-          msg
-        );
-      if (transient && transientState.count < maxConsecutiveTransient) {
-        transientState.count += 1;
-        this.logger.debug(
-          `Transient ListInstanceGroups error while polling ${groupId} (${transientState.count}/${maxConsecutiveTransient}): ${msg} — retrying`
-        );
-        return undefined;
-      }
-      throw error;
-    }
+    return findGroupForPoll.call(this, clusterId, groupId, transientState, maxConsecutiveTransient);
   }
 }

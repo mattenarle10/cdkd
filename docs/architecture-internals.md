@@ -161,9 +161,10 @@ moving would then replace the resource. The schema is read only for resource
 types a changed resource, a recreate target or a fresh parameter can reach
 through references, so an unchanged stack makes no `DescribeType` call for it.
 
-A type whose write-only list cannot be read (`DescribeType` denied; there is no
-write-only snapshot) raises a schema ceiling only for a property that is a plain
-reference to the replaced resource. Promotion is safe even when speculative: the
+A type whose write-only list cannot be read (`DescribeType` denied; this reader
+does not take the committed write-only snapshot the Cloud Control update falls
+back to) raises a schema ceiling only for a property that is a plain reference to
+the replaced resource. Promotion is safe even when speculative: the
 deploy engine re-resolves the promoted resource's properties against the
 in-flight state map (which by DAG order already carries the dependency's new
 physical ID) and skips the provider call when nothing actually changed.
@@ -194,11 +195,21 @@ An in-place `UPDATE` also promotes a `NO_CHANGE` dependent that reads one of the
 updated resource's attributes through `Fn::GetAtt` / `Fn::Sub` when that
 attribute can move with the update — it names a property that changed, it is a
 derived attribute of the type (`AWS::EC2::LaunchTemplate`'s
-`LatestVersionNumber` / `DefaultVersionNumber`, issue #985), it is a nested
+`LatestVersionNumber` / `DefaultVersionNumber`, issue #985), it moves only
+with a named property (a DynamoDB table's `StreamArn` with its
+`StreamSpecification`, issue #6999), it is a nested
 stack's `Outputs.<Key>` (issue #3631), or the upstream is a custom resource,
 every attribute of which is its handler's response `Data` (issue #3662) and
 whose `Ref` its handler may move by answering an Update with a new
 `PhysicalResourceId` (issue #3722).
+
+Which read-only attributes an in-place update moves is classified, not
+guessed. Every attribute of a type with an SDK provider has a hand verdict, and
+the attributes of a Cloud-Control-only type are settled by rule or held in a
+committed baseline. The
+[in-place attribute coverage](_generated/in-place-attr-coverage.md) table lists
+each verdict, and CI's `audit:in-place-attr-coverage:check` fails on an
+attribute with none (issue #7001).
 
 A nested stack's outputs are decided by the child's own deploy, which runs after
 the parent's diff, so every reader of an updated `AWS::CloudFormation::Stack`'s
@@ -262,7 +273,7 @@ steered the user away from the very deploy that would let the consumer's
 break a consumer — was hidden the same way.
 
 - `resolveTemplateOutputs` reproduces the bag shape
-  `resolveOutputs` (`deploy-engine/outputs.ts`) persists to `StackState.outputs`: a
+  `resolveOutputs` (`deploy-engine/outputs/resolve.ts`) persists to `StackState.outputs`: a
   condition-false output is skipped (CFn never creates it), and an
   `Export.Name` is stored as a **second key** holding the same value, since
   `Fn::ImportValue` resolves by export name. An output the last deploy
@@ -424,7 +435,13 @@ the `getatt-construct-*.ts` per-type handlers, `cross-stack.ts`, `cfn-fallback.t
 - `AWS::Partition`: Derived from the region (`aws` / `aws-cn` / `aws-us-gov` /
   `aws-iso` / `aws-iso-b` / `aws-iso-e` / `aws-iso-f` / `aws-eusc`) via
   `derivePartitionAndUrlSuffix` — issues #1730 / #1764
-- `AWS::StackId`: Generated unique identifier (partition-aware)
+- `AWS::StackId`: `arn:<partition>:cloudformation:<region>:<account>:stack/<name>/<tail>`.
+  The tail is a UUID derived from the stack's `stackInstanceId` on a stack
+  first deployed with state schema v16+, and the constant `cdkd` on every
+  older stack, which keeps the value its resources were named from (#6170).
+  A custom resource's request `StackId` is this value at its create, recorded
+  on its state record and re-sent verbatim on its update and delete; one an
+  older cdkd created keeps the legacy `stack/cdkd-<logicalId>/cdkd` (#7400)
 - `AWS::StackName`: From stack configuration
 - `AWS::URLSuffix`: Derived from the region (`amazonaws.com` /
   `amazonaws.com.cn` / `c2s.ic.gov` / `sc2s.sgov.gov` / `cloud.adc-e.uk` /
@@ -434,7 +451,10 @@ the `getatt-construct-*.ts` per-type handlers, `cross-stack.ts`, `cfn-fallback.t
 ## Cloud Control updates and write-only properties
 
 `CloudControlProvider.update` sends a JSON Patch (RFC 6902) built by
-`src/provisioning/json-patch-generator.ts`.
+`src/provisioning/json-patch-generator.ts`. A changed top-level property is an
+`add`, never a `replace`: Cloud Control applies the patch to its read model,
+which can leave out a key the record holds (an empty list), and a `replace` of
+a missing path fails the whole update (issue #7658).
 
 Write-only properties (per the type's registry schema `writeOnlyProperties`,
 resolved via `cloudformation:DescribeType` and cached per type) are stripped
@@ -448,9 +468,29 @@ unchanged write-only property whose value holds a create-only path
 overlapping a write-only one (`AWS::Cognito::ManagedLoginBranding.ClientId`,
 `AWS::CodePipeline::CustomActionType.Settings`): Cloud Control refuses any
 patch bringing such a value in, even unchanged, so it stays on the
-previous side and sends no op (issue #4416). If `DescribeType` is
-unavailable (missing permission, throttling), cdkd warns and falls back to
-the minimal patch.
+previous side and sends no op (issue #4416). A second exception is an
+unchanged write-only property the type's handler keeps when the patch omits
+it and acts on when the patch re-sends it: a Lambda function's `Code`, whose
+unchanged re-send made the handler call `UpdateFunctionCode` (issue #6709).
+`Code` is still re-added when the same update changes `Architectures`, which
+Lambda takes on `UpdateFunctionCode`. Issue #6788 measured more: passwords
+and tokens the handler re-sets (a Redshift cluster's `MasterUserPassword`),
+a Synthetics canary's `Code`, and re-sends the handler refuses (a CloudFront
+KeyValueStore's `ImportSource`).
+A password passed as a `{{resolve:...}}` reference is left out too, but only
+when the secret version this deploy resolved is the one the state record
+attests was last sent (issue #6824). Before any update sends another version,
+cdkd saves the record without that version, so a failed or interrupted update
+leaves nothing to trust and the next deploy sends the password again; so does
+any deploy after a failed one, until a deploy succeeds.
+These are listed per type in `getWriteOnlyKeysKeptWhenOmitted`, each from a
+measurement of that handler. If `DescribeType` is
+unavailable (missing permission, throttling past its retries), cdkd warns and
+takes the write-only paths from its committed snapshot of the public registry
+schemas (`write-only-snapshot.generated.ts`, issue #7253); the live answer wins
+once a later lookup returns. A type the snapshot does not carry is refused
+before any Cloud Control call, since a minimal patch would drop its write-only
+values or let the handler apply defaults there.
 
 ## Asset storage
 
@@ -518,7 +558,11 @@ by design.
   `drainObservedCaptures` baseline hits the persist choke point with an empty
   secrets map; they are tracked as issue
   [#2012](https://github.com/go-to-k/cdkd/issues/2012) and the per-row table
-  lives in `src/deployment/secret-redaction/readback-certification.ts`. A separate floor,
+  lives in `src/deployment/secret-redaction/readback-certification.ts`. A value
+  that is exactly the template's own plain string is stored as written, even
+  when a secret's text occurs inside it (the generated username `postgres` in
+  `Engine: aurora-postgresql`) or IS it (`Engine: postgres`): nothing was
+  substituted into it, and the template already holds that text. A separate floor,
   `MIN_NEEDLE_LENGTH`, bounds the SUBSTRING and derived arms only: an
   expression-bearing needle below it is still substituted on the whole-value
   arm, and masking still replaces an exact whole-value match at any length —
@@ -580,10 +624,13 @@ CREATE, `GetTemplate --template-stage Processed`, cleanup; see the
 Expansion is selection-aware (issue
 [#1150](https://github.com/go-to-k/cdkd/issues/1150)): `cdkd deploy` / `cdkd
 diff` expand only the stacks they target, `cdkd list` / `cdkd destroy` never
-expand (names and destroy both come from the manifest / cdkd state), and
-intermittent `AWS::EarlyValidation::*` hook rejections of the transient
-changeset are retried (issue
-[#1151](https://github.com/go-to-k/cdkd/issues/1151)). Multi-stage macros
+expand (names and destroy both come from the manifest / cdkd state). An
+`AWS::EarlyValidation::*` hook rejection of the transient changeset — which
+fires on every run after the first deploy when the template names a resource
+that now exists — does not block expansion: the hook runs after the transform,
+so cdkd reads the Processed template from the failed changeset (issue
+[#6077](https://github.com/go-to-k/cdkd/issues/6077)), and retries with a
+fresh transient stack only when that changeset serves none. Multi-stage macros
 (expansion output that itself contains a macro) remain out of scope.
 
 ### Nested stacks
@@ -591,6 +638,75 @@ changeset are retried (issue
 Fully supported in both directions. Fresh `cdkd deploy` of nested-stack-bearing
 CDK apps uses the recursive `NestedStackProvider` (issue
 [#459](https://github.com/go-to-k/cdkd/issues/459)).
+
+The exception is a nested stack whose template is not in the cloud assembly: a
+remote `TemplateURL`, such as the one a CDK `HostedRotation` generates through
+the `AWS::SecretsManager-2024-09-16` transform, or a `cdk.NestedStack`
+synthesized with asset metadata disabled. `cdkd deploy` refuses it after
+macro expansion, before anything is published or provisioned (issue
+[#6385](https://github.com/go-to-k/cdkd/issues/6385)).
+
+A nested stack's cleanup phase runs at the end of the whole stack tree's
+deploy, as CloudFormation's does. A child's replaced resources stay recorded
+in its state while the rest of the tree deploys, because a sibling or the
+parent may still reference them through a parameter. Once its outputs
+resolved, the top-level stack runs the children's cleanup passes, each under
+that child's lock, up to `--concurrency` at once, a pass only after every pass
+of its descendants (issue [#7209](https://github.com/go-to-k/cdkd/issues/7209)),
+and then its own, so a child's old resource goes before the parent's old
+resource it used (issue
+[#6398](https://github.com/go-to-k/cdkd/issues/6398)). Within a pass, the
+stack's old copies (this deploy's and those an earlier deploy recorded) are
+deleted in one dependency-ordered `DagExecutor` pass, ordered by each old
+copy's own record (its recorded dependencies, and the per-resource rules such
+as a composite alarm before an alarm its rule names) and by the delete phase's
+type rules. A carried old copy that none of these touches goes after every
+one of this deploy's, as before. A dependency cycle first drops the type-rule
+edges inside it. Old copies still in a cycle delete side by side. Each pass
+bounds its own deletes by `--concurrency`, as each stack's creates and updates
+are bounded, so a tree of nested stacks deletes its removals as fast as each
+stack deleted them inline. The same pass deletes the stack's resources removed from the template
+(issue [#7209](https://github.com/go-to-k/cdkd/issues/7209)): two removals
+are ordered as the removal deletes always were (`buildDeletionDependencies`),
+and a removal and an old copy by their records, so an old alias goes before
+the removed version it points at (issue
+[#6977](https://github.com/go-to-k/cdkd/issues/6977)) and a removed resource
+before the old copy of a replaced one it used. A top-level deploy that fails
+sends none of these deletes: its rollback takes the old resources back and
+leaves the removed ones, which it has no operation for, alive and recorded.
+A child's queued pass deletes its removals in the child's name scope and
+nested-stack context, and its one conditional write also drops each deleted
+removal's record (while the fresh read still records it as deleted) and
+retires its name generation. The child's row in its parent records the
+queued removals as pending (`cdkd:PendingChildDeletes`), so one the cleanup
+keeps is retried by the next deploy, and with them the old copies the child's
+state still owes a delete (issue
+[#7243](https://github.com/go-to-k/cdkd/issues/7243)): only the child's own
+engine retries one, and an unchanged row runs none. Once they are deleted every ancestor's
+row takes its share back off: the root's in memory, any other in that stack's
+own queued pass, which a stack with such descendants queues even with nothing
+of its own to delete. A removal that an old resource kept for a consumer
+(below) uses is kept with it, its delete not sent (issue
+[#7204](https://github.com/go-to-k/cdkd/issues/7204)). An interrupt or a
+failed delete during the pass rolls nothing back, as CloudFormation never
+rolls a cleanup back: what is left stays recorded, and the deploy exits 2.
+
+A top-level stack whose outputs another stack of the same `cdkd deploy` run
+imports holds its cleanup phase (its removed resources included), with its
+children's queued passes, in the same kind of queue (`consumerCleanupQueue`, built by
+`src/cli/commands/deploy/consumer-cleanup-hold.ts`). Its state is saved with
+the old resources still listed, its work-graph node completes so the
+consumers can start, and its deploy then waits: once every consumer deployed,
+the queue runs under the producer's lock, as a nested child's does; if one did
+not, the queue is abandoned and the old resources stay listed for the next
+deploy (issue [#7012](https://github.com/go-to-k/cdkd/issues/7012)). A stack
+with nothing to delete queues nothing. Each held entry is saved marked
+`heldForConsumers`; a later deploy's cleanup sends one only once no stack
+importing the producer's outputs names its physical id or a recorded string
+attribute (8+ characters, not numeric, carried by no live record of the
+producer) in its resources' properties (`consumer-held-superseded.ts`, issue
+[#7017](https://github.com/go-to-k/cdkd/issues/7017)). An unmarked entry reads
+nothing.
 
 Adoption of an existing CFn-managed nested-stack hierarchy uses `cdkd import
 --migrate-from-cloudformation` (issue

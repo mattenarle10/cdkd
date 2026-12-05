@@ -33,7 +33,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -112,10 +112,9 @@ function debugLines(): string {
 /**
  * Answer every Lambda command with a shape the update path can walk.
  *
- * A `mockImplementation` rather than a chain of `mockResolvedValueOnce`: a
- * `*Once` primer this path did not consume would leak into the next test in
- * the file (`vi.clearAllMocks()` does not drain the queue), which the repo's
- * `once-leak-detect` job fails on.
+ * A `mockImplementation` rather than a chain of `mockResolvedValueOnce`: the
+ * update path's call SEQUENCE is not what these tests are about, and a chain
+ * would pin one nothing here asserts.
  */
 function wireLambda(): void {
   mockLambdaSend.mockImplementation((command: { constructor: { name: string } }) => {

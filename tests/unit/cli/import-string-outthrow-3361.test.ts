@@ -42,6 +42,8 @@ vi.mock('../../../src/utils/logger.js', () => {
 });
 
 vi.mock('../../../src/cli/config-loader.js', () => ({
+  // No cdk.json "tags" (go-to-k/cdkd#6909).
+  loadCdkJson: vi.fn(() => null),
   resolveStateBucketWithDefault: vi.fn(async () => 'test-bucket'),
   resolveApp: vi.fn(() => 'cdk-out'),
   resolveUseCdkBootstrapAssets: vi.fn(() => false),
@@ -62,8 +64,23 @@ const cfnSend = vi.hoisted(() =>
     throw err;
   })
 );
+// go-to-k/cdkd#6840: the template CloudFormation last deployed, which a
+// migration records properties from. Defaults to a template holding NONE of
+// the synthesized resources, so every resource keeps its synthesized
+// properties -- the shape every pre-#6840 test here was written against -- and
+// the overlay itself stays REAL.
+const mockReadDeployedTemplate = vi.hoisted(() =>
+  vi.fn<(...args: unknown[]) => Promise<unknown>>(async () => ({ Resources: {} }))
+);
+vi.mock('../../../src/cli/commands/import/deployed-properties.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../src/cli/commands/import/deployed-properties.js')>()),
+  readDeployedTemplate: mockReadDeployedTemplate,
+  // go-to-k/cdkd#6887: the migrated stack holds no stack tags.
+  readDeployedStackTags: vi.fn(async () => ({})),
+}));
+
 vi.mock('../../../src/utils/aws-clients.ts', () => ({
-  AwsClients: vi.fn().mockImplementation(() => ({
+  AwsClients: vi.fn(() => ({
     get s3() {
       return {};
     },
@@ -108,11 +125,9 @@ vi.mock('../../../src/cli/commands/retire-cfn-stack.js', async () => {
 const mockGetState = vi.fn<(s: string, r: string) => Promise<unknown>>();
 const mockSaveState = vi.fn<(...args: unknown[]) => Promise<string>>();
 const mockMarkRollbackJournalImported = vi.fn<(...args: unknown[]) => Promise<string[]>>();
-const mockStackInstanceIdForFirstWrite = vi
-  .fn<(...args: unknown[]) => Promise<string>>()
-  .mockResolvedValue('00000000-0000-4000-8000-000000000000');
+const mockStackInstanceIdForFirstWrite = vi.fn<(...args: unknown[]) => Promise<string>>(async () => '00000000-0000-4000-8000-000000000000');
 vi.mock('../../../src/state/s3-state-backend.js', () => ({
-  S3StateBackend: vi.fn().mockImplementation(() => ({
+  S3StateBackend: vi.fn(() => ({
     destroyClient: vi.fn(),
     verifyBucketExists: vi.fn(async () => undefined),
     getState: mockGetState,
@@ -125,7 +140,7 @@ vi.mock('../../../src/state/s3-state-backend.js', () => ({
 const mockAcquireLock = vi.fn<() => Promise<boolean>>();
 const mockReleaseLock = vi.fn<(stackName: string, region: string) => Promise<void>>();
 vi.mock('../../../src/state/lock-manager.js', () => ({
-  LockManager: vi.fn().mockImplementation(() => ({
+  LockManager: vi.fn(() => ({
     acquireLock: mockAcquireLock,
     getLockInfo: vi.fn(async () => null),
     releaseLock: mockReleaseLock,
@@ -134,7 +149,7 @@ vi.mock('../../../src/state/lock-manager.js', () => ({
 
 const mockSynthesize = vi.fn<() => Promise<unknown>>();
 vi.mock('../../../src/synthesis/synthesizer.js', () => ({
-  Synthesizer: vi.fn().mockImplementation(() => ({ synthesize: mockSynthesize })),
+  Synthesizer: vi.fn(() => ({ synthesize: mockSynthesize })),
   synthesisStatusMessage: (_app: unknown, msg: string) => msg,
 }));
 
@@ -146,7 +161,7 @@ vi.mock('../../../src/provisioning/register-providers.js', () => ({
 const mockHasProvider = vi.hoisted(() => vi.fn<(t: string) => boolean>());
 const mockGetProvider = vi.hoisted(() => vi.fn<(t: string) => unknown>());
 vi.mock('../../../src/provisioning/provider-registry.js', () => ({
-  ProviderRegistry: vi.fn().mockImplementation(() => ({
+  ProviderRegistry: vi.fn(() => ({
     hasProvider: mockHasProvider,
     getProvider: mockGetProvider,
     getProviderFor: ({ resourceType }: { resourceType: string }) => ({

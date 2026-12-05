@@ -5,14 +5,12 @@ import {
   DeleteRepositoryCommand,
   DeleteRepositoryPolicyCommand,
   DescribeRepositoriesCommand,
-  GetLifecyclePolicyCommand,
   PutLifecyclePolicyCommand,
   SetRepositoryPolicyCommand,
   PutImageScanningConfigurationCommand,
   PutImageTagMutabilityCommand,
   TagResourceCommand,
   UntagResourceCommand,
-  ListTagsForResourceCommand,
   LifecyclePolicyNotFoundException,
   RepositoryNotEmptyException,
   RepositoryNotFoundException,
@@ -22,8 +20,15 @@ import {
   type ImageTagMutabilityExclusionFilter,
   type Tag,
 } from '@aws-sdk/client-ecr';
-import { getLogger } from '../../utils/logger.js';
+import { getLogger, type ConsoleLogger } from '../../utils/logger.js';
 import { ProvisioningError } from '../../utils/error-handler.js';
+import { identityTimestamp } from '../../deployment/recorded-identity-attributes.js';
+import {
+  assertRecordedIdentity,
+  recordedIdentityId,
+  RecordedIdentityError,
+} from '../recorded-identity.js';
+import { deniedIdentityReadRefusal } from '../identity-read-denied.js';
 import { generatedNameFor } from '../resource-name.js';
 import { assertRegionMatch, type DeleteContext } from '../region-check.js';
 import {
@@ -31,8 +36,13 @@ import {
   hasCdkAutoDeleteTag,
   isTruthyCfnBoolean,
 } from '../data-delete-intent.js';
-import { normalizeAwsTagsToCfn, resolveExplicitPhysicalId } from '../import-helpers.js';
-import { planTagDiff, tagPlanWarning, refuseMalformedDesiredTags } from '../tag-list.js';
+import { resolveExplicitPhysicalId } from '../import-helpers.js';
+import {
+  planTagDiff,
+  tagPlanWarning,
+  refuseMalformedDesiredTags,
+  type CfnTagEntry,
+} from '../tag-list.js';
 import type {
   ResourceProvider,
   ResourceCreateResult,
@@ -42,6 +52,7 @@ import type {
   ResourceImportInput,
   ResourceImportResult,
   ResourceNotFound,
+  ReadCurrentStateContext,
 } from '../../types/resource.js';
 import { RESOURCE_NOT_FOUND } from '../../types/resource.js';
 import { ambientClientDefaults } from '../../utils/ambient-client-defaults.js';
@@ -61,7 +72,16 @@ import {
   wrapMaskedAwsError,
 } from '../../deployment/retryable-errors.js';
 import { markNotGone } from '../not-gone.js';
-import { maskerOrIdentity, type MaskerFn } from '../masked-retry-logger.js';
+import {
+  createMaskedRetryLogger,
+  maskerOrIdentity,
+  type MaskerFn,
+} from '../masked-retry-logger.js';
+import { withResourcePolicyPrincipalRetry } from '../../deployment/retry.js';
+import { startInterruptWatch } from '../interrupt-watch.js';
+import { declaredMemberDocument, OWN_WRITE_REREAD_DELAYS_MS } from '../settle-after-own-write.js';
+import { readCurrentState } from './ecr/read-state.js';
+import { restoredScanningConfiguration, restoredTagMutability } from './ecr/removal-restore.js';
 
 /**
  * AWS ECR Repository Provider
@@ -78,7 +98,9 @@ export class ECRProvider implements ResourceProvider {
   private client?: ECRClient;
   private createClient?: ECRClient;
   private readonly providerRegion = ambientRegion();
-  private logger = getLogger().child('ECRProvider');
+  readonly logger: ConsoleLogger = getLogger().child('ECRProvider');
+  /** Re-read schedule of the post-write baseline capture; tests set it to zeros. */
+  ownWriteRereadDelaysMs: readonly number[] = OWN_WRITE_REREAD_DELAYS_MS;
   handledProperties = new Map<string, ReadonlySet<string>>([
     [
       'AWS::ECR::Repository',
@@ -96,7 +118,7 @@ export class ECRProvider implements ResourceProvider {
     ],
   ]);
 
-  private getClient(): ECRClient {
+  getClient(): ECRClient {
     if (!this.client) {
       this.client = new ECRClient({
         ...ambientClientDefaults(),
@@ -191,29 +213,30 @@ export class ECRProvider implements ResourceProvider {
     });
   }
 
+  /** `create()`'s pre-flight, run before a destroy-then-create replacement's delete (go-to-k/cdkd#7627). */
+  refuseCreate(
+    logicalId: string,
+    resourceType: string,
+    properties: Record<string, unknown>,
+    context?: CreateContext
+  ): void {
+    this.createPreflight(logicalId, resourceType, properties, context);
+  }
+
   /**
-   * Inverse of {@link toSdkTagMutabilityExclusionFilters}: SDK
-   * `[{ filterType, filter }]` back to the CFn property shape, so
-   * `cdkd drift` compares the AWS-current exclusions against the
-   * template-shaped baseline instead of a guaranteed false positive.
-   * Returns `undefined` for an absent / empty list so `readCurrentState`
-   * omits the key (a repository with no exclusions).
+   * `create()`'s pre-flight: every check it makes on the bag before any AWS
+   * call. It makes no call, so a destroy-then-create replacement runs it
+   * before deleting the old repository (`refuseCreate`, go-to-k/cdkd#7627).
    */
-  private toCfnTagMutabilityExclusionFilters(
-    sdk: Array<{ filterType?: string; filter?: string }> | undefined
-  ): Array<Record<string, unknown>> | undefined {
-    if (!sdk || sdk.length === 0) return undefined;
-    // Undefined-valued keys are omitted rather than emitted: S3 drops them when
-    // `observedProperties` is serialized, so a later drift read that DID carry
-    // them would differ by key count and report phantom drift. Both members are
-    // required in the SDK model, so this is defense against a shape AWS should
-    // never return.
-    return sdk.map((f) => ({
-      ...(f.filterType !== undefined && {
-        ImageTagMutabilityExclusionFilterType: f.filterType,
-      }),
-      ...(f.filter !== undefined && { ImageTagMutabilityExclusionFilterValue: f.filter }),
-    }));
+  private createPreflight(
+    logicalId: string,
+    resourceType: string,
+    properties: Record<string, unknown>,
+    _context?: CreateContext
+  ): { desiredTags: CfnTagEntry[] } {
+    // go-to-k/cdkd#3994: a malformed Tags is refused before any call.
+    const desiredTags = refuseMalformedDesiredTags(properties['Tags'], resourceType, logicalId);
+    return { desiredTags };
   }
 
   /**
@@ -226,8 +249,7 @@ export class ECRProvider implements ResourceProvider {
     context?: CreateContext
   ): Promise<ResourceCreateResult> {
     this.logger.debug(`Creating ECR Repository ${logicalId}`);
-    // go-to-k/cdkd#3994: a malformed Tags is refused before any call.
-    const desiredTags = refuseMalformedDesiredTags(properties['Tags'], resourceType, logicalId);
+    const { desiredTags } = this.createPreflight(logicalId, resourceType, properties, context);
 
     const repositoryName =
       (properties['RepositoryName'] as string | undefined) ||
@@ -236,6 +258,7 @@ export class ECRProvider implements ResourceProvider {
     // Set once CreateRepository returns: a later failure is an auxiliary
     // call's, not this repository's name collision (#3826).
     let repositoryCreated = false;
+    let createdAt: string | undefined;
     try {
       // CFn Tags and the SDK share the `[{ Key, Value }]` shape.
       const tags: Tag[] | undefined =
@@ -267,9 +290,15 @@ export class ECRProvider implements ResourceProvider {
       );
 
       repositoryCreated = true;
-      // go-to-k/cdkd#5511: report before the policy calls.
-      reportCreatedResource(logicalId, resourceType, repositoryName);
       const repo = response.repository;
+      // go-to-k/cdkd#6665: the `createdAt` a later delete compares (and the
+      // failed-create journal's identity token), from the create's answer:
+      // it equals what the delete's `DescribeRepositories` reads (the
+      // `created-before-failure-revert` fixture's E1 compares the two), so no
+      // describe is added here.
+      createdAt = identityTimestamp(repo?.createdAt);
+      // go-to-k/cdkd#5511: report before the policy calls.
+      reportCreatedResource(logicalId, resourceType, repositoryName, createdAt);
       if (!repo?.repositoryName) {
         throw new Error('CreateRepository did not return repository name');
       }
@@ -295,12 +324,31 @@ export class ECRProvider implements ResourceProvider {
           typeof repositoryPolicyText === 'string'
             ? repositoryPolicyText
             : JSON.stringify(repositoryPolicyText);
-        await this.getClient().send(
-          new SetRepositoryPolicyCommand({
-            repositoryName: repo.repositoryName,
-            policyText,
-          })
-        );
+        // go-to-k/cdkd#7428: ECR refuses a principal IAM has not propagated
+        // yet ("'Principal not found'", about 11 s for a role this deploy just
+        // created). Retried HERE, not by the engine: replaying the whole
+        // create() would collide with the repository this attempt made.
+        const createdName = repo.repositoryName;
+        const watch = startInterruptWatch(`ECR Repository ${logicalId} policy`);
+        try {
+          await withResourcePolicyPrincipalRetry(
+            () =>
+              this.getClient().send(
+                new SetRepositoryPolicyCommand({
+                  repositoryName: createdName,
+                  policyText,
+                })
+              ),
+            logicalId,
+            {
+              logger: createMaskedRetryLogger(this.logger, context?.maskSecrets),
+              isInterrupted: watch.isInterrupted,
+              onInterrupted: watch.onInterrupted,
+            }
+          );
+        } finally {
+          watch.dispose();
+        }
         this.logger.debug(`Applied repository policy to ${repo.repositoryName}`);
       }
 
@@ -311,6 +359,7 @@ export class ECRProvider implements ResourceProvider {
         attributes: definedAttributes({
           Arn: repo.repositoryArn,
           RepositoryUri: repo.repositoryUri,
+          CreatedAt: createdAt,
         }),
       };
     } catch (error) {
@@ -331,7 +380,7 @@ export class ECRProvider implements ResourceProvider {
       // go-to-k/cdkd#4583: the repository exists with no state record; name it
       // for the failed-CREATE journal once CreateRepository has returned.
       if (repositoryCreated)
-        markCreatedBeforeFailure(thrown, logicalId, resourceType, repositoryName);
+        markCreatedBeforeFailure(thrown, logicalId, resourceType, repositoryName, createdAt);
       throw thrown;
     }
   }
@@ -369,6 +418,19 @@ export class ECRProvider implements ResourceProvider {
     refuseMalformedDesiredTags(properties['Tags'], resourceType, logicalId, physicalId);
 
     try {
+      // go-to-k/cdkd#7538: a template that REMOVES ImageScanningConfiguration
+      // or ImageTagMutability sends nothing for it. CloudFormation keeps both
+      // live values (measured: ScanOnPush true and IMMUTABLE stayed), its
+      // update handler calling each setter only when the property is
+      // declared. Only a rollback revert (`replayingState`) reaches a removal
+      // arm, and it puts back what AWS held after the restored record's
+      // deploy, read from its `observedProperties` (`ecr/removal-restore.ts`):
+      // the record alone cannot say what the failed deploy overwrote.
+      // `cdkd drift --revert` never sees an absent side here: its desired bag
+      // overlays the baseline on the live readback, which always emits both.
+      const replaying = context?.replayingState === true;
+      const warn = (message: string): void => this.logger.warn(message);
+
       // Update ImageScanningConfiguration if changed. CFn properties are
       // PascalCase (`{ ScanOnPush }`); map to the SDK's camelCase
       // (`{ scanOnPush }`) — forwarding the CFn-cased object verbatim would
@@ -380,15 +442,21 @@ export class ECRProvider implements ResourceProvider {
         | Record<string, unknown>
         | undefined;
       if (JSON.stringify(newScanConfig) !== JSON.stringify(oldScanConfig)) {
-        await this.getClient().send(
-          new PutImageScanningConfigurationCommand({
-            repositoryName: physicalId,
-            imageScanningConfiguration: this.toSdkScanningConfig(newScanConfig) ?? {
-              scanOnPush: false,
-            },
-          })
-        );
-        this.logger.debug(`Updated image scanning configuration for ${physicalId}`);
+        const scanTarget =
+          newScanConfig != null
+            ? (this.toSdkScanningConfig(newScanConfig) ?? { scanOnPush: false })
+            : replaying
+              ? restoredScanningConfiguration(context?.restoredObservedProperties, warn, physicalId)
+              : undefined;
+        if (scanTarget !== undefined) {
+          await this.getClient().send(
+            new PutImageScanningConfigurationCommand({
+              repositoryName: physicalId,
+              imageScanningConfiguration: scanTarget,
+            })
+          );
+          this.logger.debug(`Updated image scanning configuration for ${physicalId}`);
+        }
       }
 
       // Update ImageTagMutability / ImageTagMutabilityExclusionFilters if
@@ -398,6 +466,14 @@ export class ECRProvider implements ResourceProvider {
       // changing) would otherwise never reach AWS. `imageTagMutability` is a
       // REQUIRED member of that request, so the filters-only case re-sends the
       // current mutability value alongside the new filters.
+      //
+      // An ABSENT ImageTagMutability sends no call at all, whatever the
+      // filters did (#7538): CloudFormation calls PutImageTagMutability only
+      // when ImageTagMutability is declared, and the filters reach AWS only
+      // through that call, so removing both keeps the live mode AND its
+      // filters. Sending a mode here instead would have to invent one:
+      // keeping `*_WITH_EXCLUSION` without filters is refused by AWS ("can't
+      // be null when imageTagMutability is IMMUTABLE_WITH_EXCLUSION").
       const newMutability = properties['ImageTagMutability'] as ImageTagMutability | undefined;
       const oldMutability = previousProperties['ImageTagMutability'] as
         | ImageTagMutability
@@ -408,25 +484,26 @@ export class ECRProvider implements ResourceProvider {
       const oldExclusionFilters = this.toSdkTagMutabilityExclusionFilters(
         previousProperties['ImageTagMutabilityExclusionFilters']
       );
-      if (
-        newMutability !== oldMutability ||
-        JSON.stringify(newExclusionFilters) !== JSON.stringify(oldExclusionFilters)
-      ) {
+      const mutabilityTarget =
+        newMutability != null
+          ? newMutability !== oldMutability ||
+            JSON.stringify(newExclusionFilters) !== JSON.stringify(oldExclusionFilters)
+            ? {
+                imageTagMutability: newMutability,
+                // Omitted when the template declares none: a declared
+                // non-exclusion mode needs none, and AWS refuses an
+                // exclusion mode without them, as it refuses CloudFormation.
+                ...(newExclusionFilters
+                  ? { imageTagMutabilityExclusionFilters: newExclusionFilters }
+                  : {}),
+              }
+            : undefined
+          : replaying && oldMutability != null
+            ? restoredTagMutability(context?.restoredObservedProperties, warn, physicalId)
+            : undefined;
+      if (mutabilityTarget !== undefined) {
         await this.getClient().send(
-          new PutImageTagMutabilityCommand({
-            repositoryName: physicalId,
-            imageTagMutability: newMutability ?? 'MUTABLE',
-            // Omitted on removal, on the expectation that
-            // PutImageTagMutability is a full-replace setter rather than a
-            // patch. NOT probed against real AWS, because the case is not
-            // reachable: CFn/CDK reject filters without a `*_WITH_EXCLUSION`
-            // mode and reject an exclusion mode without filters, so a removal
-            // always rides a mutability change to a non-exclusion mode, where
-            // any surviving filters are inert.
-            ...(newExclusionFilters
-              ? { imageTagMutabilityExclusionFilters: newExclusionFilters }
-              : {}),
-          })
+          new PutImageTagMutabilityCommand({ repositoryName: physicalId, ...mutabilityTarget })
         );
         this.logger.debug(`Updated image tag mutability for ${physicalId}`);
       }
@@ -456,6 +533,7 @@ export class ECRProvider implements ResourceProvider {
           );
           this.logger.debug(`Updated lifecycle policy for ${physicalId}`);
         } else if (oldLifecycle?.LifecyclePolicyText) {
+          // Removed -> delete. CloudFormation resets it too (measured, #7506).
           try {
             await this.getClient().send(
               new DeleteLifecyclePolicyCommand({ repositoryName: physicalId })
@@ -483,6 +561,7 @@ export class ECRProvider implements ResourceProvider {
           );
           this.logger.debug(`Updated repository policy for ${physicalId}`);
         } else if (oldPolicy !== undefined && oldPolicy !== null && oldPolicy !== '') {
+          // Removed -> delete. CloudFormation resets it too (measured, #7506).
           try {
             await this.getClient().send(
               new DeleteRepositoryPolicyCommand({ repositoryName: physicalId })
@@ -554,6 +633,8 @@ export class ECRProvider implements ResourceProvider {
         attributes: definedAttributes({
           Arn: repo?.repositoryArn,
           RepositoryUri: repo?.repositoryUri,
+          // go-to-k/cdkd#6665: a record lacking one acquires it here.
+          CreatedAt: identityTimestamp(repo?.createdAt),
         }),
       };
     } catch (error) {
@@ -634,6 +715,45 @@ export class ECRProvider implements ResourceProvider {
       hasCdkAutoDeleteTag(properties, ECR_AUTO_DELETE_IMAGES_TAG);
 
     try {
+      // go-to-k/cdkd#6665: a record holding a `CreatedAt` refuses a repository
+      // of the name created at another time, before the delete (which, with
+      // `force`, would take its images too). One `DescribeRepositories`, made
+      // only for such a record; its not-found is the typed one below.
+      if (recordedIdentityId(resourceType, context) !== undefined) {
+        const readCreatedAt = async () => {
+          const repo = (
+            await this.getClient().send(
+              new DescribeRepositoriesCommand({ repositoryNames: [physicalId] })
+            )
+          ).repositories?.[0];
+          // A response naming another repository carries no id of this one.
+          return repo?.repositoryName === physicalId
+            ? identityTimestamp(repo.createdAt)
+            : undefined;
+        };
+        try {
+          await assertRecordedIdentity({
+            label: 'ECR repository',
+            resourceType,
+            logicalId,
+            physicalId,
+            liveId: await readCreatedAt(),
+            reread: readCreatedAt,
+            context,
+          });
+        } catch (readError) {
+          throw (
+            deniedIdentityReadRefusal(readError, {
+              label: 'ECR repository',
+              permission: 'ecr:DescribeRepositories',
+              resourceType,
+              logicalId,
+              physicalId,
+              context,
+            }) ?? readError
+          );
+        }
+      }
       if (force) {
         this.logger.debug(
           `Force-deleting ECR Repository ${logicalId} (empty-on-delete opt-in present)`
@@ -647,6 +767,8 @@ export class ECRProvider implements ResourceProvider {
       );
       this.logger.debug(`Successfully deleted ECR Repository ${logicalId}`);
     } catch (error) {
+      // The identity refusals: already worded (no AWS text) and marked.
+      if (error instanceof RecordedIdentityError) throw error;
       if (error instanceof RepositoryNotEmptyException) {
         throw new ProvisioningError(
           `Failed to delete ECR Repository ${logicalId}: repository ${physicalId} still ` +
@@ -696,122 +818,73 @@ export class ECRProvider implements ResourceProvider {
   }
 
   /**
-   * Read the AWS-current ECR repository configuration in CFn-property shape.
-   *
-   * Issues `DescribeRepositories(filtered=[name])` for the repository's
-   * configuration, then a separate `GetLifecyclePolicy` for `LifecyclePolicy`
-   * (which `DescribeRepositories` doesn't return).
-   *
-   * Surfaced keys: `RepositoryName`, `ImageTagMutability`,
-   * `ImageTagMutabilityExclusionFilters` (when the repository has any —
-   * `DescribeRepositories` returns them on the `Repository` shape, mapped back
-   * to the CFn member names), `ImageScanningConfiguration`,
-   * `EncryptionConfiguration`, `LifecyclePolicy` (when configured —
-   * `LifecyclePolicyNotFoundException` is caught and the key omitted, NOT
-   * propagated as repo-gone).
-   *
-   * Intentionally omitted:
-   *   - `RepositoryPolicyText`: requires a separate `GetRepositoryPolicy`
-   *     round-trip; cdkd state holds the policy as either a string or an
-   *     object (depending on user input), and the comparator round-trip
-   *     is not yet handled here.
-   *   - `EmptyOnDelete`: a cdkd/CDK delete-time intent flag, not part of the
-   *     persisted AWS state visible via standard Describe.
-   *
-   * `Tags` is surfaced via a follow-up `ListTagsForResource(arn)` call
-   * (using the repository ARN that `DescribeRepositories` returns). CDK's
-   * `aws:*` auto-tags are filtered out; the result key is omitted entirely
-   * when AWS reports no user tags.
-   *
-   * Returns `RESOURCE_NOT_FOUND` when the repository is gone (`RepositoryNotFoundException`).
+   * Read the AWS-current repository in CFn-property shape, `RepositoryPolicyText`
+   * included (go-to-k/cdkd#6631). Lives in `./ecr/read-state.ts`.
    */
-  async readCurrentState(
+  readCurrentState(
     physicalId: string,
-    _logicalId: string,
-    _resourceType: string
+    logicalId: string,
+    _resourceType: string,
+    properties?: Record<string, unknown>,
+    context?: ReadCurrentStateContext
   ): Promise<Record<string, unknown> | ResourceNotFound | undefined> {
-    let repo: {
-      repositories?: Array<{
-        repositoryName?: string;
-        repositoryArn?: string;
-        imageTagMutability?: string;
-        imageTagMutabilityExclusionFilters?: Array<{ filterType?: string; filter?: string }>;
-        imageScanningConfiguration?: { scanOnPush?: boolean };
-        encryptionConfiguration?: { encryptionType?: string; kmsKey?: string };
-      }>;
-    };
+    return readCurrentState.call(this, physicalId, logicalId, properties, context);
+  }
+
+  /**
+   * `EmptyOnDelete` is a delete-time intent flag (the `force` of
+   * `DeleteRepository`): AWS stores no value to read back, so drift never
+   * compares it (go-to-k/cdkd#6631).
+   */
+  getDriftUnknownPaths(resourceType: string): string[] {
+    return resourceType === 'AWS::ECR::Repository' ? ['EmptyOnDelete'] : [];
+  }
+
+  /**
+   * A string `RepositoryPolicyText` (an L1 template may pass the JSON text) as
+   * the document it parses to, the shape the read records, on both drift sides.
+   * Anything else is returned by identity.
+   */
+  canonicalizeDriftProperties(
+    resourceType: string,
+    properties: Record<string, unknown>
+  ): Record<string, unknown> {
+    if (resourceType !== 'AWS::ECR::Repository') return properties;
+    const policy = properties['RepositoryPolicyText'];
+    if (typeof policy !== 'string') return properties;
+    const parsed = declaredMemberDocument(policy);
+    if (typeof parsed !== 'object' || parsed === null) return properties;
+    return { ...properties, RepositoryPolicyText: parsed };
+  }
+
+  /**
+   * go-to-k/cdkd#6665: the repository's `createdAt` as
+   * {@link identityTimestamp}, the `CreatedAt` the create, update and import
+   * record. A repository created again under the name repeats its ARN; the
+   * creation time tells the two apart. `undefined` for another type, a client
+   * in another region than `expectedRegion`, or a response without the
+   * repository or the time; `RESOURCE_NOT_FOUND` on
+   * `RepositoryNotFoundException`. Any other failure throws.
+   */
+  async resourceIdentity(
+    physicalId: string,
+    resourceType: string,
+    context: { expectedRegion: string }
+  ): Promise<string | ResourceNotFound | undefined> {
+    if (resourceType !== 'AWS::ECR::Repository' || physicalId === '') return undefined;
+    const clientRegion = await this.getClient().config.region();
+    if (clientRegion !== context.expectedRegion) return undefined;
     try {
-      repo = (await this.getClient().send(
-        new DescribeRepositoriesCommand({ repositoryNames: [physicalId] })
-      )) as unknown as typeof repo;
-    } catch (err) {
-      if (err instanceof RepositoryNotFoundException) return RESOURCE_NOT_FOUND;
-      throw err;
+      const repo = (
+        await this.getClient().send(
+          new DescribeRepositoriesCommand({ repositoryNames: [physicalId] })
+        )
+      ).repositories?.[0];
+      return repo?.repositoryName === physicalId ? identityTimestamp(repo.createdAt) : undefined;
+    } catch (error) {
+      if (error instanceof RepositoryNotFoundException) return RESOURCE_NOT_FOUND;
+      throw error;
     }
-    const r = repo.repositories?.[0];
-    if (!r) return RESOURCE_NOT_FOUND;
-
-    const result: Record<string, unknown> = {};
-    if (r.repositoryName !== undefined) result['RepositoryName'] = r.repositoryName;
-    if (r.imageTagMutability !== undefined) result['ImageTagMutability'] = r.imageTagMutability;
-    const cfnExclusionFilters = this.toCfnTagMutabilityExclusionFilters(
-      r.imageTagMutabilityExclusionFilters
-    );
-    if (cfnExclusionFilters) {
-      result['ImageTagMutabilityExclusionFilters'] = cfnExclusionFilters;
-    }
-    result['ImageScanningConfiguration'] = {
-      ScanOnPush: r.imageScanningConfiguration?.scanOnPush ?? false,
-    };
-    {
-      // Class 1 guard — `KmsKey` is only valid on `EncryptionType=KMS`.
-      // AWS rejects `KmsKey` (including the empty string) on AES256
-      // repositories, and `EncryptionConfiguration` is immutable so the
-      // round-trip path doesn't actually re-submit it; even so, we don't
-      // want to leak `KmsKey: ''` into observedProperties because the
-      // drift comparator would surface a false positive against any
-      // template that omits the field.
-      const encType = r.encryptionConfiguration?.encryptionType ?? 'AES256';
-      const enc: Record<string, unknown> = { EncryptionType: encType };
-      if (encType === 'KMS' && r.encryptionConfiguration?.kmsKey) {
-        enc['KmsKey'] = r.encryptionConfiguration.kmsKey;
-      }
-      result['EncryptionConfiguration'] = enc;
-    }
-
-    // LifecyclePolicy: separate API call. "Not configured" omits the key;
-    // do NOT treat as repo-gone.
-    try {
-      const lp = await this.getClient().send(
-        new GetLifecyclePolicyCommand({ repositoryName: physicalId })
-      );
-      if (lp.lifecyclePolicyText) {
-        result['LifecyclePolicy'] = { LifecyclePolicyText: lp.lifecyclePolicyText };
-      }
-    } catch (err) {
-      // The repository vanished between DescribeRepositories and this read.
-      if (err instanceof RepositoryNotFoundException) return RESOURCE_NOT_FOUND;
-      if (!(err instanceof LifecyclePolicyNotFoundException)) {
-        throw err;
-      }
-    }
-
-    // Tags via ListTagsForResource (uses the repository ARN from
-    // DescribeRepositories).
-    if (r.repositoryArn) {
-      try {
-        const tagsResp = await this.getClient().send(
-          new ListTagsForResourceCommand({ resourceArn: r.repositoryArn })
-        );
-        const tags = normalizeAwsTagsToCfn(tagsResp.tags);
-        result['Tags'] = tags;
-      } catch (err) {
-        if (err instanceof RepositoryNotFoundException) return RESOURCE_NOT_FOUND;
-        throw err;
-      }
-    }
-
-    return result;
   }
 
   /**
@@ -828,8 +901,14 @@ export class ECRProvider implements ResourceProvider {
         const resp = await this.getClient().send(
           new DescribeRepositoriesCommand({ repositoryNames: [explicit] })
         );
-        return resp.repositories?.[0]?.repositoryName
-          ? { physicalId: explicit, attributes: {} }
+        const repo = resp.repositories?.[0];
+        // go-to-k/cdkd#6665: the `CreatedAt` a later delete compares, from
+        // this same read (a record lacking one acquires it).
+        return repo?.repositoryName
+          ? {
+              physicalId: explicit,
+              attributes: definedAttributes({ CreatedAt: identityTimestamp(repo.createdAt) }),
+            }
           : null;
       } catch (err) {
         if (err instanceof RepositoryNotFoundException) return null;

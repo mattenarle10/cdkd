@@ -1,4 +1,25 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vite-plus/test';
+
+// go-to-k/cdkd#7025 step 6: this file's fake AWS keeps answering the drifted
+// read after an update, so the post-revert re-read is stubbed out here; it is
+// covered by `tests/unit/cli/drift-revert-verify-7025.test.ts`.
+vi.mock('../../../src/cli/commands/drift/revert-verify.js', () => ({
+  verifyRevertedStack: vi.fn(async () => ({ notApplied: 0, unverified: 0 })),
+}));
+
+// go-to-k/cdkd#6769: every SDK-readable type left the deny-list, and its one
+// real entry (a nested stack) is decided before the deny-list is consulted, so
+// the deny-list arms run on a test-only entry.
+vi.mock('../../../src/analyzer/drift-cc-api-deny-list.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../src/analyzer/drift-cc-api-deny-list.js')>();
+  return {
+    ...actual,
+    CC_API_FALLBACK_DENY_LIST: {
+      ...actual.CC_API_FALLBACK_DENY_LIST,
+      'AWS::Test::DenyListed': 'a test-only entry',
+    },
+  };
+});
 import {
   PASTE_PAYLOADS,
   expectNoCommandBesideDisplay,
@@ -6,6 +27,7 @@ import {
   withPasteDir,
 } from '../utils/paste-harness.js';
 import type { ResourceState, StackState } from '../../../src/types/state.js';
+import { registerVerboseRunProbe } from '../../../src/utils/aws-failure-text.js';
 import { RESOURCE_NOT_FOUND } from '../../../src/types/resource.js';
 
 const errorSpy = vi.hoisted(() => vi.fn());
@@ -64,7 +86,7 @@ const awsScope = vi.hoisted(() => ({
   ccRegion: undefined as string | undefined,
 }));
 vi.mock('../../../src/utils/aws-clients.ts', () => ({
-  AwsClients: vi.fn().mockImplementation((config?: { region?: string }) => ({
+  AwsClients: vi.fn((config?: { region?: string }) => ({
     configuredRegion: config?.region,
     get s3() {
       return {};
@@ -110,7 +132,7 @@ const mockSaveState =
     ) => Promise<string>
   >();
 vi.mock('../../../src/state/s3-state-backend.js', () => ({
-  S3StateBackend: vi.fn().mockImplementation(() => ({
+  S3StateBackend: vi.fn(() => ({
     destroyClient: vi.fn(),
     getState: mockGetState,
     listStacks: mockListStacks,
@@ -127,7 +149,7 @@ const mockAcquireLock = vi.fn<() => Promise<boolean>>();
 const mockGetLockInfo = vi.fn<() => Promise<unknown>>();
 const mockReleaseLock = vi.fn<() => Promise<void>>();
 vi.mock('../../../src/state/lock-manager.js', () => ({
-  LockManager: vi.fn().mockImplementation(() => ({
+  LockManager: vi.fn(() => ({
     acquireLock: mockAcquireLock,
     getLockInfo: mockGetLockInfo,
     releaseLock: mockReleaseLock,
@@ -135,15 +157,13 @@ vi.mock('../../../src/state/lock-manager.js', () => ({
 }));
 
 const mockRegistryGetProvider = vi.fn<(resourceType: string) => unknown>();
-const mockRegistryShouldSkip = vi.fn<(resourceType: string) => boolean>().mockReturnValue(false);
+const mockRegistryShouldSkip = vi.fn<(resourceType: string) => boolean>(() => false);
 const mockRegistrySetCustomBucket = vi.fn();
 // #614: drift's new code path uses `getProviderFor({resourceType, provisionedBy})`
 // instead of `getProvider(type)`. Wrap the existing `getProvider` mock so
 // the routing-decision shape is returned with `provisionedBy: 'sdk'`
 // (legacy default; the test fixtures don't set state.provisionedBy).
-const mockRegistryGetProviderFor = vi
-  .fn<(input: { resourceType: string }) => unknown>()
-  .mockImplementation((input) => ({
+const mockRegistryGetProviderFor = vi.fn<(input: { resourceType: string }) => unknown>((input) => ({
     provider: mockRegistryGetProvider(input.resourceType),
     provisionedBy: 'sdk',
   }));
@@ -151,7 +171,7 @@ vi.mock('../../../src/provisioning/provider-registry.js', () => ({
   // Each registry remembers the AWS scope region it was CONSTRUCTED in — a
   // provider takes its clients at construction (go-to-k/cdkd#4283) — and
   // publishes it as `awsScope.providerRegion` when it hands out a provider.
-  ProviderRegistry: vi.fn().mockImplementation(() => {
+  ProviderRegistry: vi.fn(() => {
     const constructedIn = awsScope.region;
     return {
       getProvider: mockRegistryGetProvider,
@@ -175,12 +195,11 @@ vi.mock('../../../src/provisioning/register-providers.js', () => ({
 // tests can simulate "fallback returns undefined" (drift unknown) by
 // default; tests that exercise the fallback override per-call.
 const mockCcReadCurrentState = vi
-  .fn<(physicalId: string, logicalId: string, type: string) => Promise<Record<string, unknown> | undefined>>()
-  .mockResolvedValue(undefined);
+  .fn<(physicalId: string, logicalId: string, type: string) => Promise<Record<string, unknown> | undefined>>(async () => undefined);
 // Each fallback records the AWS scope region it was CONSTRUCTED in
 // (go-to-k/cdkd#4283), published as `awsScope.ccRegion` when it reads.
 vi.mock('../../../src/provisioning/cloud-control-provider.js', () => ({
-  CloudControlProvider: vi.fn().mockImplementation(() => {
+  CloudControlProvider: vi.fn(() => {
     const constructedIn = awsScope.region;
     return {
       readCurrentState: (...args: Parameters<typeof mockCcReadCurrentState>) => {
@@ -191,6 +210,15 @@ vi.mock('../../../src/provisioning/cloud-control-provider.js', () => ({
   }),
 }));
 
+// go-to-k/cdkd#6485: the schema read-only lookup beside a Cloud Control read.
+// `undefined` (schema unreadable) is the default, the comparison before it.
+const mockReadOnlyPropertyPaths = vi
+  .fn<(resourceType: string) => Promise<readonly string[] | undefined>>(async () => undefined);
+vi.mock('../../../src/provisioning/read-only-properties.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../src/provisioning/read-only-properties.js')>()),
+  getReadOnlyPropertyPaths: (resourceType: string) => mockReadOnlyPropertyPaths(resourceType),
+}));
+
 import {
   buildReadCurrentStateContext,
   createDriftCommand,
@@ -199,6 +227,7 @@ import {
   warnIfPreV10BaselineGap,
 } from '../../../src/cli/commands/drift.js';
 import { STACK_REF_MAX_CODE_POINTS } from '../../../src/utils/display-safe.js';
+import { DiffCalculator } from '../../../src/analyzer/diff-calculator.js';
 import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
@@ -260,6 +289,10 @@ function makeResource(overrides: Partial<ResourceState> = {}): ResourceState {
     ...(overrides.observedBaselineRefusalReason && {
       observedBaselineRefusalReason: overrides.observedBaselineRefusalReason,
     }),
+    ...(overrides.noEchoLeaves && { noEchoLeaves: overrides.noEchoLeaves }),
+    ...(overrides.maskedPropertyFingerprints && {
+      maskedPropertyFingerprints: overrides.maskedPropertyFingerprints,
+    }),
   };
 }
 
@@ -309,6 +342,7 @@ describe('cdkd drift', () => {
     mockRegistryGetProvider.mockReset();
     mockRegistryShouldSkip.mockReset().mockReturnValue(false);
     mockCcReadCurrentState.mockReset().mockResolvedValue(undefined);
+    mockReadOnlyPropertyPaths.mockReset().mockResolvedValue(undefined);
     mockIamSend.mockReset();
     errorSpy.mockReset();
     warnSpy.mockReset();
@@ -425,6 +459,446 @@ describe('cdkd drift', () => {
     expect(error).toBeUndefined();
     expect(output).toContain('no drift detected');
     expect(exitSpy).not.toHaveBeenCalled();
+  });
+
+  describe('an undeclared bucket NotificationConfiguration (go-to-k/cdkd#5736, #5741)', () => {
+    // Live repro shape: the bucket's observed baseline was captured before any
+    // Custom::S3BucketNotifications ran, so it holds only the always-emitted
+    // EventBridgeConfiguration. The readback then carries the custom resource's
+    // QueueConfigurations. Not drift whichever stack the custom resource lives
+    // in: CFn compares declared properties only.
+    const queueConfig = {
+      QueueConfigurations: [
+        {
+          Id: 'n1',
+          Queue: 'arn:aws:sqs:us-east-1:123456789012:q',
+          Event: 's3:ObjectCreated:*',
+        },
+      ],
+      EventBridgeConfiguration: { EventBridgeEnabled: false },
+    };
+    const bucket = (properties: Record<string, unknown> = {}): ResourceState =>
+      makeResource({
+        physicalId: 'my-bucket',
+        resourceType: 'AWS::S3::Bucket',
+        properties,
+        observedProperties: {
+          BucketName: 'my-bucket',
+          NotificationConfiguration: { EventBridgeConfiguration: { EventBridgeEnabled: false } },
+          VersioningConfiguration: { Status: 'Enabled' },
+        },
+      });
+    const notifications = (bucketName: string): ResourceState =>
+      makeResource({
+        physicalId: 'notif-id',
+        resourceType: 'Custom::S3BucketNotifications',
+        properties: {
+          ServiceToken: 'arn:aws:lambda:us-east-1:123456789012:function:h',
+          BucketName: bucketName,
+          NotificationConfiguration: { QueueConfigurations: [] },
+          Managed: true,
+        },
+      });
+
+    it('does not report a same-stack custom resource configuration as drift (#5736)', async () => {
+      mockListStacks.mockResolvedValueOnce([{ stackName: 'TestStack', region: 'us-east-1' }]);
+      mockGetState.mockResolvedValueOnce(
+        makeState({ B: bucket(), BNotifications: notifications('my-bucket') })
+      );
+      mockRegistryGetProvider.mockReturnValue({
+        readCurrentState: async () => ({
+          BucketName: 'my-bucket',
+          NotificationConfiguration: queueConfig,
+          VersioningConfiguration: { Status: 'Enabled' },
+        }),
+      });
+
+      const { output, error } = await runDrift(['TestStack']);
+
+      expect(error).toBeUndefined();
+      expect(output).toContain('no drift detected');
+      expect(output).not.toContain('QueueConfigurations');
+      expect(exitSpy).not.toHaveBeenCalled();
+    });
+
+    it('does not report it when no custom resource in the stack targets the bucket (#5741)', async () => {
+      // The cross-stack `Bucket.fromBucketName(...).addEventNotification(...)`
+      // shape: the writer lives in another stack's state (or none cdkd can
+      // see), so the bucket's stack holds no custom resource naming it.
+      mockListStacks.mockResolvedValueOnce([{ stackName: 'TestStack', region: 'us-east-1' }]);
+      mockGetState.mockResolvedValueOnce(makeState({ B: bucket() }));
+      mockRegistryGetProvider.mockReturnValue({
+        readCurrentState: async () => ({
+          BucketName: 'my-bucket',
+          NotificationConfiguration: queueConfig,
+          VersioningConfiguration: { Status: 'Enabled' },
+        }),
+      });
+
+      const { output, error } = await runDrift(['TestStack']);
+
+      expect(error).toBeUndefined();
+      expect(output).toContain('no drift detected');
+      expect(output).not.toContain('QueueConfigurations');
+      expect(exitSpy).not.toHaveBeenCalled();
+    });
+
+    it('still reports another drifted key on that bucket', async () => {
+      // The control for the test above: the skip is the one key, not the
+      // bucket, so the same readback with versioning changed is drift.
+      mockListStacks.mockResolvedValueOnce([{ stackName: 'TestStack', region: 'us-east-1' }]);
+      mockGetState.mockResolvedValueOnce(makeState({ B: bucket() }));
+      mockRegistryGetProvider.mockReturnValue({
+        readCurrentState: async () => ({
+          BucketName: 'my-bucket',
+          NotificationConfiguration: queueConfig,
+          VersioningConfiguration: { Status: 'Suspended' },
+        }),
+      });
+
+      const { output } = await runDrift(['TestStack']);
+
+      expect(output).toContain('VersioningConfiguration.Status');
+      expect(output).not.toContain('QueueConfigurations');
+      expect(exitSpy).toHaveBeenCalledWith(1);
+    });
+
+    it('still compares a NotificationConfiguration the bucket itself declares', async () => {
+      // A template-declared value is compared, as CloudFormation would.
+      mockListStacks.mockResolvedValueOnce([{ stackName: 'TestStack', region: 'us-east-1' }]);
+      mockGetState.mockResolvedValueOnce(
+        makeState({
+          B: bucket({ NotificationConfiguration: { EventBridgeConfiguration: {} } }),
+          BNotifications: notifications('my-bucket'),
+        })
+      );
+      mockRegistryGetProvider.mockReturnValue({
+        readCurrentState: async () => ({
+          BucketName: 'my-bucket',
+          NotificationConfiguration: queueConfig,
+          VersioningConfiguration: { Status: 'Enabled' },
+        }),
+      });
+
+      const { output } = await runDrift(['TestStack']);
+
+      expect(output).toContain('NotificationConfiguration.QueueConfigurations');
+      expect(exitSpy).toHaveBeenCalledWith(1);
+    });
+
+    it('--accept of another drifted key does not persist the live notifications (#5741)', async () => {
+      // --accept writes from the detected changes, so the skipped key must not
+      // reach the saved baseline either.
+      mockListStacks.mockResolvedValueOnce([{ stackName: 'TestStack', region: 'us-east-1' }]);
+      mockGetState.mockResolvedValueOnce(makeState({ B: bucket() }));
+      mockRegistryGetProvider.mockReturnValue({
+        readCurrentState: async () => ({
+          BucketName: 'my-bucket',
+          NotificationConfiguration: queueConfig,
+          VersioningConfiguration: { Status: 'Suspended' },
+        }),
+      });
+
+      await runDrift(['TestStack', '--accept', '--yes']);
+
+      expect(mockSaveState).toHaveBeenCalledTimes(1);
+      const [, , savedState] = mockSaveState.mock.calls[0]!;
+      const observed = (
+        savedState as {
+          resources: Record<string, { observedProperties?: Record<string, unknown> }>;
+        }
+      ).resources['B']?.observedProperties;
+      expect(observed?.['VersioningConfiguration']).toEqual({ Status: 'Suspended' });
+      expect(observed?.['NotificationConfiguration']).toEqual({
+        EventBridgeConfiguration: { EventBridgeEnabled: false },
+      });
+    });
+
+    it.each([
+      ['a same-stack custom resource (#5736)', true],
+      ['no custom resource in the stack (#5741)', false],
+    ])(
+      '--revert of another drifted key sends the live notifications back unchanged: %s',
+      async (_label, withCustomResource) => {
+        // The destructive half of both issues: the revert must never write the
+        // baseline's empty NotificationConfiguration over the live one, which
+        // would delete the other writer's notifications.
+        mockListStacks.mockResolvedValueOnce([{ stackName: 'TestStack', region: 'us-east-1' }]);
+        mockGetState.mockResolvedValueOnce(
+          makeState(
+            withCustomResource
+              ? { B: bucket(), BNotifications: notifications('my-bucket') }
+              : { B: bucket() }
+          )
+        );
+        const updateMock = vi.fn<
+          (
+            logicalId: string,
+            physicalId: string,
+            resourceType: string,
+            newProperties: Record<string, unknown>,
+            previousProperties: Record<string, unknown>
+          ) => Promise<{ physicalId: string; wasReplaced: boolean }>
+        >(async () => ({ physicalId: 'my-bucket', wasReplaced: false }));
+        mockRegistryGetProvider.mockReturnValue({
+          readCurrentState: async () => ({
+            BucketName: 'my-bucket',
+            NotificationConfiguration: queueConfig,
+            VersioningConfiguration: { Status: 'Suspended' },
+          }),
+          update: updateMock,
+        });
+
+        const { error } = await runDrift(['TestStack', '--revert', '--yes']);
+
+        expect(error).toBeUndefined();
+        expect(updateMock).toHaveBeenCalledTimes(1);
+        const [logicalId, , , newProps, previousProps] = updateMock.mock.calls[0]!;
+        expect(logicalId).toBe('B');
+        expect(newProps['VersioningConfiguration']).toEqual({ Status: 'Enabled' });
+        expect(newProps['NotificationConfiguration']).toEqual(queueConfig);
+        expect(previousProps['NotificationConfiguration']).toEqual(queueConfig);
+      }
+    );
+  });
+
+  describe('an undeclared event bus Policy (go-to-k/cdkd#6323)', () => {
+    // Live repro shape: a bus update re-captured the policy a sibling
+    // AWS::Events::EventBusPolicy had written; the sibling's next statement
+    // change (an added Condition) landed after it, so the baseline is stale.
+    const statement = (condition: boolean): Record<string, unknown> => ({
+      Sid: 'stmt',
+      Effect: 'Allow',
+      Principal: { AWS: 'arn:aws:iam::123456789012:root' },
+      Action: 'events:PutEvents',
+      Resource: 'arn:aws:events:us-east-1:123456789012:event-bus/my-bus',
+      ...(condition
+        ? { Condition: { StringEquals: { 'aws:PrincipalAccount': '123456789012' } } }
+        : {}),
+    });
+    const policy = (condition: boolean): Record<string, unknown> => ({
+      Version: '2012-10-17',
+      Statement: [statement(condition)],
+    });
+    const bus = (properties: Record<string, unknown> = { Name: 'my-bus' }): ResourceState =>
+      makeResource({
+        physicalId: 'my-bus',
+        resourceType: 'AWS::Events::EventBus',
+        properties,
+        observedProperties: {
+          Name: 'my-bus',
+          Description: 'v1',
+          Policy: policy(false),
+        },
+      });
+    const busPolicy: ResourceState = makeResource({
+      physicalId: 'stmt',
+      resourceType: 'AWS::Events::EventBusPolicy',
+      properties: { EventBusName: 'my-bus', StatementId: 'stmt', Statement: statement(true) },
+    });
+    const liveBus = (description: string): Record<string, unknown> => ({
+      Name: 'my-bus',
+      Description: description,
+      Policy: policy(true),
+    });
+
+    it('does not report the sibling-written policy as drift', async () => {
+      mockListStacks.mockResolvedValueOnce([{ stackName: 'TestStack', region: 'us-east-1' }]);
+      mockGetState.mockResolvedValueOnce(makeState({ Bus: bus(), BusPolicy: busPolicy }));
+      mockRegistryGetProvider.mockImplementation((type: string) =>
+        type === 'AWS::Events::EventBus'
+          ? { readCurrentState: async () => liveBus('v1') }
+          : { readCurrentState: async () => ({ ...busPolicy.properties }) }
+      );
+
+      const { output, error } = await runDrift(['TestStack']);
+
+      expect(error).toBeUndefined();
+      expect(output).toContain('no drift detected');
+      expect(output).not.toContain('Policy.Statement');
+      expect(exitSpy).not.toHaveBeenCalled();
+    });
+
+    it('still compares a Policy the bus itself declares', async () => {
+      mockListStacks.mockResolvedValueOnce([{ stackName: 'TestStack', region: 'us-east-1' }]);
+      mockGetState.mockResolvedValueOnce(
+        makeState({ Bus: bus({ Name: 'my-bus', Policy: policy(false) }) })
+      );
+      mockRegistryGetProvider.mockReturnValue({ readCurrentState: async () => liveBus('v1') });
+
+      const { output } = await runDrift(['TestStack']);
+
+      expect(output).toContain('Policy.Statement');
+      expect(exitSpy).toHaveBeenCalledWith(1);
+    });
+
+    it('--revert of another drifted key sends the live policy back unchanged', async () => {
+      // The destructive half: the revert must never write the stale baseline
+      // policy (no Condition) over the live one.
+      mockListStacks.mockResolvedValueOnce([{ stackName: 'TestStack', region: 'us-east-1' }]);
+      mockGetState.mockResolvedValueOnce(makeState({ Bus: bus() }));
+      const updateMock = vi.fn<
+        (
+          logicalId: string,
+          physicalId: string,
+          resourceType: string,
+          newProperties: Record<string, unknown>,
+          previousProperties: Record<string, unknown>
+        ) => Promise<{ physicalId: string; wasReplaced: boolean }>
+      >(async () => ({ physicalId: 'my-bus', wasReplaced: false }));
+      mockRegistryGetProvider.mockReturnValue({
+        readCurrentState: async () => liveBus('changed out of band'),
+        update: updateMock,
+      });
+
+      const { error } = await runDrift(['TestStack', '--revert', '--yes']);
+
+      expect(error).toBeUndefined();
+      expect(updateMock).toHaveBeenCalledTimes(1);
+      const [logicalId, , , newProps] = updateMock.mock.calls[0]!;
+      expect(logicalId).toBe('Bus');
+      expect(newProps['Description']).toBe('v1');
+      expect(newProps['Policy']).toEqual(policy(true));
+    });
+  });
+
+  // go-to-k/cdkd#6485: a Cloud Control model's read-only `UpdateTime` is in the
+  // observed baseline and changes on every update.
+  describe('schema read-only paths of a Cloud Control readback', () => {
+    const tracker = (properties: Record<string, unknown> = { TrackerName: 't', Description: 'v2' }) =>
+      makeResource({
+        physicalId: 't',
+        resourceType: 'AWS::Location::Tracker',
+        properties,
+        observedProperties: {
+          TrackerName: 't',
+          Description: 'v2',
+          UpdateTime: '2026-11-17T05:03:33.485Z',
+          Arn: 'arn:aws:geo:us-east-1:123456789012:tracker/t',
+        },
+      });
+    const live = {
+      TrackerName: 't',
+      Description: 'oob',
+      UpdateTime: '2026-11-17T05:08:47.591Z',
+      Arn: 'arn:aws:geo:us-east-1:123456789012:tracker/t',
+    };
+
+    it('reports the real drift and not the read-only timestamp', async () => {
+      mockReadOnlyPropertyPaths.mockResolvedValue(['UpdateTime', 'Arn', 'CreateTime']);
+      mockListStacks.mockResolvedValueOnce([{ stackName: 'TestStack', region: 'us-east-1' }]);
+      mockGetState.mockResolvedValueOnce(makeState({ Tracker: tracker() }));
+      mockRegistryGetProvider.mockReturnValue({});
+      mockCcReadCurrentState.mockResolvedValue({ ...live });
+
+      const { output } = await runDrift(['TestStack', '--json']);
+
+      const [report] = JSON.parse(output) as Array<{
+        drifted: Array<{ changes: Array<{ path: string }> }>;
+      }>;
+      expect(report!.drifted.flatMap((d) => d.changes.map((c) => c.path))).toEqual([
+        'Description',
+      ]);
+      expect(mockReadOnlyPropertyPaths).toHaveBeenCalledWith('AWS::Location::Tracker');
+    });
+
+    it('--revert sends the live timestamp, so the patch carries only the drifted key', async () => {
+      mockReadOnlyPropertyPaths.mockResolvedValue(['UpdateTime', 'Arn']);
+      mockListStacks.mockResolvedValueOnce([{ stackName: 'TestStack', region: 'us-east-1' }]);
+      mockGetState.mockResolvedValueOnce(makeState({ Tracker: tracker() }));
+      const updateMock = vi.fn<
+        (
+          logicalId: string,
+          physicalId: string,
+          resourceType: string,
+          newProperties: Record<string, unknown>,
+          previousProperties: Record<string, unknown>
+        ) => Promise<{ physicalId: string; wasReplaced: boolean }>
+      >(async () => ({ physicalId: 't', wasReplaced: false }));
+      mockRegistryGetProvider.mockReturnValue({ update: updateMock });
+      mockCcReadCurrentState.mockResolvedValue({ ...live });
+
+      const { error } = await runDrift(['TestStack', '--revert', '--yes']);
+
+      expect(error).toBeUndefined();
+      expect(updateMock).toHaveBeenCalledTimes(1);
+      const [, , , newProps, previousProps] = updateMock.mock.calls[0]!;
+      expect(newProps['Description']).toBe('v2');
+      expect(newProps['UpdateTime']).toBe(previousProps['UpdateTime']);
+    });
+
+    it('still compares a read-only path the template declares', async () => {
+      mockReadOnlyPropertyPaths.mockResolvedValue(['UpdateTime']);
+      mockListStacks.mockResolvedValueOnce([{ stackName: 'TestStack', region: 'us-east-1' }]);
+      mockGetState.mockResolvedValueOnce(
+        makeState({
+          Tracker: tracker({ TrackerName: 't', Description: 'v2', UpdateTime: 'declared' }),
+        })
+      );
+      mockRegistryGetProvider.mockReturnValue({});
+      mockCcReadCurrentState.mockResolvedValue({ ...live });
+
+      const { output } = await runDrift(['TestStack', '--json']);
+
+      expect(output).toContain('"UpdateTime"');
+    });
+
+    it('compares every key when the schema cannot be read', async () => {
+      mockReadOnlyPropertyPaths.mockResolvedValue(undefined);
+      mockListStacks.mockResolvedValueOnce([{ stackName: 'TestStack', region: 'us-east-1' }]);
+      mockGetState.mockResolvedValueOnce(makeState({ Tracker: tracker() }));
+      mockRegistryGetProvider.mockReturnValue({});
+      mockCcReadCurrentState.mockResolvedValue({ ...live });
+
+      const { output } = await runDrift(['TestStack', '--json']);
+
+      expect(output).toContain('"UpdateTime"');
+    });
+
+    it('skips them for a Cloud Control routed record, whose provider reads it (the live repro)', async () => {
+      mockReadOnlyPropertyPaths.mockResolvedValue(['UpdateTime']);
+      mockListStacks.mockResolvedValueOnce([{ stackName: 'TestStack', region: 'us-east-1' }]);
+      mockGetState.mockResolvedValueOnce(
+        makeState({ Tracker: { ...tracker(), provisionedBy: 'cc-api' } })
+      );
+      mockRegistryGetProvider.mockReturnValue({ readCurrentState: async () => ({ ...live }) });
+      mockRegistryGetProviderFor.mockImplementationOnce((input) => ({
+        provider: mockRegistryGetProvider(input.resourceType),
+        provisionedBy: 'cc-api',
+      }));
+
+      const { output } = await runDrift(['TestStack', '--json']);
+
+      expect(mockReadOnlyPropertyPaths).toHaveBeenCalledWith('AWS::Location::Tracker');
+      expect(output).toContain('"Description"');
+      expect(output).not.toContain('"UpdateTime"');
+    });
+
+    it('makes no lookup for a deny-listed fallback type, which is never read', async () => {
+      mockListStacks.mockResolvedValueOnce([{ stackName: 'TestStack', region: 'us-east-1' }]);
+      mockGetState.mockResolvedValueOnce(
+        makeState({
+          Denied: makeResource({ resourceType: 'AWS::Test::DenyListed' }),
+        })
+      );
+      mockRegistryGetProvider.mockReturnValue({});
+
+      await runDrift(['TestStack', '--json']);
+
+      expect(mockReadOnlyPropertyPaths).not.toHaveBeenCalled();
+    });
+
+    it('does not look the schema up for a provider-owned read', async () => {
+      mockReadOnlyPropertyPaths.mockResolvedValue(['UpdateTime']);
+      mockListStacks.mockResolvedValueOnce([{ stackName: 'TestStack', region: 'us-east-1' }]);
+      mockGetState.mockResolvedValueOnce(makeState({ Tracker: tracker() }));
+      mockRegistryGetProvider.mockReturnValue({ readCurrentState: async () => ({ ...live }) });
+
+      const { output } = await runDrift(['TestStack', '--json']);
+
+      expect(mockReadOnlyPropertyPaths).not.toHaveBeenCalled();
+      expect(output).toContain('"UpdateTime"');
+    });
   });
 
   it('still reports drift on an undeclared key captured with a REAL value that later changed', async () => {
@@ -720,6 +1194,9 @@ describe('cdkd drift', () => {
             ConnectionType: 'INTERNET',
             TlsConfig: { ServerNameToVerify: 'backend.example.com' },
           },
+          // go-to-k/cdkd#7061: the record's own provenance reaches the provider.
+          noEchoLeaves: [['ApiId']],
+          maskedPropertyFingerprints: { IntegrationType: 'sha256:00' },
         }),
       })
     );
@@ -749,7 +1226,9 @@ describe('cdkd drift', () => {
     expect(error).toBeUndefined();
     expect(getDriftUnknownPaths).toHaveBeenCalledWith(
       'AWS::ApiGatewayV2::Integration',
-      expect.objectContaining({ ConnectionType: 'INTERNET' })
+      expect.objectContaining({ ConnectionType: 'INTERNET' }),
+      // go-to-k/cdkd#7061: the record's own secrecy provenance, as stored.
+      { noEchoLeaves: [['ApiId']], maskedPropertyFingerprints: { IntegrationType: 'sha256:00' } }
     );
     expect(output).toContain('no drift detected');
     expect(output).not.toContain('TlsConfig');
@@ -1184,6 +1663,47 @@ describe('cdkd drift', () => {
       expect(aws).toEqual({ ...readback, Marked: true });
     });
 
+    it('a CodeBuild baseline without S3Logs.EncryptionDisabled is clean against a live false, and a live true still drifts (go-to-k/cdkd#6659)', async () => {
+      const { canonicalizeDriftPair } =
+        await import('../../../src/provisioning/providers/codebuild/drift.js');
+      const logs = (s3: Record<string, unknown>) => ({
+        Name: 'p',
+        LogsConfig: { CloudWatchLogs: { Status: 'ENABLED' }, S3Logs: s3 },
+      });
+      for (const [live, expectDrift] of [
+        [false, false],
+        [true, true],
+      ] as const) {
+        mockListStacks.mockResolvedValueOnce([{ stackName: 'TestStack', region: 'us-east-1' }]);
+        mockGetState.mockResolvedValueOnce(
+          makeState({
+            Project: makeResource({
+              physicalId: 'p',
+              resourceType: 'AWS::CodeBuild::Project',
+              properties: { Name: 'p' },
+              observedProperties: logs({ Status: 'DISABLED' }),
+            }),
+          })
+        );
+        mockRegistryGetProvider.mockReturnValue({
+          readCurrentState: async () => logs({ Status: 'DISABLED', EncryptionDisabled: live }),
+          canonicalizeDriftPair: async (
+            type: string,
+            baseline: Record<string, unknown>,
+            aws: Record<string, unknown>
+          ) => canonicalizeDriftPair(type, baseline, aws),
+        });
+
+        const { output } = await runDrift(['TestStack']);
+
+        if (expectDrift) {
+          expect(output).toContain('LogsConfig.S3Logs.EncryptionDisabled');
+        } else {
+          expect(output).toContain('no drift detected');
+        }
+      }
+    });
+
     it('hands the pair hook the recorded properties, on detection and on --revert (issue #3777)', async () => {
       // A rule keyed on what the template DECLARED (the Table's per-member
       // WarmThroughput trim) needs the recorded bag; a distinct marker proves
@@ -1505,7 +2025,12 @@ describe('cdkd drift', () => {
     // THE ASSERTION: `2`, from a stack of three resources. The exact rendered
     // fragment rather than the absence of `3`, which a report that stopped
     // printing the count at all would also satisfy.
-    expect(output).toContain('no drift detected (2 resources checked, 0 unsupported)');
+    // go-to-k/cdkd#6696: the line also says the custom resource was LEFT OUT,
+    // so the ✓ never claims to cover it (#323 still keeps it off the listing).
+    expect(output).toContain(
+      '✓ TestStack (us-east-1): no drift detected (2 resources checked, 0 unsupported) — ' +
+        'excludes 1 custom resource, which cdkd does not drift-check\n'
+    );
     expect(output).not.toContain('3 resources checked');
     // Secondary only -- a resource silently DROPPED before the report would
     // satisfy this too, so on its own it cannot state the premise. It adds
@@ -1566,7 +2091,8 @@ describe('cdkd drift', () => {
 
     const { output, error } = await runDrift(['TestStack']);
 
-    expect(error).toBeUndefined();
+    // The non-zero exit reached the mocked `process.exit`, nothing else threw.
+    expect((error as Error | undefined)?.message).toBe('__exit__');
     expect(output).toContain('? SomeRes (AWS::Lambda::Function)');
     expect(output).toContain('drift unknown');
     // The EXACT rendered fragment, not just the `1 unsupported` half. Issue
@@ -1604,11 +2130,10 @@ describe('cdkd drift', () => {
     // test passes on any output CONTAINING the new line, including one that
     // printed both.
     expect(output).not.toContain('✓ TestStack');
-    // Drift unknown is not drift, and #2154 changed the GLYPH ONLY -> still
-    // exit 0. This is the assertion that keeps the rendering fix from becoming
-    // a CI-breaking exit-code change for every stack holding an unsupported
-    // type.
-    expect(exitSpy).not.toHaveBeenCalled();
+    // Drift unknown is not drift (never 1), but since go-to-k/cdkd#6696 it is
+    // an incomplete comparison, so the run exits 2.
+    expect(exitSpy).toHaveBeenCalledWith(2);
+    expect(exitSpy).not.toHaveBeenCalledWith(1);
   });
 
   it('--json emits a structured per-stack report', async () => {
@@ -2145,20 +2670,132 @@ describe('cdkd drift', () => {
       expect(stackName).toBe('TestStack');
       expect(region).toBe('us-east-1');
       expect(opts?.expectedEtag).toBe('"etag-1"');
-      expect(savedState.resources['Bucket1']!.properties).toEqual({
+      // go-to-k/cdkd#6125: a record with no baseline gets one, captured from
+      // the readback; the `properties` themselves (the next deploy's previous
+      // side) stay as the template left them.
+      expect(savedState.resources['Bucket1']!.observedProperties).toEqual({
         BucketName: 'b',
         VersioningConfiguration: { Status: 'Suspended' },
       });
+      expect(savedState.resources['Bucket1']!.properties).toEqual({
+        BucketName: 'b',
+        VersioningConfiguration: { Status: 'Enabled' },
+      });
+    });
+
+    it('an accepted out-of-band list entry on a record with no baseline is not a removal for the next deploy (go-to-k/cdkd#6125)', async () => {
+      // The issue's shape: a volume attached outside cdkd, then accepted. Had
+      // the readback landed in `properties` (the next deploy's previous side),
+      // the template's shorter list would read as removing that volume, and
+      // the RDS provider derives `SetForDelete: true` from exactly that.
+      const templated = {
+        DBInstanceClass: 'db.t3.micro',
+        AdditionalStorageVolumes: [{ VolumeName: 'rdsdbdata2', AllocatedStorage: '100' }],
+      };
+      const outOfBand = { VolumeName: 'rdsdbdata3', AllocatedStorage: '200' };
+      mockListStacks.mockResolvedValueOnce([{ stackName: 'TestStack', region: 'us-east-1' }]);
+      mockGetState.mockResolvedValueOnce(
+        makeState({
+          Db: makeResource({
+            physicalId: 'db-1',
+            resourceType: 'AWS::RDS::DBInstance',
+            properties: templated,
+          }),
+        })
+      );
+      mockRegistryGetProvider.mockReturnValue({
+        readCurrentState: async () => ({
+          ...templated,
+          AdditionalStorageVolumes: [...templated.AdditionalStorageVolumes, outOfBand],
+        }),
+      });
+
+      const { error } = await runDrift(['TestStack', '--accept', '--yes']);
+      expect(error).toBeUndefined();
+
+      expect(mockSaveState).toHaveBeenCalledTimes(1);
+      const savedState = mockSaveState.mock.calls[0]![2] as StackState;
+      const db = savedState.resources['Db']!;
+      // Accepted: the drift baseline now records the volume...
+      expect(db.observedProperties!['AdditionalStorageVolumes']).toEqual([
+        ...templated.AdditionalStorageVolumes,
+        outOfBand,
+      ]);
+      // ...and the template intent is what it was.
+      expect(db.properties).toEqual(templated);
+      // The next deploy of the same template sees nothing to change, so no
+      // provider update runs and nothing derives a delete for the volume.
+      const changes = await new DiffCalculator().calculateDiff(savedState, {
+        Resources: { Db: { Type: 'AWS::RDS::DBInstance', Properties: templated } },
+      });
+      expect(changes.get('Db')?.changeType).toBe('NO_CHANGE');
+    });
+
+    it('the baseline an accept captures for a record with none is a full readback: the next drift is clean and --revert keeps untemplated keys (go-to-k/cdkd#6125)', async () => {
+      // A present baseline switches drift to the union walk (baseline keys
+      // plus AWS keys in every nested object) and `--revert` off its
+      // untemplated-path preservation. A TEMPLATE-shaped baseline would make
+      // the AWS-defaulted `LoggingConfig.LogGroup` drift on the next run, and
+      // let a revert strip it.
+      const logging = { LogFormat: 'Text', LogGroup: '/aws/lambda/fn' };
+      let liveDescription = 'edited';
+      const update = vi.fn(async () => ({ physicalId: 'fn', wasReplaced: false }));
+      mockRegistryGetProvider.mockReturnValue({
+        readCurrentState: async () => ({
+          FunctionName: 'fn',
+          Description: liveDescription,
+          LoggingConfig: logging,
+        }),
+        update,
+      });
+      mockListStacks.mockResolvedValue([{ stackName: 'TestStack', region: 'us-east-1' }]);
+      mockGetState.mockResolvedValueOnce(
+        makeState({
+          Fn: makeResource({
+            physicalId: 'fn',
+            resourceType: 'AWS::Lambda::Function',
+            properties: {
+              FunctionName: 'fn',
+              Description: 'deployed',
+              LoggingConfig: { LogFormat: 'Text' },
+            },
+          }),
+        })
+      );
+
+      expect((await runDrift(['TestStack', '--accept', '--yes'])).error).toBeUndefined();
+      const accepted = mockSaveState.mock.calls[0]![2] as StackState;
+      expect(accepted.resources['Fn']!.observedProperties).toEqual({
+        FunctionName: 'fn',
+        Description: 'edited',
+        LoggingConfig: logging,
+      });
+
+      mockGetState.mockResolvedValueOnce({ state: accepted, etag: '"etag-2"' });
+      const { output } = await runDrift(['TestStack', '--json']);
+      const payload = JSON.parse(output) as Array<{
+        drifted: Array<{ logicalId: string }>;
+        clean: Array<{ logicalId: string }>;
+      }>;
+      expect(payload[0]!.drifted).toEqual([]);
+      expect(payload[0]!.clean.map((c) => c.logicalId)).toEqual(['Fn']);
+
+      liveDescription = 'edited again';
+      mockGetState.mockResolvedValueOnce({ state: accepted, etag: '"etag-3"' });
+      await runDrift(['TestStack', '--revert', '--yes']);
+      expect(update).toHaveBeenCalledTimes(1);
+      const sent = (update.mock.calls[0] as unknown[]).find(
+        (arg): arg is Record<string, unknown> =>
+          typeof arg === 'object' && arg !== null && 'Description' in arg
+      );
+      expect(sent).toMatchObject({ Description: 'edited', LoggingConfig: logging });
     });
 
     it('DROPS the skipped-outputs record it was handed (issue #2740)', async () => {
-      // Accepting drift rewrites the very properties an attribute may be
-      // constructed FROM, so an Output the last deploy skipped for want of one
-      // can become resolvable here — with no template resource change, which
-      // is the only thing `cdkd diff`'s change map un-binds on. Carried
-      // through, the record would preview that key as absent while the next
-      // deploy publishes it and its `Export.Name`. `cdkd import` drops it for
-      // the same reason.
+      // The flat rule `cdkd import` and `cdkd state refresh-observed` follow:
+      // every writer that rebuilds state outside a deploy drops the record,
+      // whichever map it writes (go-to-k/cdkd#6125 moved this one to
+      // `observedProperties` only).
       mockListStacks.mockResolvedValueOnce([{ stackName: 'TestStack', region: 'us-east-1' }]);
       const handed = makeState({
         Bucket1: makeResource({
@@ -2182,7 +2819,7 @@ describe('cdkd drift', () => {
       expect(mockSaveState).toHaveBeenCalledTimes(1);
       const [, , savedState] = mockSaveState.mock.calls[0]!;
       // The accepted VALUE lands, so the save itself is the one under test...
-      expect(savedState.resources['Bucket1']!.properties).toEqual({
+      expect(savedState.resources['Bucket1']!.observedProperties).toEqual({
         BucketName: 'b',
         VersioningConfiguration: { Status: 'Suspended' },
       });
@@ -2264,7 +2901,7 @@ describe('cdkd drift', () => {
       await runDrift(['TestStack', '--accept', '--yes']);
 
       const [, , savedState] = mockSaveState.mock.calls[0]!;
-      expect(savedState.resources['Bucket1']!.properties).toEqual({
+      expect(savedState.resources['Bucket1']!.observedProperties).toEqual({
         PublicAccessBlockConfiguration: {
           BlockPublicAcls: true,
           BlockPublicPolicy: false,
@@ -2273,14 +2910,11 @@ describe('cdkd drift', () => {
     });
 
     it('leaves an import-REFUSED record ENTIRELY untouched, while accepting its sibling (issue #2944)', async () => {
-      // A marked record has NO `observedProperties`, so `--accept` takes the
-      // `properties` branch and writes the AWS readback straight into
-      // `properties` — the bag `--revert` later pushes BACK to AWS, which makes
-      // this the worst of the four refused-baseline writers rather than the
-      // mildest. It positions that write against `existing.properties`, which
-      // after an import refusal hold the wrong-branch literal; a literal source
-      // leaf against a string readback pairs as ordinary drift, so nothing
-      // refuses and the decrypted value lands in `state.json`.
+      // A marked record has NO `observedProperties`, so `--accept` would
+      // capture a baseline and position its redaction against `properties`,
+      // which after an import refusal hold the wrong-branch literal; a literal
+      // source leaf against a string readback pairs as ordinary drift, so
+      // nothing refuses and the decrypted value lands in `state.json`.
       //
       // THE SIBLING IS MANDATORY. Every assertion below is an absence, and
       // absence is satisfied by a run that accepted nothing at all — a clean
@@ -2327,7 +2961,7 @@ describe('cdkd drift', () => {
       // the refusal, only honour it.
       expect(savedState.resources['Refused']!.observedBaselineRefused).toBe(true);
       // THE CONTROL: the sibling's drift really was accepted in this same save.
-      expect(savedState.resources['Sibling']!.properties).toEqual({
+      expect(savedState.resources['Sibling']!.observedProperties).toEqual({
         VersioningConfiguration: { Status: 'Suspended' },
       });
       // The readback value reached the persisted blob by NO route — not
@@ -2456,7 +3090,7 @@ describe('cdkd drift', () => {
     });
 
     // Issue #1819: the revert landed, but the provider left something behind
-    // (a replacement whose old resource survives). The revert still SUCCEEDS --
+    // (since go-to-k/cdkd#6638 an in-place partial: a revert never replaces). The revert still SUCCEEDS --
     // the resource is at the desired state -- so this annotates the line rather
     // than failing it. Without a test the whole arm was deletable.
     it('--revert annotates the succeeded line when the provider reports a partial', async () => {
@@ -2474,7 +3108,7 @@ describe('cdkd drift', () => {
         readCurrentState: async () => ({ ValidationMethod: 'EMAIL' }),
         update: vi.fn(async () => ({
           physicalId: 'arn:aws:acm:us-east-1:0:certificate/new',
-          wasReplaced: true,
+          wasReplaced: false,
           outcome: 'partial' as const,
           reason: 'old certificate arn:aws:acm:us-east-1:0:certificate/old is still in use',
         })),
@@ -3290,11 +3924,11 @@ describe('cdkd drift', () => {
           }),
           update: async (
             _l: string,
-            _p: string,
+            physicalId: string,
             _t: string,
             newProperties: Record<string, unknown>
           ) => ({
-            physicalId: 'phys',
+            physicalId,
             wasReplaced: false,
             effectiveProperties: { ...newProperties, GatewayId: 'igw-NARROWED' },
           }),
@@ -3388,7 +4022,14 @@ describe('cdkd drift', () => {
 
         const { error } = await runDrift(['TestStack', '--revert', '--yes']);
 
-        expect(error).toBeUndefined();
+        // go-to-k/cdkd#6638: a revert that REPLACED the resource is a named
+        // failure, never "reverted"; the record still takes what AWS holds.
+        expect(error).toBeDefined();
+        // A partly failed revert: PartialFailureError's exit 2.
+        expect(exitSpy).toHaveBeenCalledWith(2);
+        expect(errorSpy.mock.calls.flat().join('\n')).toContain(
+          'REPLACED the resource or changed its identity instead of reverting it in place'
+        );
         expect(mockSaveState).toHaveBeenCalledTimes(1);
         const [, , savedState, saveOptions] = mockSaveState.mock.calls[0]!;
         const saved = savedState.resources['Ingress1']!;
@@ -3440,7 +4081,14 @@ describe('cdkd drift', () => {
 
         const { error } = await runDrift(['TestStack', '--revert', '--yes']);
 
-        expect(error).toBeUndefined();
+        // go-to-k/cdkd#6638: a revert that REPLACED the resource is a named
+        // failure, never "reverted"; the record still takes what AWS holds.
+        expect(error).toBeDefined();
+        // A partly failed revert: PartialFailureError's exit 2.
+        expect(exitSpy).toHaveBeenCalledWith(2);
+        expect(errorSpy.mock.calls.flat().join('\n')).toContain(
+          'REPLACED the resource or changed its identity instead of reverting it in place'
+        );
         const [, , savedState] = mockSaveState.mock.calls[0]!;
         const saved = savedState.resources['Ingress1']!;
         expect(saved.physicalId).toBe('sg-2|tcp|443|443|10.0.0.0/8');
@@ -3465,7 +4113,11 @@ describe('cdkd drift', () => {
 
         const { error } = await runDrift(['TestStack', '--revert', '--yes']);
 
-        expect(error).toBeUndefined();
+        // go-to-k/cdkd#6638: a `wasReplaced` answer fails the revert, and
+        // still writes nothing when it names the recorded identity.
+        expect(error === undefined).toBe(!answer.wasReplaced);
+        if (answer.wasReplaced) expect(exitSpy).toHaveBeenCalledWith(2);
+        else expect(exitSpy).not.toHaveBeenCalled();
         // Positive control: the revert really ran, so the absence is the answer.
         expect(updateMock).toHaveBeenCalledTimes(1);
         expect(mockSaveState).not.toHaveBeenCalled();
@@ -3526,7 +4178,7 @@ describe('cdkd drift', () => {
           readCurrentState: async () => ({ IpProtocol: 6, FromPort: 8080 }),
           update: async () => ({
             physicalId: 'sgr-1',
-            wasReplaced: true,
+            wasReplaced: false,
             attributes: { Id: 'sgr-new' },
             effectiveProperties: { IpProtocol: 'tcp', FromPort: 443 },
           }),
@@ -3560,7 +4212,14 @@ describe('cdkd drift', () => {
 
         const { error } = await runDrift(['TestStack', '--revert', '--yes']);
 
-        expect(error).toBeUndefined();
+        // go-to-k/cdkd#6638: a revert that REPLACED the resource is a named
+        // failure, never "reverted"; the record still takes what AWS holds.
+        expect(error).toBeDefined();
+        // A partly failed revert: PartialFailureError's exit 2.
+        expect(exitSpy).toHaveBeenCalledWith(2);
+        expect(errorSpy.mock.calls.flat().join('\n')).toContain(
+          'REPLACED the resource or changed its identity instead of reverting it in place'
+        );
         expect(mockSaveState).toHaveBeenCalledTimes(1);
         const [, , savedState] = mockSaveState.mock.calls[0]!;
         expect(savedState.resources['Ingress1']!.physicalId).toBe('sg-2|tcp|443|443|10.0.0.0/8');
@@ -3762,7 +4421,14 @@ describe('cdkd drift', () => {
 
         const { error } = await runDrift(['TestStack', '--revert', '--yes']);
 
-        expect(error).toBeUndefined();
+        // go-to-k/cdkd#6638: a revert that REPLACED the resource is a named
+        // failure, never "reverted"; the record still takes what AWS holds.
+        expect(error).toBeDefined();
+        // A partly failed revert: PartialFailureError's exit 2.
+        expect(exitSpy).toHaveBeenCalledWith(2);
+        expect(errorSpy.mock.calls.flat().join('\n')).toContain(
+          'REPLACED the resource or changed its identity instead of reverting it in place'
+        );
         expect(updateMock).toHaveBeenCalledTimes(1);
         expect(mockSaveState).not.toHaveBeenCalled();
       });
@@ -3782,7 +4448,14 @@ describe('cdkd drift', () => {
 
         const { error } = await runDrift(['TestStack', '--revert', '--yes']);
 
-        expect(error).toBeUndefined();
+        // go-to-k/cdkd#6638: a revert that REPLACED the resource is a named
+        // failure, never "reverted"; the record still takes what AWS holds.
+        expect(error).toBeDefined();
+        // A partly failed revert: PartialFailureError's exit 2.
+        expect(exitSpy).toHaveBeenCalledWith(2);
+        expect(errorSpy.mock.calls.flat().join('\n')).toContain(
+          'REPLACED the resource or changed its identity instead of reverting it in place'
+        );
         const [, , savedState] = mockSaveState.mock.calls[0]!;
         expect(savedState.resources['Ingress1']!.physicalId).toBe('sg-1|tcp|443|443|10.0.0.0/8');
         expect(savedState.resources['Ingress1']!.attributes).toEqual({ Id: 'sgr-new' });
@@ -3863,7 +4536,7 @@ describe('cdkd drift', () => {
           ...driftedIngress,
           update: async () => ({
             physicalId: 'sg-1|tcp|443|443|10.0.0.0/8',
-            wasReplaced: true,
+            wasReplaced: false,
             attributes,
           }),
         });
@@ -3898,7 +4571,7 @@ describe('cdkd drift', () => {
           readCurrentState: async () => ({ IpProtocol: 6, FromPort: 8080 }),
           update: async () => ({
             physicalId: 'sgr-1',
-            wasReplaced: true,
+            wasReplaced: false,
             attributes: { Id: 'sgr-new' },
             effectiveProperties: { IpProtocol: 'tcp', FromPort: 443 },
           }),
@@ -3926,7 +4599,7 @@ describe('cdkd drift', () => {
           ...driftedIngress,
           update: async () => ({
             physicalId: 'sg-1|tcp|443|443|10.0.0.0/8',
-            wasReplaced: true,
+            wasReplaced: false,
             attributes: { Id: 'sgr-new' },
           }),
         });
@@ -4006,11 +4679,11 @@ describe('cdkd drift', () => {
       mockListStacks.mockResolvedValueOnce([{ stackName: 'TestStack', region: 'us-east-1' }]);
       mockGetState.mockResolvedValueOnce(
         makeState({
-          // AWS::ApiGateway::RestApi is in the deny list (write-only Body field).
-          RestApi1: makeResource({
-            physicalId: 'rest-api-id',
-            resourceType: 'AWS::ApiGateway::RestApi',
-            properties: { Body: { swagger: '2.0' } },
+          // A deny-listed type (the test entry the mock above adds).
+          Denied1: makeResource({
+            physicalId: 'd-0123',
+            resourceType: 'AWS::Test::DenyListed',
+            properties: { Name: 'core' },
           }),
         })
       );
@@ -4018,10 +4691,13 @@ describe('cdkd drift', () => {
 
       const { output, error } = await runDrift(['TestStack']);
 
-      expect(error).toBeUndefined();
+      // The non-zero exit reached the mocked `process.exit`, nothing else threw.
+      expect((error as Error | undefined)?.message).toBe('__exit__');
       expect(mockCcReadCurrentState).not.toHaveBeenCalled();
-      expect(output).toContain('? RestApi1 (AWS::ApiGateway::RestApi)');
+      expect(output).toContain('? Denied1 (AWS::Test::DenyListed)');
       expect(output).toContain('1 unsupported');
+      // Drift unknown is an incomplete comparison (go-to-k/cdkd#6696).
+      expect(exitSpy).toHaveBeenCalledWith(2);
     });
 
     it('treats CC API ResourceNotFound (undefined) as drift unknown', async () => {
@@ -4040,9 +4716,11 @@ describe('cdkd drift', () => {
 
       const { output, error } = await runDrift(['TestStack']);
 
-      expect(error).toBeUndefined();
+      // The non-zero exit reached the mocked `process.exit`, nothing else threw.
+      expect((error as Error | undefined)?.message).toBe('__exit__');
       expect(mockCcReadCurrentState).toHaveBeenCalledTimes(1);
       expect(output).toContain('? Foo (AWS::SomeService::SomeType)');
+      expect(exitSpy).toHaveBeenCalledWith(2);
     });
   });
 
@@ -4078,6 +4756,70 @@ describe('cdkd drift', () => {
     expect(output).toContain('✓ StackA (us-east-1): no drift detected');
     expect(output).toContain('✓ StackB (us-west-2): no drift detected');
     expect(exitSpy).not.toHaveBeenCalled();
+  });
+
+  /**
+   * go-to-k/cdkd#6696: the exit code aggregates over every stack. One stack
+   * whose only gap is a drift-unknown resource makes the whole run exit 2
+   * beside a clean one, and drift anywhere still outranks it with 1.
+   */
+  describe('multi-stack exit aggregation with a drift-unknown resource (go-to-k/cdkd#6696)', () => {
+    const stageStacks = (byStack: Record<string, Record<string, ResourceState>>): void => {
+      mockListStacks.mockResolvedValueOnce(
+        Object.keys(byStack).map((stackName) => ({ stackName, region: 'us-east-1' }))
+      );
+      mockGetState.mockImplementation(async (stackName: string, region: string) => {
+        const st = makeState(byStack[stackName] ?? {});
+        return { ...st, state: { ...st.state, stackName, region } };
+      });
+      // A bucket reads back as its physical id; an SNS topic is the drifted
+      // one; any other type has no reader (drift unknown).
+      mockRegistryGetProvider.mockImplementation((type: string) =>
+        type === 'AWS::S3::Bucket'
+          ? { readCurrentState: async (physicalId: string) => ({ BucketName: physicalId }) }
+          : type === 'AWS::SNS::Topic'
+            ? { readCurrentState: async () => ({ TopicName: 'changed' }) }
+            : { readCurrentState: async () => undefined }
+      );
+    };
+    const bucket = (name: string): ResourceState =>
+      makeResource({ physicalId: name, resourceType: 'AWS::S3::Bucket', properties: { BucketName: name } });
+    const unreadable = (): ResourceState =>
+      makeResource({ physicalId: 'x', resourceType: 'AWS::Some::Unreadable', properties: { A: 1 } });
+
+    afterEach(() => {
+      mockGetState.mockReset();
+      mockRegistryGetProvider.mockReset();
+    });
+
+    it('an unsupported-only stack beside a clean one exits 2', async () => {
+      stageStacks({ Clean: { B: bucket('b') }, Gap: { U: unreadable() } });
+
+      const { output, error } = await runDrift(['--all']);
+
+      expect(output).toContain('✓ Clean (us-east-1): no drift detected (1 resource checked, 0 unsupported)\n');
+      expect(output).toContain('⚠ Gap (us-east-1): no drift detected, but NOTHING was compared');
+      expect(exitSpy).toHaveBeenCalledWith(2);
+      expect(exitSpy).not.toHaveBeenCalledWith(1);
+      expect((error as Error | undefined)?.message).toBe('__exit__');
+    });
+
+    it('adding a drifted stack makes the same run exit 1', async () => {
+      stageStacks({
+        Clean: { B: bucket('b') },
+        Gap: { U: unreadable() },
+        Drifted: {
+          T: makeResource({ physicalId: 't', resourceType: 'AWS::SNS::Topic', properties: { TopicName: 'orig' } }),
+        },
+      });
+
+      const { output, error } = await runDrift(['--all']);
+
+      expect(output).toContain('Drifted (us-east-1): drift detected on 1 resource');
+      expect(exitSpy).toHaveBeenCalledWith(1);
+      expect(exitSpy).not.toHaveBeenCalledWith(2);
+      expect((error as Error | undefined)?.message).toBe('__exit__');
+    });
   });
 
   /**
@@ -4240,6 +4982,56 @@ describe('cdkd drift', () => {
       // The raw AWS message names the CALLER's principal + account, so it must
       // not ride the warn line.
       expect(denialWarnings[0]).not.toContain('User is not authorized to perform');
+      expect(denialWarnings[0]).toContain('or re-run with --verbose for the full error.');
+    });
+
+    it('warns without the --verbose re-run hint on a --verbose run (go-to-k/cdkd#6162)', async () => {
+      registerVerboseRunProbe(() => true);
+      try {
+      // A missing `iam:GetRole` otherwise surfaces as unexplained permanent
+      // drift, visible only under --verbose. The classification is on the
+      // error NAME, never the message: IAM's NoSuchEntity text embeds the ROLE
+      // NAME, so `The role with name AccessDeniedHandler cannot be found`
+      // would otherwise be reported as a permission problem.
+      mockListStacks.mockResolvedValueOnce([{ stackName: 'TestStack', region: 'us-east-1' }]);
+      mockGetState.mockResolvedValueOnce(
+        makeState({
+          PolicyA: makeResource({
+            physicalId: 'bucket-a',
+            resourceType: 'AWS::S3::BucketPolicy',
+            properties: policyProps(ROLE_UNIQUE_ID),
+            observedProperties: policyProps(ROLE_UNIQUE_ID),
+          }),
+          PolicyB: makeResource({
+            physicalId: 'bucket-b',
+            resourceType: 'AWS::S3::BucketPolicy',
+            properties: policyProps(ROLE_UNIQUE_ID.replace('FATO', 'FATX')),
+            observedProperties: policyProps(ROLE_UNIQUE_ID.replace('FATO', 'FATX')),
+          }),
+        })
+      );
+      mockRegistryGetProvider.mockReturnValue({
+        readCurrentState: async () => policyProps(ROLE_ARN),
+      });
+      const denied = Object.assign(new Error('User is not authorized to perform: iam:GetRole'), {
+        name: 'AccessDeniedException',
+      });
+      mockIamSend.mockRejectedValue(denied);
+
+      await runDrift(['TestStack']);
+
+      const denialWarnings = warnSpy.mock.calls
+        .map((c) => String(c[0]))
+        .filter((m) => m.includes('Cannot read IAM principals'));
+      expect(denialWarnings).toHaveLength(1);
+      // The raw AWS message names the CALLER's principal + account, so it must
+      // not ride the warn line.
+      expect(denialWarnings[0]).not.toContain('User is not authorized to perform');
+        expect(denialWarnings[0]).toContain('to resolve it (the full error is in the debug output).');
+        expect(denialWarnings[0]).not.toContain('re-run');
+          } finally {
+        registerVerboseRunProbe(() => false);
+      }
     });
 
     it('does not warn about permissions when the role is simply GONE', async () => {
@@ -4454,6 +5246,29 @@ describe('cdkd drift', () => {
         { logicalId: 'Queue', type: 'AWS::SQS::Queue', referencesUnresolved: false },
       ]);
       expect(exitSpy).not.toHaveBeenCalled();
+    });
+
+    it('a drift-unknown resource in the CHILD exits 2, and the parent keeps its nested-only line (go-to-k/cdkd#6696)', async () => {
+      stageNested([
+        { stackName: 'Parent', region: 'us-east-1' },
+        { stackName: 'Parent~Child', region: 'us-east-1' },
+      ]);
+      // The child's queue has no read-back at all.
+      mockRegistryGetProvider.mockImplementation((type: string) =>
+        type === 'AWS::SQS::Queue' ? { readCurrentState: async () => undefined } : {}
+      );
+
+      const { output, error } = await runDrift(['Parent']);
+
+      expect(output).toContain(
+        '✓ Parent (us-east-1): no drift detected here — 1 nested stack, each checked in its own block'
+      );
+      expect(output).toContain('⚠ Parent~Child (us-east-1): no drift detected, but NOTHING was compared');
+      expect(output).toContain('? Queue (AWS::SQS::Queue)');
+      expect(output).not.toContain('✓ Parent~Child');
+      expect(exitSpy).toHaveBeenCalledWith(2);
+      expect(exitSpy).not.toHaveBeenCalledWith(1);
+      expect((error as Error | undefined)?.message).toBe('__exit__');
     });
 
     it('naming only the child is unchanged: the parent is not read', async () => {
@@ -4838,18 +5653,21 @@ describe('cdkd drift', () => {
       expect(exitSpy).toHaveBeenCalledWith(1);
     });
 
-    it('keeps `undefined` meaning "no read path": unsupported, exit 0', async () => {
+    it('keeps `undefined` meaning "no read path": unsupported, exit 2 not 1', async () => {
       // The negative control: the sentinel, not the absence of a bag, is what
-      // reports a deletion.
+      // reports a deletion. Drift unknown exits 2 (go-to-k/cdkd#6696), a
+      // deletion 1, so the code still tells the two apart.
       stageDeleted();
       mockRegistryGetProvider.mockReturnValue({ readCurrentState: async () => undefined });
 
       const { output, error } = await runDrift(['TestStack']);
 
-      expect(error).toBeUndefined();
+      // The non-zero exit reached the mocked `process.exit`, nothing else threw.
+      expect((error as Error | undefined)?.message).toBe('__exit__');
       expect(output).toContain('drift unknown');
       expect(output).not.toContain('DELETED');
-      expect(exitSpy).not.toHaveBeenCalled();
+      expect(exitSpy).toHaveBeenCalledWith(2);
+      expect(exitSpy).not.toHaveBeenCalledWith(1);
     });
 
     it('lists it under `deleted` in --json, never under `notSupported`', async () => {
@@ -5008,7 +5826,7 @@ describe('cdkd drift', () => {
 
       expect(mockSaveState).toHaveBeenCalledTimes(1);
       const saved = mockSaveState.mock.calls[0]![2];
-      expect(saved.resources['Bucket1']?.properties).toEqual({
+      expect(saved.resources['Bucket1']?.observedProperties).toEqual({
         VersioningConfiguration: { Status: 'Suspended' },
       });
       // The deleted resource's record is kept as it was.
@@ -5432,6 +6250,27 @@ describe('buildRevertNewProperties (pure helper)', () => {
 });
 
 describe('cdkd drift --revert (placeholder isolation regression)', () => {
+  let exitSpy: ReturnType<typeof vi.spyOn>;
+
+  // This block's own defaults. It used to run on the ones the `cdkd drift`
+  // suite above left set, which `mockReset` now wipes before each test.
+  beforeEach(() => {
+    mockVerifyBucketExists.mockResolvedValue(undefined);
+    mockSaveState.mockResolvedValue('"etag-2"');
+    mockAcquireLock.mockResolvedValue(true);
+    mockReleaseLock.mockResolvedValue(undefined);
+    mockRegistryShouldSkip.mockReturnValue(false);
+    mockCcReadCurrentState.mockResolvedValue(undefined);
+    mockReadOnlyPropertyPaths.mockResolvedValue(undefined);
+    exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => {
+      throw new Error('__exit__');
+    }) as never);
+  });
+
+  afterEach(() => {
+    exitSpy.mockRestore();
+  });
+
   it('passes AWS-current values for non-drifted keys (does not silently clear them on diff-based providers)', async () => {
     // Regression covering the audit finding: SNS / IAM Role / ELBv2
     // diff `JSON.stringify(newVal) !== JSON.stringify(oldVal)` and
@@ -6238,6 +7077,7 @@ describe('cdkd drift --revert untemplated-value contract (issue #1626)', () => {
     mockRegistryGetProvider.mockReset();
     mockRegistryShouldSkip.mockReset().mockReturnValue(false);
     mockCcReadCurrentState.mockReset().mockResolvedValue(undefined);
+    mockReadOnlyPropertyPaths.mockReset().mockResolvedValue(undefined);
     mockIamSend.mockReset();
     errorSpy.mockReset();
     warnSpy.mockReset();
@@ -7952,4 +8792,86 @@ describe('cdkd drift carries the account flags on its malformed-record pointers 
       expect(warned()).not.toContain('--state-prefix');
     });
   }
+});
+
+describe('cdkd drift --revert writes the secret send attestation away before it sends (go-to-k/cdkd#6824)', () => {
+  let exitSpy: ReturnType<typeof vi.spyOn>;
+  const TOKEN = '{{resolve:secretsmanager:db:SecretString:password::}}';
+  const V1 = 'a1b2c3d4-0000-1111-2222-333333333333';
+
+  beforeEach(() => {
+    mockGetState.mockReset();
+    mockListStacks.mockReset();
+    mockVerifyBucketExists.mockReset().mockResolvedValue(undefined);
+    mockSaveState.mockReset().mockResolvedValue('"etag-2"');
+    mockAcquireLock.mockReset().mockResolvedValue(true);
+    mockReleaseLock.mockReset().mockResolvedValue(undefined);
+    mockRegistryGetProvider.mockReset();
+    mockRegistryShouldSkip.mockReset().mockReturnValue(false);
+    mockCcReadCurrentState.mockReset().mockResolvedValue(undefined);
+    mockReadOnlyPropertyPaths.mockReset().mockResolvedValue(undefined);
+    mockIamSend.mockReset();
+    errorSpy.mockReset();
+    warnSpy.mockReset();
+    exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => {
+      throw new Error('__exit__');
+    }) as never);
+  });
+
+  afterEach(() => {
+    exitSpy.mockRestore();
+  });
+
+  const attested = (): ResourceState => ({
+    ...makeResource({
+      physicalId: 'phys-lb',
+      resourceType: 'AWS::ElasticLoadBalancingV2::LoadBalancer',
+      properties: { LoadBalancerAttributes: [{ Key: 'idle_timeout.timeout_seconds', Value: '60' }] },
+    }),
+    referenceProvenance: {
+      [TOKEN]: { region: 'us-east-1', versions: [V1], versionsSent: true },
+    },
+  });
+  const AWS_NOW = { LoadBalancerAttributes: [{ Key: 'idle_timeout.timeout_seconds', Value: '90' }] };
+
+  const revert = async (): Promise<{ update: ReturnType<typeof vi.fn>; output: string }> => {
+    mockListStacks.mockResolvedValueOnce([{ stackName: 'TestStack', region: 'us-east-1' }]);
+    mockGetState.mockResolvedValueOnce(makeState({ Lb: attested() }));
+    const update = vi.fn(async () => ({ physicalId: 'phys-lb', wasReplaced: false }));
+    mockRegistryGetProvider.mockReturnValue({ readCurrentState: async () => AWS_NOW, update });
+    const { output } = await runDrift(['TestStack', '--revert', '--yes']).catch(
+      (e: unknown) => ({ output: String(e) })
+    );
+    return { update, output };
+  };
+
+  it('persists the record without the attestation BEFORE the update', async () => {
+    const order: string[] = [];
+    mockSaveState.mockImplementation(async () => {
+      order.push('save');
+      return '"etag-2"';
+    });
+    const { update } = await revert();
+    expect(update).toHaveBeenCalledTimes(1);
+    const persisted = mockSaveState.mock.calls[0]![2] as StackState;
+    expect(persisted.resources['Lb']!.referenceProvenance![TOKEN]).toEqual({
+      region: 'us-east-1',
+      versions: [V1],
+    });
+    expect(order[0]).toBe('save');
+    expect(mockSaveState.mock.invocationCallOrder[0]!).toBeLessThan(
+      update.mock.invocationCallOrder[0]!
+    );
+  });
+
+  it('a failed write-ahead reverts nothing and names the cause', async () => {
+    mockSaveState.mockRejectedValueOnce(new Error('PreconditionFailed'));
+    const { update, output } = await revert();
+    expect(update).not.toHaveBeenCalled();
+    const logged = errorSpy.mock.calls.map((c) => String(c[0])).join('\n') + output;
+    expect(logged).toContain('nothing reverted');
+    // Counted as its own failure: no AWS update ran, so none is reported as one.
+    expect(logged).toContain('Nothing was reverted for TestStack (us-east-1)');
+    expect(logged).not.toContain('AWS update failure');
+  });
 });

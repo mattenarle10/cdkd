@@ -98,7 +98,7 @@
  *     FILTERING (`if (DROP.has(k)) continue; out[k] = v`), RENAME-MAP
  *     (`out[MAP[k] ?? k] = v`) or PICK (`for (const k of KEEP) out[k] = blob[k]`)
  *     converter names nothing and is credited as a generic hand-off.
- *     `glue-provider.ts`'s `renameRecordKeys` is the rename-map shape. Closing
+ *     `glue/crawler-targets.ts`'s `renameRecordKeys` is the rename-map shape. Closing
  *     it needs the walk to model the converter's KEY SET.
  * (6) THE PARENT CHAIN IS MATCHED CASE-INSENSITIVELY, THE TERMINAL MEMBER IS
  *     NOT ({@link normalizeWritePath}); a genuine RENAME needs
@@ -151,7 +151,7 @@
  * fire against real code, not only against synthetic fixtures.
  */
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 // `typescript-v6` is an npm alias of typescript@6 — TS7 no longer ships the
 // stable JS compiler API (see the note in gen-property-coverage.ts).
@@ -160,6 +160,7 @@ import ts from 'typescript-v6';
 // literally when run via `node scripts/gen-nested-key-coverage.ts`.
 import { parseProviderSource } from './gen-property-coverage.ts';
 import { escapeCell } from './markdown-table.ts';
+import { companionFiles } from './provider-companion-files.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -281,7 +282,8 @@ const API_GATEWAY_V2_FLOORS = {
 } as const;
 
 /**
- * Every Glue provider class lives in the single `glue-provider.ts`, so the
+ * Every Glue provider class lives in the single `glue-provider.ts` (their
+ * method bodies in its companion directory `glue/`, read with it), so the
  * seven `AWS::Glue::*` targets share one file and client.
  *
  * KNOWN BOUND on all seven: sharing one `providerFile` also shares the
@@ -1547,6 +1549,93 @@ const ARRAY_ELEMENT_CALLBACK_METHODS: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * `source` (the text of `file`) with every relative `import` / `export ... from`
+ * specifier rewritten to name the same module from `toDir`. A split provider is
+ * read as ONE text (the provider file plus its companion files), and the
+ * sibling resolver behind the whole-blob hand-off walk reads specifiers as
+ * relative to the provider's directory: unrebased, a companion's
+ * `../agentcore-case-convert.js` resolves nowhere and its hand-offs drop out.
+ * The provider file itself (`dirname(file) === toDir`) comes back unchanged.
+ */
+export function rebaseRelativeImports(source: string, file: string, toDir: string): string {
+  const fromDir = dirname(resolve(file));
+  if (fromDir === resolve(toDir)) return source;
+  const sf = ts.createSourceFile(file, source, ts.ScriptTarget.ESNext, true, ts.ScriptKind.TS);
+  const edits: Array<{ start: number; end: number; text: string }> = [];
+  for (const stmt of sf.statements) {
+    const spec =
+      ts.isImportDeclaration(stmt) || ts.isExportDeclaration(stmt)
+        ? stmt.moduleSpecifier
+        : undefined;
+    if (spec === undefined || !ts.isStringLiteral(spec) || !spec.text.startsWith('.')) continue;
+    let rebased = relative(resolve(toDir), resolve(fromDir, spec.text)).split(sep).join('/');
+    if (!rebased.startsWith('.')) rebased = `./${rebased}`;
+    edits.push({ start: spec.getStart(sf), end: spec.end, text: `'${rebased}'` });
+  }
+  let out = source;
+  for (const edit of edits.reverse()) {
+    out = out.slice(0, edit.start) + edit.text + out.slice(edit.end);
+  }
+  return out;
+}
+
+/**
+ * The function a split provider's DELEGATING method hands off to, or undefined.
+ * A delegator's whole body is `return f.call(this, a, b)` (or `(f<T>).call`),
+ * passing its own parameters on in order (`...rest` spread as itself), so its
+ * result is exactly `f`'s. Any other body, extra argument, reordered argument
+ * or dropped one is not a delegator. Neither is a generator method (it returns
+ * an iterator over `f`'s result, not the result) nor a method with a
+ * default-valued parameter (its default, not `f`'s, fills an omitted argument).
+ */
+export function delegateOf(method: ts.MethodDeclaration): string | undefined {
+  if (method.asteriskToken !== undefined) return undefined;
+  const statements = method.body?.statements;
+  if (statements === undefined || statements.length !== 1) return undefined;
+  const ret = statements[0]!;
+  if (!ts.isReturnStatement(ret) || ret.expression === undefined) return undefined;
+  const call = ret.expression;
+  if (!ts.isCallExpression(call) || !ts.isPropertyAccessExpression(call.expression)) {
+    return undefined;
+  }
+  if (call.expression.name.text !== 'call') return undefined;
+  let target: ts.Expression = call.expression.expression;
+  while (ts.isParenthesizedExpression(target) || ts.isExpressionWithTypeArguments(target)) {
+    target = target.expression;
+  }
+  if (!ts.isIdentifier(target)) return undefined;
+  const [self, ...args] = call.arguments;
+  if (self === undefined || self.kind !== ts.SyntaxKind.ThisKeyword) return undefined;
+  const params = method.parameters;
+  if (args.length !== params.length) return undefined;
+  const passesOwn = params.every((p, i) => {
+    const arg = args[i]!;
+    if (!ts.isIdentifier(p.name) || p.initializer !== undefined) return false;
+    const inner = p.dotDotDotToken !== undefined && ts.isSpreadElement(arg) ? arg.expression : arg;
+    if (p.dotDotDotToken !== undefined && inner === arg) return false;
+    return ts.isIdentifier(inner) && inner.text === p.name.text;
+  });
+  return passesOwn ? target.text : undefined;
+}
+
+/**
+ * A callable's CALL-SITE parameters, index-aligned with a call's arguments. A
+ * leading `this:` parameter takes no argument (a split provider's method body,
+ * `function applyTags(this: S3BucketProvider, ...)`; see
+ * `provider-companion-files.ts`), so it is dropped.
+ */
+function callParameters(fn: ts.Node): readonly ts.ParameterDeclaration[] | undefined {
+  const params = (fn as ts.SignatureDeclaration).parameters as
+    | ts.NodeArray<ts.ParameterDeclaration>
+    | undefined;
+  if (params === undefined) return undefined;
+  const first = params[0];
+  return first !== undefined && ts.isIdentifier(first.name) && first.name.text === 'this'
+    ? params.slice(1)
+    : params;
+}
+
+/**
  * Collect PATH-SCOPED write evidence, AST-level.
  *
  * A write is an object-literal property name (`batchReportMode: value`), a
@@ -1687,9 +1776,13 @@ export function collectWriteEvidence(
     list.push(init);
     initializers.set(name, list);
   };
+  /** Delegating methods and the function each delegates to (see {@link delegateOf}). */
+  const delegators: Array<{ name: string; target: string; method: ts.MethodDeclaration }> = [];
   const indexVisit = (node: ts.Node): void => {
     if (ts.isMethodDeclaration(node) && ts.isIdentifier(node.name)) {
-      indexCallable(node.name.text, node);
+      const target = delegateOf(node);
+      if (target !== undefined) delegators.push({ name: node.name.text, target, method: node });
+      else indexCallable(node.name.text, node);
     } else if (ts.isFunctionDeclaration(node) && node.name !== undefined) {
       indexCallable(node.name.text, node);
     } else if (
@@ -1707,6 +1800,15 @@ export function collectWriteEvidence(
     ts.forEachChild(node, indexVisit);
   };
   indexVisit(sf);
+  // A split provider's delegating method stands for the function it calls, so
+  // `this.convertX(...)` resolves to the moved body, not to a wrapper whose
+  // `f.call(...)` return no walk can follow. A target this text does not declare
+  // leaves the method indexed as itself.
+  for (const { name, target, method } of delegators) {
+    const fns = callables.get(target);
+    if (fns === undefined) indexCallable(name, method);
+    else if (target !== name) for (const fn of fns) indexCallable(name, fn);
+  }
 
   /**
    * Callables the WHOLE-BLOB HAND-OFF walk may descend into (issue #1445):
@@ -2090,7 +2192,7 @@ export function collectWriteEvidence(
     collectRoots(sf);
 
     const taintParameter = (fn: ts.Node, index: number): boolean => {
-      const params = (fn as ts.SignatureDeclaration).parameters;
+      const params = callParameters(fn);
       const parameter = params?.[index];
       if (parameter === undefined || tainted.has(parameter)) return false;
       tainted.add(parameter);
@@ -2269,7 +2371,7 @@ export function collectWriteEvidence(
     if (cached !== undefined) return cached;
     if (seen.has(fn)) return true; // a recursive converter: judged by its other arms
     seen.add(fn);
-    const params = (fn as ts.SignatureDeclaration).parameters;
+    const params = callParameters(fn);
     // (a) is cached on its own: it depends only on the function and the callable
     // index, so unlike the composite verdict it is order-INDEPENDENT.
     let names = namesMemberCache.get(fn);
@@ -4291,7 +4393,14 @@ export function loadReport(
     let written = writtenByFile.get(target.providerFile);
     let handled = handledByFile.get(target.providerFile);
     if (!literals || !written || !handled) {
-      const source = readFileSync(providerPath, 'utf8');
+      // The file plus its companion files (`provider-companion-files.ts`), as
+      // one text: a write can sit in a moved method body.
+      // A companion's relative imports are rebased onto the provider's
+      // directory, so `resolveImportSource` follows `ecs/convert-service.ts`'s
+      // `../agentcore-case-convert.js` as the sibling it names.
+      const source = [providerPath, ...companionFiles(providerPath)]
+        .map((f) => rebaseRelativeImports(readFileSync(f, 'utf8'), f, dirname(providerPath)))
+        .join('\n');
       literals = collectStringLiterals(source, target.providerFile);
       written = collectWriteEvidence(
         source,

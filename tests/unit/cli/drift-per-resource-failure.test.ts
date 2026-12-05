@@ -1,5 +1,20 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vite-plus/test';
+
+// go-to-k/cdkd#6769: every SDK-readable type left the deny-list, and its one
+// real entry (a nested stack) is decided before the deny-list is consulted, so
+// the deny-list arms run on a test-only entry.
+vi.mock('../../../src/analyzer/drift-cc-api-deny-list.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../src/analyzer/drift-cc-api-deny-list.js')>();
+  return {
+    ...actual,
+    CC_API_FALLBACK_DENY_LIST: {
+      ...actual.CC_API_FALLBACK_DENY_LIST,
+      'AWS::Test::DenyListed': 'a test-only entry',
+    },
+  };
+});
 import type { ResourceState, StackState } from '../../../src/types/state.js';
+import { DriftReadRefusedError } from '../../../src/types/resource.js';
 import { renderLikeLogger } from '../../render-like-logger.js';
 
 const errorSpy = vi.hoisted(() => vi.fn());
@@ -48,7 +63,7 @@ vi.mock('../../../src/cli/config-loader.js', () => ({
 // file never reaches it.
 const mockIamSend = vi.hoisted(() => vi.fn());
 vi.mock('../../../src/utils/aws-clients.ts', () => ({
-  AwsClients: vi.fn().mockImplementation(() => ({
+  AwsClients: vi.fn(() => ({
     get s3() {
       return {};
     },
@@ -82,7 +97,7 @@ const mockSaveState =
     ) => Promise<string>
   >();
 vi.mock('../../../src/state/s3-state-backend.js', () => ({
-  S3StateBackend: vi.fn().mockImplementation(() => ({
+  S3StateBackend: vi.fn(() => ({
     destroyClient: vi.fn(),
     getState: mockGetState,
     listStacks: mockListStacks,
@@ -99,7 +114,7 @@ const mockAcquireLock = vi.fn<() => Promise<boolean>>();
 const mockGetLockInfo = vi.fn<() => Promise<unknown>>();
 const mockReleaseLock = vi.fn<() => Promise<void>>();
 vi.mock('../../../src/state/lock-manager.js', () => ({
-  LockManager: vi.fn().mockImplementation(() => ({
+  LockManager: vi.fn(() => ({
     acquireLock: mockAcquireLock,
     getLockInfo: mockGetLockInfo,
     releaseLock: mockReleaseLock,
@@ -107,20 +122,18 @@ vi.mock('../../../src/state/lock-manager.js', () => ({
 }));
 
 const mockRegistryGetProvider = vi.fn<(resourceType: string) => unknown>();
-const mockRegistryShouldSkip = vi.fn<(resourceType: string) => boolean>().mockReturnValue(false);
+const mockRegistryShouldSkip = vi.fn<(resourceType: string) => boolean>(() => false);
 const mockRegistrySetCustomBucket = vi.fn();
 // #614: drift's new code path uses `getProviderFor({resourceType, provisionedBy})`
 // instead of `getProvider(type)`. Wrap the existing `getProvider` mock so
 // the routing-decision shape is returned with `provisionedBy: 'sdk'`
 // (legacy default; the test fixtures don't set state.provisionedBy).
-const mockRegistryGetProviderFor = vi
-  .fn<(input: { resourceType: string }) => unknown>()
-  .mockImplementation((input) => ({
+const mockRegistryGetProviderFor = vi.fn<(input: { resourceType: string }) => unknown>((input) => ({
     provider: mockRegistryGetProvider(input.resourceType),
     provisionedBy: 'sdk',
   }));
 vi.mock('../../../src/provisioning/provider-registry.js', () => ({
-  ProviderRegistry: vi.fn().mockImplementation(() => ({
+  ProviderRegistry: vi.fn(() => ({
     getProvider: mockRegistryGetProvider,
     getProviderFor: mockRegistryGetProviderFor,
     shouldSkipResource: mockRegistryShouldSkip,
@@ -138,10 +151,9 @@ vi.mock('../../../src/provisioning/register-providers.js', () => ({
 // tests can simulate "fallback returns undefined" (drift unknown) by
 // default; tests that exercise the fallback override per-call.
 const mockCcReadCurrentState = vi
-  .fn<(physicalId: string, logicalId: string, type: string) => Promise<Record<string, unknown> | undefined>>()
-  .mockResolvedValue(undefined);
+  .fn<(physicalId: string, logicalId: string, type: string) => Promise<Record<string, unknown> | undefined>>(async () => undefined);
 vi.mock('../../../src/provisioning/cloud-control-provider.js', () => ({
-  CloudControlProvider: vi.fn().mockImplementation(() => ({
+  CloudControlProvider: vi.fn(() => ({
     readCurrentState: mockCcReadCurrentState,
   })),
 }));
@@ -303,8 +315,8 @@ describe('a per-resource failure does not sink the whole drift run (#2151 / #194
    *
    * Reports `unsupported`, NOT `readFailed`. The condition is permanent by
    * construction -- the type will not grow a handler because this run failed --
-   * so routing it to the exit code would fail such a stack's CI forever, which
-   * is the same argument `unresolvedToken` is excluded on. It is also the SAME
+   * so it is drift unknown rather than a failed read. Both exit 2 since
+   * go-to-k/cdkd#6696, so the `?` row is the discriminator. It is also the SAME
    * condition the fallback signals by returning `undefined`, and AWS picks which
    * spelling it sends.
    */
@@ -332,10 +344,13 @@ describe('a per-resource failure does not sink the whole drift run (#2151 / #194
     expect(output).toContain('? Detector (AWS::IAM::UserToGroupAddition)');
     expect(output).toContain('drift unknown');
     // The sibling was compared -- the whole point of the guard.
-    expect(output).toContain('(1 resource checked, 1 unsupported)');
-    // Permanent condition -> exit 0, and no throw escaped the command.
-    expect(error).toBeUndefined();
-    expect(exitSpy).not.toHaveBeenCalled();
+    expect(output).toContain('no drift detected in 1 resource checked, but 1 resource could not be compared (1 unsupported, drift unknown)');
+    // Drift unknown is an incomplete comparison -> exit 2 (go-to-k/cdkd#6696),
+    // and no throw escaped the command as a crash (that would be exit 1).
+    expect(exitSpy).toHaveBeenCalledWith(2);
+    expect(exitSpy).not.toHaveBeenCalledWith(1);
+    // The non-zero exit reached the mocked `process.exit`, nothing else threw.
+    expect((error as Error | undefined)?.message).toBe('__exit__');
     // NOT routed to the actionable bucket.
     expect(output).not.toContain('NOT fully compared');
     // The downgrade SAYS SO at debug. This arm is the one place the guard is
@@ -347,13 +362,12 @@ describe('a per-resource failure does not sink the whole drift run (#2151 / #194
   });
 
   /**
-   * go-to-k/cdkd#4668: AWS gave AnomalyDetector Cloud Control handlers, but the
-   * SDK provider's physicalId is a cdkd-derived descriptor, so GetResource
-   * refuses it on every run. The deny-list keeps the row `unsupported` (exit 0)
-   * instead of a permanent `readFailed` (exit 2), and Cloud Control is never
-   * asked.
+   * go-to-k/cdkd#4668 / #6769: AWS gave AnomalyDetector Cloud Control handlers,
+   * but the SDK provider's physicalId is a cdkd-derived descriptor, so
+   * GetResource refuses it on every run. The provider reads it back itself
+   * (by descriptor), so the row is compared and Cloud Control is never asked.
    */
-  it('an AnomalyDetector row is deny-listed off the Cloud Control fallback and reports unsupported', async () => {
+  it('an AnomalyDetector row is compared through its own read-back, never Cloud Control', async () => {
     mockGetState.mockResolvedValue(
       makeState({
         Detector: resource('AWS::CloudWatch::AnomalyDetector', { MetricName: 'm' }),
@@ -361,7 +375,7 @@ describe('a per-resource failure does not sink the whole drift run (#2151 / #194
       })
     );
     mockRegistryGetProvider.mockImplementation((type: string) =>
-      type === QUEUE ? SIBLING_PROVIDER : {}
+      type === QUEUE ? SIBLING_PROVIDER : { readCurrentState: async () => ({ MetricName: 'm' }) }
     );
     // What GetResource answers for a descriptor physicalId today.
     mockCcReadCurrentState.mockRejectedValue(
@@ -371,9 +385,8 @@ describe('a per-resource failure does not sink the whole drift run (#2151 / #194
     const { output, error } = await runDrift(ARGS);
 
     expect(mockCcReadCurrentState).not.toHaveBeenCalled();
-    expect(output).toContain('? Detector (AWS::CloudWatch::AnomalyDetector)');
-    expect(output).toContain('(1 resource checked, 1 unsupported)');
-    expect(output).not.toContain('NOT fully compared');
+    expect(output).not.toContain('? Detector');
+    expect(output).toContain('✓ TestStack (us-east-1): no drift detected (2 resources checked, 0 unsupported)');
     expect(error).toBeUndefined();
     expect(exitSpy).not.toHaveBeenCalled();
   });
@@ -448,39 +461,6 @@ describe('a per-resource failure does not sink the whole drift run (#2151 / #194
     expect(output).not.toContain('~ CostBudget');
     expect(output).not.toContain('? CostBudget');
     expect(output).toContain('✓ TestStack (us-east-1): no drift detected (2 resources checked, 0 unsupported)');
-    expect(error).toBeUndefined();
-    expect(exitSpy).not.toHaveBeenCalled();
-  });
-
-  /**
-   * go-to-k/cdkd#5179's sweep: both EMR config types gained Cloud Control
-   * handlers keyed by a composite primaryIdentifier, and the SDK providers
-   * record the bare fleet / group id, so GetResource refuses it on every run
-   * (the #4668 class). Deny-listed, the row is `unsupported` (exit 0), not a
-   * permanent `readFailed` (exit 2).
-   */
-  it.each([
-    ['AWS::EMR::InstanceFleetConfig', 'if-ABCDEFGHIJKLM', '[/properties/ClusterId, /properties/InstanceFleetId]'],
-    ['AWS::EMR::InstanceGroupConfig', 'ig-ABCDEFGHIJKLM', '[/properties/InstanceGroupId, /properties/JobFlowId]'],
-  ])('a %s row is deny-listed off the Cloud Control fallback and reports unsupported', async (type, id, ident) => {
-    mockGetState.mockResolvedValue(
-      makeState({
-        Group: { ...resource(type, { Name: 'core' }), physicalId: id },
-        Queue: resource(QUEUE, { QueueName: 'ok' }),
-      })
-    );
-    mockRegistryGetProvider.mockImplementation((t: string) => (t === QUEUE ? SIBLING_PROVIDER : {}));
-    // What GetResource answers for the bare id today (measured live).
-    mockCcReadCurrentState.mockRejectedValue(
-      awsError('ValidationException', `Identifier ${id} is not valid for identifier ${ident}`)
-    );
-
-    const { output, error } = await runDrift(ARGS);
-
-    expect(mockCcReadCurrentState).not.toHaveBeenCalled();
-    expect(output).toContain(`? Group (${type})`);
-    expect(output).toContain('(1 resource checked, 1 unsupported)');
-    expect(output).not.toContain('NOT fully compared');
     expect(error).toBeUndefined();
     expect(exitSpy).not.toHaveBeenCalled();
   });
@@ -609,7 +589,7 @@ describe('a per-resource failure does not sink the whole drift run (#2151 / #194
    * The wrapped spelling. `CloudControlProvider.handleError` turns the same two
    * SDK error names into a `ProvisioningError` and keeps the original as
    * `cause`, so a detection that only read the TOP-LEVEL `name` would route this
-   * to `readFailed` and exit 2 forever for a type that simply has no read path.
+   * to `readFailed` for a type that simply has no read path.
    */
   it('an UnsupportedActionException wrapped in another error is still recognized through the cause chain', async () => {
     mockGetState.mockResolvedValue(
@@ -632,8 +612,12 @@ describe('a per-resource failure does not sink the whole drift run (#2151 / #194
     const { output, error } = await runDrift(ARGS);
 
     expect(output).toContain('? Detector (AWS::IAM::UserToGroupAddition)');
-    expect(error).toBeUndefined();
-    expect(exitSpy).not.toHaveBeenCalled();
+    // The discriminator from `readFailed`, now that both exit 2.
+    expect(output).not.toContain('NOT fully compared');
+    expect(exitSpy).toHaveBeenCalledWith(2);
+    expect(exitSpy).not.toHaveBeenCalledWith(1);
+    // The non-zero exit reached the mocked `process.exit`, nothing else threw.
+    expect((error as Error | undefined)?.message).toBe('__exit__');
   });
 
   /**
@@ -663,10 +647,12 @@ describe('a per-resource failure does not sink the whole drift run (#2151 / #194
     // Anchored: a bare `1 resource checked` is a SUBSTRING of the
     // `0 of 1 resource checked` the #2154 warning branch prints, so the loose
     // spelling passes on exactly the output that means nothing was compared.
-    expect(output).toContain('(1 resource checked, 1 unsupported)');
+    expect(output).toContain('no drift detected in 1 resource checked, but 1 resource could not be compared (1 unsupported, drift unknown)');
     expect(output).not.toContain('NOT fully compared');
-    expect(error).toBeUndefined();
-    expect(exitSpy).not.toHaveBeenCalled();
+    expect(exitSpy).toHaveBeenCalledWith(2);
+    expect(exitSpy).not.toHaveBeenCalledWith(1);
+    // The non-zero exit reached the mocked `process.exit`, nothing else threw.
+    expect((error as Error | undefined)?.message).toBe('__exit__');
   });
 
   /**
@@ -694,7 +680,8 @@ describe('a per-resource failure does not sink the whole drift run (#2151 / #194
     const { output, error } = await runDrift(ARGS);
 
     expect(output).toContain('? Detector (AWS::IAM::UserToGroupAddition)');
-    expect(exitSpy).not.toHaveBeenCalled();
+    expect(output).not.toContain('NOT fully compared');
+    expect(exitSpy).toHaveBeenCalledWith(2);
     void error;
   });
 
@@ -1245,11 +1232,13 @@ describe('a stack in which NOTHING was compared does not get the ✓ glyph (#215
   });
 
   /**
-   * A stack where SOMETHING was compared keeps the ✓, even alongside an
-   * unsupported resource. This is the case the new branch must not steal: the
-   * condition is "nothing was compared", not "something was unsupported".
+   * A stack where SOMETHING was compared is not the NOTHING-was-compared case,
+   * even alongside an unsupported resource: the condition is "nothing was
+   * compared", not "something was unsupported". Since go-to-k/cdkd#6696 it no
+   * longer gets the ✓ either: drift unknown is not "no drift", so the line names
+   * the uncompared resource and the run exits 2.
    */
-  it('a stack with one compared resource and one unsupported keeps the ✓ glyph', async () => {
+  it('a stack with one compared resource and one unsupported is not NOTHING-compared, and gets no ✓', async () => {
     mockGetState.mockResolvedValue(
       makeState({
         Queue: resource(QUEUE, { QueueName: 'ok' }),
@@ -1262,10 +1251,94 @@ describe('a stack in which NOTHING was compared does not get the ✓ glyph (#215
 
     const { output, error } = await runDrift(ARGS);
 
-    expect(output).toContain('✓ TestStack (us-east-1): no drift detected');
-    expect(output).toContain('1 resource checked, 1 unsupported');
+    expect(output).toContain('⚠ TestStack (us-east-1): no drift detected in 1 resource checked, but 1 resource could not be compared (1 unsupported, drift unknown)\n');
+    expect(output).not.toContain('✓ TestStack');
     expect(output).not.toContain('NOTHING was compared');
+    expect(exitSpy).toHaveBeenCalledWith(2);
+    // The non-zero exit reached the mocked `process.exit`, nothing else threw.
+    expect((error as Error | undefined)?.message).toBe('__exit__');
+  });
+
+  /** go-to-k/cdkd#6696: drift (1) still outranks drift unknown (2). */
+  it('a drifted resource beside an unsupported one exits 1, not 2', async () => {
+    mockGetState.mockResolvedValue(
+      makeState({
+        Queue: resource(QUEUE, { QueueName: 'ok' }),
+        Other: resource('AWS::Some::Type', {}),
+      })
+    );
+    mockRegistryGetProvider.mockImplementation((type: string) =>
+      type === QUEUE ? { readCurrentState: async () => ({ QueueName: 'changed' }) } : {}
+    );
+
+    const { output, error } = await runDrift(ARGS);
+
+    expect(output).toContain('drift detected on 1 resource');
+    expect(output).toContain('? Other (AWS::Some::Type)');
+    expect(exitSpy).toHaveBeenCalledWith(1);
+    expect(exitSpy).not.toHaveBeenCalledWith(2);
+    // The non-zero exit reached the mocked `process.exit`, nothing else threw.
+    expect((error as Error | undefined)?.message).toBe('__exit__');
+  });
+
+  /**
+   * go-to-k/cdkd#6696 leaves `--accept` / `--revert` exit codes alone: a
+   * remediation run over a stack whose only uncompared resource is drift
+   * unknown still exits 0, but no longer says `No drift detected`.
+   */
+  it('--accept over a drift-unknown-only gap exits 0 and reports the comparison incomplete', async () => {
+    mockGetState.mockResolvedValue(
+      makeState({
+        Queue: resource(QUEUE, { QueueName: 'ok' }),
+        Other: resource('AWS::Some::Type', {}),
+      })
+    );
+    mockRegistryGetProvider.mockImplementation((type: string) =>
+      type === QUEUE ? { readCurrentState: async () => ({ QueueName: 'ok' }) } : {}
+    );
+
+    const { error } = await runDrift([...ARGS, '--accept', '--yes']);
+
+    expect(infoText()).toContain(
+      'Comparison INCOMPLETE — nothing to accept, and that is NOT a clean bill of health: ' +
+        '1 of 2 resource(s) could not be compared.'
+    );
+    expect(infoText()).toContain(
+      'cdkd does not know whether these drifted — ' +
+        '1 not compared AT ALL: their provider does not support drift detection yet.'
+    );
+    expect(infoText()).not.toContain('No drift detected — nothing to accept.');
+    expect(exitSpy).not.toHaveBeenCalled();
     expect(error).toBeUndefined();
+    expect(mockSaveState).not.toHaveBeenCalled();
+  });
+
+  /** The `--revert` twin of the `--accept` case above: exit unchanged at 0. */
+  it('--revert over a drift-unknown-only gap exits 0 and reports the comparison incomplete', async () => {
+    mockGetState.mockResolvedValue(
+      makeState({
+        Queue: resource(QUEUE, { QueueName: 'ok' }),
+        Other: resource('AWS::Some::Type', {}),
+      })
+    );
+    mockRegistryGetProvider.mockImplementation((type: string) =>
+      type === QUEUE ? { readCurrentState: async () => ({ QueueName: 'ok' }) } : {}
+    );
+
+    const { error } = await runDrift([...ARGS, '--revert', '--yes']);
+
+    expect(infoText()).toContain(
+      'Comparison INCOMPLETE — nothing to revert, and that is NOT a clean bill of health: ' +
+        '1 of 2 resource(s) could not be compared.'
+    );
+    expect(infoText()).toContain(
+      'cdkd does not know whether these drifted — ' +
+        '1 not compared AT ALL: their provider does not support drift detection yet.'
+    );
+    expect(infoText()).not.toContain('No drift detected — nothing to revert.');
+    expect(exitSpy).not.toHaveBeenCalled();
+    expect(error).toBeUndefined();
+    expect(mockSaveState).not.toHaveBeenCalled();
   });
 });
 
@@ -1313,7 +1386,7 @@ describe('a remediation run that compared nothing does not report no drift (#220
     exitSpy.mockRestore();
   });
 
-  const mockUpdate = vi.fn().mockResolvedValue({ physicalId: 'phys' });
+  const mockUpdate = vi.fn(async () => ({ physicalId: 'phys' }));
 
   /** Every read in the stack throws: the extreme case, where NOTHING was compared. */
   function everyReadThrows(): void {
@@ -1569,10 +1642,11 @@ describe('a remediation run that compared nothing does not report no drift (#220
    * COMMONEST member of this population in real CDK stacks, so it was the one
    * arm most likely to be seen and the only one nothing checked.
    *
-   * It is also what fences the per-KIND split: `skipped` and `unsupported` must
-   * land under the by-design lead with no uncertainty claim attached, because
-   * issue #323's position on a `Custom::*` resource is that drift is not
-   * APPLICABLE -- not that cdkd is unsure about it.
+   * It is also what fences the per-KIND split: `skipped` must land under the
+   * by-design lead with no uncertainty claim attached, because issue #323's
+   * position on a `Custom::*` resource is that drift is not APPLICABLE -- not
+   * that cdkd is unsure about it. `unsupported` lands on the uncertain side
+   * (go-to-k/cdkd#6696): no provider could read it, so cdkd does not know.
    */
   it('counts and labels EVERY uncompared resource, each by its own reason and claim', async () => {
     mockGetState.mockResolvedValue(
@@ -1613,19 +1687,20 @@ describe('a remediation run that compared nothing does not report no drift (#220
       'Comparison INCOMPLETE — nothing to accept, and that is NOT a clean bill of health: ' +
         '4 of 5 resource(s) could not be compared.'
     );
-    // The two cdkd genuinely cannot vouch for, in emit order.
+    // The three cdkd genuinely cannot vouch for, in emit order. `unsupported`
+    // joined this side in go-to-k/cdkd#6696: drift unknown is uncertainty.
     expect(infoText()).toContain(
       'cdkd does not know whether these drifted — ' +
         '1 not compared AT ALL: the read or comparison failed; ' +
+        '1 not compared AT ALL: their provider does not support drift detection yet; ' +
         '1 only PARTIALLY compared: their state records a `{{resolve:...}}` spelling cdkd ' +
         'resolves for nobody, which no re-run can clear.'
     );
-    // ...and the two it was never going to look at, under a lead that makes no
-    // uncertainty claim about them. `Custom::*` is not a resource cdkd is
+    // ...and the one it was never going to look at, under a lead that makes no
+    // uncertainty claim about it. `Custom::*` is not a resource cdkd is
     // unsure about; it is one cdkd does not drift-check (issue #323).
     expect(infoText()).toContain(
       'Not drift-checked by cdkd at all, which is a coverage limit rather than uncertainty — ' +
-        '1 not compared AT ALL: their provider does not support drift detection yet; ' +
         '1 not compared AT ALL: cdkd does not drift-check the type.'
     );
     // The old blanket tail claimed uncertainty about every member of `N`,
@@ -1659,8 +1734,6 @@ describe('a remediation run that compared nothing does not report no drift (#220
  */
 describe('consecutive read failures stop reading the stack (#2207)', () => {
   let exitSpy: ReturnType<typeof vi.spyOn>;
-  // The file-level routing, put back after each case that re-routes a type.
-  const defaultGetProviderFor = mockRegistryGetProviderFor.getMockImplementation()!;
   const reads: string[] = [];
 
   beforeEach(() => {
@@ -1689,7 +1762,8 @@ describe('consecutive read failures stop reading the stack (#2207)', () => {
     exitSpy.mockRestore();
     ccRoutedTypes.clear();
     ccRoutedTypes.add(CC_ROUTED_TYPE);
-    mockRegistryGetProviderFor.mockImplementation(defaultGetProviderFor);
+    // The file-level routing (its vi.fn(impl) default), put back after each case that re-routes a type.
+    mockRegistryGetProviderFor.mockReset();
   });
 
   /**
@@ -1768,6 +1842,9 @@ describe('consecutive read failures stop reading the stack (#2207)', () => {
               if (properties['Role'] === 'B') {
                 throw awsError('ExpiredTokenException', 'The security token included in the request is expired');
               }
+              if (properties['Role'] === 'F') {
+                throw new DriftReadRefusedError('cdkd cannot tell which copy was edited');
+              }
               return { MemorySize: 128, Role: properties['Role'] };
             },
             canonicalizeDriftProperties: (_type: string, bag: Record<string, unknown>) => {
@@ -1837,6 +1914,30 @@ describe('consecutive read failures stop reading the stack (#2207)', () => {
     expect(exitSpy).toHaveBeenCalledWith(2);
     expect(exitSpy).not.toHaveBeenCalledWith(1);
     expect(exitSpy).not.toHaveBeenCalledWith(0);
+  });
+
+  it("a provider's own read refusal (#6616) is readFailed but never trips the breaker", async () => {
+    mockGetState.mockResolvedValue(stackOf('FFFFFFFG'));
+    installProviders();
+
+    const [report] = await runJson();
+
+    // Every resource is read: seven refusals in a row stop nothing.
+    expect(reads).toEqual(['R00', 'R01', 'R02', 'R03', 'R04', 'R05', 'R06', 'R07']);
+    expect(Object.values(causes(report!))).toEqual(Array(7).fill('readFailed'));
+    expect(report!.clean.map((c) => c.logicalId)).toEqual(['R07']);
+    expect(exitSpy).toHaveBeenCalledWith(2);
+  });
+
+  it('a refusal between failures resets the run: 4 failures, a refusal, 1 failure does not trip', async () => {
+    mockGetState.mockResolvedValue(stackOf('BBBBFBG'));
+    installProviders();
+
+    const [report] = await runJson();
+
+    expect(reads).toEqual(['R00', 'R01', 'R02', 'R03', 'R04', 'R05', 'R06']);
+    expect(Object.values(causes(report!))).toEqual(Array(6).fill('readFailed'));
+    expect(report!.clean.map((c) => c.logicalId)).toEqual(['R06']);
   });
 
   it('says once why it stopped, and names the unread resources in the human report', async () => {
@@ -1935,7 +2036,7 @@ describe('consecutive read failures stop reading the stack (#2207)', () => {
     base.state.resources['Z1Custom'] = resource('Custom::Thing', { ServiceToken: 'arn' });
     // Deny-listed for the Cloud Control fallback: reported `unsupported`
     // without a read, with or without the breaker.
-    base.state.resources['Z2Api'] = resource('AWS::ApiGateway::RestApi', { Name: 'api' });
+    base.state.resources['Z2Api'] = resource('AWS::Test::DenyListed', { Name: 'api' });
     mockGetState.mockResolvedValue(base);
     installProviders();
 
@@ -1997,12 +2098,12 @@ describe('consecutive read failures stop reading the stack (#2207)', () => {
 
   it('a deny-listed type whose provider DOES read is aborted like any provider read', async () => {
     const base = stackOf('BBBBB');
-    base.state.resources['Z2Api'] = resource('AWS::ApiGateway::RestApi', { Name: 'api' });
+    base.state.resources['Z2Api'] = resource('AWS::Test::DenyListed', { Name: 'api' });
     mockGetState.mockResolvedValue(base);
     installProviders();
     const lambdaProvider = mockRegistryGetProvider.getMockImplementation()!;
     mockRegistryGetProvider.mockImplementation((type: string) =>
-      type === 'AWS::ApiGateway::RestApi'
+      type === 'AWS::Test::DenyListed'
         ? {
             readCurrentState: async (_p: string, logicalId: string) => {
               reads.push(logicalId);

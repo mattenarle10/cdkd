@@ -44,12 +44,10 @@ import * as servicediscovery from 'aws-cdk-lib/aws-servicediscovery';
  *    attached target group from `tg1` to `tg2` via
  *    `DetachLoadBalancerTargetGroups` + `AttachLoadBalancerTargetGroups`
  *    (exercises `applyTargetGroupArnsDiff` on revert: detach tg2 +
- *    re-attach tg1). The `Tags` entries are templated WITHOUT
- *    `PropagateAtLaunch` because the AWS-side `Tag` shape carries it
- *    but cdkd's shared `normalizeAwsTagsToCfn` (used by every
- *    provider's `readCurrentState`) strips it back out — templating
- *    the flag would surface a guaranteed false positive on every
- *    `cdkd drift` run unrelated to the round-trip under test.
+ *    re-attach tg1). The `Tags` entry carries `PropagateAtLaunch` (the
+ *    L1 requires it), which cdkd's shared `normalizeAwsTagsToCfn` strips
+ *    from the readback; the ASG drift canonicalizer drops it on both
+ *    sides, so a template-shaped record compares clean (#7218).
  *
  *    LoadBalancerNames (classic ELB) is intentionally NOT exercised:
  *    the provider code path is structurally identical to
@@ -100,10 +98,10 @@ export class DriftRevertVpcStack extends cdk.Stack {
     });
 
     // go-to-k/cdkd#4476: a STANDALONE ingress rule. verify.sh edits its
-    // description out of band; `cdkd drift --revert` then revokes and
-    // re-authorizes it under a new `sgr-` id, which the state record's
-    // `attributes.Id` must follow. The port is one no other rule on Sg2 uses,
-    // so verify.sh can find the live rule by it.
+    // description out of band; `cdkd drift --revert` then restores it in
+    // place under the same `sgr-` id (go-to-k/cdkd#6514), which the state
+    // record's `attributes.Id` must keep naming. The port is one no other
+    // rule on Sg2 uses, so verify.sh can find the live rule by it.
     new ec2.CfnSecurityGroupIngress(this, 'DriftSgIngress', {
       groupId: sg2.securityGroupId,
       ipProtocol: 'tcp',

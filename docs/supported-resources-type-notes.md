@@ -1,6 +1,6 @@
 ---
 title: Per-Type Behaviour Notes
-description: "Resource types whose behaviour under cdkd differs from CloudFormation or leaves something behind on destroy: EFS, FSx, EMR, Bedrock AgentCore, nested stacks, wait condition handles and Glue."
+description: "Resource types whose behaviour under cdkd differs from CloudFormation or leaves something behind on destroy: EFS, FSx, EMR, Bedrock AgentCore, nested stacks, wait condition handles, Glue and CloudFront."
 ---
 
 # Per-Type Behaviour Notes
@@ -110,12 +110,14 @@ cannot manage it, so cdkd's SDK provider is the only path for it.
 ## EMR on EC2
 
 cdkd deploys EMR clusters, instance groups and instance fleets with SDK
-providers. AWS marks `AWS::EMR::Cluster` `NON_PROVISIONABLE`, which means Cloud
-Control cannot manage it, so there is no other path. `AWS::EMR::InstanceGroupConfig`
-and `AWS::EMR::InstanceFleetConfig` have been `FULLY_MUTABLE`, with Cloud
-Control handlers, since registry versions created on 2025-10-23 (`aws
-cloudformation describe-type --type RESOURCE --type-name <type>`); cdkd still
-deploys them with its SDK providers. Each has a one-hour timeout per resource.
+providers. `AWS::EMR::Cluster` has Cloud Control handlers (`FULLY_MUTABLE`)
+since its registry version created on 2024-10-15, so a cluster whose template
+sets a property the SDK provider does not know yet is deployed through Cloud
+Control instead. `AWS::EMR::InstanceGroupConfig` and
+`AWS::EMR::InstanceFleetConfig` have been `FULLY_MUTABLE`, with Cloud Control
+handlers, since registry versions created on 2025-10-23 (`aws cloudformation
+describe-type --type RESOURCE --type-name <type>`); cdkd still deploys them with
+its SDK providers. Each has a one-hour timeout per resource.
 
 | Type | Updates in place | Delete |
 | --- | --- | --- |
@@ -143,7 +145,9 @@ waits until a cluster is `WAITING` or `RUNNING`, and until a group or fleet is
 Deleting an instance group or fleet does not remove it from AWS, because EMR
 releases a group or fleet only when its cluster terminates. cdkd removes the
 state record. For a `TASK` group or fleet it first tries to scale it to 0,
-and continues if that fails.
+and continues if that fails. A `TASK` group that declares an `AutoScalingPolicy`
+has the policy removed before that, as CloudFormation does, so the policy's
+alarm and scaling target do not outlive the group.
 
 `cdkd destroy --remove-protection` turns a cluster's termination protection
 off before it terminates the cluster.
@@ -177,13 +181,57 @@ is no single-changeset form, because CloudFormation rejects
 
 ## Wait condition handles
 
-`AWS::CloudFormation::WaitConditionHandle` works as a placeholder only. Its
-real value, a pre-signed URL that receives signals, cannot exist outside
-CloudFormation. cdkd records a placeholder id and calls no AWS API. That is
-enough for a template that uses a handle as an empty placeholder resource.
+An `AWS::CloudFormation::WaitConditionHandle`'s `Ref` is a pre-signed S3 URL,
+as under CloudFormation. cdkd signs it for one key in its own state bucket, so
+user data can signal it with `cfn-signal` or `curl -X PUT`.
+`AWS::CloudFormation::WaitCondition` then waits for the signals:
 
-`AWS::CloudFormation::WaitCondition`, which blocks until a signal arrives, is
-not supported.
+| Behaviour | cdkd |
+| --- | --- |
+| Completes when | `Count` distinct `UniqueId`s have sent `"Status": "SUCCESS"` |
+| Fails when | a `"Status": "FAILURE"` signal arrives, or `Timeout` seconds pass |
+| `Fn::GetAtt <wait>.Data` | a JSON string: an object of each `UniqueId` to its `Data` |
+| A signal sent before the wait starts | counts |
+| Changing `Handle`, `Count` or `Timeout` | waits again, counting the signals the handle already holds |
+| Destroying the handle | deletes the signals it received |
+
+Changing a wait condition's properties is an update CloudFormation refuses;
+cdkd waits again instead. To wait for fresh signals, give the handle a new
+logical id as well, so the wait starts from an empty handle.
+
+```ts
+const handle = new CfnWaitConditionHandle(this, 'Handle');
+instance.addUserData(
+  `curl -X PUT -H 'Content-Type:' --data-binary '{"Status":"SUCCESS","UniqueId":"boot","Data":"ok","Reason":"done"}' "${handle.ref}"`
+);
+new CfnWaitCondition(this, 'Wait', { handle: handle.ref, timeout: '900' });
+```
+
+Limits:
+
+- The URL is valid for 12 hours, as CloudFormation's is. It is signed with the
+  deploying credentials, so temporary credentials (SSO, an assumed role) that
+  expire sooner end it sooner; cdkd warns when they do.
+- The instance must reach Amazon S3, as it must under CloudFormation.
+- A wait condition without a `Handle` (the `CreationPolicy` form that
+  `cfn-signal --resource` signals) waits through the deploy's signal receiver;
+  see [`CreationPolicy` and `cfn-init`](supported-features.md#creationpolicy-and-cfn-init).
+- A wait condition on a handle whose id is a URL cdkd did not issue (one
+  imported from CloudFormation) is refused: give the handle a new logical id
+  so cdkd issues one.
+- A wait condition runs after every resource that references its handle,
+  without a `DependsOn`, so it never holds a `--concurrency` slot while the
+  instance that signals it waits for one.
+- A handle that only serves as a placeholder resource still works: nothing
+  needs to signal it.
+
+Changed in v0.359.0: a handle's `Ref` is a signal URL. A handle deployed by an
+earlier release keeps its placeholder id until a wait condition in the
+template waits on it; that deploy issues its URL and updates the resources
+embedding it (an EC2 instance's `UserData` change stops and starts it). An
+instance that already booted does not run its user data again, so it signals
+the new URL only once it is replaced, as under CloudFormation when a wait
+condition is added to a running stack.
 
 ## Glue table Iceberg support (`IcebergTableInput` is refused)
 
@@ -302,6 +350,46 @@ entries added in the console.
 
 More detail is in
 [Supported Resources internals](supported-resources-internals.md#glue-parameter-preservation).
+
+## CloudFront origin TLS protocols survive a removal
+
+When an update leaves a custom origin's `OriginSSLProtocols` out of an
+`AWS::CloudFront::Distribution` template, cdkd keeps the protocols the origin
+already has. This includes removing it from a template that declared it.
+CloudFormation instead resets it to its default, `SSLv3` and `TLSv1`, which
+would turn SSLv3 back on. cdkd warns when it keeps a value the previous
+template declared. A rollback that restores a template without
+`OriginSSLProtocols` puts back the value the origin held before the failed
+deploy, read from the snapshot cdkd recorded after the last successful deploy.
+When that snapshot has no usable value for the origin, the rollback leaves the
+value the failed deploy applied, and says so. To change the protocols, declare
+`OriginSSLProtocols`. A
+custom origin that is new in the update gets what CloudFront records at
+create: `TLSv1`, `TLSv1.1` and `TLSv1.2`.
+
+cdkd does not send CloudFormation's `SSLv3` and `TLSv1` for an omitted
+`OriginSSLProtocols`, at create or later. That default limits CloudFront's
+connection to the origin to TLS 1.0, so an origin that accepts only TLS 1.2
+answers every request with a 502.
+
+## CloudFront defaults for members the API requires
+
+For an `AWS::CloudFront::Distribution`, some members are optional in the
+template but required by the CloudFront API. When the template leaves one out,
+cdkd sends CloudFormation's default for it, on create and on every update:
+
+- On a cache behavior without a `CachePolicyId`: `MinTTL` 0, `DefaultTTL` 86400
+  and `MaxTTL` 31536000.
+- In `ForwardedValues`: empty `Headers` and `QueryStringCacheKeys`, and
+  `Cookies` with `Forward: none`.
+- On a custom error response: `ErrorCachingMinTTL` 300.
+- On an S3 origin: an empty `OriginAccessIdentity`.
+- On a `GeoRestriction` without `Locations`: `RestrictionType: none`.
+- With the default certificate: `MinimumProtocolVersion` `TLSv1`.
+
+Removing a Lambda@Edge association's `IncludeBody` keeps the value the
+association has, as CloudFormation does. A rollback that restores a template
+without `IncludeBody` puts back the value recorded before the failed deploy.
 
 ## Related
 

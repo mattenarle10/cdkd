@@ -27,7 +27,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn,
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -52,9 +52,15 @@ describe('EC2Provider AWS::EC2::Instance property removal (#1160)', () => {
     mockSend.mockReset();
     warn.mockReset();
     provider = new EC2Provider();
+    // The monitoring state the last call settled on, which the #7132 wait reads.
+    let monitoring = 'enabled';
     mockSend.mockImplementation((cmd) => {
+      if (cmd instanceof MonitorInstancesCommand) monitoring = 'enabled';
+      if (cmd instanceof UnmonitorInstancesCommand) monitoring = 'disabled';
       if (cmd?.constructor?.name === 'DescribeInstancesCommand') {
-        return Promise.resolve({ Reservations: [{ Instances: [{ InstanceId: 'i-1' }] }] });
+        return Promise.resolve({
+          Reservations: [{ Instances: [{ InstanceId: 'i-1', Monitoring: { State: monitoring } }] }],
+        });
       }
       return Promise.resolve({});
     });
@@ -70,8 +76,13 @@ describe('EC2Provider AWS::EC2::Instance property removal (#1160)', () => {
     return warn.mock.calls.filter((c) => String(c[0]).includes('DisableApiTermination'));
   }
 
-  it('declares Monitoring -> false as the Instance removal default', () => {
-    expect(provider.removalDefaults.get(TYPE)).toEqual(new Map([['Monitoring', false]]));
+  it('declares Monitoring -> false (and SourceDestCheck -> true, #5630) as the Instance removal defaults', () => {
+    expect(provider.removalDefaults.get(TYPE)).toEqual(
+      new Map<string, unknown>([
+        ['Monitoring', false],
+        ['SourceDestCheck', true],
+      ])
+    );
   });
 
   it('a removed Monitoring that was on calls UnmonitorInstances (direct call)', async () => {

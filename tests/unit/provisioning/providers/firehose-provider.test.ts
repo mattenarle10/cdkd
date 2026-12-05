@@ -6,7 +6,7 @@ vi.mock('@aws-sdk/client-firehose', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@aws-sdk/client-firehose')>();
   return {
     ...actual,
-    FirehoseClient: vi.fn().mockImplementation(() => ({
+    FirehoseClient: vi.fn(() => ({
       send: mockSend,
       config: { region: () => Promise.resolve('us-east-1') },
     })),
@@ -19,7 +19,7 @@ vi.mock('../../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -37,9 +37,9 @@ import {
   ResourceNotFoundException,
 } from '@aws-sdk/client-firehose';
 import { FirehoseProvider } from '../../../../src/provisioning/providers/firehose-provider.js';
+import { attributesAfterUpdate } from '../../../../src/deployment/recorded-identity-attributes.js';
 import {
   ProvisioningError,
-  ResourceUpdateNotSupportedError,
 } from '../../../../src/utils/error-handler.js';
 import { isWaitAbandonedError } from '../../../../src/provisioning/wait-abandoned.js';
 import { isMarkedNonRetryable } from '../../../../src/deployment/retryable-errors.js';
@@ -438,6 +438,31 @@ describe('FirehoseProvider', () => {
       mockSend.mockReset();
     });
 
+    it('keeps the Arn create recorded when the update read-back names no ARN (#7009)', async () => {
+      const type = 'AWS::KinesisFirehose::DeliveryStream';
+      const props = {
+        DeliveryStreamName: 'test-stream',
+        S3DestinationConfiguration: {
+          BucketARN: 'arn:aws:s3:::bucket',
+          RoleARN: 'arn:aws:iam::111:role/firehose-role',
+          Prefix: 'a/',
+        },
+      };
+      mockSend.mockResolvedValue({ DeliveryStreamARN: STREAM_ARN, ...describeAnswer });
+      const created = await provider.create('MyDeliveryStream', type, props);
+      expect(Object.keys(created.attributes ?? {})).toEqual(['Arn']);
+      const { DeliveryStreamARN: _arn, ...withoutArn } = describeAnswer.DeliveryStreamDescription;
+      mockSend.mockResolvedValue({ DeliveryStreamDescription: withoutArn });
+      const updated = await provider.update(
+        'MyDeliveryStream',
+        created.physicalId,
+        type,
+        { ...props, S3DestinationConfiguration: { ...props.S3DestinationConfiguration, Prefix: 'b/' } },
+        props
+      );
+      expect(attributesAfterUpdate(type, created.attributes, updated)).toEqual(created.attributes);
+    });
+
     // go-to-k/cdkd#5439: CloudFormation updates the legacy shape in place
     // (change set `Replacement: False`, same stream ARN), so cdkd sends
     // UpdateDestination with an S3DestinationUpdate instead of refusing.
@@ -515,21 +540,24 @@ describe('FirehoseProvider', () => {
       expect(names).not.toContain('UpdateDestinationCommand');
     });
 
-    it('still refuses switching from the legacy S3 shape to ExtendedS3 before any call', async () => {
+    it('switches the legacy S3 shape to an equal ExtendedS3 block in place, sending no UpdateDestination (go-to-k/cdkd#7538)', async () => {
+      mockSend.mockResolvedValue(describeAnswer);
       const dest = {
         BucketARN: 'arn:aws:s3:::bucket',
         RoleARN: 'arn:aws:iam::111:role/firehose-role',
       };
-      await expect(
-        provider.update(
-          'MyDeliveryStream',
-          'test-stream',
-          'AWS::KinesisFirehose::DeliveryStream',
-          { ExtendedS3DestinationConfiguration: dest },
-          { S3DestinationConfiguration: dest }
-        )
-      ).rejects.toThrow(ResourceUpdateNotSupportedError);
-      expect(mockSend).not.toHaveBeenCalled();
+      const result = await provider.update(
+        'MyDeliveryStream',
+        'test-stream',
+        'AWS::KinesisFirehose::DeliveryStream',
+        { ExtendedS3DestinationConfiguration: dest },
+        { S3DestinationConfiguration: dest }
+      );
+      expect(result.wasReplaced).toBe(false);
+      const names = mockSend.mock.calls.map(
+        (c) => (c[0] as { constructor: { name: string } }).constructor.name
+      );
+      expect(names).not.toContain('UpdateDestinationCommand');
     });
   });
 

@@ -3,9 +3,8 @@ import {
   appOptions,
   commonOptions,
   contextOptions,
-  deprecatedRegionOption,
+  regionOption,
   parseContextOptions,
-  warnIfDeprecatedRegion,
 } from '../options.js';
 import { getLogger, reserveStdoutForPayload } from '../../utils/logger.js';
 import { applyRoleArnIfSet } from '../../utils/role-arn.js';
@@ -151,6 +150,7 @@ async function listCommand(
     profile?: string;
     roleArn?: string;
     context?: string[];
+    lookups?: boolean;
     long: boolean;
     showDependencies: boolean;
     json: boolean;
@@ -180,10 +180,6 @@ async function listCommand(
   // describes.
   reserveStdoutForPayload();
 
-  // PR 5: --region is deprecated on non-bootstrap commands. Warn but keep
-  // the rest of the pipeline working as before.
-  warnIfDeprecatedRegion(options);
-
   // Resolve --role-arn / CDKD_ROLE_ARN before any AWS call.
   // Issue #2065 - fold `--region` ONCE, at the boundary, so no raw spelling
   // reaches an SDK client, an ARN segment or a state key. Rationale (and why
@@ -211,11 +207,15 @@ async function listCommand(
     ...(options.region && { region: options.region }),
     ...(options.profile && { profile: options.profile }),
     ...(Object.keys(context).length > 0 && { context }),
+    ...(options.lookups !== undefined && { lookups: options.lookups }),
     // Issue #1150: listing needs only names / display paths /
     // dependency edges from the manifest — never expanded templates —
     // so a macro app lists without an AWS region or CloudFormation
     // access.
     deferMacroExpansion: true,
+    // A failed context lookup does not change which stacks exist, and `cdk
+    // list` does not refuse one either (go-to-k/cdkd#5807).
+    failedLookupsCheckedByCaller: true,
   };
 
   const result = await synthesizer.synthesize(synthOptions);
@@ -368,9 +368,7 @@ export function createListCommand(): Command {
   // / deploy options — it's a pure local synth + render command.
   [...commonOptions, ...appOptions, ...contextOptions].forEach((opt) => cmd.addOption(opt));
 
-  // --region is deprecated for list (PR 5). Accepted for backward
-  // compatibility; warning emitted at runtime via warnIfDeprecatedRegion.
-  cmd.addOption(deprecatedRegionOption);
+  cmd.addOption(regionOption);
 
   return cmd;
 }

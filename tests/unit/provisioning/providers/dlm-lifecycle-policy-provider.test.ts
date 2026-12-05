@@ -6,7 +6,7 @@ vi.mock('@aws-sdk/client-dlm', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@aws-sdk/client-dlm')>();
   return {
     ...actual,
-    DLMClient: vi.fn().mockImplementation(() => ({
+    DLMClient: vi.fn(() => ({
       send: mockSend,
       config: { region: () => Promise.resolve('us-east-1') },
     })),
@@ -19,7 +19,7 @@ vi.mock('../../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -54,6 +54,7 @@ import {
   ProvisioningError,
   ResourceUpdateNotSupportedError,
 } from '../../../../src/utils/error-handler.js';
+import { attributesAfterUpdate } from '../../../../src/deployment/recorded-identity-attributes.js';
 
 const RESOURCE_TYPE = 'AWS::DLM::LifecyclePolicy';
 const POLICY_ID = 'policy-0123456789abcdef0';
@@ -351,11 +352,34 @@ describe('DLMLifecyclePolicyProvider update', () => {
 
     // No tag calls were attempted (nothing to address them against) and the
     // update still succeeds — but never silently: the branch logs a warning.
-    // The Arn attribute is omitted (not clobbered with '') so a previously
-    // cached value in state survives.
+    // No `attributes` at all, so the recorded Arn survives (#7009: `{}`
+    // REPLACED the record and erased it).
     expect(callsOf(TagResourceCommand)).toHaveLength(0);
     expect(callsOf(UntagResourceCommand)).toHaveLength(0);
-    expect(result.attributes).toEqual({});
+    expect(result).not.toHaveProperty('attributes');
+  });
+
+  it('keeps the Arn create recorded when the update read-back has no PolicyArn (#7009)', async () => {
+    routeSend({
+      CreateLifecyclePolicyCommand: { PolicyId: POLICY_ID },
+      GetLifecyclePolicyCommand: { Policy: { PolicyId: POLICY_ID, PolicyArn: POLICY_ARN } },
+    });
+    const created = await provider.create('MyPolicy', RESOURCE_TYPE, { State: 'ENABLED' });
+    expect(Object.keys(created.attributes ?? {})).toEqual(['Arn']);
+    routeSend({
+      UpdateLifecyclePolicyCommand: {},
+      GetLifecyclePolicyCommand: { Policy: { PolicyId: POLICY_ID } }, // no PolicyArn
+    });
+    const updated = await provider.update(
+      'MyPolicy',
+      created.physicalId,
+      RESOURCE_TYPE,
+      { State: 'DISABLED' },
+      { State: 'ENABLED' }
+    );
+    expect(attributesAfterUpdate(RESOURCE_TYPE, created.attributes, updated)).toEqual(
+      created.attributes
+    );
   });
 
   it('rejects a DefaultPolicy transition from unset to set with ResourceUpdateNotSupportedError', async () => {
@@ -516,15 +540,15 @@ describe('DLMLifecyclePolicyProvider readCurrentState / drift', () => {
 
     const state = await provider.readCurrentState(POLICY_ID, 'MyPolicy', RESOURCE_TYPE);
 
+    // go-to-k/cdkd#6854: PolicyDetails is surfaced from the same answer;
+    // drift compares only its declared members (canonicalizeDriftPair).
     expect(state).toEqual({
       Description: 'daily snapshots',
       State: 'ENABLED',
       ExecutionRoleArn: 'arn:aws:iam::123456789012:role/dlm-role',
+      PolicyDetails: POLICY_DETAILS,
       Tags: [{ Key: 'env', Value: 'test' }],
     });
-    // PolicyDetails is deliberately not surfaced — the service normalizes it
-    // and positional array comparison would fire phantom drift.
-    expect(state).not.toHaveProperty('PolicyDetails');
   });
 
   it('returns RESOURCE_NOT_FOUND when the policy is gone', async () => {
@@ -551,7 +575,7 @@ describe('DLMLifecyclePolicyProvider readCurrentState / drift', () => {
     );
   });
 
-  it('declares the non-read-back paths as drift-unknown', () => {
+  it('declares the configuration paths drift-unknown at the type level (no recorded properties)', () => {
     const paths = provider.getDriftUnknownPaths(RESOURCE_TYPE);
     expect(paths).toContain('PolicyDetails');
     expect(paths).toContain('CreateInterval');

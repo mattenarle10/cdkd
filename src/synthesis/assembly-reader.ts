@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import type { NestedStackOrigin } from 'cdk-local/internal';
 import { isAbsolute, join } from 'node:path';
 import type {
   AssemblyManifest,
@@ -23,7 +24,7 @@ import {
   renderAssemblyPathEscape,
   resolveAssemblyPath,
 } from '../utils/assembly-path.js';
-import { nullPrototypeRecord } from '../utils/own-keys.js';
+import { defineOwnKey, nullPrototypeRecord } from '../utils/own-keys.js';
 import { CdkdError, SynthesisError } from '../utils/error-handler.js';
 import { describeAwsFailure } from '../utils/aws-failure-text.js';
 import {
@@ -32,7 +33,15 @@ import {
   jsonParseFailureStandIn,
   utf8ByteLength,
 } from '../utils/json-parse-failure.js';
-import { collectStackMessages, type StackMessage } from './stack-messages.js';
+import {
+  readMergedStackMetadata,
+  stackMessagesFromMetadata,
+  type StackMessage,
+} from './stack-messages.js';
+import {
+  legacyAssetEntriesFromMetadata,
+  type LegacyStackAssets,
+} from '../assets/legacy-synthesizer-assets.js';
 import { renderStagePath, stageLoadError, stageScopedError } from './failed-stages.js';
 
 /**
@@ -65,6 +74,14 @@ export interface StackInfo {
 
   /** Asset manifest file path (absolute) */
   assetManifestPath?: string | undefined;
+
+  /**
+   * `LegacyStackSynthesizer` assets (issue #6421): the stack's
+   * `aws:cdk:asset` metadata entries, present only when it has any. Such a
+   * stack has no asset manifest; `prepareLegacyStackAssets` turns these into
+   * an in-memory one plus the template parameter values.
+   */
+  legacyAssets?: LegacyStackAssets | undefined;
 
   /**
    * The TOP-LEVEL assembly directory — the app's `outdir`, which is where
@@ -115,6 +132,14 @@ export interface StackInfo {
   terminationProtection?: boolean | undefined;
 
   /**
+   * The stack's tags (CDK `StackProps.tags`, the manifest's `tags`): every
+   * taggable resource of the stack is deployed with them, as CloudFormation
+   * applies the stack tags the AWS CDK CLI passes it (go-to-k/cdkd#6871).
+   * Only string values are kept; absent when the stack has none.
+   */
+  tags?: Record<string, string> | undefined;
+
+  /**
    * Per-logical-id absolute file paths of nested templates one level below
    * this stack — populated by walking this stack's template for
    * `AWS::CloudFormation::Stack` resources whose `Metadata['aws:asset:path']`
@@ -130,6 +155,13 @@ export interface StackInfo {
    * `AWS::CloudFormation::Stack` resources.
    */
   nestedTemplates?: Record<string, string> | undefined;
+
+  /**
+   * Set by cdk-local's `expandNestedStacks` on the `StackInfo` it builds for a
+   * CDK nested stack, for the `cdkd local` commands: the parent it is
+   * deployed under. Never set on what cdkd's own synthesis returns.
+   */
+  nestedStack?: NestedStackOrigin | undefined;
 
   /**
    * CDK annotation messages (`Annotations.addError` / `addWarning` /
@@ -629,6 +661,8 @@ export class AssemblyReader {
     // `?.` on every hop: the manifest is parsed JSON, so `lookupRole` may be
     // any value, and a non-object simply has no string `arn`.
     const lookupRoleArn: unknown = props?.lookupRole?.arn;
+    const metadata = readMergedStackMetadata(assemblyDir, artifact);
+    const legacyAssetEntries = legacyAssetEntriesFromMetadata(metadata);
 
     return {
       stackName,
@@ -644,8 +678,12 @@ export class AssemblyReader {
         terminationProtection: props.terminationProtection,
       }),
       ...(Object.keys(nestedTemplates).length > 0 && { nestedTemplates }),
+      ...stackTagsField(props?.tags),
       ...(typeof lookupRoleArn === 'string' && { lookupRoleArn }),
-      messages: collectStackMessages(assemblyDir, artifact),
+      ...(legacyAssetEntries.length > 0 && {
+        legacyAssets: { entries: legacyAssetEntries, assemblyDir },
+      }),
+      messages: stackMessagesFromMetadata(metadata),
     };
   }
 
@@ -655,4 +693,17 @@ export class AssemblyReader {
   hasAssets(stackInfo: StackInfo): boolean {
     return stackInfo.assetManifestPath !== undefined;
   }
+}
+
+/**
+ * The manifest's stack `tags` as a `StackInfo` field: string pairs only (the
+ * manifest is parsed JSON), none at all when there are none.
+ */
+function stackTagsField(tags: unknown): { tags?: Record<string, string> } {
+  if (tags === null || typeof tags !== 'object' || Array.isArray(tags)) return {};
+  const kept: Record<string, string> = {};
+  for (const [key, value] of Object.entries(tags)) {
+    if (typeof value === 'string') defineOwnKey(kept, key, value);
+  }
+  return Object.keys(kept).length > 0 ? { tags: kept } : {};
 }

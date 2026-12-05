@@ -105,6 +105,7 @@ const navigation: ScopedNavigationGroup[] = [
       { title: 'Orphan Instead of Destroy', path: '/orphan-vs-destroy' },
       { title: 'Read Stack Outputs', path: '/stack-outputs' },
       { title: "Use Another Stack's Outputs", path: '/cross-stack-references' },
+      { title: 'Connect a Frontend to Your Stack', path: '/frontend-outputs' },
       { title: 'Manage Stacks Without the App', path: '/state-store' },
       {
         title: 'Name check before a create',
@@ -119,6 +120,7 @@ const navigation: ScopedNavigationGroup[] = [
       { title: 'Hand a Stack to CloudFormation', path: '/export' },
       { title: 'Run Beside CloudFormation', path: '/mixed-estates' },
       { title: 'Create Per-PR Environments in CI', path: '/ci-per-pr' },
+      { title: 'Develop Locally with AWS Emulator', path: '/aws-emulator' },
     ],
   },
   {
@@ -227,7 +229,7 @@ const navigation: ScopedNavigationGroup[] = [
       { title: 'cdkd export', path: '/cli-export' },
       { title: 'What blocks an export', path: '/cli-export-blocks', under: '/cli-export' },
       {
-        title: 'Custom resources and IAM policies',
+        title: 'Custom resources and policies',
         path: '/cli-export-two-phase',
         under: '/cli-export',
       },
@@ -332,6 +334,7 @@ const navigation: ScopedNavigationGroup[] = [
         under: '/state-management',
       },
       { title: 'Deployment Event Format', path: '/deployment-events-format' },
+      { title: 'Compatibility Promise', path: '/public-contract' },
     ],
   },
   {

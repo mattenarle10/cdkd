@@ -38,7 +38,7 @@ vi.mock('../../../src/utils/logger.js', () => {
 });
 
 vi.mock('../../../src/deployment/intrinsic-function-resolver.js', () => ({
-  IntrinsicFunctionResolver: vi.fn().mockImplementation(() => ({
+  IntrinsicFunctionResolver: vi.fn(() => ({
     getPhysicalIdFallbackCount: vi.fn().mockReturnValue(0),
     resetPhysicalIdFallbackCount: vi.fn(),
     resolve: vi.fn().mockImplementation((props: unknown) => Promise.resolve(props)),
@@ -193,9 +193,11 @@ describe('DeployEngine DELETE — an interrupt is never "already deleted" (#2053
     expect(interrupt.message).toContain('NotFoundException');
     deleteError = interrupt;
 
-    await expect(buildEngine().deploy(STACK, template)).rejects.toThrow(
-      new RegExp(`Failed to delete resource ${NEEDLE}`)
-    );
+    // go-to-k/cdkd#7209: a removal is deleted in the post-success cleanup,
+    // which an interrupt never rolls back: kept, counted (exit 2).
+    const result = await buildEngine().deploy(STACK, template);
+    expect(result.deleteSkipped).toBe(1);
+    expect(result.deleted).toBe(0);
 
     // Pre-fix the substring arm swallowed this as "already deleted", removed
     // the record, and reported success — for a table that is still live.
@@ -211,9 +213,9 @@ describe('DeployEngine DELETE — an interrupt is never "already deleted" (#2053
       new InterruptedWaitError(`DynamoDB Table ${NEEDLE} delete`)
     );
 
-    await expect(buildEngine().deploy(STACK, template)).rejects.toThrow(
-      new RegExp(`Failed to delete resource ${NEEDLE}`)
-    );
+    const result = await buildEngine().deploy(STACK, template);
+    expect(result.deleteSkipped).toBe(1);
+    expect(result.deleted).toBe(0);
 
     expect(persistedResources()[NEEDLE]).toMatchObject({ physicalId: `phys-${NEEDLE}` });
   });
@@ -233,9 +235,10 @@ describe('DeployEngine DELETE — an interrupt is never "already deleted" (#2053
     expect(refusal?.message).toContain('NotFoundException');
     deleteError = refusal;
 
-    await expect(buildEngine().deploy(STACK, template)).rejects.toThrow(
-      new RegExp(`Failed to delete resource ${NEEDLE}`)
-    );
+    // go-to-k/cdkd#6969: a removal delete that fails is kept, not thrown.
+    const result = await buildEngine().deploy(STACK, template);
+    expect(result.deleteSkipped).toBe(1);
+    expect(result.deleted).toBe(0);
 
     expect(persistedResources()[NEEDLE]).toMatchObject({ physicalId: `phys-${NEEDLE}` });
   });
@@ -269,9 +272,10 @@ describe('DeployEngine DELETE — an interrupt is never "already deleted" (#2053
     // own shape — it names the resource whose delete failed, which is what
     // distinguishes this from the already-deleted path (which throws nothing
     // and drops the row instead).
-    await expect(buildEngine().deploy(STACK, template)).rejects.toThrow(
-      new RegExp(`Failed to delete resource ${NEEDLE}`)
-    );
+    // go-to-k/cdkd#6969: a removal delete that fails is kept, not thrown.
+    const result = await buildEngine().deploy(STACK, template);
+    expect(result.deleteSkipped).toBe(1);
+    expect(result.deleted).toBe(0);
 
     expect(persistedResources()[NEEDLE]).toMatchObject({ physicalId: `phys-${NEEDLE}` });
   });
@@ -287,9 +291,10 @@ describe('DeployEngine DELETE — an interrupt is never "already deleted" (#2053
     expect(isMarkedNonRetryable(notGone)).toBe(false);
     deleteError = notGone;
 
-    await expect(buildEngine().deploy(STACK, template)).rejects.toThrow(
-      new RegExp(`Failed to delete resource ${NEEDLE}`)
-    );
+    // go-to-k/cdkd#6969: a removal delete that fails is kept, not thrown.
+    const result = await buildEngine().deploy(STACK, template);
+    expect(result.deleteSkipped).toBe(1);
+    expect(result.deleted).toBe(0);
 
     expect(persistedResources()[NEEDLE]).toMatchObject({ physicalId: `phys-${NEEDLE}` });
   });
@@ -329,7 +334,8 @@ describe('DeployEngine DELETE — an interrupt is never "already deleted" (#2053
 
       // 1 attempt + 3 retries (`delete.ts` passes 3): the mark cost no retry.
       expect(deleteCalls).toBe(4);
-      expect(String(rejected)).toMatch(new RegExp(`Failed to delete resource ${NEEDLE}`));
+      // go-to-k/cdkd#6969: kept, not thrown; the CONTROL below drops the row.
+      expect(rejected).toBeUndefined();
       expect(persistedResources()[NEEDLE]).toMatchObject({ physicalId: `phys-${NEEDLE}` });
     });
 
@@ -366,9 +372,10 @@ describe('DeployEngine DELETE — an interrupt is never "already deleted" (#2053
   it('MARKED, the same nested child-failure message keeps the state row (#1889)', async () => {
     deleteError = markNonRetryable(new Error(nestedChildFailure()));
 
-    await expect(buildEngine().deploy(STACK, template)).rejects.toThrow(
-      new RegExp(`Failed to delete resource ${NEEDLE}`)
-    );
+    // go-to-k/cdkd#6969: a removal delete that fails is kept, not thrown.
+    const result = await buildEngine().deploy(STACK, template);
+    expect(result.deleteSkipped).toBe(1);
+    expect(result.deleted).toBe(0);
 
     expect(persistedResources()[NEEDLE]).toMatchObject({ physicalId: `phys-${NEEDLE}` });
   });

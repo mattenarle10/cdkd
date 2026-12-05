@@ -1,7 +1,12 @@
 import { describe, it, expect } from 'vite-plus/test';
-import { readFileSync, readdirSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
+import { ProviderRegistry } from '../../../src/provisioning/provider-registry.js';
+import {
+  loadProviderClasses,
+  registerAllProviders,
+} from '../../../src/provisioning/register-providers.js';
 
 /**
  * Fences for the lists on public docs pages that are DERIVED from source.
@@ -24,7 +29,6 @@ import { dirname, join } from 'node:path';
  * splitters (31 against 16), so that one only asserts nothing is missing.
  */
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
-const providersDir = join(repoRoot, 'src', 'provisioning', 'providers');
 const docs = (name: string): string => readFileSync(join(repoRoot, 'docs', name), 'utf8');
 
 /** Resource types named in a markdown page's `AWS::X::Y` occurrences. */
@@ -81,38 +85,53 @@ function driftTableTypes(): Set<string> {
   return out;
 }
 
-/** Provider class names that define `readCurrentState`. */
-function classesWithReadCurrentState(): Set<string> {
+/**
+ * Provider class names whose instances have a `readCurrentState`.
+ *
+ * Decided at RUNTIME from each registered provider, not by scanning source: a
+ * split provider's method can live in its companion directory as a delegator
+ * target or as a prototype-installed function (`ec2-provider.ts`,
+ * `glue-provider.ts`), where a text scan of the provider file sees only
+ * comments mentioning the name.
+ */
+async function classesWithReadCurrentState(): Promise<Set<string>> {
+  const registry = new ProviderRegistry();
+  registerAllProviders(registry, await loadProviderClasses());
   const out = new Set<string>();
-  for (const file of readdirSync(providersDir)) {
-    if (!file.endsWith('.ts')) continue;
-    const source = readFileSync(join(providersDir, file), 'utf8');
-    for (const m of source.matchAll(/export\s+class\s+(\w+)/g)) {
-      // A class's body runs to the next top-level `export class`, so slice
-      // between declarations rather than scanning the whole file — otherwise
-      // one implementing class vouches for every sibling in the same file.
-      const start = m.index!;
-      const nextMatch = source.slice(start + 1).match(/\nexport\s+class\s+\w+/);
-      const end = nextMatch ? start + 1 + nextMatch.index! : source.length;
-      if (/\breadCurrentState\s*\(/.test(source.slice(start, end))) out.add(m[1]!);
-    }
+  for (const type of registry.getRegisteredTypes()) {
+    const provider = registry.getProvider(type) as { readCurrentState?: unknown };
+    if (typeof provider.readCurrentState === 'function') out.add(provider.constructor.name);
   }
   return out;
 }
 
+/**
+ * Types whose provider HAS a `readCurrentState` that returns `undefined` for
+ * the type by design, so drift reports them drift unknown (go-to-k/cdkd#6696)
+ * and `cli-drift.md` lists them under "always drift unknown", not in the
+ * read-back table. The test below CALLS each reader and requires `undefined`,
+ * so an entry whose reader starts reading back fails here and moves to the
+ * table.
+ */
+// Empty since `AWS::IAM::UserToGroupAddition` gained its read-back
+// (go-to-k/cdkd#6769); kept so the next such type has its place.
+const READER_RETURNS_UNDEFINED_BY_DESIGN = new Set<string>();
+
 describe('docs lists derived from source', () => {
-  it('cli-drift.md names exactly the types whose provider reads current state', () => {
+  it('cli-drift.md names exactly the types whose provider reads current state', async () => {
     const registered = registeredTypes();
     // Anti-vacuity: a parse regression that stops resolving the shared-instance
     // registrations halves this, and a set-equality check would then pass only
     // if the page halved too. Fail loudly instead.
     expect(registered.size).toBeGreaterThanOrEqual(120);
 
-    const implementing = classesWithReadCurrentState();
+    const implementing = await classesWithReadCurrentState();
     expect(implementing.size).toBeGreaterThanOrEqual(60);
 
     const expected = new Set(
-      [...registered].filter(([, cls]) => implementing.has(cls)).map(([type]) => type)
+      [...registered]
+        .filter(([type, cls]) => implementing.has(cls) && !READER_RETURNS_UNDEFINED_BY_DESIGN.has(type))
+        .map(([type]) => type)
     );
     expect(expected.size).toBeGreaterThanOrEqual(120);
 
@@ -132,8 +151,27 @@ describe('docs lists derived from source', () => {
     ).toEqual([]);
   });
 
+  it('each by-design undefined reader returns undefined, and cli-drift.md names it as drift unknown', async () => {
+    const registry = new ProviderRegistry();
+    registerAllProviders(registry, await loadProviderClasses());
+    const unknownSection = docs('cli-drift.md').split('### Types that are always drift unknown')[1] ?? '';
+    for (const type of READER_RETURNS_UNDEFINED_BY_DESIGN) {
+      const provider = registry.getProvider(type) as {
+        readCurrentState?: (id: string, logicalId: string, type: string) => Promise<unknown>;
+      };
+      expect(typeof provider.readCurrentState, `${type} has no readCurrentState`).toBe('function');
+      await expect(provider.readCurrentState!('id', 'Logical', type)).resolves.toBeUndefined();
+      expect(unknownSection, `${type} missing from cli-drift.md's always-drift-unknown table`).toContain(
+        `\`${type}\``
+      );
+    }
+  });
+
   it('cli-export.md names every registered composite-id splitter', () => {
-    const source = readFileSync(join(repoRoot, 'src', 'cli', 'commands', 'export.ts'), 'utf8');
+    const source = readFileSync(
+      join(repoRoot, 'src', 'cli', 'commands', 'export', 'composite-id-splitters.ts'),
+      'utf8'
+    );
     const start = source.indexOf('const COMPOSITE_ID_SPLITTERS');
     expect(start, 'COMPOSITE_ID_SPLITTERS moved or was renamed').toBeGreaterThanOrEqual(0);
     const table = source.slice(start, source.indexOf('\n};', start));
@@ -158,15 +196,19 @@ describe('docs lists derived from source', () => {
   });
 
   it('the --no-recreate-import-unsupported help names every type it applies to', () => {
-    const source = readFileSync(join(repoRoot, 'src', 'cli', 'commands', 'export.ts'), 'utf8');
-    const start = source.indexOf('const IMPORT_UNSUPPORTED_RECREATABLE_TYPES');
+    const table = readFileSync(
+      join(repoRoot, 'src', 'cli', 'commands', 'export', 'plan-types.ts'),
+      'utf8'
+    );
+    const start = table.indexOf('const IMPORT_UNSUPPORTED_RECREATABLE_TYPES');
     expect(start).toBeGreaterThanOrEqual(0);
-    const types = typesIn(source.slice(start, source.indexOf('\n]);', start)));
+    const types = typesIn(table.slice(start, table.indexOf('\n]);', start)));
     expect(
       types.size,
       'parsed no types out of IMPORT_UNSUPPORTED_RECREATABLE_TYPES'
     ).toBeGreaterThanOrEqual(1);
 
+    const source = readFileSync(join(repoRoot, 'src', 'cli', 'commands', 'export.ts'), 'utf8');
     const optionStart = source.indexOf("'--no-recreate-import-unsupported'");
     expect(optionStart).toBeGreaterThanOrEqual(0);
     const help = source.slice(optionStart, optionStart + 1200);

@@ -31,28 +31,17 @@ export class AcmCertificateStack extends cdk.Stack {
     // but distinct from any other test deploy in this account.
     const domain = `cdkd-integ-${this.stackName.toLowerCase()}.example.test`;
 
-    // `CDKD_TEST_UPDATE=validation` flips ValidationMethod DNS -> EMAIL, which
-    // is the ONE property that reaches the ACM provider's own create-then-delete
-    // replacement -- the code path issue #1819's `'partial'` outcome lives on.
-    //
-    // The choice is forced, not stylistic. The provider treats six fields as
-    // immutable, but the deploy engine classifies a change as a replacement
-    // FIRST, from the CloudFormation registry's `createOnlyProperties`, and
-    // does its own DELETE -> CREATE without ever calling `provider.update()`.
-    // For this type that list is SubjectAlternativeNames /
-    // DomainValidationOptions / KeyAlgorithm / DomainName /
-    // CertificateAuthorityArn / CertificateExport -- five of the provider's six.
-    // `ValidationMethod` is the only one absent from it, so it is the only
-    // change the engine hands to `update()` for the provider to replace itself.
-    // Picking any of the others silently tests the engine's path instead, which
-    // is exactly what the first version of this arm did.
+    // `CDKD_TEST_UPDATE=validation` flips ValidationMethod DNS -> EMAIL. ACM
+    // cannot change it and the AWS CDK CLI's diff calls it a replacement, but
+    // the registry schema leaves it out of `createOnlyProperties`, so cdkd's
+    // replacement rules list it (go-to-k/cdkd#6513) and the ENGINE replaces
+    // the certificate; phase 2 asserts the diff reports that.
     // Set through the L1 escape hatch rather than `CertificateValidation
     // .fromEmail()`, because that L2 helper ALSO emits DomainValidationOptions
-    // -- which IS createOnly, so the engine would classify the replacement and
-    // intercept it exactly as SubjectAlternativeNames did. The template must
-    // differ in ValidationMethod and NOTHING else for this arm to reach the
-    // provider. (It also emitted a validationDomain AWS rejects for a
-    // `.example.test` name, which is how that attempt surfaced.)
+    // -- so the template would differ in more than ValidationMethod, and the
+    // arm would no longer show that ValidationMethod alone is a replacement.
+    // (It also emitted a validationDomain AWS rejects for a `.example.test`
+    // name, which is how that attempt surfaced.)
     const updateMode = process.env['CDKD_TEST_UPDATE'] ?? '';
     const cert = new acm.Certificate(this, 'TestCertificate', {
       domainName: domain,
@@ -79,6 +68,26 @@ export class AcmCertificateStack extends cdk.Stack {
         }).unsafeUnwrap(),
         validationMethod: 'DNS',
         tags: [{ key: 'phase', value: process.env['CDKD_TEST_SECRET_CERT_TAG'] ?? 'v1' }],
+      });
+    }
+
+    // Phase 5 (go-to-k/cdkd#6799): an Amazon N2 certificate, present only
+    // under `CDKD_TEST_N2=1`. Both properties are create-only and were
+    // SDK-unwired, so the resource used to route through Cloud Control.
+    // `CertificateUsage` is accepted with an N2 RootHierarchyType only, and
+    // ACM requires DNS validation for one. The domain contains
+    // `cdkd-integ-<stack>`, so the trap's leak sweep covers it. A
+    // `CfnResource`: `CfnCertificate` (aws-cdk-lib 2.276) models neither
+    // property yet.
+    if (process.env['CDKD_TEST_N2'] === '1') {
+      new cdk.CfnResource(this, 'N2Certificate', {
+        type: 'AWS::CertificateManager::Certificate',
+        properties: {
+          DomainName: `n2.${domain}`,
+          ValidationMethod: 'DNS',
+          RootHierarchyType: 'N2_AMAZON_MANAGED',
+          CertificateUsage: 'CLIENT_AUTH_ONLY',
+        },
       });
     }
 

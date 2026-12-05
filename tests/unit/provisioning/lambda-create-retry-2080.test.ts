@@ -62,7 +62,7 @@ vi.mock('@aws-sdk/client-lambda', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@aws-sdk/client-lambda')>();
   return {
     ...actual,
-    LambdaClient: vi.fn().mockImplementation((options: { region?: unknown }) => {
+    LambdaClient: vi.fn((options: { region?: unknown }) => {
       ctorArgs.push(options);
       return fakeClient(options.region);
     }),
@@ -82,7 +82,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: warnSpy,
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -207,6 +207,9 @@ class FakeLambda {
           EventSourceMappingArn: `arn:aws:lambda:eu-west-3:123456789012:event-source-mapping:${created.UUID}`,
         };
       }
+      // The settle wait after a create reads the mapping until it is Enabled.
+      case 'GetEventSourceMappingCommand':
+        return { State: 'Enabled' };
       case 'ListEventSourceMappingsCommand':
         this.onList?.();
         this.listInputs.push(input);
@@ -1013,7 +1016,8 @@ describe('Lambda tokenless create retry safety (issue #2080, detection only)', (
 
         await esm.create('Res', ESM, KAFKA_PROPS);
 
-        expect(aws.calls).toEqual(['CreateEventSourceMappingCommand']);
+        // The settle wait reads the new mapping once; no ListEventSourceMappings lookup.
+        expect(aws.calls).toEqual(['CreateEventSourceMappingCommand', 'GetEventSourceMappingCommand']);
         expect(warnLines()).toEqual([]);
       });
     });

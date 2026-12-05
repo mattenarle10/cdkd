@@ -13,6 +13,7 @@
 #   OwnershipControls              -> CFn DELETES
 #   BucketEncryption               -> CFn RESETS to the SSE-S3 (AES256) default
 #   PublicAccessBlockConfiguration -> CFn KEEPS it (cdkd already at parity)
+#   AccelerateConfiguration        -> CFn KEEPS it (go-to-k/cdkd#7506)
 #
 # The PublicAccessBlock row is the guard against over-fixing: it looks identical
 # to the other three in the provider source, so asserting that it SURVIVES is
@@ -35,7 +36,20 @@
 #      the tables S3 kept, which must warn and complete. Destroy then runs with
 #      ABAC on and a live configuration, and cleanup deletes the tables. An
 #      annotation table takes its role and a role update throughout.
-#   4. Destroy; assert the bucket is gone and the state file is removed.
+#   4. go-to-k/cdkd#7461: the first bucket also declares DefaultStorageClass
+#      INTELLIGENT_TIERING on the SDK route (its provisionedBy is asserted, as
+#      a Cloud Control run would pass every value assertion). Phase 1b drives
+#      drift over it while declared, Phase 2's removal must reset it to
+#      STANDARD as CloudFormation does, and Phase 2d drives drift over it
+#      undeclared. The value is read through storage-class.mjs: the AWS CLI may
+#      not model the API.
+#   5. go-to-k/cdkd#7506: the first bucket also declares AccelerateConfiguration
+#      Enabled; Phase 2's removal must keep it Enabled, as CloudFormation does.
+#      Phase 2r adds it back as Suspended beside a queue SQS refuses (created
+#      after the bucket), so the deploy fails and rolls back; the rollback must
+#      put back Enabled from the restored record's observed snapshot, which a
+#      blind reset would leave Suspended.
+#   6. Destroy; assert the bucket is gone and the state file is removed.
 #
 # Required env vars:
 #   STATE_BUCKET — cdkd state bucket (e.g. cdkd-state-{accountId})
@@ -171,6 +185,8 @@ OWNERSHIP_P1="$(aws s3api get-bucket-ownership-controls --bucket "${BUCKET_NAME}
 SSE_ALGO_P1="$(aws s3api get-bucket-encryption --bucket "${BUCKET_NAME}" --region "${REGION}" \
   --query 'ServerSideEncryptionConfiguration.Rules[0].ApplyServerSideEncryptionByDefault.SSEAlgorithm' \
   --output text)"
+ACCEL_P1="$(aws s3api get-bucket-accelerate-configuration --bucket "${BUCKET_NAME}" --region "${REGION}" \
+  --query 'Status' --output text)"
 PAB_P1="$(aws s3api get-public-access-block --bucket "${BUCKET_NAME}" --region "${REGION}" \
   --query 'PublicAccessBlockConfiguration.BlockPublicAcls' --output text)"
 
@@ -190,7 +206,11 @@ if [ "${PAB_P1}" != "True" ]; then
   echo "FAIL: expected BlockPublicAcls True after Phase 1, got ${PAB_P1}" >&2
   exit 1
 fi
-echo "    baseline applied: versioning=Enabled ownership=BucketOwnerPreferred sse=aws:kms pab=True"
+if [ "${ACCEL_P1}" != "Enabled" ]; then
+  echo "FAIL: expected transfer acceleration Enabled after Phase 1, got ${ACCEL_P1}" >&2
+  exit 1
+fi
+echo "    baseline applied: versioning=Enabled ownership=BucketOwnerPreferred sse=aws:kms pab=True accelerate=Enabled"
 
 # go-to-k/cdkd#2762: the prefix names the bucket, on the SDK route.
 metadata_record() {
@@ -199,7 +219,7 @@ metadata_record() {
 }
 assert_sdk_route() {
   local by
-  by="$(metadata_record '.state.resources.MetadataBucket.provisionedBy // "sdk"')"
+  by="$(metadata_record '.state.resources.MetadataBucket.provisionedBy // "<absent>"')"
   if [ "${by}" != "sdk" ]; then
     echo "FAIL: MetadataBucket is recorded as provisionedBy=${by}, not the SDK route ($1)" >&2
     exit 1
@@ -231,12 +251,27 @@ assert_drift_path() { # usage: assert_drift_path "<what>" <path>
     *) echo "FAIL: $1: drift reports [${paths}], not $2" >&2; exit 1 ;;
   esac
 }
+# go-to-k/cdkd#7461: SubconfigBucket's route and its DefaultStorageClass.
+assert_subconfig_sdk_route() {
+  local by
+  by="$(metadata_record '.state.resources.SubconfigBucket.provisionedBy // "<absent>"')"
+  if [ "${by}" != "sdk" ]; then
+    echo "FAIL: SubconfigBucket is recorded as provisionedBy=${by}, not the SDK route ($1)" >&2
+    exit 1
+  fi
+}
+storage_class() { # usage: storage_class get | storage_class put <class>
+  node "${PWD}/storage-class.mjs" "$1" "${BUCKET_NAME}" "${REGION}" ${2:+"$2"}
+}
 abac_status() {
   aws s3api get-bucket-abac --bucket "${METADATA_BUCKET}" --region "${REGION}" \
     --query 'AbacStatus.Status' --output text
 }
 
 assert_sdk_route "Phase 1"
+assert_subconfig_sdk_route "Phase 1"
+SC_P1="$(storage_class get)"
+assert_equals "DefaultStorageClass after Phase 1" INTELLIGENT_TIERING "${SC_P1}"
 assert_equals "MetadataBucket physical id" "${METADATA_BUCKET}" \
   "$(metadata_record '.state.resources.MetadataBucket.physicalId')"
 assert_equals "AbacStatus after create" Enabled "$(abac_status)"
@@ -309,6 +344,11 @@ aws s3api update-bucket-metadata-journal-table-configuration --bucket "${METADAT
   --region "${REGION}" \
   --journal-table-configuration '{"RecordExpiration":{"Expiration":"ENABLED","Days":7}}'
 
+echo "==> Phase 1b: out-of-band DefaultStorageClass change must be detected as drift"
+storage_class put STANDARD
+assert_drift_path "an out-of-band DefaultStorageClass change" DefaultStorageClass
+storage_class put INTELLIGENT_TIERING
+
 # Restore so Phase 2 starts from the declared baseline again.
 aws s3api put-bucket-ownership-controls --bucket "${BUCKET_NAME}" --region "${REGION}" \
   --ownership-controls 'Rules=[{ObjectOwnership=BucketOwnerPreferred}]'
@@ -366,6 +406,23 @@ if [ "${PAB_P2}" != "True" ]; then
 fi
 echo "    PublicAccessBlockConfiguration removed -> retained (CFn parity, not a bug)"
 
+accelerate_status() {
+  aws s3api get-bucket-accelerate-configuration --bucket "${BUCKET_NAME}" --region "${REGION}" \
+    --query 'Status' --output text
+}
+# go-to-k/cdkd#7506: CFn keeps a removed AccelerateConfiguration (measured A/B).
+# Pre-fix cdkd sent Suspended. The versioning / encryption resets above prove
+# this same update ran.
+assert_equals "removing AccelerateConfiguration must keep it (CFn parity, #7506)" Enabled \
+  "$(accelerate_status)"
+echo "    AccelerateConfiguration removed -> retained Enabled (CFn parity)"
+
+# go-to-k/cdkd#7461: CFn resets a removed DefaultStorageClass to STANDARD.
+assert_subconfig_sdk_route "Phase 2"
+SC_P2="$(storage_class get)"
+assert_equals "removing DefaultStorageClass must reset it (CFn parity)" STANDARD "${SC_P2}"
+echo "    DefaultStorageClass removed -> reset to STANDARD"
+
 # go-to-k/cdkd#2762: S3 refuses PutBucketTagging while ABAC is on, so the tag
 # change had to go through S3 Control; the tables took their own update calls.
 assert_sdk_route "Phase 2"
@@ -389,6 +446,38 @@ echo "    ABAC bucket re-tagged, journal and inventory tables updated"
 echo "==> Phase 2b: drift must be clean after the removal update"
 node "${LOCAL_DIST}" drift "${STACK}" --state-bucket "${STATE_BUCKET}" --stack-region "${REGION}"
 echo "    drift clean"
+
+# --- Phase 2r: a rollback puts back the kept acceleration (go-to-k/cdkd#7506) --
+# The state record no longer names AccelerateConfiguration, so only its
+# observed snapshot says it was Enabled before this failing deploy.
+echo "==> Phase 2r: add AccelerateConfiguration Suspended beside a queue SQS refuses (expect a rollback)"
+DEPLOY_2R_LOG="$(mktemp)"
+if CDKD_TEST_UPDATE=true CDKD_TEST_ACCEL_ROLLBACK=true node "${LOCAL_DIST}" deploy "${STACK}" \
+  --state-bucket "${STATE_BUCKET}" --region "${REGION}" --yes --verbose >"${DEPLOY_2R_LOG}" 2>&1; then
+  echo "FAIL: the deploy with the refused queue succeeded. Tail:" >&2
+  tail -30 "${DEPLOY_2R_LOG}" >&2
+  exit 1
+fi
+# The forward update and the rollback both wrote acceleration (cdkd's debug
+# line in applyAccelerateConfiguration), the deploy failed on the queue, and it
+# rolled back.
+ACCEL_PUTS="$(grep -cF "Applied accelerate configuration to bucket" "${DEPLOY_2R_LOG}" || true)"
+[ "${ACCEL_PUTS}" -ge 2 ] ||
+  { echo "FAIL: expected the forward and the rollback accelerate write, saw ${ACCEL_PUTS}. Tail:" >&2; tail -30 "${DEPLOY_2R_LOG}" >&2; exit 1; }
+grep -iE "DoomedQueue.*(fail|error)|(fail|error).*DoomedQueue" "${DEPLOY_2R_LOG}" >/dev/null ||
+  { echo "FAIL: no failure line names DoomedQueue. Tail:" >&2; tail -30 "${DEPLOY_2R_LOG}" >&2; exit 1; }
+grep -qiF "rollback completed" "${DEPLOY_2R_LOG}" ||
+  { echo "FAIL: the failed deploy did not report a completed rollback. Tail:" >&2; tail -30 "${DEPLOY_2R_LOG}" >&2; exit 1; }
+# "Rollback completed." prints even when a rollback op failed; that case
+# names its failures, so refuse it here. The live read below is the proof.
+if grep -qiE "Rollback completed with [0-9]+ failed|Rollback failed" "${DEPLOY_2R_LOG}"; then
+  echo "FAIL: the rollback reported failed operations. Tail:" >&2; tail -30 "${DEPLOY_2R_LOG}" >&2; exit 1
+fi
+rm -f "${DEPLOY_2R_LOG}"
+assert_equals "the rollback must put back the pre-deploy acceleration (#7506)" Enabled \
+  "$(accelerate_status)"
+node "${LOCAL_DIST}" drift "${STACK}" --state-bucket "${STATE_BUCKET}" --stack-region "${REGION}"
+echo "    rolled back to Enabled, drift clean"
 
 # --- Phase 2c: remove ABAC and the metadata configuration (go-to-k/cdkd#2762) --
 # CloudFormation sets AbacStatus back to Disabled and deletes the configuration.
@@ -422,6 +511,12 @@ assert_drift_path "an undeclared MetadataConfiguration created" MetadataConfigur
 aws s3api delete-bucket-metadata-configuration --bucket "${METADATA_BUCKET}" --region "${REGION}"
 assert_gone_eventually "the out-of-band MetadataConfiguration is still there" \
   aws s3api get-bucket-metadata-configuration --bucket "${METADATA_BUCKET}" --region "${REGION}"
+
+# go-to-k/cdkd#7461: read back only away from STANDARD, like the two above.
+echo "==> Phase 2d: an undeclared DefaultStorageClass changed out of band is drift"
+storage_class put INTELLIGENT_TIERING
+assert_drift_path "an undeclared DefaultStorageClass changed" DefaultStorageClass
+storage_class put STANDARD
 
 # --- Phase 2e: re-add over the tables the removal left (go-to-k/cdkd#2762) -----
 # S3 accepts it and fails the tables; CloudFormation completes, on a create and

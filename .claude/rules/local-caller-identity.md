@@ -4,10 +4,14 @@ paths:
   - 'src/utils/caller-credentials.ts'
   - 'src/utils/role-arn.ts'
   - 'src/cli/commands/local-invoke.ts'
+  - 'src/cli/commands/local-invoke/**'
   - 'src/cli/commands/local-start-api.ts'
+  - 'src/cli/commands/local-start-api/**'
   - 'src/cli/commands/local-invoke-agentcore.ts'
+  - 'src/cli/commands/local-invoke-agentcore/**'
   - 'src/cli/commands/local-profile-credentials-file.ts'
   - 'src/cli/commands/local-run-task.ts'
+  - 'src/cli/commands/local-run-task/**'
 ---
 
 # The caller's identity on the `cdkd local` env channel
@@ -35,16 +39,16 @@ is the caller": `applyProfileCredentialsOverlay` answers the second, runs AFTER
 the restore, and outranks it.
 
 **Nothing to restore is a STRIP, not an inherit.** When the triple was ABSENT
-before the assume (SSO / IMDS / container role), all three keys are REMOVED and
-the container falls back to its own resolution: a missing credential the user
-can see beats a privileged one they cannot. The restore is CREDENTIAL-ONLY
-(region keys untouched), and a restored long-lived key pair strips any inherited
-session token.
+before the assume (SSO / IMDS / container role), all three keys are REMOVED;
+the docker-run layer then fills the default chain read WITHOUT its env link
+(`local-aws-wiring.ts`, #6129), never the role. The restore is CREDENTIAL-ONLY
+and a restored long-lived pair strips any inherited token.
 
 ## The fence
 
 `tests/unit/local/local-surface-env-identity.test.ts` derives its population
-from the CHANNELS (env keys plus the INI writer in
+from the CHANNELS (env keys, any `process.env` credential read or whole-env
+capture, plus the INI writer in
 `local-profile-credentials-file.ts`) and demands per site RESTORES,
 READS-CALLER, or a `cdkd-local-env-identity: <reason>` comment. An annotation is
 a CLAIM the fence cannot check.

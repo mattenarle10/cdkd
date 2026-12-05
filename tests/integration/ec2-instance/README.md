@@ -11,6 +11,12 @@ Minimal EC2 Instance deployment example for cdkd.
 - **Security Group** - Allows inbound SSH (port 22) from anywhere
 - **EC2 Instance** - t3.micro with Amazon Linux 2023
 - **KMS Key** - customer managed key for an EBS data volume (issue #5445)
+- **IPv6 subnet** - an Amazon-provided IPv6 /56 on the VPC (`AWS::EC2::VPCCidrBlock`) and a subnet
+  holding its first /64, with two t3.nano instances (issue #5630)
+- **Launch template** - a t3.nano instance launched from an `AWS::EC2::LaunchTemplate`, with two
+  1 GiB gp3 `AWS::EC2::Volume`s for its `Volumes` property (issue #5630)
+- **Enclave instance** - a c6a.xlarge with Nitro Enclaves enabled (issue #5630); EC2 refuses
+  `EnclaveOptions` on t3 types, and c6a.xlarge is the cheapest x86 type with 4 vCPUs that takes it
 
 ## Demonstrates
 
@@ -35,6 +41,36 @@ Minimal EC2 Instance deployment example for cdkd.
   instance to a second security group and adds `UserData`. As in CloudFormation, the same instance
   is stopped, modified and started again. An SSM parameter reading `Fn::GetAtt Instance.PublicIp`
   (added in Phase 1g, `CDKD_TEST_IP_READER=true`) must follow the new public address.
+- `AWS::EC2::Instance` launch options (issue #5630): `PrivateDnsNameOptions` on the main instance,
+  which Phase 1h changes from `resource-name` hostnames with an A record to `ip-name` without one
+  (as in CloudFormation, the same instance, with the stop the `InstanceType` change takes; an SSM
+  parameter reading `Fn::GetAtt Instance.PrivateDnsName` must follow the new name). Phase 1i
+  (`CDKD_TEST_DNS_5630=flag`) turns the A record on alone, in place with no stop, and Phase 1j
+  (`=hostname`) changes only `HostnameType`, which stops and starts the instance on its own. And
+  `Ipv6AddressCount` / `Ipv6Addresses` on the two instances in the IPv6 subnet.
+- `LaunchTemplate` and `Volumes` (issue #5630): the launch-template instance declares no image or
+  type of its own and must carry the template's instance tag. The `--no-wait` Phase 0 create attaches
+  its volume at `/dev/sdf` (it waits for `running`, which attaching needs), and Phase 1h swaps the
+  entry for the second volume at `/dev/sdg`, which, as in CloudFormation, detaches and attaches on
+  the same instance. Phase 1i then moves that volume to `/dev/sdh` (a `Device` change: the same
+  volume detached and re-attached). Phase 1k removes the `Volumes` property and the second volume in
+  one deploy: that volume is detached from the same instance before it is deleted, and neither volume
+  remains attached.
+- `LicenseSpecifications` and `SsmAssociations` (issue #5630): a sixth instance launches with a
+  license configuration and an association of the Amazon-owned `AWS-RunShellScript` document (a
+  schema 1.2 document, which the instance-id `CreateAssociation` accepts; it needs the instance
+  profile the stack declares). The license configuration is PERMANENT and account-level:
+  `verify.sh` looks it up by the name `cdkd-integ-ec2-instance-5630`, creates it only when absent,
+  and never deletes it (License Manager keeps counting a terminated instance for an hour or more, so
+  a delete right after a run fails). Phase 1l (`CDKD_TEST_SSM_5630=params`) changes the parameter
+  (a new association on the same instance), 1m (`=removed`) removes the association, 1n
+  (`=readded`) adds one back, and 1o (`=unlicensed`) drops the license, which replaces the instance;
+  the replaced instance's association is deleted, and so is the last one on destroy.
+- `EnclaveOptions` (issue #5630): the enclave instance must stay on the SDK route and read back
+  `EnclaveOptions.Enabled: true`, and no later phase may replace it (the member is create-only).
+  The Dedicated Host members (`Affinity`, `HostId`, `HostResourceGroupArn`) and the paravirtual
+  `KernelId` / `RamdiskId` have no arm: they need a Dedicated Host allocation or a PV AMI, which
+  current instance types cannot launch.
 - Removing the in-place security properties (issue #1160). `verify.sh` Phase 1d redeploys with
   `CDKD_TEST_REMOVAL=true`, which drops `MetadataOptions`, `Monitoring` and `CreditSpecification`.
   As in CloudFormation, detailed monitoring is turned off and the other two keep their values.

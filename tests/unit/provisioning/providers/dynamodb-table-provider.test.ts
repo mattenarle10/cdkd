@@ -26,7 +26,7 @@ vi.mock('@aws-sdk/client-dynamodb', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@aws-sdk/client-dynamodb')>();
   return {
     ...actual,
-    DynamoDBClient: vi.fn().mockImplementation(() => ({
+    DynamoDBClient: vi.fn(() => ({
       send: mockSend,
       config: { region: () => Promise.resolve('us-east-1') },
     })),
@@ -39,7 +39,7 @@ vi.mock('../../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -233,7 +233,6 @@ describe('DynamoDBTableProvider backfill (#609)', () => {
     const ttl = (attr: string, enabled = true) => ({ AttributeName: attr, Enabled: enabled });
 
     it('throws an actionable error when the TTL AttributeName changes between two enabled specs', async () => {
-      mockSend.mockResolvedValueOnce(activeTable()); // DescribeTable
 
       await expect(
         provider.update(
@@ -245,12 +244,13 @@ describe('DynamoDBTableProvider backfill (#609)', () => {
         )
       ).rejects.toThrow(/cannot change the TimeToLive AttributeName from 'oldTtl' to 'newTtl'/);
 
-      // Must NOT have attempted the doomed UpdateTimeToLive call.
+      // Must NOT have attempted the doomed UpdateTimeToLive call -- nor any
+      // other: go-to-k/cdkd#6560 refuses it pre-flight, before the DescribeTable.
       expect(commandSent(UpdateTimeToLiveCommand)).toBe(false);
+      expect(mockSend).not.toHaveBeenCalled();
     });
 
     it('does not double-wrap the actionable error behind "Failed to update"', async () => {
-      mockSend.mockResolvedValueOnce(activeTable()); // DescribeTable
 
       const err = await provider
         .update(
@@ -344,7 +344,15 @@ describe('DynamoDBTableProvider backfill (#609)', () => {
       mockSend
         .mockResolvedValueOnce({}) // CreateTable
         .mockResolvedValueOnce(activeTable()) // waitForTableActive
-        .mockResolvedValueOnce({}); // EnableKinesisStreamingDestination
+        .mockResolvedValueOnce({}) // EnableKinesisStreamingDestination
+        .mockResolvedValueOnce({
+          KinesisDataStreamDestinations: [
+            {
+              StreamArn: 'arn:aws:kinesis:us-east-1:123456789012:stream/s1',
+              DestinationStatus: 'ACTIVE',
+            },
+          ],
+        }); // DescribeKinesisStreamingDestination (the wait after the enable)
 
       await provider.create('MyTable', 'AWS::DynamoDB::Table', {
         ...baseCreateProps,
@@ -372,7 +380,11 @@ describe('DynamoDBTableProvider backfill (#609)', () => {
       mockSend
         .mockResolvedValueOnce(activeTable()) // DescribeTable
         .mockResolvedValueOnce({}) // Disable
-        .mockResolvedValueOnce({}); // Enable
+        .mockResolvedValueOnce({}) // Describe (the wait for the disable)
+        .mockResolvedValueOnce({}) // Enable
+        .mockResolvedValueOnce({
+          KinesisDataStreamDestinations: [{ StreamArn: 'arn:new', DestinationStatus: 'ACTIVE' }],
+        }); // Describe (the wait after the enable)
 
       await provider.update(
         'MyTable',
@@ -484,15 +496,59 @@ describe('DynamoDBTableProvider backfill (#609)', () => {
         });
       });
 
-      it('leaves the live precision alone when the member is removed, as CloudFormation does', async () => {
-        route([destination('ACTIVE', 'MILLISECOND')]);
+      it('resets a removed precision to MILLISECOND, as CloudFormation does (go-to-k/cdkd#7686)', async () => {
+        // Measured: CloudFormation's removal of MICROSECOND reads back
+        // MILLISECOND, while cdkd used to leave MICROSECOND live.
+        route([destination('ACTIVE', 'MICROSECOND'), destination('ACTIVE', 'MILLISECOND')]);
 
-        await runUpdate('MILLISECOND', undefined);
+        await runUpdate('MICROSECOND', undefined);
 
-        expect(commandSent(UpdateKinesisStreamingDestinationCommand)).toBe(false);
-        expect(commandSent(DescribeKinesisStreamingDestinationCommand)).toBe(false);
+        expect(inputOfCommand(UpdateKinesisStreamingDestinationCommand)).toEqual({
+          TableName: 'MyTable',
+          StreamArn: ARN,
+          UpdateKinesisStreamingConfiguration: { ApproximateCreationDateTimePrecision: 'MILLISECOND' },
+        });
         expect(commandSent(EnableKinesisStreamingDestinationCommand)).toBe(false);
         expect(commandSent(DisableKinesisStreamingDestinationCommand)).toBe(false);
+      });
+
+      // A rollback whose restored template omits the precision puts back what
+      // AWS reported for that record, not the default: a table left on
+      // MICROSECOND before the deploy returns to MICROSECOND.
+      const runRollback = (restoredObservedProperties: Record<string, unknown> | undefined) =>
+        provider.update(
+          'MyTable',
+          'MyTable',
+          'AWS::DynamoDB::Table',
+          { ...baseCreateProps, KinesisStreamSpecification: spec(undefined) },
+          { ...baseCreateProps, KinesisStreamSpecification: spec('MILLISECOND') },
+          { replayingState: true, restoredObservedProperties }
+        );
+
+      it('restores the recorded precision on a rollback that omits it (go-to-k/cdkd#7686)', async () => {
+        route([destination('ACTIVE', 'MILLISECOND'), destination('ACTIVE', 'MICROSECOND')]);
+
+        await runRollback({ KinesisStreamSpecification: spec('MICROSECOND') });
+
+        expect(inputOfCommand(UpdateKinesisStreamingDestinationCommand)).toMatchObject({
+          UpdateKinesisStreamingConfiguration: { ApproximateCreationDateTimePrecision: 'MICROSECOND' },
+        });
+      });
+
+      it.each([
+        ['no snapshot', undefined],
+        ['no precision recorded', { KinesisStreamSpecification: spec(undefined) }],
+        [
+          'another stream recorded',
+          { KinesisStreamSpecification: { StreamArn: 'arn:other', ApproximateCreationDateTimePrecision: 'MICROSECOND' } },
+        ],
+        ['a redacted precision', { KinesisStreamSpecification: spec('***') }],
+      ])('sends nothing on a rollback with %s', async (_label, observed) => {
+        route([destination('ACTIVE', 'MILLISECOND')]);
+
+        await runRollback(observed);
+
+        expect(commandSent(UpdateKinesisStreamingDestinationCommand)).toBe(false);
       });
 
       it('treats "Precision is already set to the desired value" as success', async () => {
@@ -793,12 +849,13 @@ describe('DynamoDBTableProvider backfill (#609)', () => {
       it('waits before enabling the new stream when the ARN changes', async () => {
         vi.useFakeTimers();
         try {
-          route([read([OLD, 'ACTIVE']), read()]);
+          route([read([OLD, 'ACTIVE']), read(), read([NEW, 'ACTIVE'])]);
           const done = runUpdate(OLD, NEW);
           await vi.advanceTimersByTimeAsync(10_000);
           await done;
 
-          expect(order).toEqual(['disable', 'describe', 'describe', 'enable']);
+          // The last read is the wait after the enable (#7132).
+          expect(order).toEqual(['disable', 'describe', 'describe', 'enable', 'describe']);
         } finally {
           vi.useRealTimers();
         }
@@ -891,13 +948,14 @@ describe('DynamoDBTableProvider backfill (#609)', () => {
       });
 
       it('reads nothing when nothing was disabled', async () => {
-        route([read([OLD, 'ACTIVE'])]);
+        route([read([NEW, 'ACTIVE'])]);
 
         await runUpdate(undefined, NEW);
         await runUpdate(NEW, NEW);
 
-        expect(order).toEqual(['enable']);
-        expect(commandSent(DescribeKinesisStreamingDestinationCommand)).toBe(false);
+        // Only the wait after the enable (#7132) reads; nothing waits on a disable.
+        expect(order).toEqual(['enable', 'describe']);
+        expect(countOfCommand(DescribeKinesisStreamingDestinationCommand)).toBe(1);
       });
     });
   });
@@ -1241,7 +1299,8 @@ describe('DynamoDBTableProvider backfill (#609)', () => {
       mockSend
         .mockResolvedValueOnce({}) // CreateTable
         .mockResolvedValueOnce(activeTable()) // waitForTableActive
-        .mockResolvedValueOnce({}); // UpdateContributorInsights
+        .mockResolvedValueOnce({}) // UpdateContributorInsights
+        .mockResolvedValueOnce({ ContributorInsightsStatus: 'ENABLED' }); // the wait after it
 
       await provider.create('MyTable', 'AWS::DynamoDB::Table', {
         ...baseCreateProps,
@@ -1257,7 +1316,11 @@ describe('DynamoDBTableProvider backfill (#609)', () => {
     });
 
     it('omits Mode and sends DISABLE when Enabled is false', async () => {
-      mockSend.mockResolvedValueOnce({}).mockResolvedValueOnce(activeTable()).mockResolvedValueOnce({});
+      mockSend
+        .mockResolvedValueOnce({})
+        .mockResolvedValueOnce(activeTable())
+        .mockResolvedValueOnce({})
+        .mockResolvedValueOnce({ ContributorInsightsStatus: 'DISABLED' }); // the wait after the write
 
       await provider.create('MyTable', 'AWS::DynamoDB::Table', {
         ...baseCreateProps,
@@ -1273,7 +1336,10 @@ describe('DynamoDBTableProvider backfill (#609)', () => {
     });
 
     it('disables insights on update when the spec is removed', async () => {
-      mockSend.mockResolvedValueOnce(activeTable()).mockResolvedValueOnce({});
+      mockSend
+        .mockResolvedValueOnce(activeTable())
+        .mockResolvedValueOnce({})
+        .mockResolvedValueOnce({ ContributorInsightsStatus: 'DISABLED' }); // the wait after the write
 
       await provider.update(
         'MyTable',
@@ -1320,6 +1386,16 @@ describe('DynamoDBTableProvider backfill (#609)', () => {
     });
 
     it('reverts to STANDARD when the TableClass property is removed', async () => {
+      // The live table holds the recorded class; a live STANDARD table would
+      // need no call (go-to-k/cdkd#6995).
+      mockSend.mockImplementation((cmd: unknown) => {
+        if (cmd instanceof DescribeTableCommand) {
+          return Promise.resolve(
+            activeTable({ TableClassSummary: { TableClass: 'STANDARD_INFREQUENT_ACCESS' } })
+          );
+        }
+        return Promise.resolve({});
+      });
       await provider.update(
         'MyTable',
         'MyTable',
@@ -1403,7 +1479,7 @@ describe('DynamoDBTableProvider backfill (#609)', () => {
       expect(input.ProvisionedThroughput).toBeUndefined();
     });
 
-    it('combines TableClass with a real BillingMode switch in one UpdateTable', async () => {
+    it('sends TableClass in its own UpdateTable after a real BillingMode switch', async () => {
       await provider.update(
         'MyTable',
         'MyTable',
@@ -1417,18 +1493,20 @@ describe('DynamoDBTableProvider backfill (#609)', () => {
         { ...baseCreateProps, TableClass: 'STANDARD' }
       );
 
-      const input = inputOfCommand(UpdateTableCommand) as {
-        TableClass?: string;
-        BillingMode?: string;
-        ProvisionedThroughput?: { ReadCapacityUnits?: number };
-      };
-      expect(input.TableClass).toBe('STANDARD_INFREQUENT_ACCESS');
-      expect(input.BillingMode).toBe('PROVISIONED');
-      expect(input.ProvisionedThroughput?.ReadCapacityUnits).toBe(2);
-      // The class change and the billing switch must be folded into a SINGLE
-      // UpdateTable — DynamoDB rejects a second UpdateTable while the first is
-      // still applying, so a two-call implementation would fail the deploy.
-      expect(countOfCommand(UpdateTableCommand)).toBe(1);
+      const inputs = mockSend.mock.calls
+        .filter((call) => call[0] instanceof UpdateTableCommand)
+        .map((call) => (call[0] as { input: Record<string, unknown> }).input);
+      // DynamoDB refuses a TableClass change sharing an UpdateTable with
+      // anything else ("TableClass modification must be the only operation in
+      // the request", measured in go-to-k/cdkd#6995), so the class goes in a
+      // second call once the billing switch has settled.
+      expect(inputs).toHaveLength(2);
+      expect(inputs[0]).toMatchObject({
+        BillingMode: 'PROVISIONED',
+        ProvisionedThroughput: { ReadCapacityUnits: 2, WriteCapacityUnits: 2 },
+      });
+      expect(inputs[0]).not.toHaveProperty('TableClass');
+      expect(inputs[1]).toEqual({ TableName: 'MyTable', TableClass: 'STANDARD_INFREQUENT_ACCESS' });
     });
   });
 
@@ -1537,8 +1615,25 @@ describe('DynamoDBTableProvider backfill (#609)', () => {
       expect(state?.['ContributorInsightsSpecification']).toEqual({ Enabled: false });
     });
 
-    it('omits ContributorInsightsSpecification while ENABLING (transient)', async () => {
-      wireReadbacks({ ciStatus: 'ENABLING' });
+    // go-to-k/cdkd#6778: the deploy-time capture reads ENABLING; omitting the
+    // key there left it uncompared for the record's whole life.
+    it('reads ContributorInsightsSpecification while ENABLING as enabled, with the reported Mode', async () => {
+      wireReadbacks({ ciStatus: 'ENABLING', ciMode: 'ACCESSED_AND_THROTTLED_KEYS' });
+      const state = bagOf(await provider.readCurrentState('MyTable', 'MyTable', 'AWS::DynamoDB::Table'));
+      expect(state?.['ContributorInsightsSpecification']).toEqual({
+        Enabled: true,
+        Mode: 'ACCESSED_AND_THROTTLED_KEYS',
+      });
+    });
+
+    it('reads ContributorInsightsSpecification while DISABLING as disabled', async () => {
+      wireReadbacks({ ciStatus: 'DISABLING', ciMode: 'THROTTLED_KEYS' });
+      const state = bagOf(await provider.readCurrentState('MyTable', 'MyTable', 'AWS::DynamoDB::Table'));
+      expect(state?.['ContributorInsightsSpecification']).toEqual({ Enabled: false });
+    });
+
+    it('omits ContributorInsightsSpecification on a FAILED status', async () => {
+      wireReadbacks({ ciStatus: 'FAILED' });
       const state = bagOf(await provider.readCurrentState('MyTable', 'MyTable', 'AWS::DynamoDB::Table'));
       expect(state).not.toHaveProperty('ContributorInsightsSpecification');
     });

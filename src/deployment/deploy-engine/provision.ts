@@ -1,10 +1,11 @@
+import { warnUnwaitedCreationPolicy } from './signal-receiver-run.js';
+import { markCreateNameTaken } from './execute/name-taken-create.js';
 import {
   type DeployEngine,
   EMPTY_SECRETS,
   type ProvisionCounts,
   type ResourceOutcomeSignal,
 } from '../deploy-engine.js';
-import { slowCcOperationTimeoutMs } from '../../provisioning/slow-cc-operation-timeouts.js';
 import {
   maskForResource,
   noteSecretNamedReads,
@@ -19,11 +20,15 @@ import {
 import type { CloudFormationTemplate } from '../../types/resource.js';
 import type { ResourceChange, ResourceState } from '../../types/state.js';
 import { hasAddressablePhysicalId } from '../../state/malformed-resources-bag.js';
+import {
+  isRethrownDeleteFailure,
+  protectionRefusalNote,
+} from '../../provisioning/protection-refusal.js';
 import { ProvisioningError, ResourceTimeoutError } from '../../utils/error-handler.js';
+import { resourceDeadlineBudget } from './resource-budget.js';
 import { getLiveRenderer } from '../../utils/live-renderer.js';
-import { DEFAULT_RESOURCE_TIMEOUT_MS, DEFAULT_RESOURCE_WARN_AFTER_MS } from './options.js';
 import { isReplacementCeiling } from '../deploy-value-equality.js';
-import { withResourceDeadline } from '../resource-deadline.js';
+import { formatWarnElapsed, withResourceDeadline } from '../resource-deadline.js';
 import {
   maskSecretsInError,
   maskSecretsInText,
@@ -50,6 +55,7 @@ import { peekRoutingForLabel, recreateDirectionFor } from './routing.js';
 import { orphanedNameCollisionAdvice } from './name-collision.js';
 import { provisionDelete } from './delete.js';
 import { provisionCreate } from './create.js';
+import { awaitNoEchoMacsFor } from './noecho-macs.js';
 import { provisionUpdate } from './update.js';
 
 /** The row type whose provider runs a nested child engine. */
@@ -160,21 +166,7 @@ export async function provisionResource(
   // `getMinResourceTimeoutMs`. The real routing decision (which can
   // promote a Tier 1 resource to Cloud Control under #614) happens
   // inside the provision arms via `getProviderFor`.
-  const provider = engine.providerRegistry.getProvider(resourceType);
-  const providerMinTimeoutMs = provider.getMinResourceTimeoutMs?.() ?? 0;
-  const warnAfterMs =
-    engine.options.resourceWarnAfterByType?.[resourceType] ??
-    engine.options.resourceWarnAfterMs ??
-    DEFAULT_RESOURCE_WARN_AFTER_MS;
-  const globalTimeoutMs = engine.options.resourceTimeoutMs ?? DEFAULT_RESOURCE_TIMEOUT_MS;
-  // Known-slow types (OpenSearch domains, RDS / Redshift / ElastiCache
-  // clusters) lift the outer deadline to match the CC inner poll cap so a
-  // slow CREATE / UPDATE is not aborted by the 30-min default. A per-type CLI
-  // override still wins (explicit escape hatch).
-  const slowTypeMinTimeoutMs = slowCcOperationTimeoutMs(resourceType, operationKind);
-  const timeoutMs =
-    engine.options.resourceTimeoutByType?.[resourceType] ??
-    Math.max(providerMinTimeoutMs, slowTypeMinTimeoutMs, globalTimeoutMs);
+  const { warnAfterMs, timeoutMs } = resourceDeadlineBudget(engine, resourceType, operationKind);
 
   // #808 best-effort event: per-resource op started. `provisionedBy`
   // is the routing inference used for the live label (same decision the
@@ -355,8 +347,8 @@ export async function provisionResource(
           warnAfterMs,
           timeoutMs,
           onWarn: (elapsedMs) => {
-            const minutes = Math.max(1, Math.round(elapsedMs / 60_000));
-            const warnSuffix = ` [taking longer than expected, ${minutes}m+]`;
+            const elapsed = formatWarnElapsed(elapsedMs);
+            const warnSuffix = ` [taking longer than expected, ${elapsed}+]`;
             // Mutate the live renderer's task label in place (TTY mode)
             // and emit a warn line above the live area (non-TTY / verbose).
             const current = engine.liveTaskLabels.get(logicalId);
@@ -364,7 +356,7 @@ export async function provisionResource(
             renderer.updateTaskLabel(logicalId, `${current?.label ?? baseLabel}${warnSuffix}`);
             renderer.printAbove(() => {
               engine.logger.warn(
-                safeMsg`${logicalId} (${resourceType}) has been ${operationKind === 'CREATE' ? 'creating' : operationKind === 'DELETE' ? 'deleting' : 'updating'} for ${minutes}m — still waiting`
+                safeMsg`${logicalId} (${resourceType}) has been ${operationKind === 'CREATE' ? 'creating' : operationKind === 'DELETE' ? 'deleting' : 'updating'} for ${elapsed} — still waiting`
               );
             });
           },
@@ -389,6 +381,11 @@ export async function provisionResource(
       counts.deleteSkipped += nestedChildUnaddressed.deleteSkipped;
       counts.updatePartial += nestedChildUnaddressed.updatePartial;
       counts.nestedUpdatePartial += nestedChildUnaddressed.updatePartial;
+      // go-to-k/cdkd#7209: pending, not unaddressed; only up the rows.
+      if ((nestedChildUnaddressed.queuedRemovals ?? 0) > 0) {
+        counts.queuedRemovals =
+          (counts.queuedRemovals ?? 0) + nestedChildUnaddressed.queuedRemovals!;
+      }
     }
     // Issue #1762: a DELETE the provider refused to issue is NOT a
     // success — the events store is the durable post-mortem, and
@@ -485,11 +482,19 @@ export async function provisionResource(
     // reads only untagged ones, and docs quote lines of this shape.
     const shownMessage = maskForResource(engine.secretsRun, logicalId, message);
     const shownId = safeMsg`${logicalId}`;
+    // go-to-k/cdkd#7635: an UPDATE's replacement fallback deletes the old
+    // resource first and rethrows that refusal unchanged (marked there);
+    // cdkd's own constant clause. A site that already wrote the clause into
+    // its own message never marks, so it is not printed twice.
+    const protectionNote =
+      change.changeType === 'UPDATE' && isRethrownDeleteFailure(error)
+        ? protectionRefusalNote(error, stateResources[logicalId]?.physicalId)
+        : '';
     engine.logger.error(
       maskForResource(
         engine.secretsRun,
         logicalId,
-        `Failed to ${change.changeType.toLowerCase()} ${shownId}: ${shownMessage}`
+        `Failed to ${change.changeType.toLowerCase()} ${shownId}: ${shownMessage}${protectionNote}`
       )
     );
 
@@ -535,17 +540,24 @@ export async function provisionResource(
     // returns the original by identity when nothing matched. Deliberately
     // AFTER `extractDeploymentEventError` above, which masks separately via
     // `recordEvent` and would otherwise mask twice for no benefit.
-    throw new ProvisioningError(
-      safeMsg`Failed to ${change.changeType.toLowerCase()} resource ${logicalId}`,
-      resourceType,
+    // go-to-k/cdkd#7367: the provider's error, not this wrap, says whether
+    // AWS refused the create for a taken name; the journal records it.
+    throw markCreateNameTaken(
+      new ProvisioningError(
+        safeMsg`Failed to ${change.changeType.toLowerCase()} resource ${logicalId}`,
+        resourceType,
+        logicalId,
+        stateResources[logicalId]?.physicalId,
+        error instanceof Error
+          ? maskSecretsInError(
+              error,
+              printingSecretsFor(engine.secretsRun, logicalId) ?? EMPTY_SECRETS
+            )
+          : undefined
+      ),
+      error,
       logicalId,
-      stateResources[logicalId]?.physicalId,
-      error instanceof Error
-        ? maskSecretsInError(
-            error,
-            printingSecretsFor(engine.secretsRun, logicalId) ?? EMPTY_SECRETS
-          )
-        : undefined
+      change.changeType
     );
   } finally {
     // Safety net for early-break paths (UPDATE skip, DeletionPolicy: Retain).
@@ -606,6 +618,12 @@ export async function provisionResourceBody(
     async () => priorAttemptsInJournal(await loadJournal(), logicalId, change.resourceType),
     async () => provenOrphanIdsInJournal(await loadJournal(), logicalId, change.resourceType)
   );
+  // go-to-k/cdkd#6146: a resource reading a `NoEcho` parameter waits for the
+  // run's MACs (made once, on the first such resource; never rejects), which
+  // its UPDATE comparison and its save read synchronously.
+  if (change.changeType === 'CREATE' || change.changeType === 'UPDATE') {
+    await awaitNoEchoMacsFor(engine, logicalId, stateResources, template, conditions);
+  }
   // go-to-k/cdkd#4492: bound for every change type — a DELETE asks which other
   // records of the stack still hold its resource.
   return withStackRecords(
@@ -626,7 +644,12 @@ export async function provisionResourceBody(
               counts,
               progress
             )
-          );
+          ).then((outcome) => {
+            // go-to-k/cdkd#6437: log only, once the create succeeded -- no
+            // exit-code or `--strict` effect.
+            warnUnwaitedCreationPolicy(engine, logicalId, template);
+            return outcome;
+          });
         case 'UPDATE':
           return withPriorAttempts(priorAttempts, () =>
             provisionUpdate(

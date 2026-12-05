@@ -44,6 +44,16 @@
 # `Ref` to the whole name, reads back clean through `cdkd drift`, updates in
 # place in Phase 2.7a, and is deleted before the zone in Phase 3.
 #
+# go-to-k/cdkd#7132: Phase 2.7d changes that record's value under --full-wait,
+# which must poll GetChange to INSYNC before returning; Phase 2.7e changes it
+# again under the default wait, which must send no GetChange (the SDK call log
+# counts both).
+#
+# Issue #6549: Phase 3a protects a record (CreateResourceRecordSetProtections,
+# through the SDK) and asserts destroy FAILS on it, naming the protection,
+# with the record still live and still in state; Phase 3b lifts it and
+# destroys the rest.
+#
 # Also asserts the destroy path cleans up (the hosted zone delete requires
 # every non-default record gone first; the cdkd destroy DAG handles order).
 #
@@ -106,6 +116,23 @@ DS_CALLER_PREFIX="cdkd-integ-route53-${ACCOUNT_ID}-"
 # reports it instead. We are in the fixture dir, three levels below repo root.
 LOCAL_DIST="${PWD}/../../../dist/cli.js"
 
+# Issue #6549: resource record set protections, through the SDK because the
+# aws CLI lacks the verbs (2.38.4). The SDK resolves from the repo root.
+# usage: record_protection create|delete <zoneId> <recordName> <recordType>
+record_protection() {
+  node --input-type=module -e '
+    import { createRequire } from "node:module";
+    const r53 = createRequire(process.argv[1])("@aws-sdk/client-route-53");
+    const [region, op, HostedZoneId, RecordName, RecordType] = process.argv.slice(2);
+    const client = new r53.Route53Client({ region });
+    const Protections = [{ RecordName, RecordType }];
+    const Command = op === "create"
+      ? r53.CreateResourceRecordSetProtectionsCommand
+      : r53.DeleteResourceRecordSetProtectionsCommand;
+    await client.send(new Command({ HostedZoneId, Protections }));
+  ' "${PWD}/../../../package.json" "${REGION}" "$@"
+}
+
 cleanup() {
   echo "==> Cleanup: dropping any leftover state + AWS resources"
   # The NameServers probe's stderr scratch file is unlinked on every path
@@ -120,11 +147,21 @@ cleanup() {
   rm -f "${IMPORT_MAP:-}" "${IMPORT_STDERR:-}" "${IMPORT_STDOUT:-}" 2>/dev/null || true
   rm -f "${PIPE_DRIFT_JSON:-}" 2>/dev/null || true
   rm -f "${DESTROY_LOG:-}" 2>/dev/null || true
+  # Phases 2.7d-2.7e's call-log directory: its `rm -rf` on the normal path
+  # never runs on a FAIL exit or a signal. Only the mktemp-shaped name.
+  case "${INSYNC_DIR:-}" in
+    */cdkd-route53-7132.?*) rm -rf "${INSYNC_DIR}" 2>/dev/null || true ;;
+  esac
   # `set +eu` so an early-exit (e.g. STATE_BUCKET unset) does not abort
   # cleanup on the first `"${STATE_BUCKET}"` expansion — best-effort
   # cleanup should run as much as it can with the env it has.
   set +eu
   local destroy_rc=0
+  # Issue #6549: Phase 3's protection blocks the record and zone deletes, so
+  # lift it before the state destroy below. Already lifted reads as an error.
+  if [ -n "${PROTECTED_RECORD_NAME:-}" ]; then
+    record_protection delete "${ZONE_ID}" "${PROTECTED_RECORD_NAME}" A >/dev/null 2>&1 || true
+  fi
   if [ -x "${LOCAL_DIST}" ] && [ -n "${STATE_BUCKET:-}" ]; then
     # `state destroy` rejects `--force` (unknown option); the global
     # `--yes` auto-confirms. Only `aws s3 rm` the state key when destroy
@@ -408,6 +445,49 @@ if [ "${CIDR_REF}" != "${EXPECTED_CIDR_NAME}" ] &&
 fi
 echo "    OK: Ref to the RecordSet resolved to the record name (${CIDR_REF})"
 
+# --- Assertion: the RecordSetGroup's records are live, and its Ref (#6530) ----
+# `Ref` is a CloudFormation-shaped `<StackName>-<LogicalId>-<suffix>` name
+# (#6540), and the physical id records it after the zone.
+GROUP_REF=$(echo "${STATE}" | jq -r '.outputs.RecordGroupRef // empty')
+if ! [[ "${GROUP_REF}" =~ ^${STACK}-RecordGroup-[0-9a-f]{12}$ ]]; then
+  echo "FAIL: Ref to the RecordSetGroup is not '${STACK}-RecordGroup-<12 hex>' (got '${GROUP_REF}') (#6540)" >&2
+  exit 1
+fi
+GROUP_PHYSICAL_ID=$(echo "${STATE}" | jq -r '.resources.RecordGroup.physicalId // empty')
+if [ "${GROUP_PHYSICAL_ID}" != "${GROUP_PHYSICAL_ID%%|*}|${GROUP_REF}" ] || [ "${GROUP_PHYSICAL_ID}" = "${GROUP_REF}" ]; then
+  echo "FAIL: RecordSetGroup physical id is not '<zoneId>|${GROUP_REF}' (got '${GROUP_PHYSICAL_ID}')" >&2
+  exit 1
+fi
+GROUP_ZONE_ID="${GROUP_PHYSICAL_ID%%|*}"
+if [ "${GROUP_ZONE_ID}" != "${ZONE_ID}" ]; then
+  echo "FAIL: RecordSetGroup resolved HostedZoneName to zone '${GROUP_ZONE_ID}', not the stack's zone '${ZONE_ID}' (#6530)" >&2
+  exit 1
+fi
+GROUP_RECORDS=$(aws route53 list-resource-record-sets --hosted-zone-id "${GROUP_ZONE_ID}" \
+  --region "${REGION}" --output json)
+for grp_check in "grp-a A 1" "grp-b TXT 1" "grp-c A 1" "grp-d A 0"; do
+  read -r grp_name grp_type grp_want <<<"${grp_check}"
+  grp_got=$(printf '%s' "${GROUP_RECORDS}" | jq --arg n "${grp_name}.cdkd-test-${ACCOUNT_ID}.internal." --arg t "${grp_type}" \
+    '[.ResourceRecordSets[] | select(.Name == $n and .Type == $t)] | length')
+  if [ "${grp_got}" != "${grp_want}" ]; then
+    echo "FAIL: RecordSetGroup record ${grp_name} ${grp_type}: found ${grp_got}, expected ${grp_want} (#6530)" >&2
+    printf '%s' "${GROUP_RECORDS}" | jq -c '.ResourceRecordSets[] | {Name, Type}' >&2
+    exit 1
+  fi
+done
+GRP_B_VALUE=$(printf '%s' "${GROUP_RECORDS}" | jq -r --arg n "grp-b.cdkd-test-${ACCOUNT_ID}.internal." \
+  '[.ResourceRecordSets[] | select(.Name == $n and .Type == "TXT") | .ResourceRecords[].Value] | join(",")')
+if [ "${GRP_B_VALUE}" != '"v1"' ]; then
+  echo "FAIL: RecordSetGroup record grp-b is '${GRP_B_VALUE}', expected '\"v1\"' (#6530)" >&2
+  exit 1
+fi
+echo "    OK: RecordSetGroup created its three records in zone ${GROUP_ZONE_ID}; Ref is '${GROUP_REF}'"
+ZONE_KEY_ID_BEFORE=$(echo "${STATE}" | jq -r '.resources.ZoneKeyRecord.physicalId // empty')
+if [ -z "${ZONE_KEY_ID_BEFORE}" ]; then
+  echo "FAIL: ZoneKeyRecord is missing from state after Phase 1 (#6537)" >&2
+  exit 1
+fi
+
 # --- Assertion: a record whose NAME contains `|` deploys (issue #3890) ----
 # Route 53 accepts `|` in a record name and stores it as `\174`; cdkd joins
 # its physical id with `|`, and pre-fix REFUSED this record at deploy time, so
@@ -477,8 +557,33 @@ if [ -z "${DRIFT_ZONE_ID}" ] || [ "${ZONE_DRIFT_BUCKET}" != "clean" ]; then
   rm -f "${PIPE_DRIFT_JSON}"
   exit 1
 fi
+# Issue #6530: the same run reads every record of the group back.
+GROUP_DRIFT_BUCKET=$(jq -r '[.. | objects | to_entries[]
+  | select((.value | type) == "array") | .key as $bucket
+  | .value[]? | objects | select(.logicalId == "RecordGroup") | $bucket] | join(",")' \
+  "${PIPE_DRIFT_JSON}" 2>/dev/null || true)
+if [ "${GROUP_DRIFT_BUCKET}" != "clean" ]; then
+  echo "FAIL: cdkd drift did not report RecordGroup clean (bucket '${GROUP_DRIFT_BUCKET}', rc=${PIPE_DRIFT_RC}) (#6530):" >&2
+  cat "${PIPE_DRIFT_JSON}" >&2
+  rm -f "${PIPE_DRIFT_JSON}"
+  exit 1
+fi
+# Issue #6719: the same run reads the AZ-affinity record back, AZAffinity
+# included; a readback that drops it reports the record drifted.
+AZA_DRIFT_BUCKET=$(jq -r '[.. | objects | to_entries[]
+  | select((.value | type) == "array") | .key as $bucket
+  | .value[]? | objects | select(.logicalId == "AzAffinityRecord") | $bucket] | join(",")' \
+  "${PIPE_DRIFT_JSON}" 2>/dev/null || true)
+if [ "${AZA_DRIFT_BUCKET}" != "clean" ]; then
+  echo "FAIL: cdkd drift did not report AzAffinityRecord clean (bucket '${AZA_DRIFT_BUCKET}', rc=${PIPE_DRIFT_RC}) -- the AZAffinity readback disagrees with its baseline (#6719):" >&2
+  cat "${PIPE_DRIFT_JSON}" >&2
+  rm -f "${PIPE_DRIFT_JSON}"
+  exit 1
+fi
 rm -f "${PIPE_DRIFT_JSON}"
 echo "    OK: cdkd drift read PipeRecord back and reported it clean"
+echo "    OK: cdkd drift read AzAffinityRecord back and reported it clean (#6719)"
+echo "    OK: cdkd drift read the RecordSetGroup back and reported it clean (#6530)"
 echo "    OK: cdkd drift reported hosted zone ${DRIFT_ZONE_ID} clean (#2762)"
 
 # --- Assertion: GeoProximityLocation reached AWS ----------------------
@@ -533,6 +638,45 @@ if [ "${ACTUAL_CIDR_LOCATION}" != "${EXPECTED_CIDR_LOCATION}" ]; then
   exit 1
 fi
 echo "    OK: CidrRoutingConfig reached AWS (CollectionId='${ACTUAL_CIDR_COLLECTION}', LocationName='${ACTUAL_CIDR_LOCATION}') — silent-drop CLOSED by #609"
+
+# --- Assertion: AZAffinity reached AWS on the SDK route (issue #6719) ----
+# Before #6719 the SDK provider did not wire AZAffinity, so the record routed
+# through Cloud Control: the value still reached AWS, which is why the routing
+# layer is asserted too. The live read goes through the SDK: the aws CLI
+# (2.38.4) does not model AZAffinity and drops it from its output.
+# usage: assert_az_affinity <state json> <LocationType> <LocationId> <phase label>
+assert_az_affinity() {
+  local state="$1" want_type="$2" want_id="$3" phase="$4"
+  local by live
+  by=$(echo "${state}" | jq -r '.resources.AzAffinityRecord.provisionedBy // "<absent>"')
+  if [ "${by}" != "sdk" ]; then
+    echo "FAIL: ${phase}: AzAffinityRecord routing layer is '${by}', expected 'sdk' (AZAffinity still routes it to Cloud Control, #6719)" >&2
+    exit 1
+  fi
+  live=$(node --input-type=module -e '
+    import { createRequire } from "node:module";
+    const r53 = createRequire(process.argv[1])("@aws-sdk/client-route-53");
+    const [region, HostedZoneId, StartRecordName] = process.argv.slice(2);
+    const client = new r53.Route53Client({ region });
+    const out = await client.send(new r53.ListResourceRecordSetsCommand({
+      HostedZoneId, StartRecordName, StartRecordType: "A" }));
+    const hits = (out.ResourceRecordSets ?? []).filter(
+      (r) => r.Name.startsWith("aza.") && r.SetIdentifier === "aza-1");
+    console.log(JSON.stringify(hits.map((r) => r.AZAffinity
+      ? { LocationType: r.AZAffinity.LocationType, LocationId: r.AZAffinity.LocationId }
+      : null)));
+  ' "${PWD}/../../../package.json" "${REGION}" "${ZONE_ID}" "aza.cdkd-test-${ACCOUNT_ID}.internal") || {
+    echo "FAIL: ${phase}: the SDK read of the AZ-affinity record failed (#6719)" >&2
+    exit 1
+  }
+  local want="[{\"LocationType\":\"${want_type}\",\"LocationId\":\"${want_id}\"}]"
+  if [ "${live}" != "${want}" ]; then
+    echo "FAIL: ${phase}: live AZAffinity of aza.* / aza-1 is ${live}, expected ${want} (#6719)" >&2
+    exit 1
+  fi
+  echo "    OK: ${phase}: AZAffinity ${want_type} / ${want_id} is live on the SDK route (#6719)"
+}
+assert_az_affinity "${STATE}" Region "${REGION}" "Phase 1"
 
 # --- Assertion: HostedZoneFeatures.EnableAcceleratedRecovery reached AWS
 # The fixture's `hostedZoneFeatures: { enableAcceleratedRecovery: true }`
@@ -665,6 +809,11 @@ if [ "${REMOVAL_ACCEL}" != "DISABLED" ]; then
   exit 1
 fi
 echo "    OK: AcceleratedRecoveryStatus == 'DISABLED' when the removal redeploy returned (#5465)"
+
+# Issue #6719: the removal phase changes the record's AZAffinity in place
+# (Region -> Global on the same SetIdentifier), so the update must UPSERT it.
+REMOVAL_STATE=$(aws s3 cp "s3://${STATE_BUCKET}/${STATE_KEY}" - 2>/dev/null)
+assert_az_affinity "${REMOVAL_STATE}" Global global "Phase 2 update"
 
 # --- Phase 2.5: the IMPORT path records NameServers too (issue #1875) ------
 # Everything above adopts the deploy-CREATED record. `importHostedZone` is a
@@ -1097,6 +1246,39 @@ expect_records "${NAME_RENAMED_RECORDS}" "test-renamed.${ZONE_NAME}" A "" 1 "the
 expect_records "${NAME_RENAMED_RECORDS}" "swap.${ZONE_NAME}" A "" 1 "the swap A record changed before its own phase"
 expect_records "${NAME_RENAMED_RECORDS}" "geo.${ZONE_NAME}" A "${SET_IDENTIFIER}" 1 "the geo record changed before its own phase"
 echo "    OK: the Name rename replaced the old record (no leftover)"
+expect_records "${NAME_RENAMED_RECORDS}" "grp-c.${ZONE_NAME}" A "" 0 "the group record removed from the template is still live (#6530)"
+expect_records "${NAME_RENAMED_RECORDS}" "grp-d.${ZONE_NAME}" A "" 1 "the group record added to the template is not live (#6530)"
+expect_records "${NAME_RENAMED_RECORDS}" "grp-a.${ZONE_NAME}" A "" 1 "the unchanged group record is gone (#6530)"
+GRP_B_UPDATED=$(printf '%s' "${NAME_RENAMED_RECORDS}" | jq -r --arg n "grp-b.${ZONE_NAME}" \
+  '[.ResourceRecordSets[] | select(.Name == $n and .Type == "TXT") | .ResourceRecords[].Value] | join(",")')
+if [ "${GRP_B_UPDATED}" != '"v2"' ]; then
+  echo "FAIL: the changed group record grp-b is '${GRP_B_UPDATED}', expected '\"v2\"' (#6530)" >&2
+  exit 1
+fi
+echo "    OK: the RecordSetGroup update added, changed and removed its records in one batch"
+# Issue #6537: both switched from HostedZoneName to the same zone's
+# HostedZoneId in 2.7a. The discriminator is the 2.7a deploy succeeding: a
+# replacement creates first in the same zone, which Route 53 refuses while
+# the live record holds the name. The checks below pin what that update
+# recorded (the physical ids alone would match after a same-zone replacement).
+ZONE_KEY_STATE=$(aws s3 cp "s3://${STATE_BUCKET}/${STATE_KEY}" - 2>/dev/null)
+if [ -z "${ZONE_KEY_STATE}" ]; then
+  echo "FAIL: could not read state after the Phase 2.7a redeploy (#6537)" >&2
+  exit 1
+fi
+ZONE_KEY_ID_AFTER=$(echo "${ZONE_KEY_STATE}" | jq -r '.resources.ZoneKeyRecord.physicalId // empty')
+GROUP_ID_AFTER=$(echo "${ZONE_KEY_STATE}" | jq -r '.resources.RecordGroup.physicalId // empty')
+ZONE_KEY_RECORDED=$(echo "${ZONE_KEY_STATE}" | jq -r '.resources.ZoneKeyRecord.properties.HostedZoneId // empty')
+if [ "${ZONE_KEY_ID_AFTER}" != "${ZONE_KEY_ID_BEFORE}" ] || [ "${GROUP_ID_AFTER}" != "${GROUP_PHYSICAL_ID}" ]; then
+  echo "FAIL: the HostedZoneName -> HostedZoneId switch changed a physical id (#6537): ZoneKeyRecord '${ZONE_KEY_ID_BEFORE}' -> '${ZONE_KEY_ID_AFTER}', RecordGroup '${GROUP_PHYSICAL_ID}' -> '${GROUP_ID_AFTER}'" >&2
+  exit 1
+fi
+if [ "${ZONE_KEY_RECORDED}" != "${GROUP_ZONE_ID}" ]; then
+  echo "FAIL: ZoneKeyRecord's state records HostedZoneId '${ZONE_KEY_RECORDED}', not the stack zone '${GROUP_ZONE_ID}' (#6537)" >&2
+  exit 1
+fi
+expect_records "${NAME_RENAMED_RECORDS}" "zonekey.${ZONE_NAME}" A "" 1 "the zone-key switch left ZoneKeyRecord not live (#6537)"
+echo "    OK: HostedZoneName -> HostedZoneId updated ZoneKeyRecord and RecordGroup in place (#6537)"
 
 # Issue #3890: the same redeploy raises PipeRecord's TTL 300 -> 600, an
 # in-place UPDATE of a record whose name contains `|` -- one record, new TTL.
@@ -1120,6 +1302,9 @@ expect_records "${POST_RENAME_RECORDS}" "swap.${ZONE_NAME}" A "" 0 "the swapped 
 expect_records "${POST_RENAME_RECORDS}" "swap.${ZONE_NAME}" CNAME "" 1 "the swapped record's NEW type (CNAME) is not live"
 expect_records "${POST_RENAME_RECORDS}" "test-renamed.${ZONE_NAME}" A "" 1 "the renamed A record is gone after 2.7b"
 echo "    OK: the SetIdentifier and Type renames replaced the old records"
+expect_records "${POST_RENAME_RECORDS}" "grp-a.${ZONE_NAME}" A "" 0 "the group record's OLD type (A) is still live (#6530)"
+expect_records "${POST_RENAME_RECORDS}" "grp-a.${ZONE_NAME}" CNAME "" 1 "the group record's NEW type (CNAME) is not live (#6530)"
+echo "    OK: the RecordSetGroup swapped grp-a from A to CNAME in one batch"
 
 # --- Phase 2.7c: roll back a CNAME -> A rename (issue #3741) ----------------
 # Swaps TypeSwapRecord back from CNAME to A and fails the deploy AFTER the swap
@@ -1145,7 +1330,10 @@ ROLLED_BACK_RECORDS=$(list_zone_records)
 expect_records "${ROLLED_BACK_RECORDS}" "swap.${ZONE_NAME}" CNAME "" 1 "the rollback did not restore the CNAME (#3741)"
 expect_records "${ROLLED_BACK_RECORDS}" "swap.${ZONE_NAME}" A "" 0 "the rollback left the swapped-in A record live (#3741)"
 expect_records "${ROLLED_BACK_RECORDS}" "test-renamed.${ZONE_NAME}" A "" 1 "an untouched record changed during the rollback"
+expect_records "${ROLLED_BACK_RECORDS}" "grp-a.${ZONE_NAME}" CNAME "" 1 "the rollback did not restore the group's CNAME (#6530)"
+expect_records "${ROLLED_BACK_RECORDS}" "grp-a.${ZONE_NAME}" A "" 0 "the rollback left the group's swapped-in A record live (#6530)"
 echo "    OK: the rollback deleted the A and restored the CNAME"
+echo "    OK: the rollback restored the RecordSetGroup's CNAME in one batch (#6530)"
 
 # State must track the NEW records, or destroy aims at names that are gone.
 RENAME_STATE=$(aws s3 cp "s3://${STATE_BUCKET}/${STATE_KEY}" - 2>/dev/null)
@@ -1169,8 +1357,87 @@ if [ "${SWAP_RECORD_ID}" != "${EXPECTED_SWAP_RECORD_ID}" ]; then
 fi
 echo "    OK: state tracks the renamed records (${A_RECORD_ID}, ${SWAP_RECORD_ID})"
 
+# --- Phases 2.7d-2.7e: --full-wait waits for INSYNC (go-to-k/cdkd#7132) -----
+# A ChangeResourceRecordSets answers PENDING; under --full-wait the deploy
+# polls GetChange until INSYNC (~25-37 s, measured), as CloudFormation does,
+# and the default deploy returns at once with no GetChange (maintainer
+# decision). cdkd logs nothing on a wait that reaches INSYNC, so the signal is
+# the SDK call log (CDKD_SDK_CALL_LOG: one JSON line of per-command counts per
+# cdkd process), with ChangeResourceRecordSets as the positive control that
+# the log sees the change each deploy sent.
+INSYNC_DIR="$(mktemp -d -t cdkd-route53-7132.XXXXXX)"
+sdk_calls() { # usage: sdk_calls <call log> <Client.Command>
+  jq -s --arg k "$2" '[.[].counts[$k] // 0] | add // 0' "$1"
+}
+insync_deploy() { # usage: insync_deploy <phase> <rename modes> <extra deploy flag or ""> <expected value>
+  local calls="${INSYNC_DIR}/$1-calls.jsonl" log="${INSYNC_DIR}/$1.log" rc changes gets records value
+  set +e
+  # shellcheck disable=SC2086 # $3 is one optional flag
+  CDKD_SDK_CALL_LOG="${calls}" CDKD_TEST_RENAME="$2" node "${LOCAL_DIST}" deploy "${STACK}" \
+    --state-bucket "${STATE_BUCKET}" \
+    --region "${REGION}" \
+    --yes $3 >"${log}" 2>&1
+  rc=$?
+  set -e
+  cat "${log}"
+  if [ "${rc}" -ne 0 ]; then
+    echo "FAIL [$1]: the deploy failed (rc=${rc}, log above)" >&2
+    exit 1
+  fi
+  if [ ! -s "${calls}" ]; then
+    echo "FAIL [$1]: the SDK call log ${calls} was not written; CDKD_SDK_CALL_LOG did not take effect" >&2
+    exit 1
+  fi
+  changes=$(sdk_calls "${calls}" Route53Client.ChangeResourceRecordSetsCommand)
+  gets=$(sdk_calls "${calls}" Route53Client.GetChangeCommand)
+  if [ "${changes}" -lt 1 ]; then
+    echo "FAIL [$1]: the call log records no ChangeResourceRecordSets, so the GetChange count proves nothing (the PipeRecord value change was not sent)" >&2
+    cat "${calls}" >&2
+    exit 1
+  fi
+  # Read right after the deploy returned.
+  records=$(aws route53 list-resource-record-sets --hosted-zone-id "${ZONE_ID}" --region "${REGION}" --output json) || return 1
+  value=$(printf '%s' "${records}" | jq -r --arg n "${PIPE_AWS_NAME}" '[.ResourceRecordSets[] | select(.Name == $n and .Type == "A") | .ResourceRecords[].Value] | join(",")')
+  if [ "${value}" != "$4" ]; then
+    echo "FAIL [$1]: PipeRecord reads '${value}' right after the deploy, expected '$4'" >&2
+    exit 1
+  fi
+  INSYNC_GETS="${gets}"
+  INSYNC_LOG="${log}"
+}
+echo "==> Phase 2.7d: PipeRecord value change under --full-wait waits for INSYNC (go-to-k/cdkd#7132)"
+insync_deploy 2.7d name,swap,insync --full-wait 198.51.100.10
+if [ "${INSYNC_GETS}" -lt 1 ]; then
+  echo "FAIL [2.7d]: the --full-wait deploy sent no GetChange; it returned before the change reached INSYNC" >&2
+  exit 1
+fi
+# The wait warns (and the deploy still succeeds) when it gives up: poll cap,
+# resource timeout or a failed read. None may have happened.
+if grep -E 'The Route 53 change for .*(INSYNC|could not be read)' "${INSYNC_LOG}" >&2; then
+  echo "FAIL [2.7d]: the --full-wait deploy gave up waiting for INSYNC (line above)" >&2
+  exit 1
+fi
+echo "    OK [2.7d]: --full-wait polled GetChange ${INSYNC_GETS} time(s) and returned with the change live"
+echo "==> Phase 2.7e: the same change under the default wait sends no GetChange (go-to-k/cdkd#7132)"
+insync_deploy 2.7e name,swap,insync,insync2 "" 198.51.100.11
+if [ "${INSYNC_GETS}" != "0" ]; then
+  echo "FAIL [2.7e]: the default deploy sent ${INSYNC_GETS} GetChange call(s); INSYNC is waited for under --full-wait only" >&2
+  exit 1
+fi
+echo "    OK [2.7e]: the default deploy returned with the change live and no GetChange"
+rm -rf "${INSYNC_DIR}"
+
 # --- Phase 3: destroy -------------------------------------------------
-echo "==> Phase 3: destroy"
+# Issue #6549: protect the renamed A record first. Route 53 refuses its DELETE
+# with an `InvalidChangeBatch` that is NOT a not-found, which cdkd read as
+# "already deleted": destroy dropped the record from state and left it live.
+# The first destroy must fail on it, keep its state record and leave it live,
+# while still deleting everything that does not need it gone first (PipeRecord
+# included, checked below). The second destroy, protection lifted, completes.
+PROTECTED_RECORD_NAME="test-renamed.cdkd-test-${ACCOUNT_ID}.internal."
+echo "==> Phase 3a: protect ${PROTECTED_RECORD_NAME} (A), then destroy must fail on it (#6549)"
+record_protection create "${ZONE_ID}" "${PROTECTED_RECORD_NAME}" A
+echo "==> Phase 3a: destroy"
 # Issue #3890: PipeRecord's DELETE carries the name with a literal `|`, which
 # Route 53 must match against the record it stores as `\174`. A DELETE that
 # did not match would land in the provider's InvalidChangeBatch /
@@ -1178,8 +1445,8 @@ echo "==> Phase 3: destroy"
 # PHYSICAL id (`<zone>|sep|pipe...|A`), not the logical id. So the destroy runs
 # with --verbose, and two checks catch that mode:
 #   1. a DEBUG skip line naming PipeRecord's physical id (`sep|pipe`);
-#   2. the zone delete then failing as not empty: destroy exits non-zero with
-#      the `\174` record still listed, which names PipeRecord.
+#   2. PipeRecord still listed in the zone after this destroy, which deletes
+#      every record but the protected one.
 # The logicalId grep below additionally catches a WARN-level skip.
 DESTROY_LOG=$(mktemp)
 set +e
@@ -1189,25 +1456,53 @@ node "${LOCAL_DIST}" destroy "${STACK}" \
   --force --verbose >"${DESTROY_LOG}" 2>&1
 DESTROY_RC=$?
 set -e
-if [ "${DESTROY_RC}" -ne 0 ]; then
-  cat "${DESTROY_LOG}" >&2
-  if PIPE_LEFT_JSON=$(aws route53 list-resource-record-sets --hosted-zone-id "${ZONE_ID}" \
-    --region "${REGION}" --output json 2>&1); then
-    PIPE_LEFT=$(printf '%s' "${PIPE_LEFT_JSON}" | jq --arg n "${PIPE_AWS_NAME}" \
-      '[.ResourceRecordSets[] | select(.Name == $n)] | length')
-    if [ "${PIPE_LEFT}" != "0" ]; then
-      echo "FAIL: destroy exited ${DESTROY_RC} and PipeRecord ${PIPE_AWS_NAME} is still live -- its DELETE did not match the stored record (issue #3890)" >&2
-      rm -f "${DESTROY_LOG}"
-      exit 1
-    fi
-  fi
-  echo "FAIL: destroy exited ${DESTROY_RC}" >&2
-  rm -f "${DESTROY_LOG}"
-  exit 1
-fi
 # The non-verbose part of the run, for the record (DEBUG lines dropped). The
 # logger always colours its level tag, so strip ANSI codes before filtering.
 sed $'s/\x1b\\[[0-9;]*m//g' "${DESTROY_LOG}" | grep -v ' DEBUG ' || true
+if [ "${DESTROY_RC}" -eq 0 ]; then
+  echo "FAIL: destroy exited 0 over the protected record ${PROTECTED_RECORD_NAME} (issue #6549)" >&2
+  rm -f "${DESTROY_LOG}"
+  exit 1
+fi
+# cdkd's note on Route 53's protection refusal (`route53/core.ts`). The
+# sentinel is the failure line's own prefix: a destroy that failed on this
+# record for another reason, or whose note was reworded, prints it alone.
+if ! grep -F 'Failed to delete record set' "${DESTROY_LOG}" | grep -qF 'has a Route 53 resource record set protection'; then
+  if grep -qF 'Failed to delete record set' "${DESTROY_LOG}"; then
+    echo "FAIL: destroy failed on a record set, but without the protection note (issue #6549):" >&2
+    grep -F 'Failed to delete record set' "${DESTROY_LOG}" >&2
+  else
+    echo "FAIL: destroy exited ${DESTROY_RC} without failing the protected record's delete (issue #6549)" >&2
+  fi
+  rm -f "${DESTROY_LOG}"
+  exit 1
+fi
+LIVE_AFTER_JSON=$(aws route53 list-resource-record-sets --hosted-zone-id "${ZONE_ID}" \
+  --region "${REGION}" --output json)
+PROTECTED_LEFT=$(printf '%s' "${LIVE_AFTER_JSON}" | jq --arg n "${PROTECTED_RECORD_NAME}" \
+  '[.ResourceRecordSets[] | select(.Name == $n and .Type == "A")] | length')
+if [ "${PROTECTED_LEFT}" != "1" ]; then
+  echo "FAIL: the protected record ${PROTECTED_RECORD_NAME} is not live after the failed destroy (found ${PROTECTED_LEFT})" >&2
+  rm -f "${DESTROY_LOG}"
+  exit 1
+fi
+PIPE_LEFT=$(printf '%s' "${LIVE_AFTER_JSON}" | jq --arg n "${PIPE_AWS_NAME}" \
+  '[.ResourceRecordSets[] | select(.Name == $n)] | length')
+if [ "${PIPE_LEFT}" != "0" ]; then
+  echo "FAIL: PipeRecord ${PIPE_AWS_NAME} is still live -- its DELETE did not match the stored record (issue #3890)" >&2
+  rm -f "${DESTROY_LOG}"
+  exit 1
+fi
+PROTECTED_STATE=$(aws s3 cp "s3://${STATE_BUCKET}/${STATE_KEY}" -)
+# By logical id (the ARecord L2's `TestARecord<hash>`), then its physical id.
+PROTECTED_IN_STATE=$(printf '%s' "${PROTECTED_STATE}" | jq -r \
+  '[.resources | to_entries[] | select(.key | startswith("TestARecord")) | .value.physicalId] | join(" ")')
+if [ "${PROTECTED_IN_STATE}" != "${EXPECTED_A_RECORD_ID}" ]; then
+  echo "FAIL: state's TestARecord is '${PROTECTED_IN_STATE}' after the failed destroy, expected '${EXPECTED_A_RECORD_ID}' (issue #6549)" >&2
+  rm -f "${DESTROY_LOG}"
+  exit 1
+fi
+echo "    OK: destroy failed on the protected record, which stays live and in state (#6549)"
 if grep -F 'sep|pipe' "${DESTROY_LOG}" | grep -qiE 'does not exist, skipping deletion'; then
   echo "FAIL: destroy skipped PipeRecord's DELETE as already gone (issue #3890):" >&2
   grep -F 'sep|pipe' "${DESTROY_LOG}" >&2
@@ -1222,6 +1517,14 @@ if grep -F 'PipeRecord' "${DESTROY_LOG}" | grep -qiE 'skip|warn|already deleted|
 fi
 rm -f "${DESTROY_LOG}"
 echo "    OK: destroy deleted PipeRecord with no skip or already-gone report"
+
+echo "==> Phase 3b: lift the protection, destroy again"
+record_protection delete "${ZONE_ID}" "${PROTECTED_RECORD_NAME}" A
+PROTECTED_RECORD_NAME=""
+node "${LOCAL_DIST}" destroy "${STACK}" \
+  --state-bucket "${STATE_BUCKET}" \
+  --region "${REGION}" \
+  --force
 
 # The hosted zone delete only succeeds once every non-default (non-NS/SOA)
 # record is gone — cdkd's destroy DAG handles that order. Route53 record /
@@ -1256,4 +1559,4 @@ assert_gone "reusable delegation set ${CDKD_TEST_DELEGATION_SET_ID} still exists
 echo "    OK: reusable delegation set is gone"
 
 echo ""
-echo "==> route53 test passed (HostedZoneFeatures + GeoProximityLocation + CidrRoutingConfig backfills closed + #1160 HostedZoneTags / QueryLoggingConfig removal resets + #3741 record renames + #3890 '|' in a record name + #2762 DelegationSetId + clean destroy)"
+echo "==> route53 test passed (HostedZoneFeatures + GeoProximityLocation + CidrRoutingConfig + AZAffinity backfills closed + #1160 HostedZoneTags / QueryLoggingConfig removal resets + #3741 record renames + #3890 '|' in a record name + #2762 DelegationSetId + #6549 protected record fails destroy + clean destroy)"

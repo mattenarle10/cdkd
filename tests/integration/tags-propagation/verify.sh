@@ -14,7 +14,7 @@
 # `Tags.map()` crashed deploy. This fixture deliberately tags an SSM
 # Parameter so that regression is caught end-to-end.
 #
-# What this proves that no other fixture does: for EACH of 16 taggable
+# What this proves that no other fixture does: for EACH of 17 taggable
 # types, the verify reads the live AWS-side tags via that type's
 # type-specific list/describe API and asserts ALL 3 stack-level tags are
 # present with the correct value. A type that DROPS a tag (or crashes on
@@ -42,9 +42,17 @@
 #      untagged create of every type under test meets the explicit deny)
 #   2. cdkd deploy CdkdTagsPropagationExample AS that role (a Tags-shape
 #      crash on any type, or a create sent without its tags, fails here)
-#   3. read state.json; assert routing split (15 sdk + 1 cc-api)
-#   4. for each type, read live AWS tags + assert all 3 stack tags present
+#   3. read state.json; assert routing split (16 sdk + 1 cc-api)
+#   4. for each type, read live AWS tags + assert all 4 stack tags present
+#      (3 from `Tags.of(app)`, 1 from `StackProps.tags`, go-to-k/cdkd#6871)
+#   4b. a resource-declared tag wins over the same StackProps.tags key, on a
+#      list-shaped (SQS) and a map-shaped (SSM) Tags; the record carries them
 #   5. cdkd drift -> assert exit 0 (no tag-order false positive, #802)
+#   5b. redeploy with only the stack tags changed: the resources are updated
+#      in place, a dropped stack key is untagged unless the resource declares
+#      it, and drift stays exit 0 (go-to-k/cdkd#6871)
+#   5c. `diff --tags` previews and `deploy -t` applies tags replacing the
+#      stack's own (go-to-k/cdkd#6886)
 #   6. cdkd destroy --force (as the caller); the stream and EC2 resources
 #      are gone
 #   7. rewrite the role to deny only ec2:CreateTags and deploy again as it:
@@ -104,9 +112,12 @@ STATE_BUCKET="${STATE_BUCKET:-cdkd-state-${ACCOUNT_ID}}"
 STATE_KEY="cdkd/${STACK}/${REGION}/state.json"
 echo "[verify] region=${REGION} stack=${STACK} state-bucket=${STATE_BUCKET}"
 
-# The 3 stack-level tags — MUST match bin/app.ts exactly.
-EXPECTED_KEYS=("CdkdTagOwner" "CdkdTagEnv" "CdkdTagCostCenter")
-EXPECTED_VALS=("cdkd-integ" "test" "cc-1234")
+# The stack-level tags — MUST match bin/app.ts exactly. The first 3 come from
+# `cdk.Tags.of(app)` (CDK writes them into each resource's `Tags`); the 4th is
+# a `StackProps.tags` key, which reaches only the manifest, so it lands on a
+# resource only through cdkd's stack-tag propagation (go-to-k/cdkd#6871).
+EXPECTED_KEYS=("CdkdTagOwner" "CdkdTagEnv" "CdkdTagCostCenter" "CdkdStackTag")
+EXPECTED_VALS=("cdkd-integ" "test" "cc-1234" "from-stackprops")
 
 # go-to-k/cdkd#4971: the role the deploy runs as (see the header).
 ROLE="${STACK}-TagRequired"
@@ -321,7 +332,7 @@ if ! as_role node "${REPO_ROOT}/dist/cli.js" deploy "${STACK}" --state-bucket "$
   exit 1
 fi
 
-echo "[verify] step 3: read state.json + assert routing split (15 sdk + 1 cc-api)"
+echo "[verify] step 3: read state.json + assert routing split (16 sdk + 1 cc-api)"
 STATE=$(aws s3 cp "s3://${STATE_BUCKET}/${STATE_KEY}" - 2>/dev/null)
 if [ -z "${STATE}" ]; then
   echo "[verify] FAIL: no state at s3://${STATE_BUCKET}/${STATE_KEY} after deploy" >&2
@@ -350,7 +361,7 @@ fi
 echo "[verify]   ok: Athena WorkGroup routed via cc-api"
 for T in 'AWS::S3::Bucket' 'AWS::SNS::Topic' 'AWS::SQS::Queue' 'AWS::SSM::Parameter' \
          'AWS::IAM::Role' 'AWS::Logs::LogGroup' 'AWS::Lambda::Function' 'AWS::DynamoDB::Table' \
-         'AWS::Kinesis::Stream' 'AWS::EC2::VPC' 'AWS::EC2::Subnet' 'AWS::EC2::InternetGateway' \
+         'AWS::DynamoDB::GlobalTable' 'AWS::Kinesis::Stream' 'AWS::EC2::VPC' 'AWS::EC2::Subnet' 'AWS::EC2::InternetGateway' \
          'AWS::EC2::RouteTable' 'AWS::EC2::NetworkAcl' 'AWS::EC2::SecurityGroup'; do
   R="$(provisioned_for_type "${T}")"
   if [ -z "${R}" ]; then
@@ -362,7 +373,7 @@ for T in 'AWS::S3::Bucket' 'AWS::SNS::Topic' 'AWS::SQS::Queue' 'AWS::SSM::Parame
     exit 1
   fi
 done
-echo "[verify]   ok: 15 SDK-path types routed via sdk"
+echo "[verify]   ok: 16 SDK-path types routed via sdk"
 
 # assert_tag <human-label> <newline-separated "key<TAB>value" pairs from AWS>
 # Fails NAMING the type if any of the 3 stack tags is missing/wrong.
@@ -370,7 +381,7 @@ assert_all_tags() {
   local label="$1"
   local aws_pairs="$2"
   local i key val got
-  for i in 0 1 2; do
+  for i in "${!EXPECTED_KEYS[@]}"; do
     key="${EXPECTED_KEYS[$i]}"
     val="${EXPECTED_VALS[$i]}"
     # exact key match on the first field, emit the second field
@@ -386,10 +397,27 @@ assert_all_tags() {
       exit 1
     fi
   done
-  echo "[verify]   ok: ${label} carries all 3 stack-level tags"
+  echo "[verify]   ok: ${label} carries all ${#EXPECTED_KEYS[@]} stack-level tags"
 }
 
-echo "[verify] step 4: read live AWS tags per type + assert all 3 stack tags present"
+# tag_value <newline-separated "key<TAB>value" pairs> <key>: the key's value, or
+# nothing when the key is absent.
+tag_value() {
+  printf '%s\n' "$1" | awk -F'\t' -v k="$2" '$1==k {print $2}'
+}
+# expect_tag <label> <pairs> <key> <expected value, empty = absent>
+expect_tag() {
+  local got
+  got="$(tag_value "$2" "$3")"
+  if [ "${got}" != "$4" ]; then
+    echo "[verify] FAIL: $1: tag '$3' is '${got:-<absent>}' on AWS, expected '${4:-<absent>}' (go-to-k/cdkd#6871)" >&2
+    printf '%s\n' "$2" >&2
+    exit 1
+  fi
+  echo "[verify]   ok: $1: $3=${4:-<absent>}"
+}
+
+echo "[verify] step 4: read live AWS tags per type + assert all ${#EXPECTED_KEYS[@]} stack tags present"
 
 # --- S3 Bucket: get-bucket-tagging -> TagSet[{Key,Value}] ---
 S3_ID="$(physid_for_type 'AWS::S3::Bucket')"
@@ -443,6 +471,15 @@ DDB_TAGS="$(aws dynamodb list-tags-of-resource --resource-arn "${DDB_ARN}" --reg
   --query 'Tags' --output json | jq -r '.[] | "\(.Key)\t\(.Value)"')"
 assert_all_tags "DynamoDB Table (${DDB_NAME})" "${DDB_TAGS}"
 
+# --- DynamoDB GlobalTable (go-to-k/cdkd#6891): the one replica's tags ---
+# No top-level Tags: the StackProps.tags reach it only through cdkd merging
+# them into every Replicas[].Tags.
+GT_NAME="$(physid_for_type 'AWS::DynamoDB::GlobalTable')"
+GT_ARN="arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${GT_NAME}"
+GT_TAGS="$(aws dynamodb list-tags-of-resource --resource-arn "${GT_ARN}" --region "${REGION}" \
+  --query 'Tags' --output json | jq -r '.[] | "\(.Key)\t\(.Value)"')"
+assert_all_tags "DynamoDB GlobalTable replica (${GT_NAME})" "${GT_TAGS}"
+
 # --- Kinesis Stream: list-tags-for-stream -> Tags[{Key,Value}] (go-to-k/cdkd#4971) ---
 KIN_NAME="$(physid_for_type 'AWS::Kinesis::Stream')"
 KIN_TAGS="$(aws kinesis list-tags-for-stream --stream-name "${KIN_NAME}" --region "${REGION}" \
@@ -465,6 +502,22 @@ WG_TAGS="$(aws athena list-tags-for-resource --resource-arn "${WG_ARN}" --region
   --query 'Tags' --output json | jq -r '.[] | "\(.Key)\t\(.Value)"')"
 assert_all_tags "Athena WorkGroup [CC-API] (${WG_NAME})" "${WG_TAGS}"
 
+echo "[verify] step 4b: go-to-k/cdkd#6871 -- a resource's own tag wins over a StackProps.tags key, on both tag shapes"
+# The queue (list-shaped Tags) and the parameter (map-shaped) declare
+# CdkdTagShared themselves; the topic does not, so it takes the stack's value.
+expect_tag "SQS Queue" "${SQS_TAGS}" CdkdTagShared from-resource
+expect_tag "SSM Parameter" "${SSM_TAGS}" CdkdTagShared from-resource
+expect_tag "SNS Topic" "${SNS_TAGS}" CdkdTagShared from-stack
+expect_tag "DynamoDB GlobalTable replica" "${GT_TAGS}" CdkdTagShared from-stack
+# The recorded properties carry the merged tags (drift's expected side).
+REC_PARAM_TAG="$(echo "${STATE}" | jq -r \
+  '[.resources | to_entries[] | select(.key | startswith("TaggedParameter")) | .value.properties.Tags.CdkdStackTag] | first // ""')"
+if [ "${REC_PARAM_TAG}" != "from-stackprops" ]; then
+  echo "[verify] FAIL: the SSM Parameter's recorded Tags lack CdkdStackTag (got '${REC_PARAM_TAG}'); the stack tags were not merged before the record (go-to-k/cdkd#6871)" >&2
+  exit 1
+fi
+echo "[verify]   ok: the recorded SSM Parameter Tags carry the stack tag"
+
 echo "[verify] step 5: cdkd drift immediately after deploy (expect exit 0, no #802 tag-order false positive)"
 set +e
 ${CLI} drift "${STACK}" --state-bucket "${STATE_BUCKET}"
@@ -475,6 +528,115 @@ if [ "${rc}" -ne 0 ]; then
   exit 1
 fi
 echo "[verify]   ok: clean deploy is drift-free (no tag-order false positive)"
+
+echo "[verify] step 5b: go-to-k/cdkd#6871 -- a stack-tag-only change updates the resources in place"
+SQS_URL_1="${SQS_URL}"
+SNS_ARN_1="${SNS_ARN}"
+SSM_NAME_1="${SSM_NAME}"
+GT_NAME_1="${GT_NAME}"
+# `cdkd diff` merges the stack tags as the deploy does: it must preview the
+# change (exit 1 under --fail), and none once the deploy applied it.
+set +e
+CDKD_TEST_STACK_TAGS=2 ${CLI} diff "${STACK}" --state-bucket "${STATE_BUCKET}" --fail >/dev/null
+DIFF_RC=$?
+set -e
+if [ "${DIFF_RC}" -ne 1 ]; then
+  echo "[verify] FAIL: cdkd diff --fail exited ${DIFF_RC} for a stack-tag-only change, expected 1 (the preview must show the tag update, go-to-k/cdkd#6871)" >&2
+  exit 1
+fi
+CDKD_TEST_STACK_TAGS=2 ${CLI} deploy "${STACK}" --state-bucket "${STATE_BUCKET}"
+STATE_5B=$(aws s3 cp "s3://${STATE_BUCKET}/${STATE_KEY}" - 2>/dev/null)
+for PAIR in "TaggedQueue|${SQS_URL_1}" "TaggedTopic|${SNS_ARN_1}" "TaggedParameter|${SSM_NAME_1}" \
+            "TaggedGlobalTable|${GT_NAME_1}"; do
+  LID="${PAIR%%|*}"
+  NOW="$(echo "${STATE_5B}" | jq -r --arg p "${LID}" \
+    '[.resources | to_entries[] | select(.key | startswith($p)) | .value.physicalId] | first // ""')"
+  if [ "${NOW}" != "${PAIR#*|}" ]; then
+    echo "[verify] FAIL: ${LID} was replaced by a stack-tag-only change (${PAIR#*|} -> ${NOW}); CloudFormation updates it in place" >&2
+    exit 1
+  fi
+done
+set +e
+CDKD_TEST_STACK_TAGS=2 ${CLI} diff "${STACK}" --state-bucket "${STATE_BUCKET}" --fail >/dev/null
+DIFF_RC=$?
+set -e
+if [ "${DIFF_RC}" -ne 0 ]; then
+  echo "[verify] FAIL: cdkd diff --fail exited ${DIFF_RC} after the stack-tag update was deployed, expected 0 (go-to-k/cdkd#6871)" >&2
+  exit 1
+fi
+SQS_TAGS_2="$(aws sqs list-queue-tags --queue-url "${SQS_URL_1}" --region "${REGION}" \
+  --query 'Tags' --output json | jq -r 'to_entries[] | "\(.key)\t\(.value)"')"
+SNS_TAGS_2="$(aws sns list-tags-for-resource --resource-arn "${SNS_ARN_1}" --region "${REGION}" \
+  --query 'Tags' --output json | jq -r '.[] | "\(.Key)\t\(.Value)"')"
+SSM_TAGS_2="$(aws ssm list-tags-for-resource --resource-type Parameter --resource-id "${SSM_NAME_1}" \
+  --region "${REGION}" --query 'TagList' --output json | jq -r '.[] | "\(.Key)\t\(.Value)"')"
+expect_tag "SQS Queue (phase 2)" "${SQS_TAGS_2}" CdkdStackTag from-stackprops-2
+expect_tag "SNS Topic (phase 2)" "${SNS_TAGS_2}" CdkdStackTag from-stackprops-2
+expect_tag "SSM Parameter (phase 2)" "${SSM_TAGS_2}" CdkdStackTag from-stackprops-2
+GT_TAGS_2="$(aws dynamodb list-tags-of-resource --resource-arn "${GT_ARN}" --region "${REGION}" \
+  --query 'Tags' --output json | jq -r '.[] | "\(.Key)\t\(.Value)"')"
+expect_tag "DynamoDB GlobalTable replica (phase 2)" "${GT_TAGS_2}" CdkdStackTag from-stackprops-2
+# The key dropped from the stack is untagged where the resource did not declare
+# it, and stays where it did.
+expect_tag "SNS Topic (phase 2)" "${SNS_TAGS_2}" CdkdTagShared ""
+expect_tag "DynamoDB GlobalTable replica (phase 2)" "${GT_TAGS_2}" CdkdTagShared ""
+expect_tag "SQS Queue (phase 2)" "${SQS_TAGS_2}" CdkdTagShared from-resource
+expect_tag "SSM Parameter (phase 2)" "${SSM_TAGS_2}" CdkdTagShared from-resource
+set +e
+${CLI} drift "${STACK}" --state-bucket "${STATE_BUCKET}"
+rc=$?
+set -e
+if [ "${rc}" -ne 0 ]; then
+  echo "[verify] FAIL: the stack-tag update left drift (exit ${rc}) (go-to-k/cdkd#6871)" >&2
+  exit 1
+fi
+echo "[verify]   ok: the stack-tag update is drift-free"
+
+echo "[verify] step 5c: go-to-k/cdkd#6886 -- deploy --tags replaces the stack tags"
+# The same synth as phase 2 (CdkdStackTag=from-stackprops-2). `--tags` names a
+# DIFFERENT key, so a merge (both keys) is told apart from the replacement the
+# CDK CLI does (only the flag's key); `diff --tags` must preview exactly that.
+set +e
+CDKD_TEST_STACK_TAGS=2 ${CLI} diff "${STACK}" --state-bucket "${STATE_BUCKET}" \
+  --tags CdkdFlagTag=from-flag --fail >/dev/null
+DIFF_RC=$?
+set -e
+if [ "${DIFF_RC}" -ne 1 ]; then
+  echo "[verify] FAIL: cdkd diff --tags --fail exited ${DIFF_RC}, expected 1 (the preview must show the --tags change, go-to-k/cdkd#6886)" >&2
+  exit 1
+fi
+CDKD_TEST_STACK_TAGS=2 ${CLI} deploy "${STACK}" --state-bucket "${STATE_BUCKET}" \
+  -t CdkdFlagTag=from-flag
+set +e
+CDKD_TEST_STACK_TAGS=2 ${CLI} diff "${STACK}" --state-bucket "${STATE_BUCKET}" \
+  --tags CdkdFlagTag=from-flag --fail >/dev/null
+DIFF_RC=$?
+set -e
+if [ "${DIFF_RC}" -ne 0 ]; then
+  echo "[verify] FAIL: cdkd diff --tags --fail exited ${DIFF_RC} after deploy --tags, expected 0 (go-to-k/cdkd#6886)" >&2
+  exit 1
+fi
+SNS_TAGS_3="$(aws sns list-tags-for-resource --resource-arn "${SNS_ARN_1}" --region "${REGION}" \
+  --query 'Tags' --output json | jq -r '.[] | "\(.Key)\t\(.Value)"')"
+GT_TAGS_3="$(aws dynamodb list-tags-of-resource --resource-arn "${GT_ARN}" --region "${REGION}" \
+  --query 'Tags' --output json | jq -r '.[] | "\(.Key)\t\(.Value)"')"
+expect_tag "SNS Topic (--tags)" "${SNS_TAGS_3}" CdkdFlagTag from-flag
+expect_tag "DynamoDB GlobalTable replica (--tags)" "${GT_TAGS_3}" CdkdFlagTag from-flag
+# The stack's own tag is REPLACED, not merged: untagged everywhere.
+expect_tag "SNS Topic (--tags)" "${SNS_TAGS_3}" CdkdStackTag ""
+expect_tag "DynamoDB GlobalTable replica (--tags)" "${GT_TAGS_3}" CdkdStackTag ""
+# The App-scope tags live in the template, so --tags leaves them.
+expect_tag "SNS Topic (--tags)" "${SNS_TAGS_3}" CdkdTagOwner cdkd-integ
+# drift compares the record, which carries the --tags tags.
+set +e
+${CLI} drift "${STACK}" --state-bucket "${STATE_BUCKET}"
+rc=$?
+set -e
+if [ "${rc}" -ne 0 ]; then
+  echo "[verify] FAIL: the --tags deploy left drift (exit ${rc}) (go-to-k/cdkd#6886)" >&2
+  exit 1
+fi
+echo "[verify]   ok: the --tags deploy is drift-free"
 
 echo "[verify] step 6: cdkd destroy --force"
 ${CLI} destroy "${STACK}" --state-bucket "${STATE_BUCKET}" --force

@@ -41,8 +41,8 @@ export class AppSyncStack extends cdk.Stack {
     // Three phases drive the fixture:
     //   - baseline  (no env)            — every property present
     //   - update    (CDKD_TEST_UPDATE)  — every property CHANGED
-    //   - removal   (CDKD_TEST_REMOVAL) — the properties with a reset
-    //                                     sentinel are DROPPED, while
+    //   - removal   (CDKD_TEST_REMOVAL) — the removable properties are
+    //                                     DROPPED, while
     //                                     EnhancedMetricsConfig is RETAINED
     //                                     so a blanket reset cannot pass
     const updateMode = process.env['CDKD_TEST_UPDATE'] === 'true';
@@ -99,6 +99,41 @@ export class AppSyncStack extends cdk.Stack {
       principal: 'appsync.amazonaws.com',
     });
 
+    // The role AppSync writes its logs with (#7538: LogConfig is set in the
+    // baseline / update phases and REMOVED in the removal phase).
+    const logsRole = new iam.CfnRole(this, 'AppSyncLogsRole', {
+      assumeRolePolicyDocument: {
+        Version: '2012-10-17',
+        Statement: [
+          {
+            Effect: 'Allow',
+            Principal: { Service: 'appsync.amazonaws.com' },
+            Action: 'sts:AssumeRole',
+          },
+        ],
+      },
+      managedPolicyArns: [
+        'arn:aws:iam::aws:policy/service-role/AWSAppSyncPushToCloudWatchLogs',
+      ],
+    });
+
+    // Issue #7538, on top of the update template (verify.sh phase 2e): a
+    // second API whose PRIMARY auth is OPENID_CONNECT loses its
+    // OpenIDConnectConfig beside an ownerContact change. AppSync refuses that
+    // update (CloudFormation's deploy fails), so cdkd must refuse it before any
+    // write: the live config and owner contact stay.
+    const authGap = updateMode && process.env['CDKD_TEST_AUTH_GAP'] === 'true';
+    new appsync.CfnGraphQLApi(this, 'AuthGapApi', {
+      name: 'cdkd-appsync-example-authgap',
+      authenticationType: 'OPENID_CONNECT',
+      ...(authGap
+        ? { ownerContact: 'cdkd-integ-authgap-changed' }
+        : {
+            ownerContact: 'cdkd-integ-authgap',
+            openIdConnectConfig: { issuer: 'https://accounts.google.com' },
+          }),
+    });
+
     // GraphQL API
     const graphqlApi = new appsync.CfnGraphQLApi(this, 'GraphQLApi', {
       // Issue #5359: a rename is an in-place UpdateGraphqlApi (the API id
@@ -110,11 +145,18 @@ export class AppSyncStack extends cdk.Stack {
       // REPLACEMENT, so the fixture keeps both constant across all phases.
       apiType: 'GRAPHQL',
       visibility: 'GLOBAL',
-      // Removable members: each has an AWS reset sentinel the provider must
-      // send on removal, since an omitted member means "no change" here.
+      // Removable members, each RESET by the removal phase to CloudFormation's
+      // end state (`UpdateGraphqlApi` replaces every member, #7538).
       ...(removalMode
         ? {}
         : {
+            // #7538: removed, X-Ray must read false and the API must have NO
+            // log config (not a `FieldLogLevel: NONE` one).
+            xrayEnabled: true,
+            logConfig: {
+              cloudWatchLogsRoleArn: logsRole.attrArn,
+              fieldLogLevel: updateMode ? 'ALL' : 'ERROR',
+            },
             introspectionConfig: updateMode ? 'ENABLED' : 'DISABLED',
             queryDepthLimit: updateMode ? 8 : 5,
             resolverCountLimit: updateMode ? 200 : 100,
@@ -195,7 +237,10 @@ export class AppSyncStack extends cdk.Stack {
       apiId: graphqlApi.attrApiId,
     });
 
-    // Inline GraphQL schema. `getItemV2` backs the S3-sourced-template
+    // Inline GraphQL schema. It deliberately has NO `schema { query: Query }`
+    // block (how most CDK apps write it): AWS's introspection SDL always adds
+    // one, and verify.sh Phase 1b asserts drift stays clean (#6779).
+    // `getItemV2` backs the S3-sourced-template
     // resolver added by the #609 Resolver/DataSource batch (present in ALL
     // phases so no phase ever deletes the resolver).
     const schema = new appsync.CfnGraphQLSchema(this, 'GraphQLSchema', {
@@ -209,10 +254,6 @@ type Item {
 type Query {
   getItem(id: ID!): Item
   getItemV2(id: ID!): Item
-}
-
-schema {
-  query: Query
 }
 `,
     });

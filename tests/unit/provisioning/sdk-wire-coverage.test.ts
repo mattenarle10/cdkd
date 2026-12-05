@@ -36,6 +36,7 @@ import { CASES_12 } from './sdk-wire-cases-12.js';
 import { CASES_13 } from './sdk-wire-cases-13.js';
 import { CASES_14 } from './sdk-wire-cases-14.js';
 import { CASES_15 } from './sdk-wire-cases-15.js';
+import { CASES_APPCONFIG } from './sdk-wire-cases-appconfig.js';
 import { CASES_16 } from './sdk-wire-cases-16.js';
 import { CASES_16_EC2 } from './sdk-wire-cases-16-ec2.js';
 import { CASES_17 } from './sdk-wire-cases-17.js';
@@ -43,7 +44,28 @@ import { CASES_18 } from './sdk-wire-cases-18.js';
 import { CASES_18_GLOBAL_TABLE } from './sdk-wire-cases-18-globaltable.js';
 import { CASES_19 } from './sdk-wire-cases-19.js';
 import { CASES_CLOUDMAP } from './sdk-wire-cases-cloudmap.js';
+import { CASES_LOGS_DELIVERY } from './sdk-wire-cases-logs-delivery.js';
+import { CASES_LIGHTSAIL } from './sdk-wire-cases-lightsail.js';
+import { CASES_CONNECT } from './sdk-wire-cases-connect.js';
+import { CASES_GAMELIFT } from './sdk-wire-cases-gamelift.js';
+import { CASES_VPC_ENDPOINT } from './sdk-wire-cases-vpc-endpoint.js';
+import { CASES_7236 } from './sdk-wire-cases-7236.js';
 import { CASES_NO_PROPERTIES } from './sdk-wire-cases-no-properties.js';
+import {
+  REVERT_DECLARED_SKIPPED,
+  REVERT_FAILED_READBACKS,
+  REVERT_NO_PLACEHOLDERS,
+  REVERT_PLACEHOLDER_ALLOWED,
+  REVERT_READBACK_EXEMPT,
+} from './sdk-wire-revert-readback-allowed.js';
+import { READBACK_ARMS } from './sdk-wire-revert-readback-arms.js';
+import { MAX_UNMEASURED, REMOVAL_RESETS, UNMEASURED } from './sdk-wire-removal-resets.js';
+import {
+  MAX_NESTED_UNMEASURED,
+  NESTED_REMOVALS,
+  UNMEASURED_NESTED,
+} from './sdk-wire-nested-removals.js';
+import { REFUSE_CREATE_EXEMPT, REFUSE_CREATE_UNWIRED } from './sdk-wire-refuse-create-exempt.js';
 
 // Every client class a covered provider reaches, wrapped so each instance
 // (shared or provider-built) is captured. A `vi.mock` factory is hoisted, so
@@ -77,6 +99,7 @@ import { SNSTopicPolicyProvider } from '../../../src/provisioning/providers/sns-
 import { SQSQueuePolicyProvider } from '../../../src/provisioning/providers/sqs-queue-policy-provider.js';
 import { SSMParameterProvider } from '../../../src/provisioning/providers/ssm-parameter-provider.js';
 import { EventBridgeBusProvider } from '../../../src/provisioning/providers/eventbridge-bus-provider.js';
+import { EventBridgeArchiveProvider } from '../../../src/provisioning/providers/eventbridge-archive-provider.js';
 import { CloudWatchAlarmProvider } from '../../../src/provisioning/providers/cloudwatch-alarm-provider.js';
 
 /**
@@ -194,6 +217,14 @@ const BUS_NAME_REQUIRED: Throw = {
   why: 'Name is refused when absent, before CreateEventBus',
   says: /Name is required for EventBus/,
 };
+const ARCHIVE_SOURCE_REQUIRED: Throw = {
+  why: 'SourceArn is refused when absent, before CreateArchive',
+  says: /SourceArn is required for EventBridge archive/,
+};
+// go-to-k/cdkd#6578, measured CFn A/B: a removed archive property stays live,
+// because CloudFormation's UpdateArchive sends only the declared fields.
+const ARCHIVE_CFN_KEEPS_ON_REMOVAL =
+  'CloudFormation keeps a removed archive property live (measured A/B); update() sends no clear';
 const BUS_POLICY_KEPT_ON_REMOVAL =
   'a removed Policy is left live and warned about, as CloudFormation leaves it (go-to-k/cdkd#5044)';
 // Not a gap: a partner bus's Name must equal its EventSourceName, and Name is
@@ -400,22 +431,20 @@ const CASES: TypeCase[] = [
         },
       },
       {
-        // An unconfirmed subscription is re-created rather than updated in
-        // place, so every update reaches create() through replace().
+        // go-to-k/cdkd#7715: an unconfirmed subscription is updated in place
+        // like a confirmed one; it cannot be re-created (SNS refuses to
+        // unsubscribe it, and the same endpoint subscribed again).
         name: 'every declared property, pending confirmation',
         bag: SUBSCRIPTION_FULL,
         arm: (id, bag) => armSubscriptionAttributes(id, bag, { PendingConfirmation: 'true' }),
-        // Re-created from next, so prev is never read: a member dropped from
-        // the template is simply not sent to the new subscription.
-        expectedSilent: Object.fromEntries(
-          paths(SUBSCRIPTION_FULL)
-            .filter((p) => !['TopicArn', 'Protocol', 'Endpoint'].includes(String(p[0])))
-            .map((p) => [`update-remove:${p.join('.')}`, REPLACED_FROM_NEXT])
-        ),
         expectedRemovalThrows: {
           'create:TopicArn': SUBSCRIPTION_IDENTITY_REQUIRED,
           'create:Protocol': SUBSCRIPTION_IDENTITY_REQUIRED,
           'create:Endpoint': SUBSCRIPTION_IDENTITY_REQUIRED,
+          'update-remove:SubscriptionRoleArn': {
+            why: 'its removal needs a re-creation, which SNS refuses for a pending subscription',
+            says: /SubscriptionRoleArn removed, which SNS cannot reset, so it must be re-created/,
+          },
         },
       },
     ],
@@ -553,6 +582,41 @@ const CASES: TypeCase[] = [
         expectedRemovalThrows: Object.fromEntries(
           ['create', 'update-add', 'update-remove'].map((d) => [`${d}:Value`, SSM_VALUE_REQUIRED])
         ),
+      },
+    ],
+  },
+  {
+    resourceType: 'AWS::Events::Archive',
+    provider: () => new EventBridgeArchiveProvider(),
+    physicalId: 'a',
+    createOnly: createOnlyOf('AWS::Events::Archive'),
+    // The create / update answer ENABLED, so the settle wait reads nothing.
+    arm: () =>
+      setOutputOverrides({
+        CreateArchiveCommand: () => ({ State: 'ENABLED' }),
+        UpdateArchiveCommand: () => ({ State: 'ENABLED' }),
+      }),
+    exempt: {},
+    targets: [],
+    bags: [
+      {
+        name: 'every declared property',
+        bag: {
+          ArchiveName: 'a',
+          SourceArn: `arn:aws:events:us-east-1:${ACCOUNT}:event-bus/b`,
+          Description: 'd',
+          EventPattern: { source: ['x'] },
+          RetentionDays: 7,
+          KmsKeyIdentifier: 'alias/k',
+        },
+        // A removal alone sends nothing (go-to-k/cdkd#7538).
+        expectedSilent: {
+          'update-remove:Description': ARCHIVE_CFN_KEEPS_ON_REMOVAL,
+          'update-remove:EventPattern': ARCHIVE_CFN_KEEPS_ON_REMOVAL,
+          'update-remove:KmsKeyIdentifier': ARCHIVE_CFN_KEEPS_ON_REMOVAL,
+          'update-remove:RetentionDays': ARCHIVE_CFN_KEEPS_ON_REMOVAL,
+        },
+        expectedRemovalThrows: { 'create:SourceArn': ARCHIVE_SOURCE_REQUIRED },
       },
     ],
   },
@@ -852,10 +916,41 @@ const CASE_LISTS: { cases: TypeCase[]; name: string; file: string }[] = [
     file: 'sdk-wire-coverage-18-globaltable.test.ts',
   },
   { cases: CASES_19, name: 'CASES_19', file: 'sdk-wire-coverage-19.test.ts' },
+  { cases: CASES_APPCONFIG, name: 'CASES_APPCONFIG', file: 'sdk-wire-coverage-appconfig.test.ts' },
   {
     cases: CASES_CLOUDMAP,
     name: 'CASES_CLOUDMAP',
     file: 'sdk-wire-coverage-cloudmap.test.ts',
+  },
+  {
+    cases: CASES_LOGS_DELIVERY,
+    name: 'CASES_LOGS_DELIVERY',
+    file: 'sdk-wire-coverage-logs-delivery.test.ts',
+  },
+  {
+    cases: CASES_LIGHTSAIL,
+    name: 'CASES_LIGHTSAIL',
+    file: 'sdk-wire-coverage-lightsail.test.ts',
+  },
+  {
+    cases: CASES_CONNECT,
+    name: 'CASES_CONNECT',
+    file: 'sdk-wire-coverage-connect.test.ts',
+  },
+  {
+    cases: CASES_GAMELIFT,
+    name: 'CASES_GAMELIFT',
+    file: 'sdk-wire-coverage-gamelift.test.ts',
+  },
+  {
+    cases: CASES_VPC_ENDPOINT,
+    name: 'CASES_VPC_ENDPOINT',
+    file: 'sdk-wire-coverage-vpc-endpoint.test.ts',
+  },
+  {
+    cases: CASES_7236,
+    name: 'CASES_7236',
+    file: 'sdk-wire-coverage-7236.test.ts',
   },
   {
     cases: CASES_NO_PROPERTIES,
@@ -898,6 +993,124 @@ describe('SDK wire coverage ledger', () => {
         expect(cased.has(type), `${t.provider().constructor.name}: ${type}`).toBe(true);
       }
     }
+  });
+});
+
+describe('the read-back revert check ledger (#7025)', () => {
+  // Every cased type runs the check inside `describeWireCases` unless it is
+  // exempt or handles no properties; a new exemption lowers this by hand.
+  const CHECKED_TYPES = 137;
+  const cased = new Set(ALL_CASES.filter((t) => !t.noProperties).map((t) => t.resourceType));
+
+  it('exempts only cased types, and checks the rest', () => {
+    for (const type of Object.keys(REVERT_READBACK_EXEMPT)) expect(cased.has(type), type).toBe(true);
+    const checked = [...cased].filter((type) => !(type in REVERT_READBACK_EXEMPT));
+    expect(checked.length).toBe(CHECKED_TYPES);
+  });
+
+  it('arms only cased types, and lists only checked ones', () => {
+    // An exempt type may keep its arm: what it reads back is the exemption's evidence.
+    for (const type of Object.keys(READBACK_ARMS)) expect(cased.has(type), type).toBe(true);
+    const lists = { REVERT_NO_PLACEHOLDERS, REVERT_FAILED_READBACKS, REVERT_DECLARED_SKIPPED };
+    for (const [name, list] of Object.entries(lists)) {
+      for (const type of Object.keys(list).map((k) => k.split('#')[0]!)) {
+        expect(cased.has(type) && !(type in REVERT_READBACK_EXEMPT), `${name}: ${type}`).toBe(true);
+      }
+    }
+  });
+
+  it('allow-lists placeholders only of checked types, each with a reason', () => {
+    for (const [key, why] of Object.entries(REVERT_PLACEHOLDER_ALLOWED)) {
+      const type = key.split('#')[0]!;
+      expect(cased.has(type) && !(type in REVERT_READBACK_EXEMPT), key).toBe(true);
+      expect(why.trim(), key).not.toBe('');
+    }
+  });
+});
+
+describe('the refuseCreate ledger (#7627)', () => {
+  // The cased types whose provider implements refuseCreate, plus those listed
+  // unwired: the calibrated population of types whose create() refuses a
+  // template before its first AWS call (with the non-refusing types a wired
+  // multi-type provider also serves). A literal, so a wired provider dropping
+  // refuseCreate, or an unwired row deleted unwired, changes the count instead
+  // of dropping out silently. Wiring a listed type keeps it; a newly refusing
+  // type raises it.
+  const POPULATION = 148;
+  const cased = new Set(ALL_CASES.filter((t) => !t.noProperties).map((t) => t.resourceType));
+
+  it('lists only cased types', () => {
+    for (const type of Object.keys(REFUSE_CREATE_UNWIRED)) expect(cased.has(type), type).toBe(true);
+    // Each exemption names a real bag of its type and a probe label, or no
+    // bag would ever compare it (a typo'd bag name is silently inert).
+    for (const key of Object.keys(REFUSE_CREATE_EXEMPT)) {
+      const named = ALL_CASES.some((t) =>
+        t.bags.some(
+          (b) =>
+            key.startsWith(`${t.resourceType} ${b.name} `) &&
+            /^(create|replay:)/.test(key.slice(`${t.resourceType} ${b.name} `.length))
+        )
+      );
+      expect(named, key).toBe(true);
+    }
+  });
+
+  it('holds the calibrated population: wired plus unwired', () => {
+    const wired = ALL_CASES.filter(
+      (t) => typeof t.provider().refuseCreate === 'function' && !(t.resourceType in REFUSE_CREATE_UNWIRED)
+    ).map((t) => t.resourceType);
+    expect(wired.length + Object.keys(REFUSE_CREATE_UNWIRED).length).toBe(POPULATION);
+  });
+});
+
+describe('the removal-reset ledger (#7506)', () => {
+  // `describeWireCases` checks each type's rows against its probes; a row of
+  // a type no suite probes would never be checked.
+  const cased = new Set(ALL_CASES.filter((t) => !t.noProperties).map((t) => t.resourceType));
+
+  it('lists only probed types, each row citing an issue or the legacy marker', () => {
+    for (const [type, rows] of Object.entries(REMOVAL_RESETS)) {
+      expect(cased.has(type), type).toBe(true);
+      expect(Object.keys(rows).length, type).toBeGreaterThan(0);
+      for (const [key, evidence] of Object.entries(rows)) {
+        expect(evidence, `${type}.${key}`).toMatch(new RegExp(`^(#[1-9]\\d*|${UNMEASURED})$`));
+      }
+    }
+  });
+
+  it('holds exactly MAX_UNMEASURED legacy rows: a new removal reset cites its measurement', () => {
+    const unmeasured = Object.values(REMOVAL_RESETS)
+      .flatMap((rows) => Object.values(rows))
+      .filter((evidence) => evidence === UNMEASURED).length;
+    expect(
+      unmeasured,
+      `${unmeasured} rows of sdk-wire-removal-resets.ts are UNMEASURED where MAX_UNMEASURED is ${MAX_UNMEASURED}. ` +
+        "A new row cites the issue carrying its CloudFormation A/B ('#<n>', the method of go-to-k/cdkd#5004), " +
+        'never UNMEASURED; after measuring or deleting a legacy row, lower MAX_UNMEASURED to match.'
+    ).toBe(MAX_UNMEASURED);
+  });
+
+  // go-to-k/cdkd#7683: the same contract for a NESTED member's removal.
+  it('lists only probed types in the nested-removal ledger, each row citing an issue or the marker', () => {
+    for (const [type, rows] of Object.entries(NESTED_REMOVALS)) {
+      expect(cased.has(type), type).toBe(true);
+      expect(Object.keys(rows).length, type).toBeGreaterThan(0);
+      for (const [key, evidence] of Object.entries(rows)) {
+        expect(evidence, `${type}.${key}`).toMatch(new RegExp(`^(#[1-9]\\d*|${UNMEASURED_NESTED})$`));
+      }
+    }
+  });
+
+  it('holds exactly MAX_NESTED_UNMEASURED legacy nested rows: a new one cites its measurement', () => {
+    const unmeasured = Object.values(NESTED_REMOVALS)
+      .flatMap((rows) => Object.values(rows))
+      .filter((evidence) => evidence === UNMEASURED_NESTED).length;
+    expect(
+      unmeasured,
+      `${unmeasured} rows of sdk-wire-nested-removals.ts are unmeasured where MAX_NESTED_UNMEASURED is ` +
+        `${MAX_NESTED_UNMEASURED}. A new row cites the issue carrying its CloudFormation A/B, never the ` +
+        'marker; after measuring a legacy row, lower MAX_NESTED_UNMEASURED to match.'
+    ).toBe(MAX_NESTED_UNMEASURED);
   });
 });
 

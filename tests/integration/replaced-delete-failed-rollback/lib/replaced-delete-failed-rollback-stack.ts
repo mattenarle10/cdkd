@@ -4,30 +4,33 @@ import * as iam from 'aws-cdk-lib/aws-iam';
 import type { Construct } from 'constructs';
 
 /**
- * go-to-k/cdkd#2631: a replacement whose delete of the OLD resource fails,
- * followed by a failure later in the same deploy, is rolled back WITHOUT
- * re-creating the old resource while it is still alive.
+ * go-to-k/cdkd#2631 / #6445: a replacement followed by a failure later in the
+ * same deploy is rolled back WITHOUT re-creating the old resource while it is
+ * still alive.
  *
  * - `Target` is a managed policy whose `ManagedPolicyName` (create-only) is
  *   `cdkd-rdfr-target-${TARGET_SUFFIX ?? 'a'}`, so `TARGET_SUFFIX=b` replaces
- *   it: the new policy is created first, then the old one's delete runs.
- * - `Holder` is a role `Target` is attached to, so the old policy's delete
- *   detaches it before `DeletePolicy` (go-to-k/cdkd#4946).
+ *   it: the new policy is created first, and the old one's delete waits for
+ *   the deploy's cleanup phase (go-to-k/cdkd#6374).
+ * - `Holder` is a role `Target` is attached to, so an inline delete of the old
+ *   policy would detach it before `DeletePolicy`.
  * - `BREAK=true` adds `Breaker`, a managed policy that depends on `Target`.
+ * - `Target`'s `Description` is the NoEcho parameter `TargetNote`, so its
+ *   state record holds a NoEcho value (`noEchoLeaves`). Such a record defers
+ *   its delete too, and is kept in state as superseded until then
+ *   (go-to-k/cdkd#6445): its delete reads no NoEcho value.
  *
  * verify.sh deploys `TARGET_SUFFIX=b BREAK=true` as a role that may not
- * delete `cdkd-rdfr-target-a` nor create `cdkd-rdfr-breaker`: the old
- * policy's delete is refused, and `Breaker`'s create then fails the deploy
- * before the post-deploy retry of that delete (go-to-k/cdkd#4900). The
- * automatic rollback must find the old policy alive and, since its delete had
- * already detached it from `Holder`, refuse rather than re-adopt that stripped
- * policy (go-to-k/cdkd#4946) or re-create it (which collides on its name).
+ * delete `cdkd-rdfr-target-a` nor create `cdkd-rdfr-breaker`: `Breaker`'s
+ * create fails the deploy before the cleanup phase, so the old policy is never
+ * sent its delete, and the automatic rollback re-adopts it, still on `Holder`.
  *
- * go-to-k/cdkd#4911: `CERT_MODE=dns|email` adds `Cert`, an ACM certificate
- * whose `ValidationMethod` is the mode. That key is not create-only, so
- * changing it reaches the ACM provider's replacement inside its own
- * `update()`; with `BREAK=true` the failing `Breaker` depends on it, so it
- * runs after that replacement. A synthetic `.example.test` domain under
+ * `CERT_MODE=dns|email` adds `Cert`, an ACM certificate whose
+ * `ValidationMethod` is the mode. Changing it is an engine replacement
+ * (go-to-k/cdkd#6515): the new certificate is requested first and the old
+ * one's delete waits for the cleanup phase; with `BREAK=true` the failing
+ * `Breaker` depends on it, so it runs after that replacement and keeps the
+ * deploy from reaching the cleanup phase. A synthetic `.example.test` domain under
  * `CDKD_NO_WAIT=true`: the certificate stays PENDING_VALIDATION.
  *
  * L1 resources with explicit names, on the SDK route.
@@ -57,8 +60,18 @@ export class ReplacedDeleteFailedRollbackStack extends cdk.Stack {
       },
     });
 
+    // A value no name, ARN or id of this run contains, so its mask never
+    // hides what verify.sh greps for.
+    const note = new cdk.CfnParameter(this, 'TargetNote', {
+      type: 'String',
+      noEcho: true,
+      default: 'RdfrNoEchoTargetNote7c1e',
+    });
+    note.overrideLogicalId('TargetNote');
+
     const target = new iam.CfnManagedPolicy(this, 'Target', {
       managedPolicyName: `cdkd-rdfr-target-${process.env.TARGET_SUFFIX ?? 'a'}`,
+      description: note.valueAsString,
       policyDocument: document,
       roles: [holder.ref],
     });

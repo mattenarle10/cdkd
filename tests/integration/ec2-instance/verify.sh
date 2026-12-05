@@ -72,6 +72,39 @@
 # InstanceInitiatedShutdownBehavior=terminate, which Phase 1h changes to stop in
 # place, and the #1281 instance launches with CpuOptions (1 core, 1 thread)
 # and HibernationOptions.Configured=true; each is read back from AWS.
+# The second #5630 slice: the instance launches with SourceDestCheck=false, a
+# fixed PrivateIpAddress, a spread PlacementGroupName and Tenancy=default
+# (read back from DescribeInstances), Phase 1h removes SourceDestCheck (back
+# to true in place, as CloudFormation does), and the #1281 instance's
+# PropagateTagsToVolumeOnCreation tag must be on both of its volumes.
+# The third #5630 slice: PrivateDnsNameOptions on the instance (Phase 1h
+# changes it inside the InstanceType stop; Phase 1i flips the A record alone, in
+# place; Phase 1j changes HostnameType alone, with its own stop and start; a
+# PrivateDnsName reader must follow each name change), and two instances in an
+# IPv6 subnet launched with Ipv6AddressCount / Ipv6Addresses.
+# The fourth #5630 slice: an instance launched from a launch template (the
+# template's tag and `aws:ec2launchtemplate:id` must be on it) with a Volumes
+# entry attached by the --no-wait Phase 0 create; Phase 1h swaps the entry for
+# another volume at another device, on the same instance, and Phase 1i moves
+# that volume to a third device. Phase 1k removes the Volumes property and
+# volume B in one deploy (B detached and deleted; neither volume remains
+# attached).
+# The fifth #5630 slice: an instance launched with LicenseSpecifications (a
+# PERMANENT account-level license configuration, looked up by name and created
+# only when absent, never deleted: License Manager counts a terminated
+# instance for an hour or more) and an AWS-RunShellScript SsmAssociations
+# entry. Phase 1l changes the association's parameter in place (new
+# association id, same instance), 1m removes it, 1n adds it back, and 1o
+# drops the license, which replaces the instance; the replaced instance's
+# association is deleted, and so is the last one on destroy.
+# The final #5630 slice: a c6a.xlarge launched with EnclaveOptions.Enabled
+# (EC2 refuses enclaves on t3), asserted on the SDK route, read back enabled,
+# and never replaced by a later phase.
+# Phases 1p-1q are the go-to-k/cdkd#7132 arm: Monitor / Unmonitor,
+# ModifyInstanceMetadataOptions and the IAM instance profile associate /
+# replace each answer a transitional state; the update now waits it out, so the
+# settled values are read (no poll) right after the deploy returns, and the
+# drift baseline the deploy recorded carries them.
 #
 # Authored against a RAW L1 `ec2.CfnInstance` because the L2 construct does not
 # expose the five #609 security-backfill props this fixture verifies -- see the
@@ -155,6 +188,50 @@ DEFAULT_VPC_SG_NAME="CdkdEc2InstanceIntegDefaultVpcSg"
 # go-to-k/cdkd#4606 (Phase 1c): the tag key the throwaway VPC, subnet and
 # security group carry; the value is per run (NET_PROBE_TAG).
 NET_PROBE_TAG_KEY="cdkd-integ-4606-net-probe"
+# Issue #5630: the fixture's spread placement group (a generated name, read
+# from the state outputs after Phase 1), swept if state destroy cannot reach it.
+PLACEMENT_GROUP_NAME=""
+# Issue #5630 (third slice): the two instances in the IPv6 subnet, terminated
+# by the trap if state destroy cannot reach them.
+IPV6_COUNT_INSTANCE_ID=""
+IPV6_ADDRESS_INSTANCE_ID=""
+# Issue #5630 (final slice): the Nitro Enclaves instance, terminated by the trap
+# if state destroy cannot reach it.
+ENCLAVE_INSTANCE_ID=""
+# Issue #5630 (fourth slice): the launch-template instance, its two volumes and
+# the template, swept by the trap if state destroy cannot reach them.
+LT_INSTANCE_ID=""
+LT_VOLUME_A_ID=""
+LT_VOLUME_B_ID=""
+LAUNCH_TEMPLATE_ID=""
+# Issue #5630 (fifth slice): every SsmInstance5630 id this run saw (Phase 1o
+# replaces it), whose SSM associations and instance the trap sweeps if state
+# destroy cannot reach them.
+SSM_INSTANCE_IDS=""
+# The permanent license configuration's fixed name (see the header).
+LICENSE_CONFIG_NAME="cdkd-integ-ec2-instance-5630"
+
+# Issue #5630: delete an instance's instance-id SSM associations by id and
+# terminate it. Best effort, for the trap: a subshell, so calling it from a
+# `set +eu` cleanup never re-arms strict mode.
+sweep_ssm_instance() { (
+  set +eu
+  ssm_assoc_ids=$(aws ssm list-associations \
+    --association-filter-list "key=InstanceId,value=$1" \
+    --region "${REGION}" \
+    --query 'Associations[].AssociationId' \
+    --output text 2>/dev/null)
+  for ssm_assoc in ${ssm_assoc_ids}; do
+    [ "${ssm_assoc}" = "None" ] && continue
+    aws ssm delete-association \
+      --association-id "${ssm_assoc}" \
+      --region "${REGION}" >/dev/null 2>&1 \
+      || echo "NOTE: issue #5630 -- could not delete SSM association ${ssm_assoc}; remove it with: aws ssm delete-association --association-id ${ssm_assoc} --region ${REGION}" >&2
+  done
+  aws ec2 terminate-instances \
+    --instance-ids "$1" \
+    --region "${REGION}" >/dev/null 2>&1 || true
+) }
 
 cleanup() {
   echo "==> Cleanup: dropping any leftover state + AWS instance"
@@ -262,6 +339,53 @@ cleanup() {
       --instance-ids "${PUBLIC_INSTANCE_ID}" \
       --region "${REGION}" >/dev/null 2>&1 || true
   fi
+  for v6_instance in ${IPV6_COUNT_INSTANCE_ID:-} ${IPV6_ADDRESS_INSTANCE_ID:-} ${ENCLAVE_INSTANCE_ID:-}; do
+    aws ec2 terminate-instances \
+      --instance-ids "${v6_instance}" \
+      --region "${REGION}" >/dev/null 2>&1 || true
+  done
+  for ssm_instance in ${SSM_INSTANCE_IDS:-}; do
+    sweep_ssm_instance "${ssm_instance}"
+  done
+  if [ -n "${LT_INSTANCE_ID:-}" ]; then
+    # Issue #5630: a volume refuses DeleteVolume while it is attached, so
+    # wait for the instance to terminate before the volumes go.
+    aws ec2 terminate-instances \
+      --instance-ids "${LT_INSTANCE_ID}" \
+      --region "${REGION}" >/dev/null 2>&1 || true
+    aws ec2 wait instance-terminated \
+      --instance-ids "${LT_INSTANCE_ID}" \
+      --region "${REGION}" >/dev/null 2>&1 || true
+  fi
+  for lt_volume in ${LT_VOLUME_A_ID:-} ${LT_VOLUME_B_ID:-}; do
+    # A volume the destroy already deleted answers not-found, the normal
+    # case. Any other refusal (still in-use after a terminate wait that timed
+    # out) leaves it behind, so say how to remove it.
+    lt_volume_out=$(aws ec2 delete-volume \
+      --volume-id "${lt_volume}" \
+      --region "${REGION}" 2>&1 >/dev/null || true)
+    if [ -n "${lt_volume_out}" ] && ! grep -qiE 'not ?found|no ?such|does ?not ?exist|non ?existent|\(404' <<<"${lt_volume_out}"; then
+      echo "NOTE: issue #5630 -- could not delete volume ${lt_volume} ($(sanitize_aws_output "${lt_volume_out}")); remove it with: aws ec2 delete-volume --volume-id ${lt_volume} --region ${REGION}" >&2
+    fi
+  done
+  if [ -n "${LAUNCH_TEMPLATE_ID:-}" ]; then
+    aws ec2 delete-launch-template \
+      --launch-template-id "${LAUNCH_TEMPLATE_ID}" \
+      --region "${REGION}" >/dev/null 2>&1 || true
+  fi
+  if [ -n "${PLACEMENT_GROUP_NAME:-}" ]; then
+    # Issue #5630: the group refuses a delete while an instance is in it, so
+    # wait for the main instance to terminate first. A group state destroy
+    # already deleted answers not-found, the normal case, hence `|| true`.
+    if [ -n "${INSTANCE_ID}" ]; then
+      aws ec2 wait instance-terminated \
+        --instance-ids "${INSTANCE_ID}" \
+        --region "${REGION}" >/dev/null 2>&1 || true
+    fi
+    aws ec2 delete-placement-group \
+      --group-name "${PLACEMENT_GROUP_NAME}" \
+      --region "${REGION}" >/dev/null 2>&1 || true
+  fi
   if [ -n "${CLIENT_TOKEN:-}" ]; then
     # Sweep every instance carrying the #2039 client token, rather than an id
     # captured into a variable: a kill between `run-instances` returning and the
@@ -340,6 +464,33 @@ case "${DEFAULT_VPC_ID}" in
     exit 1
     ;;
 esac
+
+# --- issue #5630 pre-flight: the permanent license configuration ----------
+# Looked up by its fixed name and created only when absent; never deleted
+# (License Manager counts a terminated instance for an hour or more, so a
+# delete right after the run fails on non-zero usage). `--output json` so the
+# CLI merges every page before jq reads it.
+LICENSE_CONFIGS=$(aws license-manager list-license-configurations \
+  --region "${REGION}" \
+  --output json) || { echo "FAIL: issue #5630 -- could not list license configurations" >&2; exit 1; }
+CDKD_TEST_LICENSE_ARN=$(echo "${LICENSE_CONFIGS}" | jq -r --arg n "${LICENSE_CONFIG_NAME}" '[.LicenseConfigurations[] | select(.Name == $n) | .LicenseConfigurationArn] | first // ""')
+if [ -z "${CDKD_TEST_LICENSE_ARN}" ]; then
+  CDKD_TEST_LICENSE_ARN=$(aws license-manager create-license-configuration \
+    --name "${LICENSE_CONFIG_NAME}" \
+    --description "cdkd ec2-instance integ (go-to-k/cdkd#5630): permanent; verify.sh looks it up by name and never deletes it" \
+    --license-counting-type vCPU \
+    --region "${REGION}" \
+    --query LicenseConfigurationArn \
+    --output text) || { echo "FAIL: issue #5630 -- could not create license configuration ${LICENSE_CONFIG_NAME}" >&2; exit 1; }
+  echo "    created the permanent license configuration ${LICENSE_CONFIG_NAME}: ${CDKD_TEST_LICENSE_ARN}"
+fi
+case "${CDKD_TEST_LICENSE_ARN}" in
+  arn:aws*:license-manager:*:license-configuration:lic-*) ;;
+  *) echo "FAIL: issue #5630 -- license configuration ${LICENSE_CONFIG_NAME} has no usable ARN ('${CDKD_TEST_LICENSE_ARN}')" >&2; exit 1 ;;
+esac
+export CDKD_TEST_LICENSE_ARN
+ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text) \
+  || { echo "FAIL: issue #5630 -- could not read the account id" >&2; exit 1; }
 
 # Issue #3097: the security group declared WITHOUT VpcId, as recorded in a
 # state file and as AWS holds it. Run after BOTH deploys: the provider reads
@@ -466,6 +617,23 @@ fi
 # Capture the ids now so the cleanup trap can reach the instances from here on.
 INSTANCE_ID=$(echo "${NOWAIT_STATE}" | jq -r '.outputs.InstanceId // ""')
 PUBLIC_INSTANCE_ID=$(echo "${NOWAIT_STATE}" | jq -r '.outputs.PublicInstanceId // ""')
+# Issue #5630: set this early too, so a failure between Phase 0 and Phase 1
+# still lets cleanup sweep the placement group.
+PLACEMENT_GROUP_NAME=$(echo "${NOWAIT_STATE}" | jq -r '.outputs.PlacementGroupName // ""')
+# Issue #5630 (third slice): the IPv6-subnet instances, for the trap.
+IPV6_COUNT_INSTANCE_ID=$(echo "${NOWAIT_STATE}" | jq -r '.outputs.Ipv6CountInstanceId // ""')
+IPV6_ADDRESS_INSTANCE_ID=$(echo "${NOWAIT_STATE}" | jq -r '.outputs.Ipv6AddressInstanceId // ""')
+# Issue #5630 (final slice): the Nitro Enclaves instance, for the trap.
+ENCLAVE_INSTANCE_ID=$(echo "${NOWAIT_STATE}" | jq -r '.outputs.EnclaveInstanceId // ""')
+# Issue #5630 (fourth slice): the launch-template instance, its volumes and the
+# template, for the trap.
+LT_INSTANCE_ID=$(echo "${NOWAIT_STATE}" | jq -r '.outputs.LtInstanceId // ""')
+LT_VOLUME_A_ID=$(echo "${NOWAIT_STATE}" | jq -r '.outputs.LtVolumeAId // ""')
+LT_VOLUME_B_ID=$(echo "${NOWAIT_STATE}" | jq -r '.outputs.LtVolumeBId // ""')
+LAUNCH_TEMPLATE_ID=$(echo "${NOWAIT_STATE}" | jq -r '.outputs.LaunchTemplateId // ""')
+# Issue #5630 (fifth slice): the licensed, associated instance, for the trap.
+SSM_INSTANCE_ID=$(echo "${NOWAIT_STATE}" | jq -r '.resources.SsmInstance5630.physicalId // ""')
+SSM_INSTANCE_IDS="${SSM_INSTANCE_ID}"
 # Issue #5445: the fixture CMK exists from this deploy on, so the trap's
 # schedule-key-deletion must be able to reach it from here too.
 EBS_KEY_ARN=$(echo "${NOWAIT_STATE}" | jq -r '.outputs.EbsKeyArn // ""')
@@ -628,6 +796,7 @@ if [ -z "${INSTANCE_ID}" ] || [ "${INSTANCE_ID}" = "null" ]; then
   exit 1
 fi
 echo "    resolved instance id: ${INSTANCE_ID}"
+PLACEMENT_GROUP_NAME=$(echo "${STATE}" | jq -r '.outputs.PlacementGroupName // ""')
 
 # --- Assertions: issue #2039 RunInstances idempotency token -----------------
 # cdkd retries a transient HTTP 500 across a multi-second schedule, so a 500
@@ -917,7 +1086,9 @@ echo "    OK: CreditSpecification.CpuCredits == standard on AWS (CreditSpecifica
 # `Placement.AvailabilityZone`. Compare AWS against the value cdkd recorded in
 # state for THIS instance (the resolved template value) rather than a hardcoded
 # AZ, which would break the moment the fixture's VPC lands elsewhere.
-EXPECTED_AZ=$(echo "${STATE}" | jq -r '[.resources | to_entries[] | select(.value.resourceType == "AWS::EC2::Instance") | .value.properties.AvailabilityZone] | first // ""')
+# Read by logical id: other instances (LtInstance5630 takes its zone from its
+# subnet) declare no AvailabilityZone.
+EXPECTED_AZ=$(echo "${STATE}" | jq -r '.resources.Instance.properties.AvailabilityZone // ""')
 if [ -z "${EXPECTED_AZ}" ] || [ "${EXPECTED_AZ}" = "null" ]; then
   echo "FAIL: state records no AvailabilityZone for the instance — the template must emit it (issue #1276)" >&2
   echo "${STATE}" | jq '.resources'
@@ -955,6 +1126,175 @@ if [ "${ACTUAL_HIBERNATION}" != "true" ]; then
 fi
 echo "    OK: #5630 ${PUBLIC_INSTANCE_ID} launched with CpuOptions 1/1 and hibernation configured"
 
+# Issue #5630 (second slice): SourceDestCheck=false is not a RunInstances input,
+# so cdkd sends it after the launch (Phase 0 sent it to a `pending` instance);
+# a dropped call reads as true, the EC2 default.
+ACTUAL_SDC=$(echo "${INSTANCE}" | jq -r 'if has("SourceDestCheck") then .SourceDestCheck | tostring else "null" end')
+if [ "${ACTUAL_SDC}" != "false" ]; then
+  echo "FAIL: issue #5630 -- SourceDestCheck of ${INSTANCE_ID} is '${ACTUAL_SDC}', expected false (the default is true)" >&2
+  exit 1
+fi
+ACTUAL_PRIVATE_IP=$(echo "${INSTANCE}" | jq -r '.PrivateIpAddress // "null"')
+if [ "${ACTUAL_PRIVATE_IP}" != "10.0.0.200" ]; then
+  echo "FAIL: issue #5630 -- PrivateIpAddress of ${INSTANCE_ID} is '${ACTUAL_PRIVATE_IP}', expected 10.0.0.200 (a dropped one is AWS-assigned)" >&2
+  exit 1
+fi
+EXPECTED_PG="${PLACEMENT_GROUP_NAME}"
+ACTUAL_PG=$(echo "${INSTANCE}" | jq -r '.Placement.GroupName // ""')
+if [ -z "${EXPECTED_PG}" ] || [ "${ACTUAL_PG}" != "${EXPECTED_PG}" ]; then
+  echo "FAIL: issue #5630 -- Placement.GroupName of ${INSTANCE_ID} is '${ACTUAL_PG}', expected the fixture's placement group '${EXPECTED_PG}'" >&2
+  exit 1
+fi
+ACTUAL_TENANCY=$(echo "${INSTANCE}" | jq -r '.Placement.Tenancy // "null"')
+if [ "${ACTUAL_TENANCY}" != "default" ]; then
+  echo "FAIL: issue #5630 -- Placement.Tenancy of ${INSTANCE_ID} is '${ACTUAL_TENANCY}', expected default" >&2
+  exit 1
+fi
+echo "    OK: #5630 ${INSTANCE_ID} has SourceDestCheck=false, PrivateIpAddress 10.0.0.200, placement group ${ACTUAL_PG}, tenancy default"
+# Issue #5630 (third slice): PrivateDnsNameOptions rides RunInstances. Both
+# declared values are the non-default ones (the subnet's default is ip-name,
+# A record off), and a resource-name hostname is the instance id.
+ACTUAL_DNS=$(echo "${INSTANCE}" | jq -r '"\(.PrivateDnsNameOptions.HostnameType // "null")/\(.PrivateDnsNameOptions.EnableResourceNameDnsARecord | if . == null then "null" else tostring end)"')
+if [ "${ACTUAL_DNS}" != "resource-name/true" ]; then
+  echo "FAIL: issue #5630 -- PrivateDnsNameOptions HostnameType/EnableResourceNameDnsARecord of ${INSTANCE_ID} is '${ACTUAL_DNS}', expected resource-name/true (the subnet default is ip-name/false)" >&2
+  exit 1
+fi
+P1_DNS_NAME=$(echo "${INSTANCE}" | jq -r '.PrivateDnsName // ""')
+case "${P1_DNS_NAME}" in
+  "${INSTANCE_ID}".*) ;;
+  *) echo "FAIL: issue #5630 -- PrivateDnsName of ${INSTANCE_ID} is '${P1_DNS_NAME}', expected the resource-name form ${INSTANCE_ID}.<domain>" >&2; exit 1 ;;
+esac
+echo "    OK: #5630 ${INSTANCE_ID} launched with PrivateDnsNameOptions resource-name + A record (${P1_DNS_NAME})"
+# Issue #5630 (third slice): Ipv6AddressCount / Ipv6Addresses ride RunInstances
+# for the two instances in the IPv6 subnet; a dropped one leaves the instance
+# with no IPv6 address (the subnet does not assign one on its own).
+IPV6_COUNT_INSTANCE_ID=$(echo "${STATE}" | jq -r '.outputs.Ipv6CountInstanceId // ""')
+IPV6_ADDRESS_INSTANCE_ID=$(echo "${STATE}" | jq -r '.outputs.Ipv6AddressInstanceId // ""')
+IPV6_EXPECTED=$(echo "${STATE}" | jq -r '.outputs.Ipv6AddressExpected // ""')
+# Kept to prove no later phase replaces them (both properties are create-only).
+P1_IPV6_COUNT_INSTANCE_ID="${IPV6_COUNT_INSTANCE_ID}"
+P1_IPV6_ADDRESS_INSTANCE_ID="${IPV6_ADDRESS_INSTANCE_ID}"
+case "${IPV6_EXPECTED}" in
+  *::77) ;;
+  *) echo "FAIL: issue #5630 -- .outputs.Ipv6AddressExpected is '${IPV6_EXPECTED}', expected <the subnet /64>::77" >&2; exit 1 ;;
+esac
+V6_COUNT_ADDRS=$(aws ec2 describe-instances --instance-ids "${IPV6_COUNT_INSTANCE_ID}" --region "${REGION}" \
+  --query "join(',', sort(Reservations[0].Instances[0].NetworkInterfaces[0].Ipv6Addresses[].Ipv6Address || \`[]\`))" \
+  --output text 2>&1) \
+  || V6_COUNT_ADDRS="<describe-failed: $(sanitize_aws_output "${V6_COUNT_ADDRS}")>"
+case "${V6_COUNT_ADDRS}" in
+  *:*,*|""|"<"*|None) echo "FAIL: issue #5630 -- ${IPV6_COUNT_INSTANCE_ID} (Ipv6AddressCount 1) holds IPv6 addresses '${V6_COUNT_ADDRS}', expected exactly one" >&2; exit 1 ;;
+  *:*) ;;
+  *) echo "FAIL: issue #5630 -- ${IPV6_COUNT_INSTANCE_ID} (Ipv6AddressCount 1) holds IPv6 addresses '${V6_COUNT_ADDRS}', expected exactly one" >&2; exit 1 ;;
+esac
+V6_FIXED_ADDRS=$(aws ec2 describe-instances --instance-ids "${IPV6_ADDRESS_INSTANCE_ID}" --region "${REGION}" \
+  --query "join(',', sort(Reservations[0].Instances[0].NetworkInterfaces[0].Ipv6Addresses[].Ipv6Address || \`[]\`))" \
+  --output text 2>&1) \
+  || V6_FIXED_ADDRS="<describe-failed: $(sanitize_aws_output "${V6_FIXED_ADDRS}")>"
+# Compared in canonical form: the expected value is built from uncompressed
+# hextets (`<h1>:<h2>:<h3>:0::77` when the fourth is zero), while EC2 reports
+# RFC 5952 compression.
+canonical_v6() { python3 -c 'import ipaddress, sys; print(ipaddress.ip_address(sys.argv[1]))' "$1" 2>/dev/null || printf '<not an address: %s>' "$1"; }
+if [ "$(canonical_v6 "${V6_FIXED_ADDRS}")" != "$(canonical_v6 "${IPV6_EXPECTED}")" ]; then
+  echo "FAIL: issue #5630 -- ${IPV6_ADDRESS_INSTANCE_ID} (Ipv6Addresses ${IPV6_EXPECTED}) holds IPv6 addresses '${V6_FIXED_ADDRS}'" >&2
+  exit 1
+fi
+echo "    OK: #5630 Ipv6AddressCount gave ${IPV6_COUNT_INSTANCE_ID} ${V6_COUNT_ADDRS}; Ipv6Addresses gave ${IPV6_ADDRESS_INSTANCE_ID} ${V6_FIXED_ADDRS}"
+# Issue #5630 (final slice): EnclaveOptions rides RunInstances on the SDK route.
+# Before the wiring it was SDK-unwired, so the resource went to Cloud Control
+# (which also enables enclaves): the route check is the discriminating one,
+# and the readback proves the value reached EC2.
+ENCLAVE_INSTANCE_ID=$(echo "${STATE}" | jq -r '.outputs.EnclaveInstanceId // ""')
+P1_ENCLAVE_INSTANCE_ID="${ENCLAVE_INSTANCE_ID}"
+ENCLAVE_ROUTE=$(echo "${STATE}" | jq -r '.resources.EnclaveInstance5630.provisionedBy // "missing"')
+if [ "${ENCLAVE_ROUTE}" != "sdk" ]; then
+  echo "FAIL: issue #5630 -- EnclaveInstance5630 is provisionedBy '${ENCLAVE_ROUTE}', expected sdk (EnclaveOptions must not route the instance to Cloud Control)" >&2
+  exit 1
+fi
+ENCLAVE_ENABLED=$(aws ec2 describe-instances --instance-ids "${ENCLAVE_INSTANCE_ID}" --region "${REGION}" \
+  --query 'Reservations[0].Instances[0].EnclaveOptions.Enabled' --output text 2>&1) \
+  || ENCLAVE_ENABLED="<describe-failed: $(sanitize_aws_output "${ENCLAVE_ENABLED}")>"
+if [ "${ENCLAVE_ENABLED}" != "True" ]; then
+  echo "FAIL: issue #5630 -- EnclaveOptions.Enabled of ${ENCLAVE_INSTANCE_ID} reads '${ENCLAVE_ENABLED}', expected True" >&2
+  exit 1
+fi
+echo "    OK: #5630 ${ENCLAVE_INSTANCE_ID} launched on the SDK route with Nitro Enclaves enabled"
+# PropagateTagsToVolumeOnCreation: RunInstances tags BOTH block-device volumes
+# (root /dev/xvda and data /dev/sdf) with the instance's tag. Count the volume
+# ROWS carrying it, never a length(), and require the attached total too.
+PROPAGATE_VOLUMES=$(aws ec2 describe-volumes --region "${REGION}" \
+  --filters "Name=attachment.instance-id,Values=${PUBLIC_INSTANCE_ID}" \
+  --query 'Volumes[].[VolumeId, join(`,`, Tags[?Key==`Cdkd5630Propagate`].Value || `[]`)]' \
+  --output text 2>&1) || {
+  echo "FAIL: issue #5630 -- describe-volumes for ${PUBLIC_INSTANCE_ID} failed: $(sanitize_aws_output "${PROPAGATE_VOLUMES}")" >&2
+  exit 1
+}
+PROPAGATE_TOTAL=$(printf '%s\n' "${PROPAGATE_VOLUMES}" | awk 'NF>0' | wc -l | tr -d ' ')
+PROPAGATE_TAGGED=$(printf '%s\n' "${PROPAGATE_VOLUMES}" | awk '$2=="volume-tag"' | wc -l | tr -d ' ')
+if [ "${PROPAGATE_TOTAL}" != "2" ] || [ "${PROPAGATE_TAGGED}" != "2" ]; then
+  echo "FAIL: issue #5630 -- ${PROPAGATE_TAGGED} of ${PROPAGATE_TOTAL} volumes of ${PUBLIC_INSTANCE_ID} carry Cdkd5630Propagate=volume-tag, expected 2 of 2 (PropagateTagsToVolumeOnCreation):" >&2
+  printf '%s\n' "${PROPAGATE_VOLUMES}" >&2
+  exit 1
+fi
+echo "    OK: #5630 both volumes of ${PUBLIC_INSTANCE_ID} carry the propagated instance tag"
+
+# Issue #5630 (fourth slice): LtInstance5630 launched from LaunchTemplate5630
+# (it declares no ImageId / InstanceType of its own). EC2 tags an instance
+# launched from a template with `aws:ec2launchtemplate:id`, and gives it the
+# template's instance tag: neither exists when RunInstances dropped the
+# LaunchTemplate (which also fails the launch for want of an ImageId). Phase 0
+# created it under --no-wait, so the /dev/sdf attachment read here also proves
+# the declared Volumes made the create wait for `running` and attach (Phase 1
+# changes nothing on it).
+P1_LT_INSTANCE_ID=$(echo "${STATE}" | jq -r '.outputs.LtInstanceId // ""')
+LAUNCH_TEMPLATE_ID=$(echo "${STATE}" | jq -r '.outputs.LaunchTemplateId // ""')
+LT_VOLUME_A_ID=$(echo "${STATE}" | jq -r '.outputs.LtVolumeAId // ""')
+LT_VOLUME_B_ID=$(echo "${STATE}" | jq -r '.outputs.LtVolumeBId // ""')
+LT_INSTANCE_ID="${P1_LT_INSTANCE_ID}"
+case "${LT_INSTANCE_ID}|${LAUNCH_TEMPLATE_ID}|${LT_VOLUME_A_ID}|${LT_VOLUME_B_ID}" in
+  i-*"|"lt-*"|"vol-*"|"vol-*) ;;
+  *) echo "FAIL: issue #5630 -- outputs LtInstanceId/LaunchTemplateId/LtVolumeAId/LtVolumeBId are '${LT_INSTANCE_ID}|${LAUNCH_TEMPLATE_ID}|${LT_VOLUME_A_ID}|${LT_VOLUME_B_ID}'" >&2; exit 1 ;;
+esac
+LT_SUMMARY=$(aws ec2 describe-instances --instance-ids "${LT_INSTANCE_ID}" --region "${REGION}" \
+  --query 'Reservations[0].Instances[0].[InstanceType, Tags[?Key==`aws:ec2launchtemplate:id`].Value | [0], Tags[?Key==`Cdkd5630Lt`].Value | [0]]' \
+  --output text 2>&1) \
+  || LT_SUMMARY="<describe-failed: $(sanitize_aws_output "${LT_SUMMARY}")>"
+LT_SUMMARY=$(printf '%s' "${LT_SUMMARY}" | tr '\t' '|')
+if [ "${LT_SUMMARY}" != "t3.nano|${LAUNCH_TEMPLATE_ID}|from-template" ]; then
+  echo "FAIL: issue #5630 -- ${LT_INSTANCE_ID} reads InstanceType|aws:ec2launchtemplate:id|Cdkd5630Lt '${LT_SUMMARY}', expected 't3.nano|${LAUNCH_TEMPLATE_ID}|from-template'; the LaunchTemplate did not reach RunInstances" >&2
+  exit 1
+fi
+lt_volume_attachment() { # usage: lt_volume_attachment <volume-id> -> "<state>|<instance>|<device>|<attach state>"
+  local out
+  out=$(aws ec2 describe-volumes --volume-ids "$1" --region "${REGION}" \
+    --query 'Volumes[0].[State, Attachments[0].InstanceId, Attachments[0].Device, Attachments[0].State]' \
+    --output text) || return 1  # the CLI's own error stays on stderr
+  printf '%s' "${out}" | tr '\t' '|'
+}
+P1_VOL_A=$(lt_volume_attachment "${LT_VOLUME_A_ID}") || P1_VOL_A="<describe-failed>"
+P1_VOL_B=$(lt_volume_attachment "${LT_VOLUME_B_ID}") || P1_VOL_B="<describe-failed>"
+if [ "${P1_VOL_A}" != "in-use|${LT_INSTANCE_ID}|/dev/sdf|attached" ] || [ "${P1_VOL_B}" != "available|None|None|None" ]; then
+  echo "FAIL: issue #5630 -- volume A ${LT_VOLUME_A_ID} reads '${P1_VOL_A}' (expected in-use|${LT_INSTANCE_ID}|/dev/sdf|attached) and volume B ${LT_VOLUME_B_ID} '${P1_VOL_B}' (expected available|None|None|None); the declared Volumes entry was not attached" >&2
+  exit 1
+fi
+echo "    OK: #5630 ${LT_INSTANCE_ID} launched from ${LAUNCH_TEMPLATE_ID} (t3.nano, template tag) with volume ${LT_VOLUME_A_ID} attached at /dev/sdf"
+OBSERVED_LT_VOLUMES=$(echo "${STATE}" | jq -c '.resources.LtInstance5630.observedProperties.Volumes // "<absent>"')
+if [ "${OBSERVED_LT_VOLUMES}" != "[{\"Device\":\"/dev/sdf\",\"VolumeId\":\"${LT_VOLUME_A_ID}\"}]" ]; then
+  echo "FAIL: issue #5630 -- observedProperties.Volumes of LtInstance5630 is '${OBSERVED_LT_VOLUMES}', expected the /dev/sdf entry for ${LT_VOLUME_A_ID} (readCurrentState did not read Volumes back)" >&2
+  exit 1
+fi
+echo "    OK: #5630 observedProperties.Volumes recorded on LtInstance5630"
+
+# Issue #5630 (third slice): the deploy-time readback recorded the hostname
+# options in the instance's observedProperties, so the drift arm below compares
+# a real baseline under PrivateDnsNameOptions rather than an absent key.
+OBSERVED_DNS=$(echo "${STATE}" | jq -r '.resources.Instance.observedProperties.PrivateDnsNameOptions.HostnameType // "<absent>"')
+if [ "${OBSERVED_DNS}" != "resource-name" ]; then
+  echo "FAIL: issue #5630 -- observedProperties.PrivateDnsNameOptions.HostnameType of Instance is '${OBSERVED_DNS}', expected resource-name (readCurrentState did not record the hostname options)" >&2
+  exit 1
+fi
+echo "    OK: #5630 observedProperties.PrivateDnsNameOptions.HostnameType == resource-name on Instance"
+
 # Issue #5630: `cdkd drift` reads the three properties back. Both instances
 # must be COMPARED (never drift unknown), and neither may report drift under
 # them; drift elsewhere on an instance is out of this arm's scope.
@@ -963,9 +1303,9 @@ set +e
 node "${LOCAL_DIST}" drift "${STACK}" --state-bucket "${STATE_BUCKET}" --region "${REGION}" --json >"${DRIFT_JSON}"
 DRIFT_RC=$?
 set -e
-for lid in Instance PublicInstance; do
+for lid in Instance PublicInstance LtInstance5630; do
   COMPARED=$(jq --arg l "${lid}" '[(.[].clean[], .[].drifted[]) | select(.logicalId == $l)] | length' "${DRIFT_JSON}") || COMPARED="?"
-  BACKFILL_DRIFT=$(jq -r --arg l "${lid}" '[.[].drifted[] | select(.logicalId == $l) | .changes[].path | select(test("^(CpuOptions|HibernationOptions|InstanceInitiatedShutdownBehavior)(\\.|$)"))] | join(",")' "${DRIFT_JSON}") || BACKFILL_DRIFT="?"
+  BACKFILL_DRIFT=$(jq -r --arg l "${lid}" '[.[].drifted[] | select(.logicalId == $l) | .changes[].path | select(test("^(CpuOptions|HibernationOptions|InstanceInitiatedShutdownBehavior|SourceDestCheck|Tenancy|PlacementGroupName|PrivateIpAddress|PrivateDnsNameOptions|Volumes)(\\.|$)"))] | join(",")' "${DRIFT_JSON}") || BACKFILL_DRIFT="?"
   if [ "${COMPARED}" != "1" ] || [ -n "${BACKFILL_DRIFT}" ]; then
     echo "FAIL: issue #5630 -- cdkd drift on ${lid}: compared=${COMPARED} drifted paths under the backfilled properties='${BACKFILL_DRIFT}' (rc=${DRIFT_RC}):" >&2
     cat "${DRIFT_JSON}" >&2
@@ -973,7 +1313,7 @@ for lid in Instance PublicInstance; do
   fi
 done
 rm -f "${DRIFT_JSON}"
-echo "    OK: #5630 both instances compared by cdkd drift, no drift under CpuOptions / HibernationOptions / InstanceInitiatedShutdownBehavior"
+echo "    OK: #5630 the three instances compared by cdkd drift, no drift under CpuOptions / HibernationOptions / InstanceInitiatedShutdownBehavior / SourceDestCheck / Tenancy / PlacementGroupName / PrivateIpAddress / PrivateDnsNameOptions / Volumes"
 
 # --- Phase 1b: the instance identity read (go-to-k/cdkd#4606) --------------
 # A successful deploy deletes a journaled failed-CREATE instance only when
@@ -1389,6 +1729,28 @@ echo "==> Phase 1g: DisableApiTermination declared true again (issue #1160)"
 removal_deploy P1G_OUTPUT ok CDKD_TEST_REMOVAL=true CDKD_TEST_IP_READER=true
 poll_until "termination protection after DisableApiTermination: true" "True" read_dat
 echo "    OK: explicit DisableApiTermination true applied; the destroy below meets a protected instance"
+# Issue #5630 (third slice): the PrivateDnsName reader exists from this deploy
+# on, holding the resource-name form, so Phase 1h's check below proves it was
+# PROMOTED rather than created with the new name.
+P1G_STATE=$(aws s3 cp "s3://${STATE_BUCKET}/${STATE_KEY}" - 2>&1) || {
+  echo "FAIL: issue #5630 -- could not read the state after the Phase 1g deploy: $(sanitize_aws_output "${P1G_STATE}")" >&2
+  exit 1
+}
+P1G_DNS_READER=$(echo "${P1G_STATE}" | jq -r '.outputs.DnsReaderParamName // ""')
+if [ -z "${P1G_DNS_READER}" ]; then
+  echo "FAIL: issue #5630 -- .outputs.DnsReaderParamName is missing after Phase 1g" >&2
+  exit 1
+fi
+P1G_DNS_READER_VALUE=$(aws ssm get-parameter --name "${P1G_DNS_READER}" --region "${REGION}" \
+  --query 'Parameter.Value' --output text 2>&1) || {
+  echo "FAIL: issue #5630 -- get-parameter ${P1G_DNS_READER} failed: $(sanitize_aws_output "${P1G_DNS_READER_VALUE}")" >&2
+  exit 1
+}
+if [ "${P1G_DNS_READER_VALUE}" != "${P1_DNS_NAME}" ]; then
+  echo "FAIL: issue #5630 -- SSM parameter ${P1G_DNS_READER} (Fn::GetAtt Instance.PrivateDnsName) is '${P1G_DNS_READER_VALUE}' after Phase 1g, expected the resource-name form '${P1_DNS_NAME}'" >&2
+  exit 1
+fi
+echo "    OK: #5630 the PrivateDnsName reader holds ${P1G_DNS_READER_VALUE} before the hostname change"
 
 # Phase 1h (issue #5446): InstanceType t3.micro -> t3.small, SecurityGroupIds
 # moved to the stack's second group, and UserData added, in ONE deploy.
@@ -1449,6 +1811,18 @@ if [ "${P1H_USERDATA}" != "${P1H_WANT_USERDATA}" ]; then
   exit 1
 fi
 echo "    OK: #5446 same instance ${INSTANCE_ID} is t3.small, in ${UPDATE_SG_ID} only, running, with the template's user data"
+# go-to-k/cdkd#6754: the drift readback now returns a declared UserData, so
+# the capture right after this update records it in the drift baseline, equal
+# to the base64 text the template declares and EC2 stores. Before #6754 the
+# baseline had no UserData at all; a spelling that differed would be drift on
+# every later run.
+P1H_OBSERVED_USERDATA=$(echo "${P1H_STATE}" | jq -r --arg pid "${INSTANCE_ID}" \
+  '[.resources[] | select(.resourceType == "AWS::EC2::Instance" and .physicalId == $pid) | .observedProperties.UserData // "<absent>"] | first // "<no record>"')
+if [ "${P1H_OBSERVED_USERDATA}" != "${P1H_WANT_USERDATA}" ]; then
+  echo "FAIL: go-to-k/cdkd#6754 -- instance ${INSTANCE_ID}'s drift baseline UserData is '${P1H_OBSERVED_USERDATA}', expected '${P1H_WANT_USERDATA}' (the template's and EC2's value)" >&2
+  exit 1
+fi
+echo "    OK: #6754 the drift baseline reads the instance's UserData back as declared"
 # Issue #5630: the same deploy changes InstanceInitiatedShutdownBehavior
 # terminate -> stop; the instance id check above proves it was in place.
 P1H_SHUTDOWN=$(aws ec2 describe-instance-attribute --instance-id "${INSTANCE_ID}" \
@@ -1460,6 +1834,62 @@ if [ "${P1H_SHUTDOWN}" != "stop" ]; then
   exit 1
 fi
 echo "    OK: #5630 InstanceInitiatedShutdownBehavior changed terminate -> stop in place on ${INSTANCE_ID}"
+# go-to-k/cdkd#7023: the same deploy turns EbsOptimized true -> false. Before
+# the fix cdkd replaced the instance for it (the instance id check above fails
+# then); CloudFormation stops and starts the same instance.
+P1H_EBS=$(echo "${P1H_INSTANCE}" | jq -r 'if has("EbsOptimized") then (.EbsOptimized | tostring) else "<absent>" end')
+if [ "${P1H_EBS}" != "false" ]; then
+  echo "FAIL: issue #7023 -- EbsOptimized of ${INSTANCE_ID} is '${P1H_EBS}' after the Phase 1h update, expected false" >&2
+  exit 1
+fi
+echo "    OK: #7023 EbsOptimized changed true -> false in place on ${INSTANCE_ID}"
+# Issue #5630 (second slice): Phase 1h's template no longer declares
+# SourceDestCheck; CloudFormation sets a removed one back to true in place
+# (measured, us-east-1), and the instance id check above proves it was in place.
+P1H_SDC=$(echo "${P1H_INSTANCE}" | jq -r 'if has("SourceDestCheck") then .SourceDestCheck | tostring else "null" end')
+if [ "${P1H_SDC}" != "true" ]; then
+  echo "FAIL: issue #5630 -- SourceDestCheck of ${INSTANCE_ID} is '${P1H_SDC}' after Phase 1h removed it, expected true (CloudFormation resets a removed one)" >&2
+  exit 1
+fi
+echo "    OK: #5630 a removed SourceDestCheck went back to true in place on ${INSTANCE_ID}"
+# Issue #5630 (third slice): the same deploy changes PrivateDnsNameOptions
+# resource-name/true -> ip-name/false. CloudFormation keeps the instance (the
+# id check above), turning the A record off in place and changing the hostname
+# type with a stop and a start; EC2 refuses a HostnameType on a running
+# instance, so one sent outside the stopped window fails this deploy.
+P1H_DNS=$(echo "${P1H_INSTANCE}" | jq -r '"\(.PrivateDnsNameOptions.HostnameType // "null")/\(.PrivateDnsNameOptions.EnableResourceNameDnsARecord | if . == null then "null" else tostring end)"')
+if [ "${P1H_DNS}" != "ip-name/false" ]; then
+  echo "FAIL: issue #5630 -- PrivateDnsNameOptions HostnameType/EnableResourceNameDnsARecord of ${INSTANCE_ID} is '${P1H_DNS}' after Phase 1h, expected ip-name/false" >&2
+  exit 1
+fi
+P1H_DNS_NAME=$(echo "${P1H_INSTANCE}" | jq -r '.PrivateDnsName // ""')
+case "${P1H_DNS_NAME}" in
+  ip-*) ;;
+  *) echo "FAIL: issue #5630 -- PrivateDnsName of ${INSTANCE_ID} is '${P1H_DNS_NAME}' after Phase 1h, expected the ip-name form ip-<address>.<domain>" >&2; exit 1 ;;
+esac
+echo "    OK: #5630 PrivateDnsNameOptions changed to ip-name/false in place on ${INSTANCE_ID} (${P1H_DNS_NAME})"
+# Issue #5630 (fourth slice): Phase 1h swapped LtInstance5630's Volumes entry
+# (volume A at /dev/sdf -> volume B at /dev/sdg). CloudFormation detaches A
+# and attaches B on the SAME instance (measured); before the wiring the entry
+# list was the Cloud Control route's, and an SDK-route drop would leave A
+# attached and B available.
+P1H_LT_INSTANCE_ID=$(echo "${P1H_STATE}" | jq -r '.outputs.LtInstanceId // ""')
+if [ "${P1H_LT_INSTANCE_ID}" != "${P1_LT_INSTANCE_ID}" ]; then
+  echo "FAIL: issue #5630 -- .outputs.LtInstanceId is '${P1H_LT_INSTANCE_ID}' after Phase 1h, expected the same instance ${P1_LT_INSTANCE_ID}; a Volumes change is in place" >&2
+  exit 1
+fi
+P1H_VOL_A=$(lt_volume_attachment "${LT_VOLUME_A_ID}") || P1H_VOL_A="<describe-failed>"
+P1H_VOL_B=$(lt_volume_attachment "${LT_VOLUME_B_ID}") || P1H_VOL_B="<describe-failed>"
+if [ "${P1H_VOL_A}" != "available|None|None|None" ] || [ "${P1H_VOL_B}" != "in-use|${LT_INSTANCE_ID}|/dev/sdg|attached" ]; then
+  echo "FAIL: issue #5630 -- after Phase 1h volume A ${LT_VOLUME_A_ID} reads '${P1H_VOL_A}' (expected available|None|None|None) and volume B ${LT_VOLUME_B_ID} '${P1H_VOL_B}' (expected in-use|${LT_INSTANCE_ID}|/dev/sdg|attached)" >&2
+  exit 1
+fi
+P1H_LT_ROUTE=$(echo "${P1H_STATE}" | jq -r '.resources.LtInstance5630.provisionedBy // "sdk"')
+if [ "${P1H_LT_ROUTE}" != "sdk" ]; then
+  echo "FAIL: issue #5630 -- LtInstance5630 is provisionedBy '${P1H_LT_ROUTE}' after Phase 1h, expected sdk" >&2
+  exit 1
+fi
+echo "    OK: #5630 Volumes swap on ${LT_INSTANCE_ID}: ${LT_VOLUME_A_ID} detached, ${LT_VOLUME_B_ID} attached at /dev/sdg, same instance, SDK route"
 # The stop/start gives the instance (no Elastic IP) a new public address. The
 # update records it, so the `PublicIp` Output (Fn::GetAtt Instance.PublicIp)
 # must read the NEW live address, not the one the instance had before.
@@ -1496,6 +1926,513 @@ if [ "${P1H_IP_AFTER}" = "${P1H_IP_BEFORE}" ]; then
 else
   echo "    OK: #5446 the PublicIp reader (SSM parameter) followed the stop/start to ${IP_READER_VALUE}"
 fi
+
+# Issue #5630 (third slice): the RESOURCE reader of Fn::GetAtt
+# Instance.PrivateDnsName (Phase 1g created it, while the name was the
+# resource-name form) must be promoted by Phase 1h and carry the new name.
+DNS_READER_NAME=$(echo "${P1H_STATE}" | jq -r '.outputs.DnsReaderParamName // ""')
+if [ -z "${DNS_READER_NAME}" ]; then
+  echo "FAIL: issue #5630 -- .outputs.DnsReaderParamName is missing; Phase 1g should have created the PrivateDnsName reader" >&2
+  exit 1
+fi
+DNS_READER_VALUE=$(aws ssm get-parameter --name "${DNS_READER_NAME}" --region "${REGION}" \
+  --query 'Parameter.Value' --output text 2>&1) || {
+  echo "FAIL: issue #5630 -- get-parameter ${DNS_READER_NAME} failed: $(sanitize_aws_output "${DNS_READER_VALUE}")" >&2
+  exit 1
+}
+if [ "${DNS_READER_VALUE}" != "${P1H_DNS_NAME}" ] || [ "${DNS_READER_VALUE}" = "${P1G_DNS_READER_VALUE}" ]; then
+  echo "FAIL: issue #5630 -- SSM parameter ${DNS_READER_NAME} (Fn::GetAtt Instance.PrivateDnsName) is '${DNS_READER_VALUE}' after Phase 1h, expected the live name '${P1H_DNS_NAME}' (before: ${P1_DNS_NAME}); the reader was not promoted" >&2
+  exit 1
+fi
+echo "    OK: #5630 the PrivateDnsName reader (SSM parameter) followed the hostname change ${P1_DNS_NAME} -> ${DNS_READER_VALUE}"
+
+# Read the main instance's launch time, state, hostname options and DNS name.
+read_dns_snapshot() {
+  aws ec2 describe-instances --instance-ids "${INSTANCE_ID}" --region "${REGION}" \
+    --query 'Reservations[0].Instances[0].{t:LaunchTime,s:State.Name,h:PrivateDnsNameOptions.HostnameType,a:PrivateDnsNameOptions.EnableResourceNameDnsARecord,n:PrivateDnsName}' \
+    --output json
+}
+
+# Phase 1i (issue #5630, third slice): ONLY the A-record flag changes
+# (false -> true, HostnameType stays ip-name). CloudFormation applies it in
+# place with no stop (measured), so the instance keeps its launch time and
+# stays running, and ModifyPrivateDnsNameOptions is sent to a RUNNING instance.
+echo "==> Phase 1i: PrivateDnsNameOptions flag-only change, in place with no stop (issue #5630)"
+P1I_BEFORE=$(read_dns_snapshot 2>&1) || {
+  echo "FAIL: issue #5630 -- describe-instances ${INSTANCE_ID} failed before Phase 1i: $(sanitize_aws_output "${P1I_BEFORE}")" >&2
+  exit 1
+}
+removal_deploy P1I_OUTPUT ok CDKD_TEST_REMOVAL=true CDKD_TEST_UPDATE_5446=true CDKD_TEST_IP_READER=true CDKD_TEST_DNS_5630=flag
+P1I_AFTER=$(read_dns_snapshot 2>&1) || {
+  echo "FAIL: issue #5630 -- describe-instances ${INSTANCE_ID} failed after Phase 1i: $(sanitize_aws_output "${P1I_AFTER}")" >&2
+  exit 1
+}
+P1I_STATE=$(aws s3 cp "s3://${STATE_BUCKET}/${STATE_KEY}" - 2>&1) || {
+  echo "FAIL: issue #5630 -- could not read the state after Phase 1i: $(sanitize_aws_output "${P1I_STATE}")" >&2
+  exit 1
+}
+P1I_STATE_ID=$(echo "${P1I_STATE}" | jq -r '.outputs.InstanceId // ""')
+if [ "${P1I_STATE_ID}" != "${INSTANCE_ID}" ]; then
+  echo "FAIL: issue #5630 -- .outputs.InstanceId is '${P1I_STATE_ID}' after Phase 1i, expected the same instance ${INSTANCE_ID}" >&2
+  exit 1
+fi
+P1I_SUMMARY=$(echo "${P1I_AFTER}" | jq -r '"\(.s)/\(.h)/\(.a | if . == null then "null" else tostring end)"')
+if [ "${P1I_SUMMARY}" != "running/ip-name/true" ]; then
+  echo "FAIL: issue #5630 -- state/HostnameType/EnableResourceNameDnsARecord of ${INSTANCE_ID} is '${P1I_SUMMARY}' after Phase 1i, expected running/ip-name/true" >&2
+  exit 1
+fi
+P1I_T_BEFORE=$(echo "${P1I_BEFORE}" | jq -r '.t // ""')
+P1I_T_AFTER=$(echo "${P1I_AFTER}" | jq -r '.t // ""')
+if [ -z "${P1I_T_BEFORE}" ] || [ "${P1I_T_AFTER}" != "${P1I_T_BEFORE}" ]; then
+  echo "FAIL: issue #5630 -- LaunchTime of ${INSTANCE_ID} moved '${P1I_T_BEFORE}' -> '${P1I_T_AFTER}' in Phase 1i; a flag-only PrivateDnsNameOptions change must not stop the instance" >&2
+  exit 1
+fi
+echo "    OK: #5630 EnableResourceNameDnsARecord turned on in place on ${INSTANCE_ID} (no stop, LaunchTime ${P1I_T_AFTER})"
+
+# Issue #5630 (fourth slice): Phase 1i also moved volume B from /dev/sdg to
+# /dev/sdh on LtInstance5630. The same volume must be detached and then
+# re-attached (EC2 refuses the attach while the detach is still running), on
+# the same instance.
+P1I_LT_INSTANCE_ID=$(echo "${P1I_STATE}" | jq -r '.outputs.LtInstanceId // ""')
+P1I_VOL_B=$(lt_volume_attachment "${LT_VOLUME_B_ID}") || P1I_VOL_B="<describe-failed>"
+if [ "${P1I_LT_INSTANCE_ID}" != "${P1_LT_INSTANCE_ID}" ] || [ "${P1I_VOL_B}" != "in-use|${LT_INSTANCE_ID}|/dev/sdh|attached" ]; then
+  echo "FAIL: issue #5630 -- after Phase 1i LtInstanceId is '${P1I_LT_INSTANCE_ID}' (expected ${P1_LT_INSTANCE_ID}) and volume B ${LT_VOLUME_B_ID} reads '${P1I_VOL_B}' (expected in-use|${LT_INSTANCE_ID}|/dev/sdh|attached); the Device change was not applied" >&2
+  exit 1
+fi
+echo "    OK: #5630 volume ${LT_VOLUME_B_ID} moved /dev/sdg -> /dev/sdh on the same instance ${LT_INSTANCE_ID}"
+
+# Phase 1j (issue #5630, third slice): ONLY HostnameType changes
+# (ip-name -> resource-name, the flag stays true), so PrivateDnsNameOptions
+# alone takes the stop and the start CloudFormation applies it with
+# (measured): same instance, a new launch time, the resource-name DNS name.
+echo "==> Phase 1j: PrivateDnsNameOptions HostnameType-only change, with a stop and a start (issue #5630)"
+removal_deploy P1J_OUTPUT ok CDKD_TEST_REMOVAL=true CDKD_TEST_UPDATE_5446=true CDKD_TEST_IP_READER=true CDKD_TEST_DNS_5630=hostname
+P1J_AFTER=$(read_dns_snapshot 2>&1) || {
+  echo "FAIL: issue #5630 -- describe-instances ${INSTANCE_ID} failed after Phase 1j: $(sanitize_aws_output "${P1J_AFTER}")" >&2
+  exit 1
+}
+P1J_STATE=$(aws s3 cp "s3://${STATE_BUCKET}/${STATE_KEY}" - 2>&1) || {
+  echo "FAIL: issue #5630 -- could not read the state after Phase 1j: $(sanitize_aws_output "${P1J_STATE}")" >&2
+  exit 1
+}
+P1J_STATE_ID=$(echo "${P1J_STATE}" | jq -r '.outputs.InstanceId // ""')
+if [ "${P1J_STATE_ID}" != "${INSTANCE_ID}" ]; then
+  echo "FAIL: issue #5630 -- .outputs.InstanceId is '${P1J_STATE_ID}' after Phase 1j, expected the same instance ${INSTANCE_ID}; CloudFormation changes HostnameType in place" >&2
+  exit 1
+fi
+P1J_SUMMARY=$(echo "${P1J_AFTER}" | jq -r '"\(.s)/\(.h)/\(.a | if . == null then "null" else tostring end)"')
+if [ "${P1J_SUMMARY}" != "running/resource-name/true" ]; then
+  echo "FAIL: issue #5630 -- state/HostnameType/EnableResourceNameDnsARecord of ${INSTANCE_ID} is '${P1J_SUMMARY}' after Phase 1j, expected running/resource-name/true" >&2
+  exit 1
+fi
+P1J_T_AFTER=$(echo "${P1J_AFTER}" | jq -r '.t // ""')
+if [ -z "${P1J_T_AFTER}" ] || [ "${P1J_T_AFTER}" = "${P1I_T_AFTER}" ]; then
+  echo "FAIL: issue #5630 -- LaunchTime of ${INSTANCE_ID} is '${P1J_T_AFTER}' after Phase 1j, the same as before (${P1I_T_AFTER}); the HostnameType change was not applied with a stop and a start" >&2
+  exit 1
+fi
+P1J_DNS_NAME=$(echo "${P1J_AFTER}" | jq -r '.n // ""')
+case "${P1J_DNS_NAME}" in
+  "${INSTANCE_ID}".*) ;;
+  *) echo "FAIL: issue #5630 -- PrivateDnsName of ${INSTANCE_ID} is '${P1J_DNS_NAME}' after Phase 1j, expected the resource-name form ${INSTANCE_ID}.<domain>" >&2; exit 1 ;;
+esac
+P1J_READER_VALUE=$(aws ssm get-parameter --name "${DNS_READER_NAME}" --region "${REGION}" \
+  --query 'Parameter.Value' --output text 2>&1) || {
+  echo "FAIL: issue #5630 -- get-parameter ${DNS_READER_NAME} failed after Phase 1j: $(sanitize_aws_output "${P1J_READER_VALUE}")" >&2
+  exit 1
+}
+if [ "${P1J_READER_VALUE}" != "${P1J_DNS_NAME}" ]; then
+  echo "FAIL: issue #5630 -- SSM parameter ${DNS_READER_NAME} is '${P1J_READER_VALUE}' after Phase 1j, expected the live name '${P1J_DNS_NAME}'; the reader was not promoted" >&2
+  exit 1
+fi
+echo "    OK: #5630 HostnameType alone stopped and restarted ${INSTANCE_ID} (LaunchTime ${P1I_T_AFTER} -> ${P1J_T_AFTER}); name ${P1J_DNS_NAME}, reader followed"
+
+# Issue #5630 (third slice): Ipv6AddressCount / Ipv6Addresses are create-only,
+# and no phase changed them, so both instances must still be the Phase 1 ones.
+IPV6_COUNT_INSTANCE_ID=$(echo "${P1J_STATE}" | jq -r '.outputs.Ipv6CountInstanceId // ""')
+IPV6_ADDRESS_INSTANCE_ID=$(echo "${P1J_STATE}" | jq -r '.outputs.Ipv6AddressInstanceId // ""')
+if [ "${IPV6_COUNT_INSTANCE_ID}" != "${P1_IPV6_COUNT_INSTANCE_ID}" ] || [ "${IPV6_ADDRESS_INSTANCE_ID}" != "${P1_IPV6_ADDRESS_INSTANCE_ID}" ]; then
+  echo "FAIL: issue #5630 -- the IPv6 instances are '${IPV6_COUNT_INSTANCE_ID}' / '${IPV6_ADDRESS_INSTANCE_ID}' after the update phases, expected the Phase 1 ones '${P1_IPV6_COUNT_INSTANCE_ID}' / '${P1_IPV6_ADDRESS_INSTANCE_ID}' (a spurious create-only replacement)" >&2
+  exit 1
+fi
+echo "    OK: #5630 the IPv6 instances were not replaced by the update phases"
+# Issue #5630 (final slice): EnclaveOptions is create-only and no phase changed
+# it; a changed id means its recorded value compared unequal to the template's.
+ENCLAVE_INSTANCE_ID=$(echo "${P1J_STATE}" | jq -r '.outputs.EnclaveInstanceId // ""')
+if [ "${ENCLAVE_INSTANCE_ID}" != "${P1_ENCLAVE_INSTANCE_ID}" ]; then
+  echo "FAIL: issue #5630 -- the enclave instance is '${ENCLAVE_INSTANCE_ID}' after the update phases, expected the Phase 1 one '${P1_ENCLAVE_INSTANCE_ID}' (a spurious create-only replacement)" >&2
+  exit 1
+fi
+echo "    OK: #5630 the enclave instance was not replaced by the update phases"
+
+# Phase 1k (issue #5630, fourth slice): ONE deploy removes LtInstance5630's
+# Volumes property AND volume B (the volume it lists) from the template. As in
+# CloudFormation (measured), the removal detaches every listed volume on the
+# same instance; cdkd runs every update before any delete, so B's delete meets
+# a detached volume rather than VolumeInUse.
+echo "==> Phase 1k: remove the Volumes property and the volume it lists, in one deploy (issue #5630)"
+removal_deploy P1K_OUTPUT ok CDKD_TEST_REMOVAL=true CDKD_TEST_UPDATE_5446=true CDKD_TEST_IP_READER=true CDKD_TEST_DNS_5630=hostname CDKD_TEST_VOLUMES_5630=removed
+P1K_STATE=$(aws s3 cp "s3://${STATE_BUCKET}/${STATE_KEY}" - 2>&1) || {
+  echo "FAIL: issue #5630 -- could not read the state after Phase 1k: $(sanitize_aws_output "${P1K_STATE}")" >&2
+  exit 1
+}
+P1K_LT=$(echo "${P1K_STATE}" | jq -r '[.outputs.LtInstanceId // "", (.resources.LtInstance5630.provisionedBy // "sdk"), (.resources.LtInstance5630.properties | has("Volumes") | tostring), (.resources | has("LtVolumeB5630") | tostring)] | join("|")')
+if [ "${P1K_LT}" != "${P1_LT_INSTANCE_ID}|sdk|false|false" ]; then
+  echo "FAIL: issue #5630 -- after Phase 1k LtInstanceId|provisionedBy|records Volumes|records LtVolumeB5630 is '${P1K_LT}', expected '${P1_LT_INSTANCE_ID}|sdk|false|false'" >&2
+  exit 1
+fi
+# Regression net: A was detached in Phase 1h; nothing in 1k may re-attach it.
+P1K_VOL_A=$(lt_volume_attachment "${LT_VOLUME_A_ID}") || P1K_VOL_A="<describe-failed>"
+if [ "${P1K_VOL_A}" != "available|None|None|None" ]; then
+  echo "FAIL: issue #5630 -- volume A ${LT_VOLUME_A_ID} reads '${P1K_VOL_A}' after Phase 1k, expected available|None|None|None" >&2
+  exit 1
+fi
+if gone_probe aws ec2 describe-volumes --volume-ids "${LT_VOLUME_B_ID}" --region "${REGION}"; then
+  P1K_VOL_B="gone"
+else
+  P1K_VOL_B=$(aws ec2 describe-volumes --volume-ids "${LT_VOLUME_B_ID}" --region "${REGION}" \
+    --query 'Volumes[0].State' --output text 2>&1) || P1K_VOL_B="<describe-failed: $(sanitize_aws_output "${P1K_VOL_B}")>"
+fi
+case "${P1K_VOL_B}" in
+  gone|deleted|deleting) ;;
+  *) echo "FAIL: issue #5630 -- volume B ${LT_VOLUME_B_ID} is '${P1K_VOL_B}' after Phase 1k deleted it from the template (expected gone; a VolumeInUse delete means the instance update did not detach it first)" >&2; exit 1 ;;
+esac
+P1K_ATTACHED=$(aws ec2 describe-instances --instance-ids "${LT_INSTANCE_ID}" --region "${REGION}" \
+  --query "join(',', sort(Reservations[0].Instances[0].BlockDeviceMappings[?Ebs.VolumeId=='${LT_VOLUME_A_ID}' || Ebs.VolumeId=='${LT_VOLUME_B_ID}'].Ebs.VolumeId || \`[]\`))" \
+  --output text 2>&1) || P1K_ATTACHED="<describe-failed: $(sanitize_aws_output "${P1K_ATTACHED}")>"
+if [ -n "${P1K_ATTACHED}" ]; then
+  echo "FAIL: issue #5630 -- ${LT_INSTANCE_ID} still lists '${P1K_ATTACHED}' after Phase 1k removed Volumes" >&2
+  exit 1
+fi
+DRIFT_JSON="$(mktemp -t cdkd-ec2-instance-drift.XXXXXX)"
+set +e
+node "${LOCAL_DIST}" drift "${STACK}" --state-bucket "${STATE_BUCKET}" --region "${REGION}" --json >"${DRIFT_JSON}"
+DRIFT_RC=$?
+set -e
+P1K_CLEAN=$(jq '[.[].clean[] | select(.logicalId == "LtInstance5630")] | length' "${DRIFT_JSON}") || P1K_CLEAN="?"
+P1K_DRIFTED=$(jq -r '[.[].drifted[] | select(.logicalId == "LtInstance5630") | .changes[].path] | join(",")' "${DRIFT_JSON}") || P1K_DRIFTED="?"
+if [ "${P1K_CLEAN}" != "1" ] || [ -n "${P1K_DRIFTED}" ]; then
+  echo "FAIL: issue #5630 -- cdkd drift on LtInstance5630 after Phase 1k: clean=${P1K_CLEAN} drifted paths='${P1K_DRIFTED}' (rc=${DRIFT_RC}):" >&2
+  cat "${DRIFT_JSON}" >&2
+  exit 1
+fi
+rm -f "${DRIFT_JSON}"
+echo "    OK: #5630 Phase 1k detached volume ${LT_VOLUME_B_ID} from ${LT_INSTANCE_ID} and deleted it (same instance, SDK route); neither volume remains attached, and drift is clean"
+
+# --- Phases 1l-1o: LicenseSpecifications and SsmAssociations (issue #5630) ---
+# CloudFormation (measured us-east-1, CloudTrail-verified) sends the license
+# on RunInstances and associates the document with the instance-id form of
+# CreateAssociation after the launch. Every selector below is pinned to the
+# SsmInstance5630 logical id or to an instance id, never a type-filtered
+# `first`.
+
+# `<association id>|<document>` of every instance-id association of `$1`,
+# sorted and comma-joined ('' for none). `--output json` so the CLI merges
+# every page before jq reads it.
+ssm_associations_of() {
+  local out
+  out=$(aws ssm list-associations \
+    --association-filter-list "key=InstanceId,value=$1" \
+    --region "${REGION}" \
+    --output json) || return 1
+  echo "${out}" | jq -r --arg id "$1" '[.Associations[] | select(.InstanceId == $id) | "\(.AssociationId)|\(.Name)"] | sort | join(",")'
+}
+# The `commands` parameter of association `$1`, as compact JSON.
+ssm_commands_of() {
+  local out
+  out=$(aws ssm describe-association \
+    --association-id "$1" \
+    --region "${REGION}" \
+    --output json) || return 1
+  echo "${out}" | jq -c '.AssociationDescription.Parameters.commands // null'
+}
+# The license configuration ARNs License Manager lists for instance `$1`,
+# sorted and comma-joined. DescribeInstances reports none (measured), so this
+# is the only reader.
+# With `$2` = `none-ok`, the one refusal License Manager answers for an
+# instance never launched with a license reads as an empty list.
+licenses_of() {
+  local out err
+  err=$(mktemp -t cdkd-ec2-instance-lm.XXXXXX)
+  if ! out=$(aws license-manager list-license-specifications-for-resource \
+    --resource-arn "arn:aws:ec2:${REGION}:${ACCOUNT_ID}:instance/$1" \
+    --region "${REGION}" \
+    --output json 2>"${err}"); then
+    # License Manager refuses a never-licensed instance's ARN (measured) rather than listing none.
+    if [ "${2:-}" = none-ok ] \
+      && grep -q 'InvalidParameterValueException' "${err}" \
+      && grep -q 'Resource ARN is invalid' "${err}"; then
+      rm -f "${err}"
+      return 0
+    fi
+    echo "NOTE: issue #5630 -- list-license-specifications-for-resource failed for $1: $(sanitize_aws_output "$(tail -n 3 "${err}")")" >&2
+    rm -f "${err}"
+    return 1
+  fi
+  rm -f "${err}"
+  echo "${out}" | jq -r '[.LicenseSpecifications[].LicenseConfigurationArn] | sort | join(",")'
+}
+# `$1` = phase label. Reads the state record of SsmInstance5630 into
+# SSM_RECORD (`<physical id>|<provisionedBy>`) and its one association into
+# SSM_ASSOC_ID, asserting exactly one AWS-RunShellScript association whose
+# commands are `$2` (compact JSON), or none when `$2` is `none`.
+assert_ssm_instance() {
+  local phase="$1" want="$2" state assocs commands
+  state=$(aws s3 cp "s3://${STATE_BUCKET}/${STATE_KEY}" - 2>&1) || {
+    echo "FAIL: issue #5630 -- could not read the state after ${phase}: $(sanitize_aws_output "${state}")" >&2
+    exit 1
+  }
+  SSM_RECORD=$(echo "${state}" | jq -r '[.resources.SsmInstance5630.physicalId // "", (.resources.SsmInstance5630.provisionedBy // "sdk")] | join("|")')
+  case "${SSM_RECORD}" in
+    i-*"|sdk") ;;
+    *) echo "FAIL: issue #5630 (${phase}) -- SsmInstance5630 physicalId|provisionedBy is '${SSM_RECORD}', expected an instance id on the SDK route" >&2; exit 1 ;;
+  esac
+  assocs=$(ssm_associations_of "${SSM_RECORD%%|*}") || {
+    echo "FAIL: issue #5630 (${phase}) -- could not list the SSM associations of ${SSM_RECORD%%|*}" >&2
+    exit 1
+  }
+  if [ "${want}" = none ]; then
+    if [ -n "${assocs}" ]; then
+      echo "FAIL: issue #5630 (${phase}) -- ${SSM_RECORD%%|*} still has SSM associations '${assocs}', expected none" >&2
+      exit 1
+    fi
+    SSM_ASSOC_ID=""
+    return 0
+  fi
+  case "${assocs}" in
+    *,*|"") echo "FAIL: issue #5630 (${phase}) -- ${SSM_RECORD%%|*} has SSM associations '${assocs}', expected exactly one" >&2; exit 1 ;;
+    *"|AWS-RunShellScript") ;;
+    *) echo "FAIL: issue #5630 (${phase}) -- ${SSM_RECORD%%|*}'s association is '${assocs}', expected document AWS-RunShellScript" >&2; exit 1 ;;
+  esac
+  SSM_ASSOC_ID="${assocs%%|*}"
+  commands=$(ssm_commands_of "${SSM_ASSOC_ID}") || {
+    echo "FAIL: issue #5630 (${phase}) -- could not describe SSM association ${SSM_ASSOC_ID}" >&2
+    exit 1
+  }
+  if [ "${commands}" != "${want}" ]; then
+    echo "FAIL: issue #5630 (${phase}) -- association ${SSM_ASSOC_ID} has commands ${commands}, expected ${want}" >&2
+    exit 1
+  fi
+}
+# `$1` = instance id, `$2` = wanted ARN list ('' for none), `$3` = phase.
+# License Manager can lag the launch, so a mismatch is re-read for 2 minutes.
+# For an expected EMPTY list an empty read proves nothing on its own (the
+# lag reads empty too), so every read of the window must stay empty.
+assert_licenses() {
+  local got="" _ accept=""
+  case "$1" in
+    i-?*) ;;
+    *) echo "FAIL: issue #5630 ($3) -- no instance id to read licenses for ('$1')" >&2; exit 1 ;;
+  esac
+  if [ -z "$2" ]; then accept=none-ok; fi
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    got=$(licenses_of "$1" "${accept}") || got="<read error>"
+    if [ -n "$2" ]; then
+      [ "${got}" = "$2" ] && return 0
+    elif [ -n "${got}" ]; then
+      break
+    fi
+    sleep 10
+  done
+  if [ -z "$2" ] && [ -z "${got}" ]; then
+    return 0
+  fi
+  echo "FAIL: issue #5630 ($3) -- License Manager lists '${got}' for $1, expected '$2'" >&2
+  exit 1
+}
+
+echo "==> Phase 1l-0: the instance launched with LicenseSpecifications and SsmAssociations (issue #5630)"
+assert_ssm_instance "create" '["echo cdkd-5630-a"]'
+if [ "${SSM_RECORD%%|*}" != "${SSM_INSTANCE_ID}" ]; then
+  echo "FAIL: issue #5630 -- SsmInstance5630 is ${SSM_RECORD%%|*} after Phase 1k, expected the Phase 0 instance ${SSM_INSTANCE_ID} (nothing before Phase 1o may replace it)" >&2
+  exit 1
+fi
+assert_licenses "${SSM_INSTANCE_ID}" "${CDKD_TEST_LICENSE_ARN}" "create"
+P1L0_ASSOC="${SSM_ASSOC_ID}"
+echo "    OK: #5630 ${SSM_INSTANCE_ID} launched on the SDK route with license ${CDKD_TEST_LICENSE_ARN} and association ${P1L0_ASSOC} (AWS-RunShellScript, commands a)"
+
+# Phase 1l: a parameter change. CloudFormation fails it (its handler deletes
+# the association, then the update fails); cdkd deletes and re-creates it on
+# the same instance (a deliberate deviation), so the association id changes.
+echo "==> Phase 1l: SsmAssociations parameter change, in place (issue #5630)"
+removal_deploy P1L_OUTPUT ok CDKD_TEST_REMOVAL=true CDKD_TEST_UPDATE_5446=true CDKD_TEST_IP_READER=true CDKD_TEST_DNS_5630=hostname CDKD_TEST_VOLUMES_5630=removed CDKD_TEST_SSM_5630=params
+assert_ssm_instance "Phase 1l" '["echo cdkd-5630-b"]'
+if [ "${SSM_RECORD%%|*}" != "${SSM_INSTANCE_ID}" ] || [ "${SSM_ASSOC_ID}" = "${P1L0_ASSOC}" ]; then
+  echo "FAIL: issue #5630 -- after Phase 1l instance|association is '${SSM_RECORD%%|*}|${SSM_ASSOC_ID}', expected the same instance ${SSM_INSTANCE_ID} and a new association (not ${P1L0_ASSOC})" >&2
+  exit 1
+fi
+assert_gone "issue #5630 -- the Phase 0 association ${P1L0_ASSOC} still exists after Phase 1l replaced it" aws ssm describe-association --association-id "${P1L0_ASSOC}" --region "${REGION}"
+# The readback: drift must compare SsmInstance5630 and find nothing.
+DRIFT_JSON="$(mktemp -t cdkd-ec2-instance-drift.XXXXXX)"
+set +e
+node "${LOCAL_DIST}" drift "${STACK}" --state-bucket "${STATE_BUCKET}" --region "${REGION}" --json >"${DRIFT_JSON}"
+DRIFT_RC=$?
+set -e
+P1L_CLEAN=$(jq '[.[].clean[] | select(.logicalId == "SsmInstance5630")] | length' "${DRIFT_JSON}") || P1L_CLEAN="?"
+P1L_DRIFTED=$(jq -r '[.[].drifted[] | select(.logicalId == "SsmInstance5630") | .changes[].path] | join(",")' "${DRIFT_JSON}") || P1L_DRIFTED="?"
+if [ "${P1L_CLEAN}" != "1" ] || [ -n "${P1L_DRIFTED}" ]; then
+  echo "FAIL: issue #5630 -- cdkd drift on SsmInstance5630 after Phase 1l: clean=${P1L_CLEAN} drifted paths='${P1L_DRIFTED}' (rc=${DRIFT_RC}):" >&2
+  cat "${DRIFT_JSON}" >&2
+  exit 1
+fi
+rm -f "${DRIFT_JSON}"
+P1L_ASSOC="${SSM_ASSOC_ID}"
+echo "    OK: #5630 Phase 1l replaced association ${P1L0_ASSOC} with ${P1L_ASSOC} (commands b) on the same instance; drift is clean"
+
+echo "==> Phase 1m: SsmAssociations removed, in place (issue #5630)"
+removal_deploy P1M_OUTPUT ok CDKD_TEST_REMOVAL=true CDKD_TEST_UPDATE_5446=true CDKD_TEST_IP_READER=true CDKD_TEST_DNS_5630=hostname CDKD_TEST_VOLUMES_5630=removed CDKD_TEST_SSM_5630=removed
+assert_ssm_instance "Phase 1m" none
+if [ "${SSM_RECORD%%|*}" != "${SSM_INSTANCE_ID}" ]; then
+  echo "FAIL: issue #5630 -- Phase 1m replaced SsmInstance5630 (${SSM_INSTANCE_ID} -> ${SSM_RECORD%%|*}); removing the association is in place" >&2
+  exit 1
+fi
+assert_gone "issue #5630 -- association ${P1L_ASSOC} still exists after Phase 1m removed SsmAssociations" aws ssm describe-association --association-id "${P1L_ASSOC}" --region "${REGION}"
+echo "    OK: #5630 Phase 1m deleted association ${P1L_ASSOC}; ${SSM_INSTANCE_ID} has none"
+
+# Phase 1n: absent -> one entry, the one in-place change CloudFormation
+# itself completes.
+echo "==> Phase 1n: SsmAssociations added back, in place (issue #5630)"
+removal_deploy P1N_OUTPUT ok CDKD_TEST_REMOVAL=true CDKD_TEST_UPDATE_5446=true CDKD_TEST_IP_READER=true CDKD_TEST_DNS_5630=hostname CDKD_TEST_VOLUMES_5630=removed CDKD_TEST_SSM_5630=readded
+assert_ssm_instance "Phase 1n" '["echo cdkd-5630-c"]'
+if [ "${SSM_RECORD%%|*}" != "${SSM_INSTANCE_ID}" ]; then
+  echo "FAIL: issue #5630 -- Phase 1n replaced SsmInstance5630 (${SSM_INSTANCE_ID} -> ${SSM_RECORD%%|*}); adding the association is in place" >&2
+  exit 1
+fi
+P1N_ASSOC="${SSM_ASSOC_ID}"
+echo "    OK: #5630 Phase 1n associated ${P1N_ASSOC} (commands c) with the same instance"
+
+# Phase 1o: removing LicenseSpecifications replaces the instance (create-only,
+# CloudFormation measured). The new instance is created with the association,
+# and the replaced one's delete removes its association (CloudFormation leaves
+# it on the terminated instance).
+echo "==> Phase 1o: LicenseSpecifications removed, which replaces the instance (issue #5630)"
+removal_deploy P1O_OUTPUT ok CDKD_TEST_REMOVAL=true CDKD_TEST_UPDATE_5446=true CDKD_TEST_IP_READER=true CDKD_TEST_DNS_5630=hostname CDKD_TEST_VOLUMES_5630=removed CDKD_TEST_SSM_5630=unlicensed
+# Handed to the trap BEFORE any assertion, so a failing one still sweeps it.
+P1O_STATE=$(aws s3 cp "s3://${STATE_BUCKET}/${STATE_KEY}" - 2>&1) || {
+  echo "FAIL: issue #5630 -- could not read the state after Phase 1o: $(sanitize_aws_output "${P1O_STATE}")" >&2
+  exit 1
+}
+P1O_INSTANCE_ID=$(echo "${P1O_STATE}" | jq -r '.resources.SsmInstance5630.physicalId // ""')
+[ -n "${P1O_INSTANCE_ID}" ] && SSM_INSTANCE_IDS="${SSM_INSTANCE_IDS} ${P1O_INSTANCE_ID}"
+# The state record must not declare a license either.
+P1O_LICENSE_RECORDED=$(echo "${P1O_STATE}" | jq -r '.resources.SsmInstance5630.properties | has("LicenseSpecifications") | tostring')
+if [ "${P1O_LICENSE_RECORDED}" != "false" ]; then
+  echo "FAIL: issue #5630 -- after Phase 1o the SsmInstance5630 record still declares LicenseSpecifications (${P1O_LICENSE_RECORDED})" >&2
+  exit 1
+fi
+assert_ssm_instance "Phase 1o" '["echo cdkd-5630-c"]'
+if [ "${SSM_RECORD%%|*}" != "${P1O_INSTANCE_ID}" ]; then
+  echo "FAIL: issue #5630 -- Phase 1o record changed between two reads (${P1O_INSTANCE_ID} -> ${SSM_RECORD%%|*})" >&2
+  exit 1
+fi
+if [ "${P1O_INSTANCE_ID}" = "${SSM_INSTANCE_ID}" ]; then
+  echo "FAIL: issue #5630 -- Phase 1o kept SsmInstance5630 ${SSM_INSTANCE_ID}; removing LicenseSpecifications must replace it" >&2
+  exit 1
+fi
+assert_licenses "${P1O_INSTANCE_ID}" "" "Phase 1o"
+P1O_OLD_ASSOCS=$(ssm_associations_of "${SSM_INSTANCE_ID}") || P1O_OLD_ASSOCS="<list-failed>"
+if [ -n "${P1O_OLD_ASSOCS}" ]; then
+  echo "FAIL: issue #5630 -- the replaced instance ${SSM_INSTANCE_ID} still has SSM associations '${P1O_OLD_ASSOCS}'; its delete must remove them" >&2
+  exit 1
+fi
+if gone_probe aws ec2 describe-instances --instance-ids "${SSM_INSTANCE_ID}" --region "${REGION}"; then
+  P1O_OLD_STATE="gone"
+else
+  P1O_OLD_STATE=$(aws ec2 describe-instances --instance-ids "${SSM_INSTANCE_ID}" --region "${REGION}" \
+    --query 'Reservations[0].Instances[0].State.Name' --output text 2>&1) || P1O_OLD_STATE="<describe-failed: $(sanitize_aws_output "${P1O_OLD_STATE}")>"
+fi
+case "${P1O_OLD_STATE}" in
+  terminated|shutting-down|gone) ;;
+  *) echo "FAIL: issue #5630 -- the replaced instance ${SSM_INSTANCE_ID} is '${P1O_OLD_STATE}' after Phase 1o, expected terminated" >&2; exit 1 ;;
+esac
+echo "    OK: #5630 Phase 1o replaced ${SSM_INSTANCE_ID} with ${P1O_INSTANCE_ID} (no license, association ${SSM_ASSOC_ID}); the old instance and its association are gone"
+P1O_ASSOC="${SSM_ASSOC_ID}"
+
+# --- Phases 1p-1q: the asynchronous instance updates settle (go-to-k/cdkd#7132)
+# MonitorInstances answers `pending`, UnmonitorInstances `disabling`,
+# ModifyInstanceMetadataOptions `pending`, Associate / Replace
+# IamInstanceProfile `associating`; measured, the first DescribeInstances right
+# after still showed the old value. CloudFormation's update completes only once
+# each settled. So the reads below run ONCE, right after the deploy returns:
+# before #7132 they could read the transitional state, and the drift baseline
+# the deploy records (observedProperties) the old value.
+# `$1` = phase label, `$2` = Monitoring.State, `$3` = hop limit, `$4` = the
+# profile ARN the one live association must carry.
+assert_async_settled_7132() {
+  local phase="$1" want_mon="$2" want_hop="$3" want_arn="$4"
+  local state rec live assocs drift_json drift_rc compared drifted
+  state=$(aws s3 cp "s3://${STATE_BUCKET}/${STATE_KEY}" - 2>&1) || {
+    echo "FAIL: go-to-k/cdkd#7132 -- could not read the state after ${phase}: $(sanitize_aws_output "${state}")" >&2
+    exit 1
+  }
+  rec=$(echo "${state}" | jq -r '.resources.Instance.physicalId // ""')
+  if [ "${rec}" != "${INSTANCE_ID}" ]; then
+    echo "FAIL: go-to-k/cdkd#7132 -- ${phase} replaced the instance (${INSTANCE_ID} -> '${rec}'); Monitoring / MetadataOptions / IamInstanceProfile update in place" >&2
+    exit 1
+  fi
+  live=$(aws ec2 describe-instances --instance-ids "${INSTANCE_ID}" --region "${REGION}" \
+    --query 'Reservations[0].Instances[0].[Monitoring.State, MetadataOptions.State, MetadataOptions.HttpPutResponseHopLimit, IamInstanceProfile.Arn]' \
+    --output text) || return 1  # the CLI's own error stays on stderr
+  live=$(printf '%s' "${live}" | tr '\t' '|')
+  if [ "${live}" != "${want_mon}|applied|${want_hop}|${want_arn}" ]; then
+    echo "FAIL: go-to-k/cdkd#7132 -- right after the ${phase} deploy returned, ${INSTANCE_ID} reads '${live}' (Monitoring|MetadataOptions.State|hop limit|profile), expected '${want_mon}|applied|${want_hop}|${want_arn}'; the update returned before the change settled" >&2
+    exit 1
+  fi
+  # Every association not yet `disassociated`: exactly the new one, settled.
+  assocs=$(aws ec2 describe-iam-instance-profile-associations \
+    --filters "Name=instance-id,Values=${INSTANCE_ID}" --region "${REGION}" \
+    --query "IamInstanceProfileAssociations[?State!='disassociated'].[State, IamInstanceProfile.Arn]" \
+    --output text) || return 1  # the CLI's own error stays on stderr
+  assocs=$(printf '%s' "${assocs}" | tr '\t' '|')
+  if [ "${assocs}" != "associated|${want_arn}" ]; then
+    echo "FAIL: go-to-k/cdkd#7132 -- right after the ${phase} deploy returned, ${INSTANCE_ID}'s profile associations read '${assocs}', expected exactly 'associated|${want_arn}'" >&2
+    exit 1
+  fi
+  # The drift baseline the deploy recorded carries the settled values.
+  rec=$(echo "${state}" | jq -r '.resources.Instance.observedProperties | "\(.Monitoring)|\(.MetadataOptions.HttpPutResponseHopLimit)|\(.IamInstanceProfile)"')
+  local want_obs_mon=false
+  [ "${want_mon}" = enabled ] && want_obs_mon=true
+  if [ "${rec}" != "${want_obs_mon}|${want_hop}|${want_arn}" ]; then
+    echo "FAIL: go-to-k/cdkd#7132 -- ${phase} recorded the drift baseline '${rec}' (Monitoring|hop limit|profile), expected '${want_obs_mon}|${want_hop}|${want_arn}'; the deploy-time readback saw the pre-settle value" >&2
+    exit 1
+  fi
+  drift_json="$(mktemp -t cdkd-ec2-instance-drift-7132.XXXXXX)"
+  set +e
+  node "${LOCAL_DIST}" drift "${STACK}" --state-bucket "${STATE_BUCKET}" --region "${REGION}" --json >"${drift_json}"
+  drift_rc=$?
+  set -e
+  compared=$(jq '[(.[].clean[], .[].drifted[]) | select(.logicalId == "Instance")] | length' "${drift_json}") || compared="?"
+  drifted=$(jq -r '[.[].drifted[] | select(.logicalId == "Instance") | .changes[].path | select(test("^(Monitoring|MetadataOptions|IamInstanceProfile)(\\.|$)"))] | join(",")' "${drift_json}") || drifted="?"
+  if [ "${compared}" != "1" ] || [ -n "${drifted}" ]; then
+    echo "FAIL: go-to-k/cdkd#7132 -- cdkd drift after ${phase}: Instance compared=${compared}, drifted paths under Monitoring / MetadataOptions / IamInstanceProfile='${drifted}' (rc=${drift_rc}):" >&2
+    cat "${drift_json}" >&2
+    rm -f "${drift_json}"
+    exit 1
+  fi
+  rm -f "${drift_json}"
+  echo "    OK: go-to-k/cdkd#7132 ${phase}: ${INSTANCE_ID} read ${want_mon} / applied hop ${want_hop} / associated ${want_arn} right after the deploy, recorded as such, no drift"
+}
+SSM_PROFILE_ARN=$(echo "${P1O_STATE}" | jq -r '.outputs.SsmProfileArn // ""')
+ASYNC_PROFILE_ARN=$(echo "${P1O_STATE}" | jq -r '.outputs.AsyncProfileArn // ""')
+case "${SSM_PROFILE_ARN}|${ASYNC_PROFILE_ARN}" in
+  arn:aws*:iam::*:instance-profile/*\|arn:aws*:iam::*:instance-profile/*) ;;
+  *) echo "FAIL: go-to-k/cdkd#7132 -- the profile ARN outputs read '${SSM_PROFILE_ARN}' / '${ASYNC_PROFILE_ARN}'" >&2; exit 1 ;;
+esac
+# Baseline: Phase 1d turned Monitoring off and kept hop limit 3; no profile.
+P1P_BEFORE=$(aws ec2 describe-instances --instance-ids "${INSTANCE_ID}" --region "${REGION}" \
+  --query 'Reservations[0].Instances[0].[Monitoring.State, MetadataOptions.HttpPutResponseHopLimit, IamInstanceProfile.Arn]' \
+  --output text 2>&1) || P1P_BEFORE="<describe-failed: $(sanitize_aws_output "${P1P_BEFORE}")>"
+P1P_BEFORE=$(printf '%s' "${P1P_BEFORE}" | tr '\t' '|')
+if [ "${P1P_BEFORE}" != "disabled|3|None" ]; then
+  echo "FAIL: go-to-k/cdkd#7132 -- before Phase 1p ${INSTANCE_ID} reads '${P1P_BEFORE}', expected 'disabled|3|None' (the arm would prove nothing)" >&2
+  exit 1
+fi
+P1PQ_ENV=(CDKD_TEST_REMOVAL=true CDKD_TEST_UPDATE_5446=true CDKD_TEST_IP_READER=true CDKD_TEST_DNS_5630=hostname CDKD_TEST_VOLUMES_5630=removed CDKD_TEST_SSM_5630=unlicensed)
+echo "==> Phase 1p: Monitoring on, hop limit 3 -> 4, profile associated; settled when the deploy returns (go-to-k/cdkd#7132)"
+removal_deploy P1P_OUTPUT ok "${P1PQ_ENV[@]}" CDKD_TEST_ASYNC_7132=on
+assert_async_settled_7132 "Phase 1p" enabled 4 "${SSM_PROFILE_ARN}"
+echo "==> Phase 1q: Monitoring off, hop limit 4 -> 5, profile association replaced; settled when the deploy returns (go-to-k/cdkd#7132)"
+removal_deploy P1Q_OUTPUT ok "${P1PQ_ENV[@]}" CDKD_TEST_ASYNC_7132=swap
+assert_async_settled_7132 "Phase 1q" disabled 5 "${ASYNC_PROFILE_ARN}"
 
 # --- Phase 2: destroy (--remove-protection required) ------------------
 echo "==> Phase 2: destroy with --remove-protection (instance is termination-protected)"
@@ -1564,6 +2501,85 @@ else
   exit 1
 fi
 
+# Issue #5630: the two IPv6-subnet instances (third slice) and the enclave
+# instance (final slice) must be gone too.
+for v6_instance in "${IPV6_COUNT_INSTANCE_ID}" "${IPV6_ADDRESS_INSTANCE_ID}" "${ENCLAVE_INSTANCE_ID}"; do
+  if gone_probe aws ec2 describe-instances --instance-ids "${v6_instance}" --region "${REGION}"; then
+    V6_STATE="gone"
+  elif ! V6_STATE=$(aws ec2 describe-instances \
+      --instance-ids "${v6_instance}" \
+      --region "${REGION}" \
+      --query 'Reservations[0].Instances[0].State.Name' --output text 2>&1); then
+    grep -qiE 'not ?found|no ?such|does ?not ?exist|non ?existent|\(404' <<<"${V6_STATE}" \
+      && V6_STATE="gone" \
+      || { echo "FAIL: describe-instances requery undetermined: ${V6_STATE}" >&2; exit 1; }
+  fi
+  case "${V6_STATE}" in
+    terminated|shutting-down|gone) echo "    OK: #5630 instance ${v6_instance} is ${V6_STATE}" ;;
+    *) echo "FAIL: #5630 instance ${v6_instance} still in unexpected state after destroy: ${V6_STATE}" >&2; exit 1 ;;
+  esac
+done
+IPV6_COUNT_INSTANCE_ID=""
+IPV6_ADDRESS_INSTANCE_ID=""
+ENCLAVE_INSTANCE_ID=""
+
+# Issue #5630 (fourth slice): the launch-template instance, both volumes and
+# the template must be gone too.
+if gone_probe aws ec2 describe-instances --instance-ids "${LT_INSTANCE_ID}" --region "${REGION}"; then
+  LT_STATE="gone"
+elif ! LT_STATE=$(aws ec2 describe-instances \
+    --instance-ids "${LT_INSTANCE_ID}" \
+    --region "${REGION}" \
+    --query 'Reservations[0].Instances[0].State.Name' --output text 2>&1); then
+  grep -qiE 'not ?found|no ?such|does ?not ?exist|non ?existent|\(404' <<<"${LT_STATE}" \
+    && LT_STATE="gone" \
+    || { echo "FAIL: describe-instances requery undetermined: ${LT_STATE}" >&2; exit 1; }
+fi
+case "${LT_STATE}" in
+  terminated|shutting-down|gone) echo "    OK: #5630 instance ${LT_INSTANCE_ID} is ${LT_STATE}" ;;
+  *) echo "FAIL: #5630 instance ${LT_INSTANCE_ID} still in unexpected state after destroy: ${LT_STATE}" >&2; exit 1 ;;
+esac
+LT_INSTANCE_ID=""
+# EC2 can list a deleted volume as `deleted` for a short while.
+for lt_volume in "${LT_VOLUME_A_ID}" "${LT_VOLUME_B_ID}"; do
+  if gone_probe aws ec2 describe-volumes --volume-ids "${lt_volume}" --region "${REGION}"; then
+    LT_VOLUME_STATE="gone"
+  elif ! LT_VOLUME_STATE=$(aws ec2 describe-volumes \
+      --volume-ids "${lt_volume}" \
+      --region "${REGION}" \
+      --query 'Volumes[0].State' --output text 2>&1); then
+    grep -qiE 'not ?found|no ?such|does ?not ?exist|non ?existent|\(404' <<<"${LT_VOLUME_STATE}" \
+      && LT_VOLUME_STATE="gone" \
+      || { echo "FAIL: describe-volumes requery undetermined: ${LT_VOLUME_STATE}" >&2; exit 1; }
+  fi
+  case "${LT_VOLUME_STATE}" in
+    deleted|gone) ;;
+    *) echo "FAIL: issue #5630 -- volume ${lt_volume} is '${LT_VOLUME_STATE}' after destroy, expected deleted or gone" >&2; exit 1 ;;
+  esac
+done
+echo "    OK: #5630 volumes ${LT_VOLUME_A_ID} / ${LT_VOLUME_B_ID} are gone"
+LT_VOLUME_A_ID=""
+LT_VOLUME_B_ID=""
+assert_gone "issue #5630 -- launch template ${LAUNCH_TEMPLATE_ID} still exists after destroy" aws ec2 describe-launch-templates --launch-template-ids "${LAUNCH_TEMPLATE_ID}" --region "${REGION}"
+echo "    OK: #5630 launch template ${LAUNCH_TEMPLATE_ID} is gone"
+LAUNCH_TEMPLATE_ID=""
+
+# Issue #5630 (fifth slice): the last SsmInstance5630 is gone, and its
+# association with it (CloudFormation leaves it; cdkd deletes it, best effort).
+if gone_probe aws ec2 describe-instances --instance-ids "${P1O_INSTANCE_ID}" --region "${REGION}"; then
+  SSM_STATE="gone"
+else
+  SSM_STATE=$(aws ec2 describe-instances --instance-ids "${P1O_INSTANCE_ID}" --region "${REGION}" \
+    --query 'Reservations[0].Instances[0].State.Name' --output text 2>&1) || SSM_STATE="<describe-failed: $(sanitize_aws_output "${SSM_STATE}")>"
+fi
+case "${SSM_STATE}" in
+  terminated|shutting-down|gone) ;;
+  *) echo "FAIL: #5630 instance ${P1O_INSTANCE_ID} still in unexpected state after destroy: ${SSM_STATE}" >&2; exit 1 ;;
+esac
+assert_gone "issue #5630 -- association ${P1O_ASSOC} of ${P1O_INSTANCE_ID} still exists after destroy" aws ssm describe-association --association-id "${P1O_ASSOC}" --region "${REGION}"
+echo "    OK: #5630 instance ${P1O_INSTANCE_ID} is ${SSM_STATE} and its association ${P1O_ASSOC} is gone"
+SSM_INSTANCE_IDS=""
+
 # Issue #5445: the fixture CMK must be scheduled for deletion by the destroy
 # (RemovalPolicy.DESTROY), never left Enabled.
 EBS_KEY_STATE=$(aws kms describe-key \
@@ -1579,4 +2595,4 @@ echo "    OK: #5445 fixture CMK is PendingDeletion"
 EBS_KEY_ARN=""
 
 echo ""
-echo "=== PASS: EC2::Instance integ (#609 security backfill + #1276 AvailabilityZone + #1281 NetworkInterfaces + #5445 Ebs members + #4606 identity reads + #1160 removal + #5446 in-place update) ==="
+echo "=== PASS: EC2::Instance integ (#609 security backfill + #1276 AvailabilityZone + #1281 NetworkInterfaces + #5445 Ebs members + #4606 identity reads + #1160 removal + #5446 in-place update + #5630 launch options, LaunchTemplate, Volumes, LicenseSpecifications and SsmAssociations) ==="

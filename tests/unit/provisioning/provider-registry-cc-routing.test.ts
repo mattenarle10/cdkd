@@ -11,6 +11,7 @@
  * instead of silently no-opping.
  */
 import { describe, it, expect } from 'vite-plus/test';
+import { CFN_ENFORCED_TOP_LEVEL_TYPES } from '../../../src/provisioning/top-level-required.js';
 import { ProviderRegistry } from '../../../src/provisioning/provider-registry.js';
 import { PROPERTY_COVERAGE_BY_TYPE } from '../../../src/provisioning/property-coverage.js';
 import type { ResourceProvider } from '../../../src/types/resource.js';
@@ -21,6 +22,8 @@ import type { ResourceProvider } from '../../../src/types/resource.js';
  */
 function pickSdkUnwiredFixture(): { resourceType: string; property: string } {
   for (const [resourceType, cov] of PROPERTY_COVERAGE_BY_TYPE) {
+    // A bare stub bag would trip the top-level `required` pre-flight (#7571).
+    if (CFN_ENFORCED_TOP_LEVEL_TYPES.has(resourceType)) continue;
     const first = cov.sdkUnwired.entries().next();
     if (!first.done) {
       return { resourceType, property: first.value[0] };
@@ -38,6 +41,8 @@ function pickSdkUnwiredFixture(): { resourceType: string; property: string } {
  */
 function pickSdkUnwiredPair(): { resourceType: string; propA: string; propB: string } {
   for (const [resourceType, cov] of PROPERTY_COVERAGE_BY_TYPE) {
+    // A bare stub bag would trip the top-level `required` pre-flight (#7571).
+    if (CFN_ENFORCED_TOP_LEVEL_TYPES.has(resourceType)) continue;
     if (cov.sdkUnwired.size >= 2) {
       const sorted = Array.from(cov.sdkUnwired.keys()).sort((x, y) => x.localeCompare(y));
       return { resourceType, propA: sorted[0]!, propB: sorted[1]! };
@@ -63,6 +68,17 @@ function stubSdkProvider(): ResourceProvider {
 }
 
 describe('ProviderRegistry.getProviderFor', () => {
+  it('keeps a recorded Cloud Control subnet sticky when IPv6 and DNS64 become handled (#5778)', () => {
+    const registry = new ProviderRegistry();
+    const sdk = stubSdkProvider();
+    registry.register('AWS::EC2::Subnet', sdk);
+    const properties = { VpcId: 'vpc-test', CidrBlock: '10.0.0.0/24', Ipv6CidrBlock: '2001:db8:1234:1::/64', EnableDns64: true };
+    expect(registry.getProviderFor({ resourceType: 'AWS::EC2::Subnet', properties }).provider).toBe(sdk);
+    const recorded = registry.getProviderFor({ resourceType: 'AWS::EC2::Subnet', properties, provisionedBy: 'cc-api' });
+    expect(recorded.provisionedBy).toBe('cc-api');
+    expect(recorded.provider).toBe(registry.getCloudControlProvider());
+  });
+
   it('routes Custom Resources via the Custom Resource provider, recorded as sdk', () => {
     const registry = new ProviderRegistry();
     const decision = registry.getProviderFor({

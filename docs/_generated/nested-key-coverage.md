@@ -13,8 +13,8 @@ For every SDK provider that forwards a nested CFn config blob, compares the SHAP
 ## Summary
 
 - Audited targets: **28**
-- Nested CFn key paths under handled top-levels: **1526**
-- Paths delivered whole by a generic hand-off: **621**
+- Nested CFn key paths under handled top-levels: **1538**
+- Paths delivered whole by a generic hand-off: **709**
 - Bare-array pairs clean: **182**
 - Explicitly handled in provider: **50**
 - Allow-listed (does NOT block CI): **8**
@@ -49,22 +49,22 @@ CFn members whose SHAPE diverges from the same-spelled SDK member (bare array vs
 | `AWS::AppSync::DataSource` | `LambdaConfig` | `LambdaFunctionArn` | definition | SDK interface `LambdaConfig` has no `lambdaFunctionArn` member |
 | `AWS::AppSync::GraphQLApi` | `#top` | `Tags` | wrapper | — |
 | `AWS::CloudFront::Distribution` | `#top` | `Tags` | wrapper | — |
+| `AWS::CloudFront::Distribution` | `GeoRestriction` | `Locations` | definition | SDK interface `GeoRestriction` has no `Locations` member |
+| `AWS::CloudFront::Distribution` | `Cookies` | `WhitelistedNames` | wrapper | SDK wraps it as `CookieNames` ({ Quantity, Items }) |
+| `AWS::CloudFront::Distribution` | `CacheBehavior` | `FunctionAssociations` | wrapper | SDK wraps it as `FunctionAssociations` ({ Quantity, Items }) |
+| `AWS::CloudFront::Distribution` | `CacheBehavior` | `LambdaFunctionAssociations` | wrapper | SDK wraps it as `LambdaFunctionAssociations` ({ Quantity, Items }) |
+| `AWS::CloudFront::Distribution` | `CacheBehavior` | `TrustedSigners` | wrapper | SDK wraps it as `TrustedSigners` ({ Quantity, Items }) |
+| `AWS::CloudFront::Distribution` | `CacheBehavior` | `TrustedKeyGroups` | wrapper | SDK wraps it as `TrustedKeyGroups` ({ Quantity, Items }) |
 | `AWS::CloudFront::Distribution` | `CacheBehavior` | `AllowedMethods` | wrapper | SDK wraps it as `AllowedMethods` ({ Quantity, Items }) |
 | `AWS::CloudFront::Distribution` | `CacheBehavior` | `CachedMethods` | wrapper | SDK wraps it as `CachedMethods` ({ Quantity, Items }) |
 | `AWS::CloudFront::Distribution` | `CacheBehavior` | `CachedMethods` | definition | SDK interface `CacheBehavior` has no `CachedMethods` member |
-| `AWS::CloudFront::Distribution` | `CacheBehavior` | `FunctionAssociations` | wrapper | SDK wraps it as `FunctionAssociations` ({ Quantity, Items }) |
-| `AWS::CloudFront::Distribution` | `CacheBehavior` | `LambdaFunctionAssociations` | wrapper | SDK wraps it as `LambdaFunctionAssociations` ({ Quantity, Items }) |
-| `AWS::CloudFront::Distribution` | `CacheBehavior` | `TrustedKeyGroups` | wrapper | SDK wraps it as `TrustedKeyGroups` ({ Quantity, Items }) |
-| `AWS::CloudFront::Distribution` | `CacheBehavior` | `TrustedSigners` | wrapper | SDK wraps it as `TrustedSigners` ({ Quantity, Items }) |
-| `AWS::CloudFront::Distribution` | `Cookies` | `WhitelistedNames` | wrapper | SDK wraps it as `CookieNames` ({ Quantity, Items }) |
 | `AWS::CloudFront::Distribution` | `DefaultCacheBehavior` | `CachedMethods` | definition | SDK interface `DefaultCacheBehavior` has no `CachedMethods` member |
-| `AWS::CloudFront::Distribution` | `DistributionConfig` | `Aliases` | wrapper | SDK wraps it as `Aliases` ({ Quantity, Items }) |
-| `AWS::CloudFront::Distribution` | `DistributionConfig` | `CacheBehaviors` | wrapper | SDK wraps it as `CacheBehaviors` ({ Quantity, Items }) |
 | `AWS::CloudFront::Distribution` | `DistributionConfig` | `CustomErrorResponses` | wrapper | SDK wraps it as `CustomErrorResponses` ({ Quantity, Items }) |
+| `AWS::CloudFront::Distribution` | `DistributionConfig` | `CacheBehaviors` | wrapper | SDK wraps it as `CacheBehaviors` ({ Quantity, Items }) |
 | `AWS::CloudFront::Distribution` | `DistributionConfig` | `Origins` | wrapper | SDK wraps it as `Origins` ({ Quantity, Items }) |
+| `AWS::CloudFront::Distribution` | `DistributionConfig` | `Aliases` | wrapper | SDK wraps it as `Aliases` ({ Quantity, Items }) |
 | `AWS::CloudFront::Distribution` | `ForwardedValues` | `Headers` | wrapper | SDK wraps it as `Headers` ({ Quantity, Items }) |
 | `AWS::CloudFront::Distribution` | `ForwardedValues` | `QueryStringCacheKeys` | wrapper | SDK wraps it as `QueryStringCacheKeys` ({ Quantity, Items }) |
-| `AWS::CloudFront::Distribution` | `GeoRestriction` | `Locations` | definition | SDK interface `GeoRestriction` has no `Locations` member |
 | `AWS::ECS::Service` | `DeploymentLifecycleHook` | `HookDetails` | wrapper | — |
 | `AWS::Events::Rule` | `#top` | `EventPattern` | wrapper | — |
 | `AWS::Events::Rule` | `PlacementStrategy` | `Type` | definition | SDK interface `PlacementStrategy` has no `Type` member |
@@ -108,24 +108,24 @@ CFn members whose SHAPE diverges from the same-spelled SDK member (bare array vs
 | `AWS::AppSync::DataSource` | `appsync-provider.ts` | `@aws-sdk/client-appsync` | lower-first | 27 | 0 | 6 |
 | `AWS::AppSync::GraphQLApi` | `appsync-provider.ts` | `@aws-sdk/client-appsync` | lower-first | 33 | 0 | 1 |
 | `AWS::AppSync::Resolver` | `appsync-provider.ts` | `@aws-sdk/client-appsync` | lower-first | 9 | 0 | 0 |
-| `AWS::CloudFront::Distribution` | `cloudfront-distribution-provider.ts` | `@aws-sdk/client-cloudfront` | exact | 173 | 160 | 4 |
+| `AWS::CloudFront::Distribution` | `cloudfront-distribution-provider.ts` | `@aws-sdk/client-cloudfront` | exact | 175 | 162 | 4 |
 | `AWS::CloudWatch::AnomalyDetector` | `cloudwatch-anomaly-detector-provider.ts` | `@aws-sdk/client-cloudwatch` | exact | 31 | 27 | 1 |
 | `AWS::CodeBuild::Project` | `codebuild-provider.ts` | `@aws-sdk/client-codebuild` | lower-first | 112 | 0 | 4 |
-| `AWS::ECS::Service` | `ecs-provider.ts` | `@aws-sdk/client-ecs` | lower-first | 138 | 125 | 5 |
-| `AWS::ECS::TaskDefinition` | `ecs-provider.ts` | `@aws-sdk/client-ecs` | lower-first | 146 | 34 | 4 |
+| `AWS::ECS::Service` | `ecs-provider.ts` | `@aws-sdk/client-ecs` | lower-first | 140 | 127 | 5 |
+| `AWS::ECS::TaskDefinition` | `ecs-provider.ts` | `@aws-sdk/client-ecs` | lower-first | 148 | 34 | 4 |
 | `AWS::Events::Rule` | `eventbridge-rule-provider.ts` | `@aws-sdk/client-eventbridge` | exact | 76 | 66 | 0 |
-| `AWS::Glue::Connection` | `glue-provider.ts` | `@aws-sdk/client-glue` | exact | 37 | 25 | 0 |
+| `AWS::Glue::Connection` | `glue-provider.ts` | `@aws-sdk/client-glue` | exact | 37 | 37 | 0 |
 | `AWS::Glue::Crawler` | `glue-provider.ts` | `@aws-sdk/client-glue` | exact | 46 | 45 | 1 |
 | `AWS::Glue::Database` | `glue-provider.ts` | `@aws-sdk/client-glue` | exact | 15 | 0 | 1 |
-| `AWS::Glue::Job` | `glue-provider.ts` | `@aws-sdk/client-glue` | exact | 7 | 2 | 2 |
+| `AWS::Glue::Job` | `glue-provider.ts` | `@aws-sdk/client-glue` | exact | 7 | 6 | 2 |
 | `AWS::Glue::SecurityConfiguration` | `glue-provider.ts` | `@aws-sdk/client-glue` | exact | 9 | 0 | 0 |
-| `AWS::Glue::Table` | `glue-provider.ts` | `@aws-sdk/client-glue` | exact | 88 | 24 | 2 |
+| `AWS::Glue::Table` | `glue-provider.ts` | `@aws-sdk/client-glue` | exact | 88 | 87 | 2 |
 | `AWS::Glue::Trigger` | `glue-provider.ts` | `@aws-sdk/client-glue` | exact | 16 | 7 | 0 |
 | `AWS::Lambda::EventSourceMapping` | `lambda-eventsource-provider.ts` | `@aws-sdk/client-lambda` | exact | 38 | 35 | 6 |
-| `AWS::Lambda::NetworkConnector` | `lambda-network-connector-provider.ts` | `@aws-sdk/client-lambda-core` | exact | 8 | 0 | 3 |
+| `AWS::Lambda::NetworkConnector` | `lambda-network-connector-provider.ts` | `@aws-sdk/client-lambda-core` | exact | 9 | 0 | 3 |
 | `AWS::Lambda::WebFunctionEndpoint` | `lambda-web-function-endpoint-provider.ts` | `@aws-sdk/client-lambda-web` | lower-first | 4 | 0 | 0 |
 | `AWS::Lambda::WebFunctionRevision` | `lambda-web-function-revision-provider.ts` | `@aws-sdk/client-lambda-web` | lower-first | 17 | 0 | 0 |
 | `AWS::Pipes::Pipe` | `pipes-provider.ts` | `@aws-sdk/client-pipes` | exact | 208 | 2 | 0 |
 | `AWS::S3::Bucket` | `s3-bucket-provider.ts` | `@aws-sdk/client-s3` | exact | 221 | 12 | 15 |
-| `AWS::Scheduler::Schedule` | `scheduler-schedule-provider.ts` | `@aws-sdk/client-scheduler` | exact | 47 | 39 | 0 |
+| `AWS::Scheduler::Schedule` | `scheduler-schedule-provider.ts` | `@aws-sdk/client-scheduler` | exact | 52 | 44 | 0 |
 

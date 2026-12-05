@@ -19,7 +19,7 @@ const stsRegionProvider = vi.hoisted(() => ({ value: undefined as string | undef
 const stsDestroy = vi.hoisted(() => vi.fn());
 
 vi.mock('@aws-sdk/client-sts', () => ({
-  STSClient: vi.fn().mockImplementation(() => ({
+  STSClient: vi.fn(() => ({
     config: {
       region: async (): Promise<string> => {
         // The SDK's real contract: a region-less client REJECTS when the chain
@@ -407,7 +407,7 @@ describe('stackRegionResolver', () => {
     });
     await regionFor('Old');
     const said = String(logger.info.mock.calls[0]![0]);
-    // `--region` is deprecated on every command that reaches this hold.
+    // Names `AWS_REGION`, which settles every later command in the shell.
     expect(said).toContain('AWS_REGION=ap-northeast-1');
     expect(said).toContain('AWS_REGION=us-east-1');
     expect(said).not.toContain('--region');

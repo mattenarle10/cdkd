@@ -6,7 +6,7 @@ vi.mock('@aws-sdk/client-elasticache', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@aws-sdk/client-elasticache')>();
   return {
     ...actual,
-    ElastiCacheClient: vi.fn().mockImplementation(() => ({
+    ElastiCacheClient: vi.fn(() => ({
       send: mockEcSend,
       config: { region: () => Promise.resolve('us-east-1') },
     })),
@@ -19,7 +19,7 @@ vi.mock('../../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -65,7 +65,7 @@ describe('ElastiCacheProvider import', () => {
     expect(result).toEqual({ physicalId: 'adopted-cluster', attributes: {} });
     const call = mockEcSend.mock.calls[0][0];
     expect(call.constructor.name).toBe('DescribeCacheClustersCommand');
-    expect(call.input).toEqual({ CacheClusterId: 'adopted-cluster' });
+    expect(call.input).toEqual({ CacheClusterId: 'adopted-cluster', ShowCacheNodeInfo: true });
   });
 
   // The `aws:cdk:path` tag walk was removed in issue #1134: AWS rejects

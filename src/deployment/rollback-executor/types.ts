@@ -1,8 +1,13 @@
 import type { RolledBackCreate } from '../../state/name-generation.js';
 import type { ForeignHolding } from './journaled-orphans.js';
 import type { DeploymentEvent } from '../../types/deployment-events.js';
-import type { ResourceState, StackOrphanRecord } from '../../types/state.js';
+import type {
+  ResourceState,
+  StackOrphanRecord,
+  SupersededResourceRecord,
+} from '../../types/state.js';
 import type { Logger } from '../../types/config.js';
+import type { SurvivorIdentityRead } from '../../types/resource.js';
 import type { ProviderRegistry } from '../../provisioning/provider-registry.js';
 import { type PreDeleteSnapshotClients } from '../../provisioning/final-snapshot.js';
 import { type RecordedSecretValues } from '../secret-redaction.js';
@@ -42,12 +47,12 @@ export interface CompletedOperation {
    *
    * Stamped on EVERY completed UPDATE, not only a replacement: a plain
    * in-place update records `false`, which is both true and inert, because the
-   * only reader is {@link classifyRollbackOp}'s replacement arm. Recording it
+   * only reader is `classifyRollbackOp`'s replacement arm. Recording it
    * unconditionally is what keeps ABSENT meaning "written by a binary that
    * predates this field" and nothing else.
    *
    * The verdict the engine ACTED ON, recorded at the moment it acted, rather
-   * than something {@link classifyRollbackOp} re-derives. The engine reads
+   * than something `classifyRollbackOp` re-derives. The engine reads
    * `UpdateReplacePolicy` from the TEMPLATE being applied ("what is the user
    * applying now?"); the classifier used to read it from
    * `previousState.updateReplacePolicy` ("what did the last deploy record?"),
@@ -92,11 +97,24 @@ export interface CompletedOperation {
    *   live read cannot license re-adopting a resource about to disappear. So
    *   is a refusal after the provider's delete stripped the resource
    *   (`markDeleteStarted`, go-to-k/cdkd#4946): the survivor is not whole.
+   * - `'deferred'` (go-to-k/cdkd#6374): the delete was not sent yet: a
+   *   create-first replacement deletes the old resource in the deploy's
+   *   cleanup phase, after every other change succeeded, as CloudFormation
+   *   does. A deploy failing first leaves it whole, so a live read re-adopts
+   *   it, like `'kept'`, without a warning.
    *
    * ADDITIVE, no `journalVersion` bump: absent (an older binary's journal,
    * or a delete that succeeded) keeps the re-create.
    */
-  oldResourceMaySurvive?: 'kept' | 'unconfirmed' | undefined;
+  oldResourceMaySurvive?: 'kept' | 'unconfirmed' | 'deferred' | undefined;
+  /**
+   * go-to-k/cdkd#6621: beside a `'deferred'` verdict, the old resource's
+   * generation as its provider's `replacedSurvivorIdentity` read it when the
+   * deploy deferred its delete (an S3 bucket's `<region>|<CreationDate>`, no
+   * name). The rollback re-adopts only a survivor reading the same. ADDITIVE:
+   * absent (an older binary, an unanswered read) keeps the re-adopt.
+   */
+  oldResourceIdentity?: string | undefined;
   /**
    * The type of the resource that existed BEFORE this UPDATE — the state
    * record's `resourceType` (issue
@@ -106,7 +124,7 @@ export interface CompletedOperation {
    * only the NEW resource. A replacement has two halves with two types: the
    * replay re-creates the OLD resource through THIS type's provider and deletes
    * the new one through {@link resourceType}'s. Read through
-   * {@link resolveReplacementOldType}, never directly.
+   * `resolveReplacementOldType`, never directly.
    *
    * ADDITIVE, no `journalVersion` bump — same precedent as
    * {@link oldResourceRetained}: an older binary ignores it, and an ABSENT
@@ -124,6 +142,26 @@ export interface CompletedOperation {
    * a changed physical id still reads as a replacement.
    */
   wasReplaced?: boolean | undefined;
+  /**
+   * go-to-k/cdkd#6120: the provider's `oldPhysicalIdLeftForCleanup` answer for
+   * an UPDATE whose `update()` moved the resource to a new physical id and
+   * left the old one live for the deploy's cleanup phase (a custom resource
+   * whose handler answered a new `PhysicalResourceId`, #6117). The old id is
+   * then still live when a rollback runs, so the reversal sends `update()` to
+   * the NEW id with the old properties, as CloudFormation does, instead of
+   * re-creating the old resource. ADDITIVE, no `journalVersion` bump: absent
+   * (an older binary's journal) keeps the reverse-replacement arm.
+   */
+  oldPhysicalIdLeftForCleanup?: true | undefined;
+  /**
+   * go-to-k/cdkd#6457, on an UPDATE the deploy ran under `--update-policy`:
+   * the template's `UpdatePolicy` handed to that update, so the revert of it
+   * honors the same rollout (`revertUpdatePolicy` drops
+   * `AutoScalingScheduledAction`, which CloudFormation ignores on a
+   * rollback). Template values, never resolved. ADDITIVE, no
+   * `journalVersion` bump: an older binary ignores it and reverts as before.
+   */
+  updatePolicy?: Record<string, unknown> | undefined;
   /**
    * go-to-k/cdkd#4690: the deploy deleted the OLD resource BEFORE it created
    * the new one (`--recreate-via-cc-api` / `--recreate-via-sdk-provider`, the
@@ -270,17 +308,56 @@ export interface FailedOperation {
    */
   nameGeneration?: number | undefined;
   /**
+   * go-to-k/cdkd#7367, on a CREATE with no physical id: AWS refused the create
+   * because the name is already taken (`isNameCollisionErrorFrom`, never a
+   * replayed attempt's collision). Recorded at failure
+   * time because a later `cdkd rollback` reads only the journal. ADDITIVE, no
+   * `journalVersion` bump: absent keeps the generic manual-delete advice.
+   */
+  nameTakenAtCreate?: true | undefined;
+  /**
+   * Beside {@link nameTakenAtCreate}: the logical id of THIS stack's record
+   * that holds the name the create sent (a construct renamed with an explicit
+   * name), which the advice names as not to be deleted.
+   */
+  nameHeldBy?: string | undefined;
+  /**
    * The intrinsic-RESOLVED desired properties the failed op attempted to
    * apply, if resolution got that far. Load-bearing for the revert: a
    * Cloud-Control-routed revert patches previous-vs-attempted, so without
    * this the patch would be empty and the revert a no-op.
    */
   attemptedProperties?: Record<string, unknown> | undefined;
+  /**
+   * go-to-k/cdkd#6457, on an UPDATE the deploy ran under `--update-policy`:
+   * the template's `UpdatePolicy` handed to that update, so the revert of it
+   * honors the same rollout (`revertUpdatePolicy` drops
+   * `AutoScalingScheduledAction`, which CloudFormation ignores on a
+   * rollback). Template values, never resolved. ADDITIVE, no
+   * `journalVersion` bump: an older binary ignores it and reverts as before.
+   */
+  updatePolicy?: Record<string, unknown> | undefined;
 }
 
 /** Collaborators the executor needs (no synth-side dependencies). */
 export interface RollbackExecutorContext {
   providerRegistry: ProviderRegistry;
+  /**
+   * go-to-k/cdkd#6399: the state's `supersededResources` when the replay
+   * started, set by the replays of a journal a LATER deploy may have
+   * followed (`cdkd rollback`, a nested child's revert). A `'deferred'` op
+   * re-adopts on an unanswered survivor read only while an entry still names
+   * its old resource: a later deploy's cleanup that deleted it dropped the
+   * entry. Absent (the in-process rollback, whose own deploy sent no
+   * cleanup) keeps the re-adopt.
+   */
+  supersededResources?: readonly SupersededResourceRecord[] | undefined;
+  /**
+   * go-to-k/cdkd#6621: who held each S3-like survivor's old id before the
+   * replay applied any op (`snapshotSurvivorIdentities`), keyed by
+   * `survivorKey`. Absent or without an entry: the probe reads live.
+   */
+  survivorIdentities?: Map<string, SurvivorIdentityRead> | undefined;
   /** Region the resources live in — threaded into each provider delete. */
   region: string;
   logger: Logger;
@@ -295,7 +372,7 @@ export interface RollbackExecutorContext {
    * calls a `DeletionPolicy: Snapshot` CREATE rollback makes (issue #1358).
    * Structurally satisfied by `AwsClients`. Absent falls back to the
    * `getAwsClients()` process-global — see
-   * {@link prepareCreateRollbackFinalSnapshot} for why pinning matters.
+   * `prepareCreateRollbackFinalSnapshot` for why pinning matters.
    */
   finalSnapshotClients?: PreDeleteSnapshotClients | undefined;
   /**
@@ -304,6 +381,14 @@ export interface RollbackExecutorContext {
    * `DeployEngineOptions.skipFinalSnapshot`.
    */
   skipFinalSnapshot?: boolean | undefined;
+  /**
+   * go-to-k/cdkd#6526: `false` under `cdkd deploy --no-capture-observed-state`
+   * (`DeployEngineOptions.captureObservedState`), so the automatic rollback
+   * skips the drift-baseline re-read after an in-place revert, as the deploy
+   * skips its own capture. Absent (`cdkd rollback`, which has no such flag)
+   * reads as `true`.
+   */
+  captureObservedState?: boolean | undefined;
   /**
    * `--remove-protection`: a failed CREATE's resource, and under `cdkd
    * rollback` one a completed CREATE made, is deleted with its deletion /
@@ -364,10 +449,10 @@ export interface RollbackExecutorContext {
   /**
    * The PRODUCER regions this stack's persisted cross-stack reads name --
    * `StackState.imports[].sourceRegion` plus `StackState.outputReads[].sourceRegion`,
-   * as produced by {@link producerRegionsFromState} (issue
+   * as produced by `producerRegionsFromState` (issue
    * [#2057](https://github.com/go-to-k/cdkd/issues/2057)).
    *
-   * Read ONLY by {@link classifyReplaySecretRegion}, and only to answer one
+   * Read ONLY by `classifyReplaySecretRegion`, and only to answer one
    * question: could a region-LESS `{{resolve:...}}` expression in a replayed bag
    * have come from a region other than {@link RollbackExecutorContext.region}?
    * Since #1934 a cross-stack consumer resolves a redacted secret expression in
@@ -388,7 +473,7 @@ export interface RollbackExecutorContext {
    *  - `cdkd rollback` (`src/cli/commands/rollback.ts`) passes
    *    `producerRegionsFromState(baseState)` — whatever the last save
    *    persisted.
-   *  - `rollbackExecutorContext(deps, previousState, stackName)` (`deploy-engine/rollback.ts`) passes the UNION
+   *  - `rollbackExecutorContext(deps, previousState, stackName)` (`deploy-engine/rollback/context.ts`) passes the UNION
    *    of the pre-deploy snapshot and THIS session's `recordedImports` /
    *    `recordedOutputReads` (`crossStackReadsForPartialSave`). That union is
    *    not belt-and-braces: a rollback journal exists only after a FAILED
@@ -441,6 +526,16 @@ export interface RollbackExecutorContext {
    */
   logOnlyNeedlesFor?: ((logicalId: string) => RecordedSecretValues | undefined) | undefined;
   /**
+   * `DeleteContext.maskStackSecretNames` (go-to-k/cdkd#6772), for the op's own
+   * bags (`replayStackMask`), handed to every replay delete: a PRINTING masker
+   * over them and the secret-named records of the stack, retained ones
+   * included, in one union pass. Never a judge. Absent, a refusal masks with
+   * the op's own masker alone.
+   */
+  maskStackSecretNames?:
+    | ((own: ReadonlyArray<RecordedSecretValues | undefined>) => (text: string) => string)
+    | undefined;
+  /**
    * go-to-k/cdkd#4612: the final state records of the resources THIS run
    * wrote, supplied only by a successful deploy's settle. Handed to a proven
    * orphan's delete (`DeleteContext.writtenThisRun`), which must not read a
@@ -456,6 +551,7 @@ export type RollbackActionKind =
   | 'orphan-retain' // CREATE rollback → orphan (DeletionPolicy Retain)
   | 'orphan-flag' // op skipped by --orphan; leaves resource, updates state
   | 'revert' // UPDATE rollback → restore previous properties
+  | 'restore-policies' // UPDATE that changed only DeletionPolicy / UpdateReplacePolicy → restore them in state, no AWS call (#6101)
   | 'reverse-replacement' // replacement rollback → re-create old, delete new (#1199)
   | 'reverse-replacement-readopt' // replacement w/ Retain'd old → delete new, re-adopt old (#1199)
   | 'skip-already-done' // idempotent skip (already reverted / already gone)
@@ -472,7 +568,8 @@ export type FailedOpActionKind =
   | 'orphan-failed-create-retain' // ↑ under DeletionPolicy Retain → leave in AWS (#1362)
   | 'skip-failed-unknown' // failed CREATE with nothing recorded — cannot act
   | 'skip-failed-noop' // failed DELETE (resource still in place) / already handled
-  | 'skip-failed-replaced-deleted' // failed replacement UPDATE whose delete-first removed the old resource (#4604) — warned
+  | 'skip-failed-replaced-deleted' // failed replacement UPDATE whose delete-first removed the old resource, journaled without `oldDeletedBeforeCreate` (#4604) — warned
+  | 'recreate-failed-replaced-deleted' // ↑ flagged on the op → re-create the old resource (#6958, any type since #7340)
   | 'skip-failed-superseded' // proven failed-CREATE orphan later activity may own (#1710) — warned, nothing deleted
   | 'skip-failed-mismatch' // failed CREATE whose recorded physical id state no longer names — warned, nothing deleted (go-to-k/cdkd#4552)
   | 'skip-failed-absent' // failed UPDATE with no previousState / not in state
@@ -526,7 +623,7 @@ export interface RollbackPlanItem extends PlannedRoute {
 }
 
 /**
- * Outcome of {@link replayFailedOperations}: the shared counters plus the
+ * Outcome of `replayFailedOperations`: the shared counters plus the
  * failed ops that are STILL pending (revert threw, or unprocessed due to an
  * interrupt). The command persists this list back onto the journal segment
  * so a re-run only re-attempts what is genuinely outstanding — a
@@ -547,6 +644,25 @@ export interface FailedOpReplayResult extends RollbackReplayResult {
    * orphans among them as unaddressed (go-to-k/cdkd#4658).
    */
   skippedOps?: FailedOperation[];
+  /**
+   * go-to-k/cdkd#6106: the {@link skippedOps} skipped because AWS reports the
+   * resource gone (deleted outside cdkd); each skip already printed the
+   * remedy, so a caller adds no `--revert-failed` advice for them.
+   */
+  deletedOutsideOps?: FailedOperation[];
+  /**
+   * go-to-k/cdkd#7725: the logical ids whose deleted old copy this replay
+   * re-created under a new physical id (or found re-created, on a re-run),
+   * each noted in the driver's `revisionMoves`: the reader sweep re-points
+   * their readers (`replayRollback`'s `reversalUpstreams`).
+   */
+  movedUpstreams?: string[];
+  /**
+   * go-to-k/cdkd#7725 review: what became of each replacement orphan this
+   * pass replayed, as a later pass's re-create of its old copy reads it
+   * (`ReplayFailedOperationsOptions.newCopyOf`).
+   */
+  newCopyOf?: (op: FailedOperation) => 'none' | 'pending' | 'left';
 }
 
 /** Outcome of replaying a list of ops (one journal segment). */
@@ -576,7 +692,7 @@ export interface RollbackReplayResult {
    *
    * Returned rather than written here because this module owns no state
    * backend: BOTH callers — the engine's automatic rollback and the standalone
-   * `cdkd rollback` — persist it onto {@link StackState.orphans} themselves.
+   * `cdkd rollback` — persist it onto `StackState.orphans` themselves.
    * The next deploy re-adopts the resource instead of colliding with the
    * deterministic name it still holds.
    *
@@ -592,6 +708,19 @@ export interface RollbackReplayResult {
    * name. Always an array, as {@link orphaned}.
    */
   rolledBackCreates: RolledBackCreate[];
+  /**
+   * go-to-k/cdkd#6597: logical id -> addresses (ARN, recorded `Name`) of each
+   * secret whose revert in this replay regenerated its value. A failed op
+   * reading one is reverted after this replay, at the secret's current value.
+   */
+  regeneratedSecrets?: ReadonlyMap<string, ReadonlySet<string>>;
+  /**
+   * go-to-k/cdkd#7292: logical id -> (old revision ARN -> the one its revert
+   * recorded) of each revision type (a Batch job definition) whose revert in
+   * this replay registered a new revision. The caller's save moves the
+   * stack's recorded outputs with it (`outputsAfterRevisionMoves`).
+   */
+  revisionMoves?: ReadonlyMap<string, ReadonlyMap<string, string>>;
 }
 
 /** Spelled locally: importing the CLI's copy would invert the layer direction. */

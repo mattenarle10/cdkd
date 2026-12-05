@@ -63,13 +63,20 @@ function armRestartingRandom(): void {
 
 // A secret member REMOVED from the template is not reset: UpdateSecret has
 // merge semantics, and CloudFormation keeps the live value on removal
-// (secretsmanager-secret-provider.ts update(); go-to-k/cdkd#5004, #1160).
+// (secretsmanager-secret/update.ts update(); go-to-k/cdkd#5004, #1160).
 const KEPT_ON_REMOVAL = Object.fromEntries(
   ['Description', 'KmsKeyId', 'Type'].map((k) => [
     `update-remove:${k}`,
     'a removed member keeps the live value, as CloudFormation does (UpdateSecret merge semantics)',
   ])
 );
+// go-to-k/cdkd#7538: a removed Path keeps the live path, as CloudFormation
+// does (real CloudFormation A/B), so update() sends no UpdateUser /
+// UpdateGroup; only a rollback revert puts back the observed path.
+const PATH_KEPT_ON_REMOVAL = {
+  'update-remove:Path':
+    'kept on removal: CloudFormation keeps the live path when Path is removed (real CloudFormation A/B, go-to-k/cdkd#7538), so update() sends nothing; only a rollback revert puts back the observed path (iam-user-group/path-restore.ts)',
+};
 const VALUE_KEPT_ON_REMOVAL =
   'a removed value source keeps the live secret value (changedSecretValue sends a value only for a declared, changed source)';
 
@@ -103,7 +110,18 @@ export const CASES_IAM_SECRETS: TypeCase[] = [
             { Key: 'k2', Value: 'v2' },
           ],
         },
-        expectedSilent: INLINE_POLICY_DOCS_SILENT,
+        expectedSilent: {
+          ...INLINE_POLICY_DOCS_SILENT,
+          ...PATH_KEPT_ON_REMOVAL,
+          // go-to-k/cdkd#6755: the password goes out only when BOTH sides
+          // hold one and they differ. A side without one is a drift readback
+          // (the password is write-only), so it says nothing about the live
+          // password; CloudFormation's LoginProfile always declares one.
+          'update-add:LoginProfile.Password':
+            'a previous LoginProfile without a Password is a readback: the live password is unknown',
+          'update-remove:LoginProfile.Password':
+            'a desired LoginProfile without a Password is a readback: there is no password to send',
+        },
         expectedRemovalThrows: TAG_THROWS(['create', 'update-add', 'update-remove'], 2),
       },
     ],
@@ -130,7 +148,7 @@ export const CASES_IAM_SECRETS: TypeCase[] = [
             { PolicyName: 'p2', PolicyDocument: POLICY_DOCUMENT },
           ],
         },
-        expectedSilent: INLINE_POLICY_DOCS_SILENT,
+        expectedSilent: { ...INLINE_POLICY_DOCS_SILENT, ...PATH_KEPT_ON_REMOVAL },
       },
     ],
   },

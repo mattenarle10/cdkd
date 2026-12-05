@@ -147,11 +147,12 @@
  *     --root=/tmp/scratch-copy/src      (test seam; probes never touch src/)
  */
 
-import { readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { join, posix, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import ts from 'typescript-v6';
+import { companionFiles } from './provider-companion-files.ts';
 
 const SCRIPT_DIR = fileURLToPath(new URL('.', import.meta.url));
 const REPO_ROOT = resolve(SCRIPT_DIR, '..');
@@ -295,14 +296,14 @@ export const EXEMPTIONS: readonly CauseExemption[] = [
   {
     file: 'synthesis/stack-messages.ts',
     errorClass: 'SynthesisError',
-    within: 'collectStackMessages',
+    within: 'readMergedStackMetadata',
     count: 1,
     reason:
       'a local metadata-file read failure, not an AWS error: same path-echo reason as ' +
       'assembly-reader.ts (go-to-k/cdkd#3617)',
   },
   {
-    file: 'state/s3-state-backend.ts',
+    file: 'state/s3-state-backend/legacy.ts',
     errorClass: 'StateError',
     within: 'parseStateBody',
     count: 1,
@@ -311,7 +312,7 @@ export const EXEMPTIONS: readonly CauseExemption[] = [
       '`SyntaxError` quotes a window of that body, which a `Caused by:` line would print (go-to-k/cdkd#5247)',
   },
   {
-    file: 'state/lock-manager.ts',
+    file: 'state/lock-manager/read.ts',
     errorClass: 'LockError',
     within: 'getLockRecord',
     count: 1,
@@ -366,7 +367,7 @@ export const EXEMPTIONS: readonly CauseExemption[] = [
  * An allowlist of error classes is the one thing in a checker like this that
  * fails SILENTLY: a class missing from it is not reported as unknown, it is
  * simply never analyzed. That is not hypothetical — `HostedZoneNameNotFoundError`
- * (declared inside `route53-provider.ts`, extending `ProvisioningError` with the
+ * (declared inside `route53/shared.ts`, extending `ProvisioningError` with the
  * same cause index) was invisible to the hardcoded table, and a catch-sited
  * construction of it that dropped its cause passed with counts unchanged.
  *
@@ -374,14 +375,15 @@ export const EXEMPTIONS: readonly CauseExemption[] = [
  * transitively extends {@link ERROR_ROOT}, with its `cause` parameter position
  * read off its own constructor (or inherited from its base when it declares
  * none). Provider-LOCAL classes are added per-file by {@link analyzeFile}, which
- * is what covers the route53 case.
+ * is what covers the route53 case; for a split provider, per FAMILY, since the
+ * class may be declared in one file of it and constructed in another.
  *
  * Note the positional index itself does not need fencing: adding a parameter
  * before `cause` makes every site of that class read `dropped`, which is loud.
  * It is the class SET that fails quietly, and that is what this derives.
  */
 function collectErrorClasses(
-  source: ts.SourceFile,
+  sources: readonly ts.SourceFile[],
   known: Map<string, number>
 ): Map<string, number> {
   const declarations: { name: string; base: string; causeIndex?: number }[] = [];
@@ -405,9 +407,10 @@ function collectErrorClasses(
     }
     ts.forEachChild(node, visit);
   };
-  visit(source);
+  for (const source of sources) visit(source);
 
-  // Resolve to a fixpoint: a subclass may be declared before its base.
+  // Resolve to a fixpoint: a subclass may be declared before its base, or in
+  // another file of the family.
   const table = new Map(known);
   const rooted = new Set<string>([ERROR_ROOT, ...known.keys()]);
   let changed = true;
@@ -426,11 +429,29 @@ function collectErrorClasses(
   return table;
 }
 
-/** The base table, derived from `src/utils/error-handler.ts`. */
+/**
+ * The base table, derived from `src/utils/error-handler.ts` AND every `.ts`
+ * file under its sibling `error-handler/` directory, recursively. The entry
+ * module only re-exports since go-to-k/cdkd#5835 split it; the classes live in
+ * the directory, so reading the entry alone derives an empty table. Each class
+ * file there contributes at least four classes, so dropping any one of them out
+ * of view falls below {@link MIN_ERROR_CLASSES}.
+ */
 export function buildErrorClassTable(errorHandlerPath = ERROR_HANDLER_PATH): ErrorClassTable {
-  const text = readFileSync(errorHandlerPath, 'utf8');
-  const source = parseSource(errorHandlerPath, text);
-  return collectErrorClasses(source, new Map());
+  const paths = [errorHandlerPath];
+  const companionDir = errorHandlerPath.replace(/\.ts$/, '');
+  const walk = (dir: string): void => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) walk(path);
+      else if (entry.isFile() && entry.name.endsWith('.ts') && !entry.name.endsWith('.test.ts')) {
+        paths.push(path);
+      }
+    }
+  };
+  if (existsSync(companionDir) && statSync(companionDir).isDirectory()) walk(companionDir);
+  const sources = paths.map((path) => parseSource(path, readFileSync(path, 'utf8')));
+  return collectErrorClasses(sources, new Map());
 }
 
 // ---------------------------------------------------------------------------
@@ -723,14 +744,17 @@ interface FunctionLike {
   readonly parameters: readonly string[];
 }
 
-/** Every named function-like in a file, keyed by the name a caller would use. */
-function collectFunctions(source: ts.SourceFile): Map<string, FunctionLike[]> {
+/** Every named function-like in the files, keyed by the name a caller would use. */
+function collectFunctions(sources: readonly ts.SourceFile[]): Map<string, FunctionLike[]> {
   const functions = new Map<string, FunctionLike[]>();
 
   const record = (name: string, node: ts.Node, parameters: ts.NodeArray<ts.ParameterDeclaration>) => {
     const names = parameters.map((parameter) =>
       ts.isIdentifier(parameter.name) ? parameter.name.text : ''
     );
+    // A leading `this:` parameter takes no argument (a split provider's method
+    // body; `provider-companion-files.ts`), so argument N is parameter N + 1.
+    if (names[0] === 'this') names.shift();
     const existing = functions.get(name) ?? [];
     existing.push({ node, parameters: names });
     functions.set(name, existing);
@@ -747,7 +771,7 @@ function collectFunctions(source: ts.SourceFile): Map<string, FunctionLike[]> {
     }
     ts.forEachChild(node, visit);
   };
-  visit(source);
+  for (const source of sources) visit(source);
   return functions;
 }
 
@@ -760,6 +784,36 @@ function calleeName(call: ts.CallExpression): string | undefined {
 }
 
 /**
+ * The function a call reaches and the arguments its parameters receive. A
+ * `fn.call(thisArg, a, b)` / `fn.apply(thisArg, [a, b])` reaches `fn` with
+ * `[a, b]`: a split provider's delegator (`provider-companion-files.ts`) hands
+ * its arguments on that way, often to a function of ANOTHER name
+ * (`delete` -> `deleteImpl`), which a bare callee name would read as `call`.
+ */
+function resolvedCall(
+  call: ts.CallExpression
+): { readonly name: string | undefined; readonly args: readonly ts.Expression[] } {
+  const callee = unwrap(call.expression);
+  if (
+    ts.isPropertyAccessExpression(callee) &&
+    (callee.name.text === 'call' || callee.name.text === 'apply')
+  ) {
+    const target = unwrap(callee.expression);
+    const name = ts.isIdentifier(target)
+      ? target.text
+      : ts.isPropertyAccessExpression(target)
+        ? target.name.text
+        : undefined;
+    if (name !== undefined) {
+      if (callee.name.text === 'call') return { name, args: call.arguments.slice(1) };
+      const list = call.arguments[1];
+      return { name, args: list && ts.isArrayLiteralExpression(list) ? list.elements : [] };
+    }
+  }
+  return { name: calleeName(call), args: call.arguments };
+}
+
+/**
  * Which parameters of which functions receive a caught value, to a FIXPOINT.
  *
  * Seeded from every call inside a lexical `catch` that passes the binding, then
@@ -767,7 +821,7 @@ function calleeName(call: ts.CallExpression): string | undefined {
  * makes that one a caught-value parameter too.
  */
 function resolveHelperBindings(
-  source: ts.SourceFile,
+  sources: readonly ts.SourceFile[],
   functions: ReadonlyMap<string, FunctionLike[]>,
   context: ThreadingContext
 ): Map<ts.Node, Set<string>> {
@@ -798,10 +852,10 @@ function resolveHelperBindings(
       if (ts.isCallExpression(node)) {
         const targets = targetsAt(node);
         if (targets.size > 0) {
-          const name = calleeName(node);
+          const { name, args } = resolvedCall(node);
           const candidates = name ? (functions.get(name) ?? []) : [];
           for (const candidate of candidates) {
-            node.arguments.forEach((argument, index) => {
+            args.forEach((argument, index) => {
               if (!isThreaded(argument, targets, context)) return;
               const parameter = candidate.parameters[index];
               if (!parameter) return;
@@ -816,7 +870,7 @@ function resolveHelperBindings(
       }
       ts.forEachChild(node, visit);
     };
-    visit(source);
+    for (const source of sources) visit(source);
   }
   return helperTargets;
 }
@@ -840,15 +894,24 @@ export function analyzeFile(
   fileName: string,
   sourceText: string,
   table: ErrorClassTable = baseTable(),
-  moduleId: string = fileName
+  moduleId: string = fileName,
+  familyTexts: readonly string[] = []
 ): CauseSite[] {
   const source = parseSource(fileName, sourceText);
+  // A split provider's files (`provider-companion-files.ts`) are ONE family: a
+  // catch in one file can hand its caught value to a helper in another.
+  const family = [
+    source,
+    ...familyTexts.map((text, index) => parseSource(`${fileName}#family${index}`, text)),
+  ];
   // Provider-LOCAL error classes (route53's HostedZoneNameNotFoundError) are
-  // declared in the same file they are constructed in.
-  const classes = collectErrorClasses(source, new Map(table));
-  const functions = collectFunctions(source);
+  // declared in the same file they are constructed in, or, in a split provider,
+  // in another file of its family (`CloudControlOperationFailedError`, declared
+  // in `cloud-control/shared.ts` and constructed in `cloud-control/wait.ts`).
+  const classes = collectErrorClasses(family, new Map(table));
+  const functions = collectFunctions(family);
   const context: ThreadingContext = { composers: importedComposers(source, moduleId) };
-  const helperTargets = resolveHelperBindings(source, functions, context);
+  const helperTargets = resolveHelperBindings(family, functions, context);
   const sites: CauseSite[] = [];
 
   const visit = (node: ts.Node): void => {
@@ -1173,11 +1236,22 @@ export function buildReport(
   const sites: CauseSite[] = [];
   const moduleIds = new Map<string, string>();
 
+  // A split provider's family: the provider file plus its companion files.
+  const familyOf = new Map<string, readonly string[]>();
+  for (const file of files) {
+    const companions = companionFiles(file);
+    if (companions.length === 0) continue;
+    const family = [file, ...companions];
+    for (const member of family) familyOf.set(member, family);
+  }
   for (const file of files) {
     const rel = relative(REPO_ROOT, file);
     const moduleId = rootRelative(root, file);
     moduleIds.set(rel, moduleId);
-    sites.push(...analyzeFile(rel, readFileSync(file, 'utf8'), table, moduleId));
+    const familyTexts = (familyOf.get(file) ?? [])
+      .filter((member) => member !== file)
+      .map((member) => readFileSync(member, 'utf8'));
+    sites.push(...analyzeFile(rel, readFileSync(file, 'utf8'), table, moduleId, familyTexts));
   }
 
   // Exemptions apply to `dropped` sites only, and must match EXACTLY.
@@ -1262,7 +1336,7 @@ function main(argv: readonly string[]): number {
 
   if (table.size < MIN_ERROR_CLASSES) {
     failures.push(
-      `derived ${table.size} error classes from src/utils/error-handler.ts, expected at least ` +
+      `derived ${table.size} error classes from src/utils/error-handler{.ts,/}, expected at least ` +
         `${MIN_ERROR_CLASSES} (class-hierarchy walk regression?)`
     );
   }

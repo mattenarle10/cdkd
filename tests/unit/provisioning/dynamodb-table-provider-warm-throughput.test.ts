@@ -26,9 +26,8 @@ vi.mock('@aws-sdk/client-dynamodb', async (importOriginal) => {
   const { getAwsClients } = await import('../../../src/utils/aws-clients.js');
   return {
     ...actual,
-    DynamoDBClient: vi.fn().mockImplementation((cfg: { region?: string } | undefined) =>
-      cfg?.region === 'us-east-1' ? getAwsClients().dynamoDB : new actual.DynamoDBClient(cfg ?? {})
-    ),
+    DynamoDBClient: vi.fn((cfg: { region?: string } | undefined) =>
+      cfg?.region === 'us-east-1' ? getAwsClients().dynamoDB : new actual.DynamoDBClient(cfg ?? {})),
   };
 });
 
@@ -38,7 +37,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: warnSpy,
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -85,6 +84,9 @@ describe('DynamoDBTableProvider WarmThroughput wiring', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    // go-to-k/cdkd#6759: a follow-up read the test does not script answers "nothing configured"
+    // (a failed sub-read now rejects the whole read, so `undefined` would be a TypeError).
+    mockSend.mockResolvedValue({});
     provider = new DynamoDBTableProvider();
   });
 

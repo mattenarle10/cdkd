@@ -1,22 +1,23 @@
 import { clearCreatedReport } from '../../provisioning/created-resource-sink.js';
+import { displayPhysicalId } from '../../provisioning/secret-physical-id.js';
 import {
   currentNameGeneration,
   getCurrentStackInstanceId,
 } from '../../provisioning/resource-name.js';
 import { nameGenerationField } from '../../state/name-generation.js';
-import { isDeepStrictEqual } from 'node:util';
 import { recoveryCommandFlags } from '../../state/lock-contention-message.js';
-import type { CloudControlProvider } from '../../provisioning/cloud-control-provider.js';
-import type { FailedOperation } from '../rollback-executor.js';
-import { redactOperationsForJournal } from './rollback.js';
-import { displacedPhysicalIdShown } from '../nested-child-journal.js';
 import { isInterruptedWaitError } from '../../provisioning/interrupt-watch.js';
+import { GeneratedNameMismatchError } from '../generated-name-guard.js';
 import type { DeployEngine } from '../deploy-engine.js';
 import { describeAwsFailure } from '../../utils/aws-failure-text.js';
 import type { ProvisionCounts, ResourceOutcomeSignal } from '../deploy-engine.js';
 import type { ProvisionedBy } from '../../provisioning/provider-registry.js';
 import type { CloudFormationTemplate, ResourceProvider } from '../../types/resource.js';
 import type { ResourceChange, ResourceState } from '../../types/state.js';
+import { customResourceStackIdFor } from './custom-resource-stack-id.js';
+import { customResourceStackIdField } from '../../provisioning/custom-resource-stack-id.js';
+import { customResourcePayloadLeaves } from './custom-resource-payload-leaves.js';
+import { resumeAbandonedCreate } from './resume-abandoned-create.js';
 import {
   acceptedCreateOnlyDropsField,
   auditResolvedAssetReferences,
@@ -36,7 +37,13 @@ import { buildObservedCaptureSiblings } from './observed-capture.js';
 import { displayAwsMessage, displaySafe, safeMsg } from '../../utils/display-safe.js';
 import { CdkdError } from '../../utils/error-handler.js';
 import { getLiveRenderer } from '../../utils/live-renderer.js';
-import { pasteableCommand, quotedOrDescribed } from '../../utils/pasteable-command.js';
+import { awaitPendingLambdaFunctionsReferencedBy } from '../../provisioning/lambda-pending-functions.js';
+import {
+  cdkdRemedy,
+  pasteableCommand,
+  quotedOrDescribed,
+  proseQuoted,
+} from '../../utils/pasteable-command.js';
 import { formatResourceLine } from '../../utils/resource-line.js';
 import { getAccountInfo } from '../intrinsic-function-resolver.js';
 import {
@@ -47,6 +54,7 @@ import {
   probeFoundSameId,
 } from '../replacement-name-holder.js';
 import { withCurrentResourceSecrets } from '../resource-secrets-scope.js';
+import { withLicensedNameHolder } from '../../provisioning/licensed-name-holder.js';
 import { markNonRetryable, markRedactedCause } from '../retryable-errors.js';
 import { markRefusedBeforeApplying } from '../prior-attempt-scope.js';
 import {
@@ -60,7 +68,9 @@ import {
   classifyPassedParameters,
   inputFingerprinter,
   maskedInputFingerprintsFor,
+  maskedReferenceFingerprintsFor,
   possiblyMaskedKeys,
+  publicReferencesOf,
   recordPassedParameterClasses,
 } from '../masked-property-fingerprints.js';
 import {
@@ -73,6 +83,11 @@ import {
   noEchoAttributeOverridesFor,
   noEchoPositionSources,
 } from './noecho.js';
+import {
+  noEchoMacCover,
+  noEchoMacInputBindingsFor,
+  passedSecretMacEntriesFor,
+} from './noecho-macs.js';
 
 /** The `CREATE` arm of `provisionResourceBody` (`deployment/deploy-engine/provision.ts`, #4200 phase 3a). */
 export async function provisionCreate(
@@ -164,19 +179,51 @@ export async function provisionCreate(
       conditions,
       stackName
     );
-  if (fingerprintSources !== undefined) {
+  // go-to-k/cdkd#6209: the keys whose MAC entry the save may bind to their
+  // inputs, walked once with the fingerprints below.
+  const macCover = noEchoMacCover(engine, desiredProps, () =>
+    noEchoPositionSources(engine.noEchoRun, stateResources, template, conditions)
+  );
+  const fingerprinter =
+    fingerprintSources &&
+    inputFingerprinter(desiredProps, fingerprintSources, (key) => macCover.get(key));
+  if (fingerprinter !== undefined) {
+    const corpora = [
+      context.recordedSecretValues,
+      engine.secretsRun.fingerprintNoEchoValues,
+      engine.options.inheritedSecrets,
+    ];
+    const keys = possiblyMaskedKeys(resolvedProps, corpora);
     engine.secretsRun.perResourceInputFingerprints.set(
       logicalId,
-      await maskedInputFingerprintsFor(
-        possiblyMaskedKeys(resolvedProps, [
-          context.recordedSecretValues,
-          engine.secretsRun.fingerprintNoEchoValues,
-          engine.options.inheritedSecrets,
-        ]),
-        inputFingerprinter(desiredProps, fingerprintSources)
+      await maskedInputFingerprintsFor(keys, fingerprinter)
+    );
+    // go-to-k/cdkd#7050: and each key's public `ssm` values, hashed.
+    engine.secretsRun.perResourceReferenceFingerprints.set(
+      logicalId,
+      await maskedReferenceFingerprintsFor(
+        keys,
+        desiredProps,
+        publicReferencesOf(context.recordedSecretValues, corpora),
+        fingerprinter
       )
     );
   }
+  // go-to-k/cdkd#6209: what the save binds this create's NoEcho value MACs to.
+  await noEchoMacInputBindingsFor(
+    engine,
+    logicalId,
+    macCover,
+    fingerprinter,
+    engine.secretsRun.perResourceInputFingerprints.get(logicalId)
+  );
+  // go-to-k/cdkd#7050: and the passed-secret MACs of each key it may record masked.
+  await passedSecretMacEntriesFor(
+    engine,
+    logicalId,
+    fingerprinter,
+    engine.secretsRun.perResourceInputFingerprints.get(logicalId)
+  );
   engine.secretsRun.perResourceResolvedType.set(logicalId, resourceType);
   // Named so the provider call below can bind the SAME bag into its
   // masker (issue #1932 item 3), mirroring `updateSecrets` on the UPDATE
@@ -236,6 +283,18 @@ export async function provisionCreate(
     createDecision.provisionedBy === 'cc-api'
       ? preparePropertiesForCcApi(engine.providerRegistry, resourceType, resolvedProps, logicalId)
       : resolvedProps;
+  // go-to-k/cdkd#6309: a custom resource's `Fn::GetAtt`-served values, sent
+  // with their JSON type and recorded for its later `Update` / `Delete`.
+  const typedPayloadLeaves = customResourcePayloadLeaves(
+    resourceType,
+    desiredProps,
+    resolvedProps,
+    template,
+    conditions,
+    stateResources
+  );
+  // go-to-k/cdkd#7400: a custom resource's request StackId, sent and recorded.
+  const customResourceStackId = await customResourceStackIdFor(engine, resourceType, stackName);
 
   // go-to-k/cdkd#3252: an earlier run's CREATE of this logical id that cdkd
   // stopped waiting for, and that completed in AWS, is TAKEN OVER instead of
@@ -258,7 +317,7 @@ export async function provisionCreate(
   } else {
     // go-to-k/cdkd#4705: likewise a resource already holding the name cdkd
     // GENERATES for it, unless this stack's own evidence names that resource.
-    await refuseUnlicensedGeneratedName(engine, {
+    const licensedHolder = await refuseUnlicensedGeneratedName(engine, {
       logicalId,
       resourceType,
       stackName,
@@ -279,6 +338,9 @@ export async function provisionCreate(
       stateResources,
     });
 
+    // go-to-k/cdkd#7376: a Lambda function this deploy left Pending that the
+    // bag names, for a type not measured to accept a Pending function.
+    await awaitPendingLambdaFunctionsReferencedBy(logicalId, resourceType, resolvedProps);
     // go-to-k/cdkd#4705: which intents the deploy's end keeps (a create sent
     // whose outcome is unknown) and drops (not sent, returned, or rejected).
     engine.generatedNameGuard?.noteSent(logicalId);
@@ -289,20 +351,28 @@ export async function provisionCreate(
           // `NestedStackProvider` can seed it into the child engine it
           // builds. Inside the retry arrow, so every attempt is scoped.
           withCurrentResourceSecrets(createSecrets, () =>
-            createProvider.create(logicalId, resourceType, createProps, {
-              // Issue #1932 item 3. The bag handed to the provider is RESOLVED,
-              // so a `{{resolve:secretsmanager:...}}` property is plaintext by
-              // now; a provider that echoes one into its own warn is outside
-              // both existing masking boundaries (this engine's error/reason
-              // text and the resolver's debug line). Give it the capability
-              // rather than the bag — see `SecretMaskingContext`.
-              maskSecrets: createSecretMasker(createSecrets),
-            })
+            withLicensedNameHolder(licensedHolder, () =>
+              createProvider.create(logicalId, resourceType, createProps, {
+                // Issue #1932 item 3. The bag handed to the provider is RESOLVED,
+                // so a `{{resolve:secretsmanager:...}}` property is plaintext by
+                // now; a provider that echoes one into its own warn is outside
+                // both existing masking boundaries (this engine's error/reason
+                // text and the resolver's debug line). Give it the capability
+                // rather than the bag — see `SecretMaskingContext`.
+                maskSecrets: createSecretMasker(createSecrets),
+                // go-to-k/cdkd#6309: which values keep their JSON type.
+                ...(typedPayloadLeaves !== undefined && { typedPayloadLeaves }),
+                ...(customResourceStackId !== undefined && { customResourceStackId }),
+              })
+            )
           ),
         logicalId,
         undefined,
         undefined,
-        createProvider
+        createProvider,
+        undefined,
+        // go-to-k/cdkd#7141: an idempotent create replays a socket reset.
+        resourceType
       );
     } catch (error) {
       // go-to-k/cdkd#4705: a create rejected outright made nothing, so its
@@ -323,7 +393,8 @@ export async function provisionCreate(
     logicalId,
     result,
     createSecrets,
-    resolvedProps
+    resolvedProps,
+    stackName
   );
 
   // Extract ALL dependencies from template (Ref, Fn::GetAtt, DependsOn)
@@ -365,6 +436,8 @@ export async function provisionCreate(
     ...(dependencies && dependencies.length > 0 && { dependencies }),
     ...templateAttrs,
     provisionedBy: createDecision.provisionedBy,
+    ...(typedPayloadLeaves !== undefined && { typedPayloadLeaves }),
+    ...customResourceStackIdField(customResourceStackId),
   };
   // go-to-k/cdkd#5511: state now holds the resource, so no failure after
   // this point journals it as an orphan.
@@ -447,11 +520,11 @@ export async function guardedReplacementCreate<T>(
   if (input.keepsName === true || guard?.candidate(input.logicalId) === undefined) {
     return create();
   }
-  await refuseUnlicensedGeneratedName(engine, input);
+  const licensedHolder = await refuseUnlicensedGeneratedName(engine, input);
   guard.noteSent(input.logicalId);
   let result: T;
   try {
-    result = await create();
+    result = await withLicensedNameHolder(licensedHolder, create);
   } catch (error) {
     guard.noteFailed(input.logicalId, error);
     throw error;
@@ -469,6 +542,9 @@ export async function guardedReplacementCreate<T>(
  * this create before it is sent -- CloudFormation fails a create whose name is
  * taken with "already exists", and cdkd's create of these types would instead
  * take the resource over and record it as this stack's.
+ *
+ * Returns the licensed holder's physical id, which the create is run with
+ * (`withLicensedNameHolder`, go-to-k/cdkd#6655), else `undefined`.
  */
 async function refuseUnlicensedGeneratedName(
   engine: DeployEngine,
@@ -479,7 +555,7 @@ async function refuseUnlicensedGeneratedName(
     createdVia: ProvisionedBy | undefined;
     resolvedProps: Record<string, unknown>;
   }
-): Promise<void> {
+): Promise<string | undefined> {
   const { logicalId, resourceType } = input;
   const asked = engine.generatedNameGuard?.candidate(logicalId);
   // Routed to Cloud Control at create time after all: its handlers refuse an
@@ -488,10 +564,18 @@ async function refuseUnlicensedGeneratedName(
   const verdict = await engine.generatedNameGuard!.admit(logicalId, input.resolvedProps);
   if (verdict === undefined) return;
   const subject = `${displaySafe(logicalId)} (${displaySafe(resourceType)})`;
-  const named = `the cdkd-generated ${asked.property ?? 'name'} ${displaySafe(asked.name)}`;
-  const adoptsText =
-    `its create API hands back or overwrites an existing resource of that name instead of ` +
-    `refusing it`;
+  // A deferred lookup asked for the name derived from the resolved
+  // properties (go-to-k/cdkd#6100), so read it again after `admit`.
+  const checked = engine.generatedNameGuard!.candidate(logicalId) ?? asked;
+  const named = `the cdkd-generated ${checked.property ?? 'name'} ${displaySafe(checked.name)}`;
+  // go-to-k/cdkd#6655: a log group's create refuses a taken name itself (except
+  // a holder the generated-name guard licensed); it is checked for that license
+  // and for the `cdkd import` advice, so its refusals say so instead.
+  const refusesItself = resourceType === 'AWS::Logs::LogGroup';
+  const adoptsText = refusesItself
+    ? `cdkd checks a log group's name before its create, as CloudFormation refuses a taken one`
+    : `its create API hands back or overwrites an existing resource of that name instead of ` +
+      `refusing it`;
   const refuse = (message: string): never => {
     throw markNonRetryable(
       markRefusedBeforeApplying(new CdkdError(message, 'GENERATED_NAME_HELD'))
@@ -499,8 +583,11 @@ async function refuseUnlicensedGeneratedName(
   };
   switch (verdict.kind) {
     case 'free':
-    case 'licensed':
       return;
+    case 'licensed':
+      // go-to-k/cdkd#6655: a create that refuses an existing name (a log
+      // group) takes back this holder and no other.
+      return verdict.holder;
     case 'unchecked':
       engine.logger.warn(
         safeMsg`${subject} is created with ${named} without checking whether another resource already ` +
@@ -513,6 +600,15 @@ async function refuseUnlicensedGeneratedName(
       // go-to-k/cdkd#4705 review H-4: a Ctrl-C ended the deletion cooldown --
       // an interrupt, never a refusal (and never a rollback trigger).
       if (isInterruptedWaitError(verdict.error)) throw verdict.error;
+      // go-to-k/cdkd#6100: deterministic, so a re-run would not help.
+      if (verdict.error instanceof GeneratedNameMismatchError) {
+        return refuse(
+          `${subject} is created with a cdkd-generated ${checked.property ?? 'name'}, and ` +
+            `${adoptsText}, but cdkd internal error: ${displaySafe(verdict.error.message)}. ` +
+            `${displaySafe(logicalId)} was not created, since the name it would take was never ` +
+            `checked. Please report this at https://github.com/go-to-k/cdkd/issues.`
+        );
+      }
       return refuse(
         `${subject} is created with ${named}, and ${adoptsText}, but cdkd could not check ` +
           `whether another resource already holds it (${describeAwsFailure(verdict.error).summary}). ` +
@@ -522,8 +618,8 @@ async function refuseUnlicensedGeneratedName(
       const nested = input.stackName.includes('~');
       const top = input.stackName.split('~')[0]!;
       const importLine = nested
-        ? `adopt it through the top-level stack ${quotedOrDescribed(top, 'stack name')} with \`cdkd import\``
-        : `adopt it with \`${
+        ? `adopt it through the top-level stack ${quotedOrDescribed(top, 'stack name')} with ${proseQuoted(cdkdRemedy('cdkd import'), '`')}`
+        : `adopt it with ${proseQuoted(
             pasteableCommand(
               'cdkd import',
               [
@@ -535,8 +631,9 @@ async function refuseUnlicensedGeneratedName(
                 },
               ],
               recoveryCommandFlags(engine.options.refusalRecovery).flags
-            ).command
-          }\``;
+            ).command,
+            '`'
+          )}`;
       if (verdict.ownIntent !== undefined) {
         // Review D1 (the maintainer's decision): this stack's ledger names the
         // name, but cannot prove this holder is what its create made.
@@ -549,7 +646,10 @@ async function refuseUnlicensedGeneratedName(
             `(${displaySafe(verdict.holder)}) already holds. This stack's create-token ledger ` +
             `records that ${why} sent this name, but this type reports no creation time, so cdkd ` +
             `cannot tell that resource is the one it made rather than another deployment's ` +
-            `created since. Since ${adoptsText}, creating it would take that resource over. ` +
+            `created since. ` +
+            (refusesItself
+              ? ''
+              : `Since ${adoptsText}, creating it would take that resource over. `) +
             `${displaySafe(logicalId)} was not created. The likely cause: the resource is this ` +
             `stack's own, from that deploy. If it is, ${importLine} and re-run; if it is not, ` +
             `this stack is also deployed under another state backend.`
@@ -559,8 +659,11 @@ async function refuseUnlicensedGeneratedName(
         `${subject} would be created with ${named}, which an existing resource ` +
           `(${displaySafe(verdict.holder)}) already holds, and nothing this stack records names ` +
           `that resource: not its state, its rollback journal or create-token ledger, nor what a ` +
-          `destroy of it under this state prefix kept. Since ${adoptsText}, creating it would take ` +
-          `that resource over, as CloudFormation refuses with "already exists". ` +
+          `destroy of it under this state prefix kept. ` +
+          (refusesItself
+            ? `CloudFormation refuses it with "already exists". `
+            : `Since ${adoptsText}, creating it would take that resource over, as CloudFormation ` +
+              `refuses with "already exists". `) +
           `${displaySafe(logicalId)} was not created. The likely cause: this stack is also deployed under another state backend ` +
           `(another --state-prefix, --state-bucket or account), where cdkd generates the same ` +
           `names. One stack name per account and region is supported: ` +
@@ -625,9 +728,14 @@ async function refuseTakenCreateName(
   const shown = (value: string): string => displaySafe(maskName(value));
   const subject = `${displaySafe(logicalId)} (${displaySafe(resourceType)})`;
   const named = `${question.property} ${shown(question.desiredName)}`;
-  const adoptsText =
-    `its create API hands back or overwrites an existing resource of that name instead of ` +
-    `refusing it`;
+  // go-to-k/cdkd#6655: a log group's create refuses a taken name itself (except
+  // a holder the generated-name guard licensed); it is checked for that license
+  // and for the `cdkd import` advice, so its refusals say so instead.
+  const refusesItself = resourceType === 'AWS::Logs::LogGroup';
+  const adoptsText = refusesItself
+    ? `cdkd checks a log group's name before its create, as CloudFormation refuses a taken one`
+    : `its create API hands back or overwrites an existing resource of that name instead of ` +
+      `refusing it`;
   // Marked refused-before-applying (go-to-k/cdkd#4356): every arm refuses
   // BEFORE the create call, so nothing was created, and the deploy then
   // journals no failed op the rollback could misdescribe.
@@ -730,10 +838,13 @@ async function refuseTakenCreateName(
   if (ownHolder !== undefined) {
     return refuse(
       `${subject} is created with ${named}, which this stack's ${displaySafe(ownHolder[0])} ` +
-        `(${shown(holderId)}) already holds — a construct moved or renamed keeps its explicit ` +
-        `name under a new logical id. Since ${adoptsText}, the create would hand back that ` +
-        `resource and the removal of ${displaySafe(ownHolder[0])} would then delete it. Nothing ` +
-        `was created. Give the new resource another name, or deploy the removal of ` +
+        `(${shown(displayPhysicalId(resourceType, holderId))}) already holds — a construct moved or renamed keeps its explicit ` +
+        `name under a new logical id. ` +
+        (refusesItself
+          ? ''
+          : `Since ${adoptsText}, the create would hand back that resource and the removal of ` +
+            `${displaySafe(ownHolder[0])} would then delete it. `) +
+        `Nothing was created. Give the new resource another name, or deploy the removal of ` +
         `${displaySafe(ownHolder[0])} first. Do not delete or import that resource: it is ` +
         `already this stack's.`
     );
@@ -760,8 +871,8 @@ async function refuseTakenCreateName(
   const ownRemedy = input.stackName.includes('~')
     ? `${ownCase}, delete it and re-run.`
     : adopt !== undefined
-      ? `${ownCase}, delete it, or adopt it with \`cdkd import\` using the command below and re-run.`
-      : `${ownCase}, delete it or adopt it with \`cdkd import\` and re-run.`;
+      ? `${ownCase}, delete it, or adopt it with ${proseQuoted(cdkdRemedy('cdkd import'), '`')} using the command below and re-run.`
+      : `${ownCase}, delete it or adopt it with ${proseQuoted(cdkdRemedy('cdkd import'), '`')} and re-run.`;
   const holeNote =
     adopt === undefined || adopt.withheld.length === 0
       ? ''
@@ -770,9 +881,12 @@ async function refuseTakenCreateName(
         `'<logicalId>=<physicalId>', shell-quoted.`;
   return refuse(
     `${subject} is created with ${named}, and an existing resource ` +
-      `(${shown(holderId)}) already holds that name. Since ${adoptsText}, ` +
-      `creating it would take that resource over and record it as this stack's, for a later ` +
-      `\`cdkd destroy\` to delete. Nothing was created. Choose a name no other resource holds; ` +
+      `(${shown(displayPhysicalId(resourceType, holderId))}) already holds that name. ` +
+      (refusesItself
+        ? `A log group's create refuses a taken name, as CloudFormation's does. `
+        : `Since ${adoptsText}, creating it would take that resource over and record it as ` +
+          `this stack's, for a later \`cdkd destroy\` to delete. `) +
+      `Nothing was created. Choose a name no other resource holds; ` +
       ownRemedy +
       holeNote +
       (adopt === undefined
@@ -781,115 +895,4 @@ async function refuseTakenCreateName(
           `and adopting it hands that resource to this stack's \`cdkd destroy\`.` +
           `\nAdopt with: ${adopt.command}`)
   );
-}
-
-/**
- * go-to-k/cdkd#3252: the create result for a CREATE an earlier run of this
- * stack sent through Cloud Control and stopped waiting for, which completed
- * in AWS (`engine.resumedCreates`, filled at deploy start). Taken only when
- * this CREATE goes through Cloud Control too, its identifier is not a name
- * (see below), and it would send exactly the bag that one sent (compared as
- * the journal recorded it): a resource made from another bag is not what
- * this deploy wants. One not taken becomes a proven orphan at the deploy's
- * success (`orphanUntakenResumes`). `undefined` means "create as usual".
- */
-async function resumeAbandonedCreate(
-  engine: DeployEngine,
-  args: {
-    logicalId: string;
-    resourceType: string;
-    stackName: string;
-    resolvedProps: Record<string, unknown>;
-    createProps: Record<string, unknown>;
-    createProvider: ResourceProvider;
-    createdVia: ProvisionedBy;
-    maskSecrets: (text: string) => string;
-  }
-): Promise<Awaited<ReturnType<ResourceProvider['create']>> | undefined> {
-  const { logicalId, resourceType } = args;
-  const resumed = engine.resumedCreates.get(logicalId);
-  if (resumed === undefined || resumed.taken || resumed.resourceType !== resourceType) {
-    return undefined;
-  }
-  const reader = args.createProvider as Partial<CloudControlProvider>;
-  if (args.createdVia !== 'cc-api' || typeof reader.resumeCreatedResource !== 'function') {
-    return undefined;
-  }
-  // The resolver offers only an identifier it proved unique (an AWS-minted
-  // component, `ccIdentifierIsUnique`): a NAME may since belong to someone
-  // else, and is never taken over (go-to-k/cdkd#4180, #4705).
-  const probe: FailedOperation = {
-    logicalId,
-    changeType: 'CREATE',
-    resourceType,
-    attemptedProperties: args.resolvedProps,
-  };
-  const [redacted] = redactOperationsForJournal(engine.rollbackDeps(), [
-    probe,
-  ]) as FailedOperation[];
-  const sentNow = redacted?.attemptedProperties;
-  // As JSON, which is what the journal holds: prototypes and undefined
-  // members do not survive the write, so they do not count here either.
-  const asJson = (value: unknown): unknown =>
-    value === undefined ? undefined : (JSON.parse(JSON.stringify(value)) as unknown);
-  if (!isDeepStrictEqual(asJson(sentNow), asJson(resumed.attemptedProperties))) {
-    engine.logger.warn(
-      safeMsg`${logicalId}: the template changed since the CREATE cdkd stopped waiting for, so ` +
-        'this deploy creates the resource again; the one that CREATE made is kept in the rollback ' +
-        'journal as a resource the failed deploy created.'
-    );
-    return undefined;
-  }
-  let result: Awaited<ReturnType<ResourceProvider['create']>>;
-  try {
-    // Through the engine's retry, like the create it stands in for: a
-    // throttled read retries rather than failing the deploy.
-    result = await engine.withRetry(
-      () =>
-        reader.resumeCreatedResource!(
-          logicalId,
-          resourceType,
-          resumed.identifier,
-          args.createProps,
-          {
-            maskSecrets: args.maskSecrets,
-          }
-        ),
-      logicalId,
-      undefined,
-      undefined,
-      args.createProvider
-    );
-  } catch (error) {
-    // Only a resource that is GONE is created again; any other read failure
-    // leaves it standing, and a create beside it would duplicate it.
-    if ((error as { resumedResourceGone?: unknown }).resumedResourceGone !== true) throw error;
-    // Nothing is left to orphan: the success settle drops the request.
-    resumed.gone = true;
-    engine.logger.warn(
-      safeMsg`${logicalId}: the resource the earlier CREATE made no longer exists; creating it as usual.`
-    );
-    return undefined;
-  }
-  // The token stays in the journal until the state record holding the
-  // resource is saved: the success settle drops it then, and a run that dies
-  // first leaves it for the next one, which finds the resource in state.
-  resumed.taken = true;
-  const shown =
-    displacedPhysicalIdShown(
-      {
-        logicalId,
-        changeType: 'CREATE',
-        resourceType,
-        physicalId: resumed.identifier,
-        attemptedProperties: resumed.attemptedProperties,
-      },
-      engine.logger,
-      resumed.identifier
-    ) ?? 'the resource';
-  engine.logger.info(
-    safeMsg`${logicalId}: took over ${shown}, the resource the earlier CREATE made, instead of ` +
-      'creating another.'
-  );
-  return result;
 }

@@ -31,7 +31,8 @@
  * property>]`. With no arguments it targets the #1626 bucket (`DriftBucket`,
  * `AWS::S3::Bucket`, `Tags`); step 6e passes the issue #4023 named IAM role and
  * managed policy, whose required property is the template NAME the revert
- * must not re-derive.
+ * must not re-derive; step 6g passes the issue #6622 object-form `Deny`
+ * policy and its `PolicyDocument`.
  */
 import { S3Client, GetObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3';
 
@@ -55,7 +56,9 @@ if (!BUCKET) {
 const isRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v);
 
-const s3 = new S3Client({ region: REGION });
+// The state bucket may live outside the stack's region (go-to-k/cdkd#6680):
+// follow S3's PermanentRedirect to the bucket's own region.
+const s3 = new S3Client({ region: REGION, followRegionRedirects: true });
 const key = `cdkd/${STACK}/${REGION}/state.json`;
 
 const got = await s3.send(new GetObjectCommand({ Bucket: BUCKET, Key: key }));

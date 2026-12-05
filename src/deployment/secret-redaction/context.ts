@@ -1,6 +1,7 @@
 import {
   type PathSourceRules,
   TEMPLATE_DERIVED_RULES,
+  TEMPLATE_PREVIOUS_GENERATION_RULES,
   TEMPLATE_SOURCED_RULES,
   STATE_SOURCED_READBACK_RULES,
   STATE_SOURCED_BASELINE_RULES,
@@ -10,6 +11,7 @@ import {
 import { type RecordedSecretValues } from './pairs.js';
 import { redactSecretsForState } from './redact-state.js';
 import { isRecordingScope } from './recording.js';
+import { keepRecordedLiteralLeaves } from './recorded-literals.js';
 
 /**
  * What a writer KNOWS about the bag it is about to persist, stated once, as one
@@ -41,6 +43,7 @@ import { isRecordingScope } from './recording.js';
  * | --- | --- | --- |
  * | `value-scan` | none (no source) | a value with no source to position against |
  * | `template-derived` | `TEMPLATE_DERIVED_RULES` | a bag resolved from the template `source` |
+ * | `template-previous-generation` | `TEMPLATE_PREVIOUS_GENERATION_RULES` | an older generation of the template `source` (#7441) |
  * | `template-sourced` | `TEMPLATE_SOURCED_RULES` | a readback or state bag projected from the template |
  * | `state-readback` | `STATE_SOURCED_READBACK_RULES` | a readback against the record's own bag, landing in `properties` |
  * | `state-baseline` | `STATE_SOURCED_BASELINE_RULES` | the same, landing in a drift BASELINE (fails closed) |
@@ -59,7 +62,7 @@ import { isRecordingScope } from './recording.js';
 export type RedactionContext =
   | { readonly provenance: 'value-scan'; readonly secrets: RecordedSecretValues }
   | {
-      readonly provenance: 'template-derived' | 'template-sourced';
+      readonly provenance: 'template-derived' | 'template-previous-generation' | 'template-sourced';
       readonly secrets: RecordedSecretValues;
       readonly source: object;
       /**
@@ -93,6 +96,7 @@ const RULES_BY_PROVENANCE: Readonly<
   Record<Exclude<RedactionProvenance, 'value-scan'>, PathSourceRules>
 > = {
   'template-derived': TEMPLATE_DERIVED_RULES,
+  'template-previous-generation': TEMPLATE_PREVIOUS_GENERATION_RULES,
   'template-sourced': TEMPLATE_SOURCED_RULES,
   'state-readback': STATE_SOURCED_READBACK_RULES,
   'state-baseline': STATE_SOURCED_BASELINE_RULES,
@@ -152,22 +156,32 @@ export function redactForState<T>(bag: T, context: RedactionContext): T {
  * `recordNestedStackParameterExpressions`, whose replay arm is a
  * `state-derived` resolution this pass produced. Not re-exported by the
  * barrel.
+ *
+ * `recordedProperties`, when given, is the `properties` bag of the record the
+ * result is written into: a leaf the walk re-spelled whose raw text is a plain
+ * literal that bag holds at the same path is put back
+ * (`keepRecordedLiteralLeaves`, go-to-k/cdkd#7353). Only a writer of
+ * `observedProperties` beside those very `properties` passes it.
  */
 export function redactAtProvenance<T>(
   bag: T,
   secrets: RecordedSecretValues,
   source: object,
   provenance: Exclude<RedactionProvenance, 'value-scan'>,
-  sameGeneration: boolean
+  sameGeneration: boolean,
+  recordedProperties?: object
 ): T {
   refuseScopeAsPass(secrets);
-  return redactSecretsForState(
+  const redacted = redactSecretsForState(
     bag,
     secrets,
     source,
     RULES_BY_PROVENANCE[provenance],
     sameGeneration
   );
+  return recordedProperties === undefined
+    ? redacted
+    : keepRecordedLiteralLeaves(bag, redacted, recordedProperties);
 }
 
 /**

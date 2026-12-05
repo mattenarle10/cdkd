@@ -8,16 +8,17 @@ flow. Two stacks cover the two retire-template-size paths:
 | `CdkdMigrateSmall` | small (≤ 51,200 bytes) | inline `TemplateBody` |
 | `CdkdMigrateLarge` | large (> 51,200 bytes — Lambda + 60 KB padded inline code) | upload to cdkd state bucket and submit via `TemplateURL` (the path added in PR #113) |
 
-This intentionally lives outside `/run-integ` because the migration flow is
-`cdk deploy` → `cdkd import` → `cdkd destroy`, which `/run-integ` does not
-model — that skill exercises `cdkd deploy` → `cdkd destroy`.
+The migration flow is `cdk deploy` → `cdkd import` → `cdkd destroy`, so the
+fixture drives itself from `verify.sh`, which `/run-integ` dispatches in place
+of its standard `cdkd deploy` → `cdkd destroy` flow.
 
 ## Prerequisites
 
 - AWS credentials with permission to deploy CloudFormation, S3, IAM,
-  Lambda, and SSM in the target region (default `us-east-1`).
-- cdkd state bucket bootstrapped (`cdkd bootstrap`). The script auto-detects
-  `cdkd-state-{accountId}` and falls back to the legacy
+  Lambda, AppConfig, and SSM in the target region (default `us-east-1`).
+- cdkd state bucket bootstrapped (`cdkd bootstrap`). The script uses
+  `STATE_BUCKET` when set (`/run-integ` passes a per-run bucket), else
+  auto-detects `cdkd-state-{accountId}` and falls back to the legacy
   `cdkd-state-{accountId}-{region}` bucket.
 - `npx cdk` available on `PATH` (CDK CLI is also pinned in this dir's
   `package.json`).
@@ -26,11 +27,11 @@ model — that skill exercises `cdkd deploy` → `cdkd destroy`.
 
 ```bash
 # Both stacks in sequence (default):
-./run.sh
+bash verify.sh
 
 # Only one path:
-./run.sh small   # inline TemplateBody
-./run.sh large   # >51,200B TemplateURL upload
+bash verify.sh small   # inline TemplateBody
+bash verify.sh large   # >51,200B TemplateURL upload
 ```
 
 The script:
@@ -70,6 +71,11 @@ AWS resources.
   PR #113 (the only path the small stack does NOT exercise).
 - That `cdkd destroy` can walk and delete state populated by the migration
   rather than by `cdkd deploy`.
+- That an `AWS::AppConfig::Environment` migrates (issue #6848): CloudFormation
+  reports the bare EnvironmentId, so the import must exit 0, state must record
+  `<ApplicationId>|<EnvironmentId>` built from the id captured from
+  `describe-stack-resources` before the migrate, and `cdkd drift` must list it
+  as clean. The destroy deletes the Environment before its Application.
 - That state records the physical id CloudFormation holds after the Retain
   update, including a resource that update replaced.
 

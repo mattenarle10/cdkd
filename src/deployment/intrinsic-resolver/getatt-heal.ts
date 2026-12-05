@@ -1,12 +1,13 @@
+import { cdkdRemedy, proseQuoted } from '../../utils/pasteable-command.js';
 import type { IntrinsicFunctionResolver } from '../intrinsic-function-resolver.js';
-import { displayMasked, logRender, maskValueLeaves } from './masking-display.js';
+import { displayMasked, logOperand, logRender, maskValueLeaves } from './masking-display.js';
 import type { ResourceState } from '../../types/state.js';
 import {
   AccountIdUnavailableError,
   IntrinsicResolutionRefusalError,
 } from '../../utils/error-handler.js';
 import { derivePartitionAndUrlSuffix } from '../../utils/aws-partition.js';
-import { isSensitiveAttributeName, stringifyAttributeForLog } from '../../utils/stringify.js';
+import { isLogRedactedAttribute, stringifyAttributeForLog } from '../../utils/stringify.js';
 import {
   type AwsAccountInfo,
   type ResolverContext,
@@ -30,6 +31,8 @@ import {
 } from '../stale-attribute-heal.js';
 import { describeFailureObserved } from './getatt-refusals.js';
 import { constructAttribute, noteAttributeSecrecy } from './getatt.js';
+import { assembleFlatObjectAttribute } from './getatt/flat-object-attributes.js';
+import { needsStaleShapeRead, staleShapeAbsenceIsStale } from './getatt-stale-shape.js';
 
 /**
  * The remedy half of a STALE-RECORD refusal (issue
@@ -53,10 +56,10 @@ export function staleRecordRemedy(
 ): string {
   const touch =
     `change any property of the resource so its next update re-records the attributes, ` +
-    `or re-import it with 'cdkd import'`;
+    `or re-import it with ${proseQuoted(cdkdRemedy('cdkd import'))}`;
   if (outcome === undefined) {
     return (
-      `Run 'cdkd deploy': it re-reads a stale record's attributes from AWS and heals the ` +
+      `Run ${proseQuoted(cdkdRemedy('cdkd deploy'))}: it re-reads a stale record's attributes from AWS and heals the ` +
       `record. Otherwise ${touch}.`
     );
   }
@@ -82,7 +85,7 @@ export function staleRecordRemedy(
       return (
         `${attempted}, but AWS reports no ` +
         `resource behind the recorded physical id — it was probably deleted outside cdkd. ` +
-        `Check it with 'cdkd drift', then re-create it (change the resource so it is replaced) ` +
+        `Check it with ${proseQuoted(cdkdRemedy('cdkd drift'))}, then re-create it (change the resource so it is replaced) ` +
         `or remove it from state.`
       );
     case 'read':
@@ -214,10 +217,17 @@ export async function healStaleAttributes(
 export function usableHealedAttribute(
   _resolver: IntrinsicFunctionResolver,
   outcome: StaleAttributeHealOutcome | undefined,
-  attributeName: string
+  attributeName: string,
+  resourceType?: string
 ): unknown {
   if (outcome?.kind !== 'read') return undefined;
-  const value = readHealedAttribute(outcome.attributes, attributeName);
+  // go-to-k/cdkd#6242: an object the record serves by assembling flat members
+  // (`assembleFlatObjectAttribute`) is assembled from the read the same way.
+  const value =
+    readHealedAttribute(outcome.attributes, attributeName) ??
+    (resourceType === undefined
+      ? undefined
+      : assembleFlatObjectAttribute(resourceType, attributeName, outcome.attributes));
   return value === undefined || carriesSecretMask(value) ? undefined : value;
 }
 
@@ -227,7 +237,8 @@ export function serveHealedAttribute(
   logicalId: string,
   attributeName: string,
   value: unknown,
-  context: ResolverContext
+  context: ResolverContext,
+  resourceType: string
 ): unknown {
   // Through the same note as every value served from the recorded bag. A
   // healer is contracted to drop masked keys and `usableHealedAttribute`
@@ -237,14 +248,14 @@ export function serveHealedAttribute(
   // log line (go-to-k/cdkd#3659), as every serving branch is.
   const noted = noteAttributeSecrecy(resolver, logicalId, attributeName, value, context);
   resolver.logger.debug(
-    `Resolved Fn::GetAtt from a re-read of AWS (the state record lacked it): ${logRender(resolver, logicalId, context)}.${logRender(resolver, attributeName, context)} resolved to ${logRender(resolver, stringifyAttributeForLog(attributeName, maskValueLeaves(resolver, value, context)), context, { structured: isStructured(value), redacted: isSensitiveAttributeName(attributeName) })}`
+    `Resolved Fn::GetAtt from a re-read of AWS (the state record lacked it): ${logRender(resolver, logicalId, context)}.${logRender(resolver, attributeName, context)} resolved to ${logOperand(resolver, stringifyAttributeForLog(attributeName, maskValueLeaves(resolver, value, context), resourceType), context, { structured: isStructured(value), redacted: isLogRedactedAttribute(resourceType, attributeName) })}`
   );
   return noted;
 }
 
 /**
  * {@link constructGuardedAttribute}, healing a STALE state record first when
- * the construction is about to take {@link guardedPhysicalIdFallback} (issue
+ * the construction is about to take `guardedPhysicalIdFallback` (issue
  * [#1852](https://github.com/go-to-k/cdkd/issues/1852)).
  *
  * Three passes at most, and an AWS call on none of them unless the fallback
@@ -261,7 +272,7 @@ export function serveHealedAttribute(
  *    this attribute is served from that read.
  * 3. SETTLE — otherwise construct again under a context carrying the heal's
  *    outcome, so the fallback decides exactly as it always has (refuse an
- *    `*Arn` / `*Url` shape, refuse under `--strict-getatt`, else warn and
+ *    `*Arn` / `*ARN` / `*Url` / `*URL` shape, refuse under `--strict-getatt`, else warn and
  *    return the physical id) and words a refusal from what was observed.
  *
  * The phase rides a DERIVED context, never a field of this resolver: one
@@ -289,12 +300,55 @@ export async function constructWithStaleRecordHeal(
   } catch (error) {
     if (!(error instanceof StaleAttributeMissSignal)) throw error;
   }
+  // go-to-k/cdkd#6940: a record this deploy wrote under `--no-wait` lacks
+  // what its resource reports only once ready. Wait for that readiness (one
+  // shared wait per resource), then read the record again. A resource that
+  // ends failed fails this resolution with the resource's own error, as the
+  // default mode's create would have failed: no value is substituted.
+  const ready = context.deferredReadiness?.awaitReady(
+    logicalId,
+    `Fn::GetAtt ${displayMasked(resolver, attributeName, context)} needs a value it reports only once ready`
+  );
+  if (ready !== undefined) {
+    await ready;
+    const readOutcome = await context.deferredReadiness!.readAfterReady(logicalId, resource);
+    const readValue = usableHealedAttribute(
+      resolver,
+      readOutcome,
+      attributeName,
+      resource.resourceType
+    );
+    if (readValue !== undefined) {
+      return serveHealedAttribute(
+        resolver,
+        logicalId,
+        attributeName,
+        readValue,
+        context,
+        resource.resourceType
+      );
+    }
+    return constructGuardedAttribute(
+      resolver,
+      resource,
+      attributeName,
+      { ...context, staleAttributeHeal: { phase: 'settled', outcome: readOutcome } },
+      logicalId
+    );
+  }
   const outcome = (await healStaleAttributes(resolver, logicalId, resource, context)) ?? {
     kind: 'not-attempted' as const,
   };
-  const healed = usableHealedAttribute(resolver, outcome, attributeName);
+  const healed = usableHealedAttribute(resolver, outcome, attributeName, resource.resourceType);
   if (healed !== undefined) {
-    return serveHealedAttribute(resolver, logicalId, attributeName, healed, context);
+    return serveHealedAttribute(
+      resolver,
+      logicalId,
+      attributeName,
+      healed,
+      context,
+      resource.resourceType
+    );
   }
   return constructGuardedAttribute(
     resolver,
@@ -421,7 +475,7 @@ function withAccountId(value: unknown, accountId: string): unknown {
  * phase (the read found nothing) or with no healer it returns, and the arm
  * answers: the IAM arms with their path-less ARN, the `StreamArn` / `RoleId`
  * arms with a refusal worded from the heal's outcome (issue #4077,
- * {@link refuseUnconstructibleAttribute}).
+ * `refuseUnconstructibleAttribute`).
  */
 export function healBeforeConstructing(
   _resolver: IntrinsicFunctionResolver,
@@ -485,6 +539,70 @@ export function isMaskedOwnIdCopy(
 }
 
 /**
+ * go-to-k/cdkd#7015: a `Fn::GetAtt` of an attribute the record's own
+ * properties contradict (a pre-#7006 RDS DB instance record still holding the
+ * port, CA or Multi-AZ zone from before an in-place modify,
+ * {@link needsStaleShapeRead}) re-reads the record through the #1852 heal and
+ * serves what AWS reports, as CloudFormation's read after its update would. The
+ * deploy then persists the read (`withHealedAttributes`) and, while the
+ * disagreement stays, stamps the record so it is not re-read for it again.
+ *
+ * `undefined` (synchronously for every other record, or when the heal read
+ * nothing usable: a denied read, a resource gone, a value withheld as masked)
+ * serves the recorded value exactly as before. A COMPLETED read that does not
+ * report the secondary zone of a record with Multi-AZ off answers `absent`:
+ * the recorded value is the stale one, so the caller resolves it as a miss,
+ * and the persist merge drops it. Any other member missing from the read is
+ * served as recorded.
+ */
+export function healStaleShapeAttribute(
+  resolver: IntrinsicFunctionResolver,
+  logicalId: string,
+  resource: ResourceState,
+  attributeName: string,
+  context: ResolverContext
+):
+  | Promise<
+      { readonly kind: 'served'; readonly value: unknown } | { readonly kind: 'absent' } | undefined
+    >
+  | undefined {
+  if (context.attributeHealer === undefined || !needsStaleShapeRead(resource, attributeName)) {
+    return undefined;
+  }
+  return (async () => {
+    const outcome = await healStaleAttributes(resolver, logicalId, resource, context);
+    if (outcome?.kind !== 'read') return undefined;
+    const healed = usableHealedAttribute(resolver, outcome, attributeName, resource.resourceType);
+    if (healed !== undefined) {
+      return {
+        kind: 'served' as const,
+        value: serveHealedAttribute(
+          resolver,
+          logicalId,
+          attributeName,
+          healed,
+          context,
+          resource.resourceType
+        ),
+      };
+    }
+    // Only Multi-AZ's secondary zone is proven stale by its absence; any
+    // other member keeps being served as recorded.
+    if (!staleShapeAbsenceIsStale(resource, attributeName)) return undefined;
+    // A pending change is no proof either (go-to-k/cdkd#7015).
+    if (outcome.pendingKeys?.includes(attributeName) === true) return undefined;
+    // Reported but unusable (a masked value, or a key a Cloud Control read-back
+    // withheld, the attribute's own members included) is no proof of absence.
+    const reported =
+      readHealedAttribute(outcome.attributes, attributeName) !== undefined ||
+      Object.keys(outcome.attributes).some((key) => key.startsWith(`${attributeName}.`)) ||
+      healWithheld(resolver, outcome, attributeName) ||
+      (outcome.withheldKeys ?? []).some((key) => key.startsWith(`${attributeName}.`));
+    return reported ? undefined : { kind: 'absent' as const };
+  })();
+}
+
+/**
  * go-to-k/cdkd#4849: a `Fn::GetAtt` of an attribute the record holds as `***`
  * re-reads the record through the #1852 heal and serves the read when it is
  * the record's own physical id, or carries it and no other recorded secret ({@link isMaskedOwnIdCopy}); the deploy
@@ -506,6 +624,13 @@ export function healMaskedOwnIdAttribute(
     const healed = usableHealedAttribute(resolver, outcome, attributeName);
     const producer = context.producerSecrets?.(logicalId);
     if (!isMaskedOwnIdCopy(resource, attributeName, stored, healed, producer)) return undefined;
-    return serveHealedAttribute(resolver, logicalId, attributeName, healed, context);
+    return serveHealedAttribute(
+      resolver,
+      logicalId,
+      attributeName,
+      healed,
+      context,
+      resource.resourceType
+    );
   })();
 }

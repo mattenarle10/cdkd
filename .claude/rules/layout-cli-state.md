@@ -2,17 +2,29 @@
 description: cdkd state subcommands and the per-resource cdkd orphan
 paths:
   - 'src/cli/commands/state.ts'
+  - 'src/cli/commands/state/**'
   - 'src/cli/commands/state-list-tree.ts'
   - 'src/cli/commands/state-refresh-observed.ts'
   - 'src/cli/commands/orphan.ts'
   - 'src/cli/cdk-path.ts'
   - 'src/analyzer/orphan-rewriter.ts'
+  - 'src/analyzer/orphan-rewriter/**'
 ---
 
 # `cdkd state` and `cdkd orphan`
 
 ## `state` — reads the S3 state bucket, no CDK app
 
+- **Module layout.** `state.ts` holds `createStateCommand` and re-exports every
+  public symbol, so callers and tests import from it alone; the code lives in
+  `state/*.ts`: `refs.ts` (stack-ref rendering, region resolution, the
+  `--long` row reasons), `setup.ts` (`setupStateBackend`, `stackRegionOption`,
+  `warnOnLiveForeignLock`), one module per subcommand — `list.ts`,
+  `resources.ts`, `show.ts` + `show-containers.ts` (the read-only repairs and
+  the `skippedOutputs` block), `orphan.ts`, `destroy.ts`, `info.ts`,
+  `refresh-observed.ts` + `refresh-observed-stack.ts` (the per-stack writer),
+  `browse.ts`. Source fences read the whole set through
+  `tests/unit/cli/_state-source.ts`.
 - **`info`** — the ONLY on-demand printer of the bucket name (account id).
 - **`list`** (`ls`) — one row per `(stackName, region)`. `--tree` reads v6
   `parentStack` / `parentRegion`; `renderTreeMode` does one `getState` per ref
@@ -50,7 +62,9 @@ that read answered, so it prints nothing the live path could not (#4186).
   segment: a Stage stack's path is hierarchical
   (#3943). `stackForConstructPath` in `cdk-path.ts` is the one copy; the `cdkd local` resolvers use it too.
 - Unresolvable references hard-fail; `--force` falls back to
-  `state.attributes`, never what `servableRecordedAttribute` won't serve.
+  `state.attributes`, never what `unsplicableCachedAttribute` refuses (the
+  secret classes; a freshness-only exclusion such as an always-live attribute
+  is spliced with a warning, #4602).
 - WRITE-CAPABLE, so it refuses a record it could not read — the root, `outputs`,
   and the `...ForOrphan` refusals over what the save keeps, each passed the
   LISTED `recordRegion`:

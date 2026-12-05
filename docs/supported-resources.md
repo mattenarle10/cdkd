@@ -46,43 +46,47 @@ part of the type name.
 
 | Service | Resource types |
 | --- | --- |
-| ApiGateway | `AWS::ApiGateway::Account`, `AWS::ApiGateway::Authorizer`, `AWS::ApiGateway::Deployment`, `AWS::ApiGateway::Method`, `AWS::ApiGateway::Resource`, `AWS::ApiGateway::Stage` |
+| ApiGateway | `AWS::ApiGateway::Account`, `AWS::ApiGateway::Authorizer`, `AWS::ApiGateway::Deployment`, `AWS::ApiGateway::Method`, `AWS::ApiGateway::Resource`, `AWS::ApiGateway::RestApi`, `AWS::ApiGateway::Stage` |
 | ApiGatewayV2 | `AWS::ApiGatewayV2::Api`, `AWS::ApiGatewayV2::Authorizer`, `AWS::ApiGatewayV2::Integration`, `AWS::ApiGatewayV2::Route`, `AWS::ApiGatewayV2::Stage` |
+| AppConfig | `AWS::AppConfig::Environment` |
 | AppSync | `AWS::AppSync::ApiKey`, `AWS::AppSync::DataSource`, `AWS::AppSync::GraphQLApi`, `AWS::AppSync::GraphQLSchema`, `AWS::AppSync::Resolver` |
 | AutoScaling | `AWS::AutoScaling::AutoScalingGroup` |
 | BedrockAgentCore | `AWS::BedrockAgentCore::Browser`, `AWS::BedrockAgentCore::CodeInterpreter`, `AWS::BedrockAgentCore::Evaluator`, `AWS::BedrockAgentCore::Runtime` |
 | Budgets | `AWS::Budgets::Budget` |
 | CertificateManager | `AWS::CertificateManager::Certificate` |
-| CloudFormation | `AWS::CloudFormation::Stack`, `AWS::CloudFormation::WaitConditionHandle` |
+| CloudFormation | `AWS::CloudFormation::Stack`, `AWS::CloudFormation::WaitCondition`, `AWS::CloudFormation::WaitConditionHandle` |
 | CloudFront | `AWS::CloudFront::CloudFrontOriginAccessIdentity`, `AWS::CloudFront::Distribution`, `AWS::CloudFront::OriginAccessControl` |
 | CloudTrail | `AWS::CloudTrail::Trail` |
 | CloudWatch | `AWS::CloudWatch::Alarm`, `AWS::CloudWatch::AnomalyDetector` |
 | CodeBuild | `AWS::CodeBuild::Project` |
 | CodeCommit | `AWS::CodeCommit::Repository` |
 | Cognito | `AWS::Cognito::UserPool` |
+| Connect | `AWS::Connect::Instance` |
 | DLM | `AWS::DLM::LifecyclePolicy` |
 | DocDB | `AWS::DocDB::DBCluster`, `AWS::DocDB::DBInstance`, `AWS::DocDB::DBSubnetGroup` |
 | DynamoDB | `AWS::DynamoDB::GlobalTable`, `AWS::DynamoDB::Table` |
-| EC2 | `AWS::EC2::EIP`, `AWS::EC2::Instance`, `AWS::EC2::InternetGateway`, `AWS::EC2::NatGateway`, `AWS::EC2::NetworkAcl`, `AWS::EC2::NetworkAclEntry`, `AWS::EC2::Route`, `AWS::EC2::RouteTable`, `AWS::EC2::SecurityGroup`, `AWS::EC2::SecurityGroupIngress`, `AWS::EC2::Subnet`, `AWS::EC2::SubnetNetworkAclAssociation`, `AWS::EC2::SubnetRouteTableAssociation`, `AWS::EC2::VPC`, `AWS::EC2::VPCGatewayAttachment` |
+| EC2 | `AWS::EC2::EIP`, `AWS::EC2::Instance`, `AWS::EC2::InternetGateway`, `AWS::EC2::NatGateway`, `AWS::EC2::NetworkAcl`, `AWS::EC2::NetworkAclEntry`, `AWS::EC2::Route`, `AWS::EC2::RouteTable`, `AWS::EC2::SecurityGroup`, `AWS::EC2::SecurityGroupIngress`, `AWS::EC2::Subnet`, `AWS::EC2::SubnetNetworkAclAssociation`, `AWS::EC2::SubnetRouteTableAssociation`, `AWS::EC2::VPC`, `AWS::EC2::VPCEndpoint`, `AWS::EC2::VPCGatewayAttachment`, `AWS::EC2::VPNGatewayRoutePropagation` |
 | ECR | `AWS::ECR::Repository` |
 | ECS | `AWS::ECS::Cluster`, `AWS::ECS::Service`, `AWS::ECS::TaskDefinition` |
 | EFS | `AWS::EFS::AccessPoint`, `AWS::EFS::FileSystem`, `AWS::EFS::MountTarget` |
 | ElastiCache | `AWS::ElastiCache::CacheCluster`, `AWS::ElastiCache::SubnetGroup` |
-| ElasticLoadBalancingV2 | `AWS::ElasticLoadBalancingV2::Listener`, `AWS::ElasticLoadBalancingV2::LoadBalancer`, `AWS::ElasticLoadBalancingV2::TargetGroup` |
+| ElasticLoadBalancingV2 | `AWS::ElasticLoadBalancingV2::Listener`, `AWS::ElasticLoadBalancingV2::ListenerCertificate`, `AWS::ElasticLoadBalancingV2::LoadBalancer`, `AWS::ElasticLoadBalancingV2::TargetGroup` |
 | EMR | `AWS::EMR::Cluster`, `AWS::EMR::InstanceFleetConfig`, `AWS::EMR::InstanceGroupConfig` |
-| Events | `AWS::Events::EventBus`, `AWS::Events::Rule` |
+| Events | `AWS::Events::Archive`, `AWS::Events::EventBus`, `AWS::Events::Rule` |
 | FSx | `AWS::FSx::FileSystem` |
+| GameLift | `AWS::GameLift::GameServerGroup` |
 | Glue | `AWS::Glue::Connection`, `AWS::Glue::Crawler`, `AWS::Glue::Database`, `AWS::Glue::Job`, `AWS::Glue::SecurityConfiguration`, `AWS::Glue::Table`, `AWS::Glue::Trigger`, `AWS::Glue::Workflow` |
 | IAM | `AWS::IAM::AccessKey`, `AWS::IAM::Group`, `AWS::IAM::InstanceProfile`, `AWS::IAM::ManagedPolicy`, `AWS::IAM::Policy`, `AWS::IAM::Role`, `AWS::IAM::User`, `AWS::IAM::UserToGroupAddition` |
 | Kinesis | `AWS::Kinesis::Stream`, `AWS::Kinesis::StreamConsumer` |
 | KinesisFirehose | `AWS::KinesisFirehose::DeliveryStream` |
 | KMS | `AWS::KMS::Alias`, `AWS::KMS::Key` |
 | Lambda | `AWS::Lambda::EventInvokeConfig`, `AWS::Lambda::EventSourceMapping`, `AWS::Lambda::Function`, `AWS::Lambda::LayerVersion`, `AWS::Lambda::MicrovmImage`, `AWS::Lambda::NetworkConnector`, `AWS::Lambda::Permission`, `AWS::Lambda::Url`, `AWS::Lambda::WebFunctionEndpoint`, `AWS::Lambda::WebFunctionRevision` |
-| Logs | `AWS::Logs::LogGroup` |
+| Lightsail | `AWS::Lightsail::Alarm` |
+| Logs | `AWS::Logs::Delivery`, `AWS::Logs::DeliveryDestination`, `AWS::Logs::DeliverySource`, `AWS::Logs::LogGroup` |
 | Neptune | `AWS::Neptune::DBCluster`, `AWS::Neptune::DBInstance`, `AWS::Neptune::DBSubnetGroup` |
 | Pipes | `AWS::Pipes::Pipe` |
 | RDS | `AWS::RDS::DBCluster`, `AWS::RDS::DBInstance`, `AWS::RDS::DBProxy`, `AWS::RDS::DBProxyEndpoint`, `AWS::RDS::DBProxyTargetGroup`, `AWS::RDS::DBSubnetGroup` |
-| Route53 | `AWS::Route53::HostedZone`, `AWS::Route53::RecordSet` |
+| Route53 | `AWS::Route53::HostedZone`, `AWS::Route53::RecordSet`, `AWS::Route53::RecordSetGroup` |
 | S3 | `AWS::S3::Bucket`, `AWS::S3::BucketPolicy` |
 | S3Express | `AWS::S3Express::DirectoryBucket` |
 | S3Tables | `AWS::S3Tables::Namespace`, `AWS::S3Tables::Table`, `AWS::S3Tables::TableBucket` |
@@ -120,6 +124,9 @@ property of a listed type against what its provider writes:
   `addPropertyOverride`. The resource also goes through Cloud Control, which
   applies a real property and rejects a misspelled one. On a type Cloud
   Control cannot serve, the resource stays on the SDK provider and cdkd warns.
+  So does a property the type's live CloudFormation schema lacks too on
+  `AWS::Logs::LogGroup` or `AWS::EC2::SecurityGroup`, where CloudFormation
+  ignores it.
 - **A property is read-only**, such as an ARN or id that AWS assigns. It
   cannot be set from a template, so the resource stays on the SDK provider
   and cdkd warns.
@@ -130,7 +137,7 @@ Control sends the whole property map to AWS.
 ### A type Cloud Control cannot serve
 
 Some types have an SDK provider but no working Cloud Control route:
-`AWS::CodeBuild::Project` is one. Cloud Control has no handlers for it, or
+`AWS::FSx::FileSystem` is one. Cloud Control has no handlers for it, or
 its SDK provider opts out of the fallback. If the template sets a property
 that provider does not write and the schema knows, cdkd refuses the deploy
 before it touches any resource in that stack. It does not route the resource, because Cloud Control
@@ -183,7 +190,7 @@ cdkd will not add SDK providers for these. Use the successor.
 | `AWS::WAF::*` (WAF Classic) | Support ended 2025-09-30. Use `AWS::WAFv2::*`: `WebACL` has an SDK provider, the rest use Cloud Control. |
 | `AWS::WAFRegional::*` | Same WAF Classic family and end of support. |
 | `AWS::CodeStar::GitHubRepository` | AWS CodeStar was discontinued 2024-07-31. |
-| `AWS::AppMesh::*` | End of life announced for 2026-09-30. Use ECS Service Connect or VPC Lattice. |
+| `AWS::AppMesh::*`: `AWS::AppMesh::GatewayRoute`, `AWS::AppMesh::Mesh`, `AWS::AppMesh::Route`, `AWS::AppMesh::VirtualGateway`, `AWS::AppMesh::VirtualNode`, `AWS::AppMesh::VirtualRouter`, `AWS::AppMesh::VirtualService` | End of life announced for 2026-09-30. Use ECS Service Connect or VPC Lattice. |
 | `AWS::Elasticsearch::Domain` | Superseded by `AWS::OpenSearchService::Domain`, which uses Cloud Control. |
 | `AWS::RDS::DBSecurityGroup`, `AWS::RDS::DBSecurityGroupIngress` | EC2-Classic only; EC2-Classic retired 2022-08-15. Use VPC security groups. |
 | `AWS::ElastiCache::SecurityGroup`, `AWS::ElastiCache::SecurityGroupIngress` | Same EC2-Classic family. |
@@ -207,7 +214,8 @@ leave something behind on destroy. Each links to its note in
 | `AWS::BedrockAgentCore::Browser`, `AWS::BedrockAgentCore::CodeInterpreter` | [They adopt the default AWS manages](supported-resources-type-notes.md#bedrock-agentcore-browser-and-code-interpreter). |
 | `AWS::BedrockAgentCore::Evaluator` | Changing `EvaluatorName` replaces the evaluator. Tags are updated in place. |
 | `AWS::CloudFormation::Stack` | [Nested stacks](supported-resources-type-notes.md#nested-stacks) deploy, import and export. |
-| `AWS::CloudFormation::WaitConditionHandle` | [A placeholder that calls no AWS API](supported-resources-type-notes.md#wait-condition-handles). |
+| `AWS::CloudFormation::WaitCondition` | [Waits for signals sent to its handle](supported-resources-type-notes.md#wait-condition-handles). |
+| `AWS::CloudFormation::WaitConditionHandle` | [A pre-signed signal URL into the state bucket](supported-resources-type-notes.md#wait-condition-handles). |
 | `AWS::Budgets::Budget` | A global API served from `us-east-1`. Changing `NotificationsWithSubscribers` updates in place; CloudFormation replaces the budget. |
 | `AWS::CodeCommit::Repository` | `Code` seeds the initial commit from an S3 zip on create only. `Triggers` are applied on create and update. |
 

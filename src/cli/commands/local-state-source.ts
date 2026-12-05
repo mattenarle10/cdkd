@@ -26,10 +26,18 @@ import {
   createLocalStateProvider as createLocalStateProviderBase,
   type ExtraStateProviders,
   type LocalStateProvider,
+  type LocalStateProviderBehavior,
   type LocalStateProviderFactory,
   type LocalStateSourceOptions as LocalStateSourceOptionsBase,
+  type PseudoParameters,
+  resolveCfnStackName,
 } from 'cdk-local';
-import { S3LocalStateProvider } from '../../local/s3-local-state-provider.js';
+import { awsEmulatorRealServices, getActiveWorkloadAwsWiring } from 'cdk-local/internal';
+import { createMixedModeFromStateProvider } from '../../local/mixed-mode-state.js';
+import {
+  S3LocalStateProvider,
+  type S3LocalStateProviderOptions,
+} from '../../local/s3-local-state-provider.js';
 import { canonicalizeRegion } from '../../utils/aws-partition.js';
 
 export {
@@ -92,7 +100,7 @@ export interface LocalStateSourceOptions {
    *
    * Since issue [#2522](https://github.com/go-to-k/cdkd/issues/2522) the four
    * ECS / CloudFront / AgentCore ENGINE commands capture it too, from the
-   * `preAction` hook `adoptDeprecatedRegionFlag` installs — cdk-local owns
+   * `preAction` hook `adoptRegionFlag` installs — cdk-local owns
    * their handler, so the hook is their only cdkd-owned point BEFORE the fold.
    * The factory's fallback to the raw `stackRegion` below therefore no longer
    * has a caller in this repo, and is kept as the correct answer for a bag that
@@ -109,7 +117,33 @@ export interface LocalStateSourceOptions {
  * cdk-local's dispatcher via `extraStateProviders: { fromState }` so
  * cdk-local can treat it identically to its built-in `--from-cfn-stack`.
  */
-const fromStateFactory: LocalStateProviderFactory = (options) => {
+const fromStateFactory: LocalStateProviderFactory = (options, behavior) => {
+  const providerOpts = {
+    ...s3ProviderOptions(options),
+    // Routes the SSM parameter read by this workload's exceptions (#6307).
+    ...(behavior.workload !== undefined && { workload: behavior.workload }),
+  };
+  // AWS Emulator mixed mode (go-to-k/cdkd#6150): `--aws-emulator` makes the
+  // emulator the target, so names resolve from the state `cdkd deploy
+  // --aws-emulator` wrote into it; a `"real-aws"` exception's resources from
+  // the state `cdkd deploy` wrote into real AWS — as cdk-local's
+  // `--from-cfn-stack` does:
+  // - `behavior.workload`: by that ONE workload's own exceptions; `{}`
+  //   (`UNNAMED_WORKLOAD`) is the `Parameters` exceptions alone, the names a
+  //   multi-workload engine command shares;
+  // - a workload with no exception reads every name from the emulator.
+  // Outside mixed mode the plain read follows the flag (the emulator under
+  // `--aws-emulator`, real AWS without it).
+  const mixed = getActiveWorkloadAwsWiring()?.mixed;
+  if (!mixed) return new S3LocalStateProvider(providerOpts);
+  const realServices = awsEmulatorRealServices(behavior.workload) ?? mixed.realServices;
+  return createMixedModeFromStateProvider(providerOpts, realServices);
+};
+
+/** The options bag of cdkd's S3 `--from-state` provider, folded at this boundary. */
+function s3ProviderOptions(
+  options: Parameters<LocalStateProviderFactory>[0]
+): S3LocalStateProviderOptions {
   // Narrow back to the cdkd-augmented shape. Safe because cdk-local
   // only ever invokes this factory with the options bag the shim
   // wrapper passed in, which carries every cdkd field.
@@ -127,12 +161,12 @@ const fromStateFactory: LocalStateProviderFactory = (options) => {
   // The RAW `--stack-region` spelling for the state-record match (issue #1836
   // round 3). Every cdkd `local *` command now captures it before its own fold —
   // the four that own their handler do it there, the four ENGINE commands from
-  // the `preAction` hook `adoptDeprecatedRegionFlag` installs (issue #2522). The
+  // the `preAction` hook `adoptRegionFlag` installs (issue #2522). The
   // fallback to the still-raw `stackRegion` remains for a bag that reached this
   // factory without passing either capture point. Blank counts as absent,
   // matching the `stackRegion` gate above.
   const rawStackRegion = opts.rawStackRegion || opts.stackRegion || undefined;
-  return new S3LocalStateProvider({
+  return {
     statePrefix: opts.statePrefix,
     ...(opts.stateBucket !== undefined && { stateBucket: opts.stateBucket }),
     // Issue #1836: `--region` needs the SAME boundary fold as `--stack-region`
@@ -164,8 +198,8 @@ const fromStateFactory: LocalStateProviderFactory = (options) => {
     // one an endpoint needs and the raw one is the only thing that can make
     // "an exactly-spelled region wins over a case-variant record" true.
     ...(rawStackRegion !== undefined && { rawStackRegion }),
-  });
-};
+  };
+}
 
 /**
  * Cdkd's `extraStateProviders` map for cdk-local's engine entry points
@@ -199,7 +233,9 @@ export const cdkdExtraStateProviders: ExtraStateProviders = {
 export function createLocalStateProvider(
   options: LocalStateSourceOptions,
   cdkdStackName: string,
-  synthRegion: string | undefined
+  synthRegion: string | undefined,
+  /** The one workload the names are for (mixed mode), as cdk-local takes it. */
+  behavior: LocalStateProviderBehavior = {}
 ): LocalStateProvider | undefined {
   // Cast at the cdk-local boundary: cdk-local's LocalStateSourceOptions
   // declares `[key: string]: unknown` so hosts can stash extra
@@ -211,6 +247,33 @@ export function createLocalStateProvider(
     options as unknown as LocalStateSourceOptionsBase,
     cdkdStackName,
     synthRegion,
-    cdkdExtraStateProviders
+    cdkdExtraStateProviders,
+    behavior
   );
+}
+
+/**
+ * A pseudo-parameter bag with `AWS::StackName` added: the deployed name of the
+ * stack that owns the value — an explicit `--from-cfn-stack <name>`, else the
+ * synthesized physical name — as cdk-local's own builders fill it
+ * (go-to-k/cdkd#6336). A missing bag (no region known) still carries the name.
+ */
+export function withDeployedStackName(
+  pseudo: PseudoParameters | undefined,
+  options: { fromCfnStack?: string | boolean | undefined },
+  stackName: string
+): PseudoParameters {
+  // A CDK nested stack's CloudFormation name is generated
+  // (`<parent>-<id>NestedStack...-<suffix>`), never its `<parent>~<id>`
+  // record name nor the top-level `--from-cfn-stack <name>`: leave it
+  // unresolved there (go-to-k/cdk-local#986). cdkd's own deploy names the
+  // nested stack by its record name, so `--from-state` keeps it.
+  const fromCfnStack = options.fromCfnStack;
+  if (fromCfnStack !== undefined && fromCfnStack !== false && stackName.includes('~')) {
+    return { ...pseudo };
+  }
+  return {
+    ...pseudo,
+    stackName: resolveCfnStackName(options.fromCfnStack ?? false, stackName),
+  };
 }

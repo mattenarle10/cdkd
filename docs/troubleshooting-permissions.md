@@ -16,6 +16,7 @@ On this page:
 - [STS cannot report the account](#sts-cannot-report-the-account)
 - ["not authorized to perform: sts:AssumeRole"](#not-authorized-to-perform-sts-assumerole)
 - ["The state machine IAM Role is not authorized to access the Log Destination"](#the-state-machine-iam-role-is-not-authorized-to-access-the-log-destination)
+- ["is not authorized to create managed-rule"](#is-not-authorized-to-create-managed-rule)
 - [Set C: permissions the template does not imply](#set-c-permissions-the-template-does-not-imply)
 - [What you lose without `cloudformation:DescribeType`](#what-you-lose-without-cloudformation-describetype)
 
@@ -49,9 +50,11 @@ a `StackId`), and an `Fn::GetAtt` whose value embeds the account.
   already exists. Then it warns and leaves that attribute out of the state
   record, and the create succeeds. The attribute is filled in the next time
   the resource is updated.
-- When a custom resource is being deleted, cdkd keeps asking STS for about 17
-  seconds. If STS still does not answer, the resource is reported as skipped
-  and its state record is kept.
+- A custom resource's update or delete sends the `StackId` its state record
+  holds, with no STS call. A record without one (created by an older cdkd)
+  needs the account: on a delete, cdkd keeps asking STS for about 17 seconds.
+  If STS still does not answer, the resource is reported as skipped and its
+  state record is kept.
 
 ## "not authorized to perform: sts:AssumeRole"
 
@@ -183,13 +186,50 @@ aws logs describe-resource-policies --region us-east-1
 > rewrites a whole document and `aws logs delete-resource-policy` removes one
 > outright, which revokes log delivery for every identity in it.
 
+## "is not authorized to create managed-rule"
+
+A Step Functions state machine that uses a `.sync` integration (a task with
+`integrationPattern: RUN_JOB`, such as `EcsRunTask`, `BatchSubmitJob` or
+`StepFunctionsStartExecution`) fails to create with:
+
+```text
+'arn:aws:iam::<account>:role/<role>' is not authorized to create managed-rule.
+```
+
+Each `.sync` integration uses an EventBridge rule that Step Functions manages
+(`StepFunctionsGetEventsFor<Service>Rule`). When that rule does not exist yet
+in the account and region, Step Functions checks that the state machine's role
+may create it. CDK grants `events:PutRule`, `events:PutTargets` and
+`events:DescribeRule` on the rule, but a grant created moments earlier has not
+propagated yet.
+
+| Cause | Fix |
+| --- | --- |
+| The role's events grants have not propagated yet | None. cdkd retries this for you |
+| The role lacks the events grants on the managed rule | Grant the three actions above on the rule's ARN |
+
+Once the rule exists, Step Functions skips the check, so only the first
+deployment of each `.sync` integration in an account and region reaches it.
+
 ## Set C: permissions the template does not imply
 
 This section and the next are reference for setting up an identity. The policy
 under ["Access Denied" Error](troubleshooting.md#access-denied-error)
 has two sets: Set A, which every deploy needs, and Set B, the actions of the
-services in your template. The three cases below need permissions that neither
+services in your template. The four cases below need permissions that neither
 set shows.
+
+### A `NoEcho` parameter
+
+A stack with a `NoEcho: true` parameter calls `kms:GenerateMac` on the key
+`alias/cdkd-noecho-mac`, to tell whether the value changed since the last
+deploy
+([Comparing a value AWS does not report](state-management-secrets.md#how-a-deploy-compares-a-masked-value)).
+The first such deploy in an account and region creates the key, which takes
+`kms:DescribeKey`, `kms:CreateKey`, `kms:PutKeyPolicy` and `kms:CreateAlias`.
+Both are optional: without them the deploy logs one line naming the error and
+re-sends a property AWS does not report. No other action on the key is
+needed.
 
 ### A CDK context lookup
 
@@ -234,8 +274,10 @@ worse:
   schema snapshot bundled with the binary, which can lag AWS. For a type with
   no snapshot, a replacement can be misclassified as an in-place update.
 - **Write-only properties in a Cloud Control update.** cdkd uses the schema to
-  re-include them. Without it they may be dropped on update, for example
-  `VolumeConfigurations` on `AWS::ECS::Service`.
+  re-include them, for example `VolumeConfigurations` on `AWS::ECS::Service`.
+  Without it cdkd uses a snapshot of the public registry schemas bundled with
+  the binary. The update of a type the snapshot does not carry is refused, since
+  it could drop those values.
 - **`cdkd export`.** The export takes primary identifiers from the schema and
   uses it to check for types CloudFormation cannot import. Without it the
   export runs off a fallback table, and a type that cannot be imported

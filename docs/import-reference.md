@@ -34,6 +34,7 @@ cdkd import MyStack --force --yes
 | `--record-resource-mapping <file>` | none | Write the resolved `{logicalId: physicalId}` map to a file. |
 | `--auto` | off | With a mapping, also look up every resource not listed. |
 | `--dry-run` | off | Print the import plan and write no state. |
+| `-t`, `--tags <key=value>` | the stack's tags | Record these stack tags on each resource in place of the stack's own, as [`cdkd deploy --tags`](cli-deploy.md#stack-tags) applies them. Repeatable. Also read from `tags` in `cdk.json`. Ignored with `--migrate-from-cloudformation`, which records the tags the CloudFormation stack holds. |
 | `--force` | off | Confirm a write that drops or overwrites existing state records. |
 | `--migrate-from-cloudformation [name]` | off | Retire the CloudFormation stack: set Retain, write state from the ids the stack then holds, delete the stack (default name: the cdkd stack name). |
 | `--use-cdk-bootstrap-assets` | off | Keep CDK bootstrap asset destinations in a cdkd-assets region. |
@@ -114,6 +115,11 @@ Summary: 1 imported, 0 not found, 0 unsupported, 1 out of scope, 0 failed
 | `-` | out of scope | You listed other resources and not this one. Add it, or pass `--auto`. |
 | `✗` | failed | Looking the resource up or verifying it raised an error. The row gives the reason. |
 
+A `--migrate-from-cloudformation` run also lists each resource your code
+removed after the last `cdk deploy`, with a note saying what the next deploy
+does with it; see
+[A resource your code removed after the last `cdk deploy`](import.md#a-resource-your-code-removed-after-the-last-cdk-deploy).
+
 A physical id whose name the template takes from a secret, such as a
 `RoleName` that is a `{{resolve:secretsmanager:...}}` reference, prints as
 `***` in the plan, inside an ARN or URL too. The state record keeps the real
@@ -160,8 +166,8 @@ has to supply that resource.
 cdkd takes the account from `sts:GetCallerIdentity`. It takes the region from
 the stack's `env.region`. A stack with no fixed region uses the
 [region resolution order](cli-reference-region.md#resolution-order):
-`AWS_REGION`, `AWS_DEFAULT_REGION`, your profile's region, then `us-east-1`; the
-deprecated `--region` flag, when passed, takes precedence over all of them. A
+`--region`, `AWS_REGION`, `AWS_DEFAULT_REGION`, your profile's region, then
+`us-east-1`. A
 stack that already has state only in `us-east-1` keeps using it unless you name
 a region.
 

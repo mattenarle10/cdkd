@@ -90,7 +90,9 @@ cdkd local start-cloudfront MyStack/MyDistribution --from-cfn-stack --watch
 | `--from-cfn-stack [name]` | off | Read the deployed CloudFormation stack. |
 | `--cache-origin` | off | Keep objects read from a deployed S3 origin in memory. |
 | `--assume-role [arn]` | off | Run a Lambda origin under its deployed execution role. |
+| `--emulate-role-via <arn>` | — | Role to emulate the execution role through when its assume is refused. See [When the role does not trust you](local-emulation.md#when-the-role-does-not-trust-you). |
 | `--no-assume-role` | — | Explicitly decline the role assumption. |
+| `--env-vars <file>` | — | Override the environment of Function URL and Web Function origins. |
 | `--watch` | off | Reload the distribution when the source changes. |
 | `--no-pull` | off | Skip `docker pull` for a Lambda's base image. |
 
@@ -105,10 +107,15 @@ line each:
   certificate, and each implies `--tls`.
 - Without `--assume-role`, a Lambda container gets your own credentials.
 - `--no-pull` has no effect on a distribution without a Lambda function.
+- `--env-vars` takes the same JSON file as the other `cdkd local` commands:
+  `{"Parameters": {...}}` for every origin, or
+  `{"<LogicalId or construct path>": {"KEY": "VALUE"}}` for one (the backing
+  function, or the Web Function revision an endpoint serves). A `null` value
+  removes the variable. Lambda@Edge functions are not affected, because they
+  cannot carry environment variables in AWS.
 
 The command also accepts the common flags listed in
-[Local Execution](local-emulation.md), with these differences: it does not
-accept `--env-vars` or `--container-host`. The flags that read cdkd's own
+[Local Execution](local-emulation.md), except `--container-host`. The flags that read cdkd's own
 state work as [State sources](#state-sources) describes.
 
 > [!NOTE]
@@ -363,7 +370,9 @@ its construct ID (`RoutesKvs`).
 for the parts of a distribution that exist only after a deploy. The two are
 mutually exclusive. With either, cdkd:
 
-- reads an S3 origin's files from the deployed bucket,
+- reads an S3 origin's files from the deployed bucket when no `BucketDeployment`
+  in the app fills it; one it fills is still served from the deployment's
+  source in `cdk.out`,
 - answers `cf.kvs()` reads from the deployed KeyValueStore,
 - resolves the environment variables of Function URL origin Lambda functions,
   Web Function endpoint origin revisions and Lambda@Edge functions.
@@ -379,8 +388,8 @@ CloudFormation client under `--from-cfn-stack`.
 
 ### Caching objects from the deployed bucket
 
-Under a state source, cdkd reads an S3 origin's object from S3 on every
-request, so you always see the bucket's current content. `--cache-origin`
+Under a state source, cdkd reads an S3 origin served from the deployed bucket
+from S3 on every request, so you always see the bucket's current content. `--cache-origin`
 keeps each object in memory after the first read, which is faster. The cache
 lasts until a `--watch` reload or a restart.
 
@@ -430,9 +439,9 @@ Changes under `cdk.out`, `node_modules` and `.git` are ignored. The
 
 | Code | Meaning |
 | --- | --- |
-| `0` | Stopped by `SIGTERM`. |
 | `1` | An error. |
 | `130` | Stopped by {kbd:ctrl+c}, or the picker was cancelled. |
+| `143` | Stopped by `SIGTERM`. |
 
 An error here is a distribution that does not exist, a synthesis failure, a
 `--kvs-file` key that cannot be resolved, a Lambda or Web Function container

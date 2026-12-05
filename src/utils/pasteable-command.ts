@@ -31,8 +31,8 @@
  *    LINE, and there the read ends a line while the TEMPLATE is last — the
  *    rule `.claude/rules/state-malformed-containers.md` states for
  *    go-to-k/cdkd#3516, and a shape this module already serves twice:
- *    `deploy-engine.ts`'s `Inspect it with:` / `Drop the record with:` pair,
- *    and `destroy-runner.ts`'s through `hintFor`. In both, the read command is
+ *    `deploy-engine/delete.ts`'s `Inspect it with:` / `Drop the record with:` pair,
+ *    and `destroy-runner/under-lock-steps.ts`'s through `hintFor`. In both, the read command is
  *    correctly NOT last. Collapsing such a pair onto one line is the defect
  *    that rule names: the read must end a line, and the template must be last
  *    with no substituted value after it.
@@ -578,6 +578,53 @@ export function pasteableCommand(
 }
 
 /**
+ * A remedy command spelled only from words cdkd chose — `cdkd import`,
+ * `cdkd deploy --replace` — with the run's typed flags appended as
+ * {@link pasteableCommand} appends them (go-to-k/cdkd#6245). Above all
+ * `--aws-emulator`: a bare `cdkd deploy --replace --force-stateful-recreation`
+ * printed under an emulator run and pasted as shown replaces the resource in
+ * REAL AWS.
+ *
+ * No argument is user-controlled, so the command may sit inside a sentence;
+ * the one appended value that is, the emulator URL, is printed only when
+ * inert unquoted. A remedy naming a stack, a record or any other value uses
+ * {@link pasteableCommand} with that value as a `{ value, hole }` argument.
+ */
+export function cdkdRemedy(verb: string, ...literals: readonly string[]): string {
+  return pasteableCommand(
+    verb,
+    literals.map((literal) => ({ literal }))
+  ).command;
+}
+
+/**
+ * A BUILT command for a sentence that spells it inside prose quotes
+ * (`Re-run '<command>' for this region`) or markdown backticks: wrapped in
+ * `quote` only when the FINAL string holds no quote character, otherwise
+ * printed unwrapped (shape 1 of this module's header). The decision is on the
+ * final string because the run flags appended to it can hold quoted holes
+ * (`--role-arn '<role-arn>'`, `--profile '<profile>'`, `--aws-emulator='<url>'`)
+ * and a named value can be shell-quoted, and either would close the wrapper:
+ * `'cdkd bootstrap --role-arn '<role-arn>''` pastes `<role-arn>` as two
+ * redirections (go-to-k/cdkd#6262). A command with no quote character keeps
+ * the wrapper, so a run that typed no flag prints the sentence as before.
+ */
+export function proseQuoted(command: string, quote: "'" | '`' | '"' = "'"): string {
+  return /['"`]/.test(command) ? command : `${quote}${command}${quote}`;
+}
+
+/**
+ * The replacement remedy: `cdkd deploy --replace`, plus
+ * `--force-stateful-recreation` for a type in `STATEFUL_TYPES`, with the run's
+ * flags ({@link cdkdRemedy}).
+ */
+export function deployReplaceCommand(stateful = false): string {
+  return stateful
+    ? cdkdRemedy('cdkd deploy', '--replace', '--force-stateful-recreation')
+    : cdkdRemedy('cdkd deploy', '--replace');
+}
+
+/**
  * The run's explicit account / bucket flags (`pasteable-run-context.ts`,
  * go-to-k/cdkd#4177) that `verb` accepts and the caller did not already pass,
  * in `--profile` / `--state-bucket` / `--state-prefix` / `--role-arn` order.
@@ -640,6 +687,18 @@ function runFlagWords(
   add('--state-prefix', run.statePrefix, 'prefix', true);
   if (run.roleArn === true && accepted.has('--role-arn') && !present.has('--role-arn')) {
     out.push(`--role-arn ${commandHole('role-arn')}`);
+  }
+  // The `=` form: the URL is OPTIONAL, so a separate word could be read as a
+  // following positional's value or vice versa.
+  if (run.awsEmulator !== undefined && accepted.has('--aws-emulator')) {
+    if (!present.has('--aws-emulator')) {
+      const url = run.awsEmulator;
+      out.push(
+        url === true
+          ? '--aws-emulator'
+          : `--aws-emulator=${isInertUnquoted(url) ? url : commandHole('url')}`
+      );
+    }
   }
   return out;
 }
@@ -787,7 +846,7 @@ export function withheldTargetClause(
   }
   return (
     ` ${subject} ${why} — so it is not named in the command below; ` +
-    `list the records as stored with 'cdkd state list --long' and act on the one whose key ` +
+    `list the records as stored with ${proseQuoted(cdkdRemedy('cdkd state list', '--long'))} and act on the one whose key ` +
     `matches.`
   );
 }

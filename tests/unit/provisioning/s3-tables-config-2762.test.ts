@@ -36,7 +36,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn,
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -546,10 +546,11 @@ describe('S3 Tables configuration properties (go-to-k/cdkd#2762)', () => {
     it('names ReplicationConfiguration as absent-means-default only while the template leaves it off', () => {
       expect(provider.getDriftAbsentMeansDefaultKeys(BUCKET, { TableBucketName: 'tb' })).toEqual([
         'ReplicationConfiguration',
+        'LoggingConfiguration',
       ]);
       expect(
         provider.getDriftAbsentMeansDefaultKeys(BUCKET, { ReplicationConfiguration: REPLICATION })
-      ).toEqual([]);
+      ).toEqual(['LoggingConfiguration']);
       expect(provider.getDriftAbsentMeansDefaultKeys(TABLE, {})).toEqual([]);
     });
   });
@@ -641,6 +642,8 @@ describe('S3 Tables configuration properties (go-to-k/cdkd#2762)', () => {
             value: { status: 'disabled' },
           },
         ],
+        // go-to-k/cdkd#6242: the WarehouseLocation read after the create.
+        [GetTableCommand.name, { tableArn: TABLE_ARN }],
       ]);
     });
 
@@ -654,6 +657,8 @@ describe('S3 Tables configuration properties (go-to-k/cdkd#2762)', () => {
           CreateTableCommand.name,
           { tableBucketARN: BUCKET_ARN, namespace: 'ns', name: 'tbl', format: 'ICEBERG' },
         ],
+        // go-to-k/cdkd#6242: the WarehouseLocation read after the create.
+        [GetTableCommand.name, { tableArn: TABLE_ARN }],
       ]);
     });
 
@@ -853,16 +858,18 @@ describe('S3 Tables configuration properties (go-to-k/cdkd#2762)', () => {
           rules: [{ destinations: [{ destinationTableBucketARN: DEST_ARN }] }],
         },
       });
+      // Logging off (go-to-k/cdkd#6167): no key.
+      mockSend.mockResolvedValueOnce({ tableBucketLoggingStatus: {} });
 
       const result = await provider.readCurrentState(BUCKET_ARN, 'B', BUCKET);
 
       expect(result).toEqual({ ...FULL_BUCKET, Tags: [] });
     });
 
-    it('emits every TableBucket configuration key at its default when unset, but no ReplicationConfiguration', async () => {
+    it('emits every TableBucket configuration key at its default when unset, but no ReplicationConfiguration or LoggingConfiguration', async () => {
       mockSend.mockResolvedValueOnce({ name: 'tb', arn: BUCKET_ARN });
       mockSend.mockResolvedValueOnce({ tags: {} });
-      for (let i = 0; i < 5; i++) mockSend.mockRejectedValueOnce(notFound());
+      for (let i = 0; i < 6; i++) mockSend.mockRejectedValueOnce(notFound());
 
       const result = await provider.readCurrentState(BUCKET_ARN, 'B', BUCKET);
 
@@ -884,16 +891,16 @@ describe('S3 Tables configuration properties (go-to-k/cdkd#2762)', () => {
       });
     });
 
-    it('leaves out a configuration whose read fails for another reason', async () => {
+    it('rejects the read when a configuration read fails for another reason', async () => {
+      // go-to-k/cdkd#6759: only NotFoundException leaves a key at its default; anything else throws.
       mockSend.mockResolvedValueOnce({ name: 'tb', arn: BUCKET_ARN });
       mockSend.mockResolvedValueOnce({ tags: {} });
       mockSend.mockRejectedValueOnce(new Error('AccessDenied'));
-      for (let i = 0; i < 4; i++) mockSend.mockRejectedValueOnce(notFound());
+      for (let i = 0; i < 5; i++) mockSend.mockRejectedValueOnce(notFound());
 
-      const result = await provider.readCurrentState(BUCKET_ARN, 'B', BUCKET);
-
-      expect(result).not.toHaveProperty('EncryptionConfiguration');
-      expect(result).toHaveProperty('MetricsConfiguration', { Status: 'Disabled' });
+      await expect(provider.readCurrentState(BUCKET_ARN, 'B', BUCKET)).rejects.toThrow(
+        'AccessDenied'
+      );
     });
 
     it('reads the Table maintenance configuration back in CFn shape', async () => {
@@ -927,15 +934,13 @@ describe('S3 Tables configuration properties (go-to-k/cdkd#2762)', () => {
       expect(result).not.toHaveProperty('StorageClassConfiguration');
     });
 
-    it('leaves the Table maintenance keys out when their read fails for another reason', async () => {
+    it('rejects the read when the Table maintenance read fails for another reason', async () => {
+      // go-to-k/cdkd#6759: the keys are no longer left out; the read throws.
       mockSend.mockResolvedValueOnce({ name: 'tbl', namespace: ['ns'], tableARN: TABLE_ARN });
       mockSend.mockResolvedValueOnce({ tags: {} });
       mockSend.mockRejectedValueOnce(new Error('AccessDenied'));
 
-      const result = await provider.readCurrentState(TABLE_ID, 'T', TABLE);
-
-      expect(result).not.toHaveProperty('Compaction');
-      expect(result).not.toHaveProperty('SnapshotManagement');
+      await expect(provider.readCurrentState(TABLE_ID, 'T', TABLE)).rejects.toThrow('AccessDenied');
     });
   });
   describe('readUnsettled', () => {
@@ -944,7 +949,7 @@ describe('S3 Tables configuration properties (go-to-k/cdkd#2762)', () => {
       mockSend.mockResolvedValueOnce({ encryptionConfiguration: { sseAlgorithm: 'AES256' } });
       mockSend.mockResolvedValueOnce({ storageClassConfiguration: { storageClass: 'STANDARD' } });
       mockSend.mockResolvedValueOnce({ tableBucketARN: BUCKET_ARN, id: 'm' });
-      for (let i = 0; i < 2; i++) mockSend.mockRejectedValueOnce(notFound());
+      for (let i = 0; i < 3; i++) mockSend.mockRejectedValueOnce(notFound());
 
       const live = await provider.readUnsettled(
         BUCKET_ARN,

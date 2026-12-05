@@ -2,6 +2,8 @@ import {
   ECRClient,
   GetAuthorizationTokenCommand,
   DescribeImagesCommand,
+  DescribeRepositoriesCommand,
+  CreateRepositoryCommand,
 } from '@aws-sdk/client-ecr';
 import type { DockerImageAsset } from '../types/assets.js';
 import {
@@ -13,10 +15,11 @@ import {
 import { getLogger } from '../utils/logger.js';
 import { safeStringify } from '../utils/aws-failure-text.js';
 import { AssetError } from '../utils/error-handler.js';
-import { displayIdent } from '../utils/display-safe.js';
+import { displayIdent, safeMsg } from '../utils/display-safe.js';
 import { buildDockerImage } from './docker-build.js';
 import { derivePartitionAndUrlSuffix } from '../utils/aws-partition.js';
 import { ambientClientDefaults } from '../utils/ambient-client-defaults.js';
+import { refuseDockerAssetUnderAwsEmulator } from './docker-asset-emulator-refusal.js';
 
 /**
  * The ECR registry host suffix for a region (issue #1745).
@@ -74,7 +77,12 @@ function ecrRegistryHost(accountId: string, region: string): string {
  * log in and retry — a NON-auth failure is surfaced unchanged, never retried.
  */
 export function isDockerAuthFailure(errText: string): boolean {
-  return /no basic auth credentials|unauthorized|authentication required|denied|\b401\b|\b403\b/i.test(
+  // `authorization token has expired`: ECR's answer to an expired token
+  // cached in docker's credential store (#5747). The containerd image store
+  // drops ECR's `denied:` prefix from every message, so an IAM denial for a
+  // cached token minted by another principal needs `is not authorized to
+  // perform` to take the same re-login the classic store's `denied` does.
+  return /no basic auth credentials|unauthorized|authentication required|denied|authorization token has expired|is not authorized to perform|\b401\b|\b403\b/i.test(
     errText
   );
 }
@@ -102,6 +110,7 @@ export class DockerAssetPublisher {
     accountId: string,
     region: string
   ): Promise<void> {
+    refuseDockerAssetUnderAwsEmulator(asset.displayName || assetHash);
     for (const [, dest] of Object.entries(asset.destinations)) {
       const repositoryName = this.resolvePlaceholders(dest.repositoryName, accountId, region);
       const imageTag = this.resolvePlaceholders(dest.imageTag, accountId, region);
@@ -166,6 +175,7 @@ export class DockerAssetPublisher {
      */
     assetOutdir: string
   ): Promise<void> {
+    refuseDockerAssetUnderAwsEmulator(asset.displayName || localTag);
     await this.buildImage(asset, cdkOutputDir, localTag, assetOutdir);
   }
 
@@ -176,8 +186,11 @@ export class DockerAssetPublisher {
     asset: DockerImageAsset,
     accountId: string,
     region: string,
-    localTag: string
+    localTag: string,
+    /** Create a missing destination repository first (legacy-synthesizer assets, #6421). */
+    ensureRepository = false
   ): Promise<void> {
+    refuseDockerAssetUnderAwsEmulator(asset.displayName || localTag);
     for (const [, dest] of Object.entries(asset.destinations)) {
       const repositoryName = this.resolvePlaceholders(dest.repositoryName, accountId, region);
       const imageTag = this.resolvePlaceholders(dest.imageTag, accountId, region);
@@ -191,6 +204,9 @@ export class DockerAssetPublisher {
       const client = new ECRClient({ ...ambientClientDefaults(), region: destRegion });
 
       try {
+        if (ensureRepository) {
+          await this.ensureRepositoryExists(client, repositoryName);
+        }
         if (await this.imageExists(client, repositoryName, imageTag)) {
           this.logger.debug(`Image already exists, skipping: ${ecrUri}`);
           continue;
@@ -202,6 +218,36 @@ export class DockerAssetPublisher {
       } finally {
         client.destroy();
       }
+    }
+  }
+
+  /**
+   * Create `repositoryName` when it does not exist — the CDK CLI's
+   * `prepareEcrRepository`, which a `LegacyStackSynthesizer` image asset
+   * needs because no bootstrap creates its repository (issue #6421). Same
+   * shape as the CLI's: tagged `awscdk:asset=true`, scan on push.
+   */
+  private async ensureRepositoryExists(client: ECRClient, repositoryName: string): Promise<void> {
+    try {
+      const response = await client.send(
+        new DescribeRepositoriesCommand({ repositoryNames: [repositoryName] })
+      );
+      if ((response.repositories?.length ?? 0) > 0) return;
+    } catch (error) {
+      if ((error as { name?: string }).name !== 'RepositoryNotFoundException') throw error;
+    }
+    this.logger.debug(safeMsg`Creating ECR repository ${repositoryName}`);
+    try {
+      await client.send(
+        new CreateRepositoryCommand({
+          repositoryName,
+          tags: [{ Key: 'awscdk:asset', Value: 'true' }],
+          imageScanningConfiguration: { scanOnPush: true },
+        })
+      );
+    } catch (error) {
+      // Another asset node of this run created it first.
+      if ((error as { name?: string }).name !== 'RepositoryAlreadyExistsException') throw error;
     }
   }
 

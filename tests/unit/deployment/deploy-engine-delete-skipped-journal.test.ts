@@ -35,6 +35,7 @@ import { DeployEngine } from '../../../src/deployment/deploy-engine.js';
 import type { CloudFormationTemplate, ResourceDeleteResult } from '../../../src/types/resource.js';
 import type { ResourceChange, ResourceState, StackState } from '../../../src/types/state.js';
 import { getLogger } from '../../../src/utils/logger.js';
+import { buildProgram } from '../../../src/cli/program.js';
 import {
   setPasteableRunFlags,
   setPasteableVerbFlags,
@@ -60,7 +61,7 @@ vi.mock('../../../src/utils/logger.js', () => {
 });
 
 vi.mock('../../../src/deployment/intrinsic-function-resolver.js', () => ({
-  IntrinsicFunctionResolver: vi.fn().mockImplementation(() => ({
+  IntrinsicFunctionResolver: vi.fn(() => ({
     getPhysicalIdFallbackCount: vi.fn().mockReturnValue(0),
     resetPhysicalIdFallbackCount: vi.fn(),
     resolve: vi.fn().mockImplementation((props: unknown) => Promise.resolve(props)),
@@ -267,12 +268,17 @@ describe('DeployEngine.deploy() — skipped DELETE (issue #1862)', () => {
   }
 
   it('keeps a skipped DELETE out of the rollback journal while journaling a real one', async () => {
+    // go-to-k/cdkd#7209: the removals are deleted only after the deploy
+    // succeeded, so the journal that carries their DELETEs is a nested
+    // child's success segment (its parent's failure reverts the child from it).
     const engine = buildEngine();
-    const templateWithOutput = failAtOutputResolution(engine);
+    (engine as unknown as { options: Record<string, unknown> }).options['parentStackInfo'] = {
+      parentStack: 'Parent',
+      parentLogicalId: 'Child',
+      parentRegion: 'us-east-1',
+    };
 
-    await expect(engine.deploy(STACK, templateWithOutput)).rejects.toThrow(
-      /unresolvable output|Missing/
-    );
+    await engine.deploy(STACK, template);
 
     // Both deletes were attempted — the suppression below is about what was
     // RECORDED, not about a delete that never ran.
@@ -280,7 +286,7 @@ describe('DeployEngine.deploy() — skipped DELETE (issue #1862)', () => {
 
     expect(journal.appendRollbackJournalSegment).toHaveBeenCalledOnce();
     const segment = journal.appendRollbackJournalSegment.mock.calls[0]![2];
-    expect(segment.reason).toBe('no-rollback-failure');
+    expect(segment.reason).toBe('nested-pending-parent');
 
     const ops = segment.operations as Array<{ logicalId: string; changeType: string }>;
     // The control proves DELETEs reach the journal at all, so the absence
@@ -291,6 +297,20 @@ describe('DeployEngine.deploy() — skipped DELETE (issue #1862)', () => {
     // re-CREATE a resource that is still alive.
     expect(ops.find((o) => o.logicalId === SKIPPED)).toBeUndefined();
     expect(ops).toHaveLength(2);
+  });
+
+  it('a deploy whose outputs fail deletes no removal, and journals none (go-to-k/cdkd#7209)', async () => {
+    const engine = buildEngine();
+    const templateWithOutput = failAtOutputResolution(engine);
+
+    await expect(engine.deploy(STACK, templateWithOutput)).rejects.toThrow(
+      /unresolvable output|Missing/
+    );
+
+    expect(deleteCalls).toEqual([]);
+    const segment = journal.appendRollbackJournalSegment.mock.calls[0]![2];
+    const ops = segment.operations as Array<{ logicalId: string; changeType: string }>;
+    expect(ops.map((o) => o.changeType)).toEqual(['CREATE']);
   });
 
   it('reports the skip on DeployResult.deleteSkipped instead of DeployResult.deleted', async () => {
@@ -397,6 +417,34 @@ describe('DeployEngine.deploy() — skipped DELETE (issue #1862)', () => {
       expect(message.split('\n').at(-1), reason).toBe(
         `Drop the record with: cdkd state orphan '${child}' --stack-region us-east-1`
       );
+    }
+  });
+
+  it("go-to-k/cdkd#6262: the interrupted child's resume deploy carries the run's --aws-emulator", async () => {
+    buildProgram();
+    const child = `${STACK}~${SKIPPED}`;
+    const run = async (): Promise<string> => {
+      vi.mocked(getLogger().warn).mockClear();
+      const reason = `nested stack ${child} was interrupted`;
+      await buildEngine(STACK, 'us-east-1', {
+        logicalId: SKIPPED,
+        type: 'AWS::CloudFormation::Stack',
+        reason,
+      }).deploy(STACK, template);
+      return skipWarning(reason);
+    };
+    try {
+      setPasteableRunFlags({});
+      const plain = await run();
+      setPasteableRunFlags({ awsEmulator: 'https://127.0.0.1:4599' });
+      const emulated = await run();
+      expect(plain).toContain("re-run 'cdkd deploy' to resume it");
+      expect(emulated).toContain(
+        "re-run 'cdkd deploy --aws-emulator=https://127.0.0.1:4599' to resume it"
+      );
+    } finally {
+      setPasteableRunFlags({});
+      setPasteableVerbFlags(undefined);
     }
   });
 

@@ -1,6 +1,8 @@
+import { displayPhysicalId } from '../../provisioning/secret-physical-id.js';
 import { describeAwsFailure } from '../../utils/aws-failure-text.js';
 import type { IntrinsicFunctionResolver } from '../intrinsic-function-resolver.js';
-import { displayMasked, maskValueLeaves } from './masking-display.js';
+import { displayMasked, logOperand, maskValueLeaves } from './masking-display.js';
+import { startInterruptWatch } from '../../provisioning/interrupt-watch.js';
 import type { ResourceState } from '../../types/state.js';
 import { IntrinsicResolutionRefusalError } from '../../utils/error-handler.js';
 import {
@@ -11,8 +13,20 @@ import {
   s3BucketWebsiteUrl,
 } from '../../utils/s3-endpoints.js';
 import { type ResolverContext, cachedVpcDefaultSecurityGroups, quotedRender } from './support.js';
-import { markNonRetryable } from '../retryable-errors.js';
-import { DescribeSecurityGroupsCommand, DescribeVpcsCommand } from '@aws-sdk/client-ec2';
+import {
+  isThrottlingError,
+  isTransientServerError,
+  markNonRetryable,
+} from '../retryable-errors.js';
+import {
+  DescribeNetworkAclsCommand,
+  DescribeSecurityGroupsCommand,
+  DescribeVpcEndpointsCommand,
+  DescribeVpcsCommand,
+  type VpcEndpoint,
+} from '@aws-sdk/client-ec2';
+import { isoTimestampAttribute } from '../../provisioning/attribute-timestamp.js';
+import { dnsEntryStrings } from '../../provisioning/vpc-endpoint-dns-entries.js';
 import {
   describeFailureObserved,
   guardedPhysicalIdFallback,
@@ -139,6 +153,112 @@ export async function constructAttributeForCoreTypes(
     }
   }
 
+  // VPC endpoint (go-to-k/cdkd#6939). The physical id is the endpoint id. A
+  // `--no-wait` update records no `DnsEntries` / `NetworkInterfaceIds` while
+  // `ModifyVpcEndpoint` has the endpoint `pending` (its interfaces are still
+  // moving), so either is read live here and, while the endpoint is
+  // `pending`, WAITED for through the deploy's deferred readiness of the
+  // endpoint (go-to-k/cdkd#6940: one shared wait, bounded, Ctrl-C aware;
+  // the provider's --no-wait create and modify defer it): only a REFERENCED value
+  // pays for the wait. `CreationTimestamp` is read live without one. Nothing
+  // is ever answered with the endpoint id: a read that leaves no value is
+  // refused.
+  if (resourceType === 'AWS::EC2::VPCEndpoint') {
+    if (attributeName === 'Id') return physicalId;
+    if (
+      attributeName === 'DnsEntries' ||
+      attributeName === 'NetworkInterfaceIds' ||
+      attributeName === 'CreationTimestamp'
+    ) {
+      const read = async (): Promise<{ endpoint?: VpcEndpoint; transient?: true }> => {
+        try {
+          const ec2 = resolver.clients.clientsForRegion(resolver.explicitRegion).ec2;
+          const resp = await ec2.send(
+            new DescribeVpcEndpointsCommand({ VpcEndpointIds: [physicalId] })
+          );
+          const endpoint = resp.VpcEndpoints?.find((e) => e.VpcEndpointId === physicalId);
+          return endpoint === undefined ? {} : { endpoint };
+        } catch (err) {
+          if (isThrottlingError(err) || isTransientServerError(err)) return { transient: true };
+          return refuseUnservedAttribute(resolver, {
+            logicalId,
+            attributeName,
+            resourceType,
+            physicalId,
+            context,
+            observed: describeFailureObserved(resolver, 'DescribeVpcEndpoints', err, context),
+            remedy:
+              'Fix the read (the ec2:DescribeVpcEndpoints permission, or the region) and deploy again.',
+          });
+        }
+      };
+      const pending = (observed: { endpoint?: VpcEndpoint; transient?: true }): boolean =>
+        observed.transient === true ||
+        (attributeName !== 'CreationTimestamp' &&
+          observed.endpoint?.State?.toLowerCase() === 'pending');
+      let observed = await read();
+      if (pending(observed)) {
+        const ready = context.deferredReadiness?.awaitReady(
+          logicalId,
+          `Fn::GetAtt ${displayMasked(resolver, attributeName, context)} needs a value it reports only once available`
+        );
+        if (ready !== undefined) {
+          await ready;
+          observed = await read();
+        } else {
+          // Not left pending by THIS deploy (an earlier --no-wait deploy's
+          // modify): the bounded live wait, as the NAT / Connect arms do.
+          const watch = startInterruptWatch(`VPC endpoint ${logicalId} attribute wait`);
+          try {
+            for (let poll = 0; poll < vpcEndpointAttributeWait.polls && pending(observed); poll++) {
+              if (watch.isInterrupted()) throw watch.onInterrupted();
+              await vpcEndpointAttributeWait.sleep(vpcEndpointAttributeWait.delayMs);
+              observed = await read();
+            }
+          } finally {
+            watch.dispose();
+          }
+        }
+      }
+      const endpoint = observed.endpoint;
+      const refusal = {
+        logicalId,
+        attributeName,
+        resourceType,
+        physicalId,
+        context,
+        remedy:
+          'Check the endpoint with `aws ec2 describe-vpc-endpoints`, then deploy again once it is available.',
+      };
+      if (observed.transient === true) {
+        return refuseUnservedAttribute(resolver, {
+          ...refusal,
+          observed: 'DescribeVpcEndpoints stayed throttled or failing past the attribute wait',
+        });
+      }
+      if (endpoint === undefined) {
+        return refuseUnservedAttribute(resolver, {
+          ...refusal,
+          observed: 'DescribeVpcEndpoints reported no such endpoint',
+        });
+      }
+      if (pending(observed)) {
+        return refuseUnservedAttribute(resolver, {
+          ...refusal,
+          observed: 'the VPC endpoint stayed pending past the attribute wait',
+        });
+      }
+      if (attributeName === 'DnsEntries') return dnsEntryStrings(endpoint);
+      if (attributeName === 'NetworkInterfaceIds') return [...(endpoint.NetworkInterfaceIds ?? [])];
+      const created = isoTimestampAttribute(endpoint.CreationTimestamp);
+      if (created !== undefined) return created;
+      return refuseUnservedAttribute(resolver, {
+        ...refusal,
+        observed: 'DescribeVpcEndpoints reported no CreationTimestamp for the endpoint',
+      });
+    }
+  }
+
   // EC2 VPC - dynamic attributes (IPv6 CIDR requires DescribeVpcs after VPCCidrBlock association)
   if (resourceType === 'AWS::EC2::VPC') {
     switch (attributeName) {
@@ -182,7 +302,12 @@ export async function constructAttributeForCoreTypes(
           // <id>=<physicalId>`, a record another binary or a hand edit
           // wrote), so being an id answers the secret question, not the
           // control-character one. Bound once for the five renders below.
-          const loggedId = displayMasked(resolver, physicalId, context);
+          const loggedId = logOperand(
+            resolver,
+            displayPhysicalId(resourceType, physicalId),
+            context,
+            { render: 'plain' }
+          );
           for (let attempt = 1; attempt <= maxAttempts; attempt++) {
             const resp = await ec2.send(new DescribeVpcsCommand({ VpcIds: [physicalId] }));
             const associations = resp.Vpcs?.[0]?.Ipv6CidrBlockAssociationSet || [];
@@ -191,7 +316,7 @@ export async function constructAttributeForCoreTypes(
               .map((a) => a.Ipv6CidrBlock);
             if (blocks.length > 0) {
               resolver.logger.debug(
-                `Resolved VPC Ipv6CidrBlocks for ${loggedId}: ${displayMasked(resolver, JSON.stringify(maskValueLeaves(resolver, blocks, context)), context)}`
+                `Resolved VPC Ipv6CidrBlocks for ${loggedId}: ${logOperand(resolver, JSON.stringify(maskValueLeaves(resolver, blocks, context)), context, { render: 'plain' })}`
               );
               return blocks;
             }
@@ -221,7 +346,7 @@ export async function constructAttributeForCoreTypes(
           // Rebuilt here rather than reusing `loggedId`, which the `try`
           // scopes away.
           resolver.logger.warn(
-            `Failed to fetch VPC Ipv6CidrBlocks for ${displayMasked(resolver, physicalId, context)}: ${displayMasked(resolver, describeAwsFailure(error).detail, context)}`
+            `Failed to fetch VPC Ipv6CidrBlocks for ${logOperand(resolver, displayPhysicalId(resourceType, physicalId), context, { render: 'plain' })}: ${logOperand(resolver, describeAwsFailure(error).detail, context, { render: 'plain' })}`
           );
           return [];
         }
@@ -248,7 +373,7 @@ export async function constructAttributeForCoreTypes(
           throw markNonRetryable(
             new IntrinsicResolutionRefusalError(
               `Cannot resolve Fn::GetAtt [${displayMasked(resolver, logicalId, context)}, DefaultSecurityGroup] for AWS::EC2::VPC: the ` +
-                `state record's physical id ${quotedRender(displayMasked(resolver, physicalId, context).slice(0, 64), '"')} ` +
+                `state record's physical id ${quotedRender(logOperand(resolver, displayPhysicalId(resourceType, physicalId), context, { render: 'plain' }).slice(0, 64), '"')} ` +
                 `is not a VPC id (vpc-<hex>), so cdkd will not use it as an EC2 filter value. Repair the ` +
                 `record (cdkd import, or re-create the VPC) and deploy again.`
             )
@@ -294,6 +419,145 @@ export async function constructAttributeForCoreTypes(
           remedy: 'Check the VPC in the console, or reference the attribute from a later deploy.',
         });
       }
+      case 'DefaultNetworkAcl': {
+        // go-to-k/cdkd#6232: the `DefaultSecurityGroup` arm's twin. Reached
+        // only when the record omits the key (`EC2Provider.createVpc` records
+        // it from the same filtered read, absent when that read failed, and a
+        // record written before #6232 lacks it). It used to fall back to the
+        // VPC id with a warning. The id goes into an EC2 filter, hence the
+        // same wildcard guard as above.
+        if (!/^vpc-[0-9a-f]+$/.test(physicalId)) {
+          throw markNonRetryable(
+            new IntrinsicResolutionRefusalError(
+              `Cannot resolve Fn::GetAtt [${displayMasked(resolver, logicalId, context)}, DefaultNetworkAcl] for AWS::EC2::VPC: the ` +
+                `state record's physical id ${quotedRender(logOperand(resolver, displayPhysicalId(resourceType, physicalId), context, { render: 'plain' }).slice(0, 64), '"')} ` +
+                `is not a VPC id (vpc-<hex>), so cdkd will not use it as an EC2 filter value. Repair the ` +
+                `record (cdkd import, or re-create the VPC) and deploy again.`
+            )
+          );
+        }
+        let aclId: string | undefined;
+        try {
+          const ec2 = resolver.clients.clientsForRegion(resolver.explicitRegion).ec2;
+          const resp = await ec2.send(
+            new DescribeNetworkAclsCommand({
+              Filters: [
+                { Name: 'vpc-id', Values: [physicalId] },
+                { Name: 'default', Values: ['true'] },
+              ],
+            })
+          );
+          aclId = resp.NetworkAcls?.[0]?.NetworkAclId;
+        } catch (err) {
+          refuseUnservedAttribute(resolver, {
+            logicalId,
+            attributeName,
+            resourceType,
+            physicalId,
+            context,
+            observed: describeFailureObserved(resolver, 'DescribeNetworkAcls', err, context),
+            remedy:
+              'Fix the read (the vpc-id / default filtered DescribeNetworkAcls permission, or the region) and deploy again.',
+          });
+        }
+        if (aclId) return aclId;
+        refuseUnservedAttribute(resolver, {
+          logicalId,
+          attributeName,
+          resourceType,
+          physicalId,
+          context,
+          observed: 'DescribeNetworkAcls found no default network ACL in the VPC',
+          remedy: 'Check the VPC in the console, or reference the attribute from a later deploy.',
+        });
+      }
+      case 'CidrBlockAssociations': {
+        // go-to-k/cdkd#6232: a LIST of association ids, which a
+        // `VPCCidrBlock` sibling grows after the VPC is created, so it is read
+        // live like `Ipv6CidrBlocks` (`isAlwaysLiveAttribute` skips a recorded
+        // copy). The physical-id fallback handed `Fn::Select` the VPC id as a
+        // string. A disassociated or failed association is left out, as the
+        // `Ipv6CidrBlocks` arm leaves out an unassociated block.
+        let associationIds: string[] | undefined;
+        let vpcFound = false;
+        try {
+          const ec2 = resolver.clients.clientsForRegion(resolver.explicitRegion).ec2;
+          const resp = await ec2.send(new DescribeVpcsCommand({ VpcIds: [physicalId] }));
+          const vpc = resp.Vpcs?.[0];
+          if (vpc) {
+            vpcFound = true;
+            associationIds = (vpc.CidrBlockAssociationSet ?? [])
+              .filter((a) => {
+                const state = a.CidrBlockState?.State;
+                return state === 'associated' || state === 'associating';
+              })
+              .map((a) => a.AssociationId)
+              .filter((id): id is string => typeof id === 'string' && id !== '');
+          }
+        } catch (err) {
+          refuseUnservedAttribute(resolver, {
+            logicalId,
+            attributeName,
+            resourceType,
+            physicalId,
+            context,
+            observed: describeFailureObserved(resolver, 'DescribeVpcs', err, context),
+            remedy: 'Fix the read (the DescribeVpcs permission, or the region) and deploy again.',
+          });
+        }
+        if (associationIds && associationIds.length > 0) return associationIds;
+        if (!vpcFound) {
+          refuseUnservedAttribute(resolver, {
+            logicalId,
+            attributeName,
+            resourceType,
+            physicalId,
+            context,
+            observed: 'DescribeVpcs found no VPC with this id',
+            remedy: 'Check the VPC in the console, or reference the attribute from a later deploy.',
+          });
+        }
+        refuseUnservedAttribute(resolver, {
+          logicalId,
+          attributeName,
+          resourceType,
+          physicalId,
+          context,
+          observed: 'DescribeVpcs returned no associated CIDR block for the VPC',
+          remedy: 'Check the VPC in the console, or reference the attribute from a later deploy.',
+        });
+      }
+      default:
+        return guardedPhysicalIdFallback(
+          resolver,
+          logicalId,
+          attributeName,
+          resourceType,
+          physicalId,
+          context
+        );
+    }
+  }
+
+  // IAM ManagedPolicy
+  if (resourceType === 'AWS::IAM::ManagedPolicy') {
+    switch (attributeName) {
+      case 'PolicyArn':
+        return physicalId;
+      case 'PolicyId':
+      case 'DefaultVersionId':
+        // go-to-k/cdkd#6232: the provider records both from IAM's response;
+        // a record written before that lacks them, so heal first. Neither
+        // can be built from the ARN, so the physical-id fallback (the ARN,
+        // with a warning) it used to take is refused.
+        healBeforeConstructing(resolver, context);
+        refuseUnconstructibleAttribute(resolver, {
+          logicalId,
+          attributeName,
+          resourceType,
+          context,
+          why: 'cdkd cannot build it from the policy ARN',
+        });
       default:
         return guardedPhysicalIdFallback(
           resolver,
@@ -449,3 +713,16 @@ export async function constructAttributeForCoreTypes(
   }
   return NOT_CONSTRUCTED;
 }
+
+/**
+ * How long `Fn::GetAtt [<EC2::VPCEndpoint>, DnsEntries | NetworkInterfaceIds]`
+ * waits for a `pending` endpoint this deploy did not leave pending
+ * (go-to-k/cdkd#6939; one this deploy left pending waits through its deferred
+ * readiness, go-to-k/cdkd#6940): 10 minutes in 3 s polls, against the 30-60 s
+ * an Interface endpoint measured. A mutable seam so tests do not sleep.
+ */
+export const vpcEndpointAttributeWait = {
+  polls: 200,
+  delayMs: 3_000,
+  sleep: (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms)),
+};

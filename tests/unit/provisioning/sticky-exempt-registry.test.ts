@@ -120,7 +120,19 @@ describe('sticky-CC exemption table', () => {
     // A normalizer is the declared exception to parity, so the prose a
     // reviewer reads must not describe parity for it.
     const normalized = entries().filter(([, e]) => e.normalizeCcPhysicalId !== undefined);
-    expect(normalized.map(([type]) => type)).toContain('AWS::ECS::Service');
+    expect(normalized.map(([type]) => type)).toEqual(
+      expect.arrayContaining([
+        'AWS::ECS::Service',
+        'AWS::ApiGateway::Authorizer',
+        'AWS::ApiGateway::Stage',
+        'AWS::ApiGatewayV2::Stage',
+        'AWS::ApiGatewayV2::Integration',
+        'AWS::ApiGatewayV2::Route',
+        'AWS::ApiGatewayV2::Authorizer',
+        'AWS::AppSync::GraphQLApi',
+        'AWS::S3Vectors::VectorBucket',
+      ]),
+    );
     for (const [type, e] of normalized) {
       expect(e.physicalIdForm, `${type}: physicalIdForm must name the normalizer`).toContain(
         'normalizeCcPhysicalId',
@@ -176,8 +188,130 @@ describe('sticky-CC exemption table', () => {
     ['AWS::EFS::MountTarget', { IpAddress: '10.0.0.100' }],
     ['AWS::Route53::HostedZone', { DelegationSetId: 'N0123456789' }],
     ['AWS::ECS::Service', { Cluster: 'c', DesiredCount: 0, GatewayConnectors: [] }],
+    // go-to-k/cdkd#6454, one property bag each as the integ fixture declares it.
+    ['AWS::EC2::SecurityGroup', { GroupDescription: 'd', VpcId: 'vpc-1', Tags: [] }],
+    ['AWS::EC2::RouteTable', { VpcId: 'vpc-1', Tags: [] }],
+    ['AWS::ElasticLoadBalancingV2::TargetGroup', { VpcId: 'vpc-1', Port: 80, HealthCheckPath: '/a' }],
+    ['AWS::KMS::Key', { Description: 'd', PendingWindowInDays: 7, KeyPolicy: {} }],
+    ['AWS::SecretsManager::Secret', { Description: 'd', GenerateSecretString: {} }],
+    ['AWS::Lambda::EventSourceMapping', { FunctionName: 'f', EventSourceArn: 'arn', BatchSize: 5 }],
+    ['AWS::IAM::Role', { Description: 'd', AssumeRolePolicyDocument: {} }],
+    ['AWS::IAM::ManagedPolicy', { PolicyDocument: {} }],
+    ['AWS::SQS::Queue', { VisibilityTimeout: 30 }],
+    ['AWS::SSM::Parameter', { Type: 'String', Value: 'v' }],
+    // Batch 2 of go-to-k/cdkd#6454.
+    ['AWS::EC2::VPC', { CidrBlock: '10.0.0.0/24', Tags: [] }],
+    ['AWS::EC2::InternetGateway', { Tags: [] }],
+    ['AWS::EC2::NetworkAcl', { VpcId: 'vpc-1', Tags: [] }],
+    ['AWS::IAM::User', { Tags: [] }],
+    ['AWS::IAM::Group', { Path: '/a/' }],
+    ['AWS::IAM::InstanceProfile', { Roles: ['r'] }],
+    ['AWS::StepFunctions::StateMachine', { RoleArn: 'arn', DefinitionString: '{}' }],
+    ['AWS::Lambda::Url', { TargetFunctionArn: 'arn', AuthType: 'AWS_IAM', Cors: { MaxAge: 100 } }],
+    ['AWS::Cognito::UserPool', { UserPoolTags: { k: 'v' } }],
+    ['AWS::CloudFront::OriginAccessControl', { OriginAccessControlConfig: { Name: 'n' } }],
+    ['AWS::KMS::Alias', { AliasName: 'alias/a', TargetKeyId: 'k' }],
+    // Batch 3 of go-to-k/cdkd#6454.
+    ['AWS::CloudFront::CloudFrontOriginAccessIdentity', { CloudFrontOriginAccessIdentityConfig: { Comment: 'c' } }],
+    ['AWS::ServiceDiscovery::HttpNamespace', { Name: 'n', Description: 'd' }],
+    ['AWS::Glue::Database', { CatalogId: '123456789012', DatabaseInput: { Name: 'd', Description: 'd' } }],
+    ['AWS::Glue::Job', { Role: 'arn', Description: 'd', Command: { Name: 'pythonshell' } }],
+    ['AWS::ECR::Repository', { ImageTagMutability: 'MUTABLE' }],
+    // Batch 4 of go-to-k/cdkd#6454.
+    ['AWS::Events::EventBus', { Name: 'b', Description: 'd' }],
+    ['AWS::ServiceDiscovery::PrivateDnsNamespace', { Name: 'n.internal', Vpc: 'vpc-1', Description: 'd' }],
+    ['AWS::Glue::Workflow', { Name: 'w', Description: 'd' }],
+    ['AWS::Glue::Crawler', { Role: 'arn', DatabaseName: 'd', Description: 'd', Targets: {} }],
+    ['AWS::ElasticLoadBalancingV2::LoadBalancer', { Scheme: 'internal', Subnets: ['subnet-1'] }],
+    // Batch 5 of go-to-k/cdkd#6454.
+    ['AWS::ServiceDiscovery::Service', { Name: 's', NamespaceId: 'ns-1', Description: 'd' }],
+    // Batch 6 (go-to-k/cdkd#6490).
+    [
+      'AWS::S3Tables::TableBucket',
+      { TableBucketName: 'b', UnreferencedFileRemoval: { Status: 'Enabled', UnreferencedDays: 5 } },
+    ],
+    [
+      'AWS::BedrockAgentCore::Runtime',
+      {
+        AgentRuntimeName: 'r',
+        Description: 'd',
+        RoleArn: 'arn',
+        AgentRuntimeArtifact: {},
+        NetworkConfiguration: { NetworkMode: 'PUBLIC' },
+      },
+    ],
+    [
+      'AWS::BedrockAgentCore::Evaluator',
+      { EvaluatorName: 'e', Description: 'd', Level: 'TRACE', EvaluatorConfig: {} },
+    ],
+    // Batch 7 (go-to-k/cdkd#6490).
+    [
+      'AWS::ApiGateway::Authorizer',
+      { RestApiId: 'a', Name: 'n', Type: 'TOKEN', AuthorizerUri: 'arn', AuthorizerResultTtlInSeconds: 300 },
+    ],
+    ['AWS::ApiGateway::Stage', { RestApiId: 'a', StageName: 's', DeploymentId: 'd', Description: 'd' }],
+    [
+      'AWS::ApiGateway::Method',
+      { RestApiId: 'a', ResourceId: 'r', HttpMethod: 'GET', AuthorizationType: 'NONE', OperationName: 'o' },
+    ],
+    // Batch 8 (go-to-k/cdkd#6490).
+    ['AWS::ApiGatewayV2::Stage', { ApiId: 'a', StageName: 's', Description: 'd' }],
+    [
+      'AWS::ApiGatewayV2::Integration',
+      { ApiId: 'a', IntegrationType: 'HTTP_PROXY', IntegrationMethod: 'GET', IntegrationUri: 'https://e', Description: 'd' },
+    ],
+    ['AWS::ApiGatewayV2::Route', { ApiId: 'a', RouteKey: 'GET /r', Target: 'integrations/i', OperationName: 'o' }],
+    [
+      'AWS::ApiGatewayV2::Authorizer',
+      { ApiId: 'a', Name: 'n', AuthorizerType: 'REQUEST', AuthorizerUri: 'arn', AuthorizerResultTtlInSeconds: 300 },
+    ],
+    ['AWS::AppSync::GraphQLApi', { Name: 'n', AuthenticationType: 'API_KEY', XrayEnabled: true }],
+    ['AWS::S3Vectors::VectorBucket', { VectorBucketName: 'n', Tags: [{ Key: 'k', Value: 'v' }] }],
+    // Batch 11 (go-to-k/cdkd#6490).
+    [
+      'AWS::CloudFront::Distribution',
+      { DistributionConfig: { Enabled: false, Comment: 'c', Origins: [], DefaultCacheBehavior: {} } },
+    ],
+    [
+      'AWS::RDS::DBProxy',
+      {
+        DBProxyName: 'p',
+        EngineFamily: 'MYSQL',
+        Auth: [{ AuthScheme: 'SECRETS', SecretArn: 'arn' }],
+        RoleArn: 'arn',
+        VpcSubnetIds: ['subnet-1'],
+        IdleClientTimeout: 1800,
+      },
+    ],
+    [
+      'AWS::RDS::DBProxyEndpoint',
+      { DBProxyEndpointName: 'e', DBProxyName: 'p', VpcSubnetIds: ['subnet-1'], VpcSecurityGroupIds: ['sg-1'] },
+    ],
+    // Batch 12 (go-to-k/cdkd#6588).
+    ['AWS::Events::Archive', { ArchiveName: 'a', SourceArn: 'arn', Description: 'd', RetentionDays: 1 }],
+    [
+      'AWS::Logs::DeliverySource',
+      { Name: 's', ResourceArn: 'arn', LogType: 'INFO_LOGS', Tags: [{ Key: 'k', Value: 'v' }] },
+    ],
+    ['AWS::Logs::DeliveryDestination', { Name: 'd', DestinationResourceArn: 'arn', Tags: [{ Key: 'k', Value: 'v' }] }],
+    [
+      'AWS::Logs::Delivery',
+      { DeliverySourceName: 's', DeliveryDestinationArn: 'arn', Tags: [{ Key: 'k', Value: 'v' }] },
+    ],
+    // go-to-k/cdkd#6943, as the reroute fixture declares it.
+    [
+      'AWS::EC2::VPCEndpoint',
+      {
+        VpcId: 'vpc-1',
+        VpcEndpointType: 'Interface',
+        ServiceName: 'com.amazonaws.us-east-1.sts',
+        SubnetIds: ['subnet-1'],
+        SecurityGroupIds: ['sg-1'],
+        PrivateDnsEnabled: false,
+      },
+    ],
   ])(
-    'a cc-api %s returns to its SDK provider on a mutating deploy, and a pin declines it (issues #5641, #5654)',
+    'a cc-api %s returns to its SDK provider on a mutating deploy, and a pin declines it (issues #5641, #5654, #6454)',
     (resourceType, properties) => {
       const registry = new ProviderRegistry();
       registerAllProviders(registry, providerClasses);

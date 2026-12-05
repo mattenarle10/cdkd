@@ -40,6 +40,17 @@ vi.mock('../../../src/deployment/retry.js', async (importOriginal) => {
   return { ...actual, withRetry: vi.fn((fn: () => Promise<unknown>) => fn()) };
 });
 
+vi.mock('../../../src/provisioning/final-snapshot.js', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('../../../src/provisioning/final-snapshot.js')>();
+  return {
+    ...actual,
+    // go-to-k/cdkd#6047: the live read-replica read, stubbed so no case
+    // reaches a real RDS client (it answers "not a replica": refuse as before).
+    ccRoutedInstanceTakesNoSnapshot: vi.fn(async () => false),
+  };
+});
+
 vi.mock('../../../src/utils/aws-clients.js', () => ({
   getAwsClients: () => ({ secretsManager: { send: vi.fn() }, ssm: { send: vi.fn() } }),
   setAwsClients: vi.fn(),
@@ -390,7 +401,7 @@ describe('sibling messages in the rollback executor keep untrusted values off a 
       );
       const warn = lines.find((l) => l.includes('the re-create returned the LIVE new'));
       expect(warn).toContain('LIVE new resource (a physical id that is not a plain identifier)');
-      expect(warn).toContain("run 'cdkd deploy' to reconcile");
+      expect(warn).toContain("'cdkd deploy' re-applies the template's");
       expect(warn).toContain('A physical id is left out of the prose above');
       withPasteDir((dir) => expectDescribedAndInert([warn!], payload, dir));
     }

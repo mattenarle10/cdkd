@@ -21,7 +21,7 @@
  * -------------------------------------------
  * A wrap that swallows cdkd's OWN typed errors is its own defect. The deploy
  * engine matches {@link ResourceUpdateNotSupportedError} BY CLASS to fall back
- * to replacement (`deploy-engine.ts`'s `updateError instanceof
+ * to replacement (`deploy-engine/update-in-place/replace-fallback.ts`'s `updateError instanceof
  * ResourceUpdateNotSupportedError`), so a `catch` that re-labels it as a
  * `ProvisioningError` silently turns a recoverable class change into a hard
  * failure. PR #1268 hit exactly this on `LogsLogGroupProvider`. So a wrapping
@@ -52,12 +52,21 @@
  *   - a `this.x()` callee that is NOT a member of this class is recorded as an
  *     UNRESOLVED edge, because sends behind it are unobservable and the class
  *     would otherwise report a confident (green, un-reviewable) `no-aws`.
- *     KNOWN LIMITATION: only the `this.x()` form is tracked. Delegation to a
- *     module-level free function or to `this.someField.method()` is invisible
- *     rather than `unresolved-callee`, so the `unresolvedCallees === 0`
- *     assertion is narrower than it looks. Neither shape reaches a send from
- *     `update()` in the tree today; widening it needs real call-graph
- *     resolution, which is out of proportion to the risk.
+ *     A provider whose bodies moved to its companion directory
+ *     (scripts/provider-companion-files.ts) is walked through them: a method
+ *     that is `return fn.call(this, ...)` is followed into `fn`, and so is a
+ *     `fn.call(this, ...)` inside one. Any other `<expr>.call(this, ...)` (a
+ *     companion file not read, a signature not recognised, a qualified
+ *     `ns.fn` / `this.impl` target) is an UNRESOLVED edge too (#5882), so a
+ *     split provider fails closed rather than reading as `no-aws`.
+ *     KNOWN LIMITATION: delegation to a module-level free function called
+ *     WITHOUT `.call(this, ...)` (a plain call, `.apply`, `.bind`, a `self`
+ *     alias for `this`), or to `this.someField.method()`, is invisible
+ *     rather than `unresolved-callee`. Such free functions do reach a send
+ *     from `update()` today (e.g. `applyGlueTagDiff`, `applyDocDBTagDiff`),
+ *     but only inside a wrap; moving one out of its `try` would read as no
+ *     gap. Widening it needs real call-graph resolution, which is out of
+ *     proportion to the risk.
  * Recursion is cycle-guarded and bounded to the class's own members.
  *
  * WHY NOT A GREP
@@ -83,8 +92,9 @@
  *                         has no pass-through re-throw. BLOCKS CI.
  *   - allow-listed      — a real offender with an `UPDATE_WRAP_ALLOW_LIST`
  *                         entry: still VISIBLE in the matrix, does not block.
- *   - unresolved-callee — the walk hit a `this.x()` it could not resolve, so
- *                         the verdict is not trustworthy. Visible, not blocking.
+ *   - unresolved-callee — the walk hit a `this.x()` or `fn.call(this, ...)` it
+ *                         could not resolve, so the verdict is not
+ *                         trustworthy. BLOCKS CI (#5882).
  *
  * Usage:
  *   node --experimental-strip-types scripts/gen-update-wrap-coverage.ts          # write the matrix
@@ -97,6 +107,7 @@ import { fileURLToPath } from 'node:url';
 // stable JS compiler API (see the note in gen-property-coverage.ts).
 import ts from 'typescript-v6';
 import { escapeCell } from './markdown-table.ts';
+import { companionFiles } from './provider-companion-files.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -114,8 +125,8 @@ const OUT_MD = resolve(repoRoot, 'docs/_generated/update-wrap-coverage.md');
  * guard actually COVERS.
  *
  * `ProvisioningError` and `ResourceUpdateNotSupportedError` are SIBLINGS — both
- * extend `CdkdError`, neither extends the other (`src/utils/error-handler.ts`
- * :85 / :248). So `if (error instanceof ProvisioningError) throw error;` does
+ * extend `CdkdError`, neither extends the other (`src/utils/error-handler/`
+ * `base-errors.ts` / `deploy-errors.ts`). So `if (error instanceof ProvisioningError) throw error;` does
  * NOT re-throw a `ResourceUpdateNotSupportedError`. Treating the guard set as a
  * flat "any of these counts" list silently accepted exactly that mismatch: a
  * provider guarding only `ProvisioningError` while its try can raise the
@@ -214,6 +225,58 @@ export interface ClassMethod {
   readonly isProvisioningErrorFactory: boolean;
   /** Declared `: never` — so a bare statement call to it does not fall through. */
   readonly returnsNever: boolean;
+  /**
+   * A `this:`-typed function in the provider's companion directory
+   * (scripts/provider-companion-files.ts), reached as `fn.call(this, ...)`.
+   */
+  readonly companion?: boolean;
+}
+
+/**
+ * The `this:`-typed functions of a provider's companion files, by name: the
+ * bodies split out of the provider class, which keeps a delegating method
+ * (`return fn.call(this, ...)`) for each.
+ */
+export function companionFunctions(sources: readonly string[]): Map<string, ts.FunctionDeclaration> {
+  const out = new Map<string, ts.FunctionDeclaration>();
+  for (const source of sources) {
+    const sf = ts.createSourceFile('companion.ts', source, ts.ScriptTarget.ESNext, true, ts.ScriptKind.TS);
+    for (const stmt of sf.statements) {
+      const first = ts.isFunctionDeclaration(stmt) ? stmt.parameters[0] : undefined;
+      if (
+        ts.isFunctionDeclaration(stmt) &&
+        stmt.name &&
+        stmt.body &&
+        first !== undefined &&
+        ts.isIdentifier(first.name) &&
+        first.name.text === 'this'
+      ) {
+        out.set(stmt.name.text, stmt);
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * `fn.call(this, ...)` -> `fn`, else null. A generic delegator instantiates
+ * first, `(fn<T>).call(this, ...)`, since `.call` drops a type parameter.
+ */
+function callThisTarget(node: ts.Node): string | null {
+  if (!ts.isCallExpression(node) || !ts.isPropertyAccessExpression(node.expression)) return null;
+  if (node.expression.name.text !== 'call') return null;
+  if (node.arguments[0]?.kind !== ts.SyntaxKind.ThisKeyword) return null;
+  let target: ts.Expression = node.expression.expression;
+  if (ts.isParenthesizedExpression(target)) target = target.expression;
+  if (ts.isExpressionWithTypeArguments(target)) target = target.expression;
+  return ts.isIdentifier(target) ? target.text : null;
+}
+
+/** `return fn.call(this, ...)` as a method's whole body -> `fn`, else null. */
+function delegatedFunctionName(body: ts.Block): string | null {
+  const only = body.statements.length === 1 ? body.statements[0] : undefined;
+  if (!only || !ts.isReturnStatement(only) || !only.expression) return null;
+  return callThisTarget(only.expression);
 }
 
 /** Is this node a nested function boundary we must NOT descend through? */
@@ -250,9 +313,17 @@ function producesProvisioningError(node: ts.Node): boolean {
   return found;
 }
 
-export function collectMethods(cls: ts.ClassDeclaration): Map<string, ClassMethod> {
+export function collectMethods(
+  cls: ts.ClassDeclaration,
+  companions: ReadonlyMap<string, ts.FunctionDeclaration> = new Map()
+): Map<string, ClassMethod> {
   const methods = new Map<string, ClassMethod>();
-  const add = (name: string, body: ts.Node, returnType: ts.TypeNode | undefined): void => {
+  const add = (
+    name: string,
+    body: ts.Node,
+    returnType: ts.TypeNode | undefined,
+    companion = false
+  ): void => {
     const annotatedProvisioningError =
       returnType !== undefined &&
       ts.isTypeReferenceNode(returnType) &&
@@ -267,18 +338,26 @@ export function collectMethods(cls: ts.ClassDeclaration): Map<string, ClassMetho
       // Error(m); }` returns never and wraps nothing.
       isProvisioningErrorFactory: annotatedProvisioningError || produces,
       returnsNever: returnsNever === true,
+      ...(companion ? { companion } : {}),
     });
   };
 
   for (const member of cls.members) {
     if (ts.isMethodDeclaration(member) && ts.isIdentifier(member.name) && member.body) {
-      add(member.name.text, member.body, member.type);
+      // A delegating method is walked through the companion function it calls.
+      const delegate = delegatedFunctionName(member.body);
+      const fn = delegate !== null ? companions.get(delegate) : undefined;
+      if (fn?.body) add(member.name.text, fn.body, fn.type, true);
+      else add(member.name.text, member.body, member.type);
     } else if (ts.isPropertyDeclaration(member) && ts.isIdentifier(member.name)) {
       const init = member.initializer;
       if (init && (ts.isArrowFunction(init) || ts.isFunctionExpression(init))) {
         add(member.name.text, init.body, init.type);
       }
     }
+  }
+  for (const [name, fn] of companions) {
+    if (!methods.has(name) && fn.body) add(name, fn.body, fn.type, true);
   }
   return methods;
 }
@@ -324,7 +403,7 @@ function catchThrowsProvisioningError(
         found = true;
         return;
       }
-      const callee = thisMethodCallName(expr);
+      const callee = thisMethodCallName(expr, methods);
       if (callee !== null && methods.get(callee)?.isProvisioningErrorFactory) {
         found = true;
         return;
@@ -335,7 +414,7 @@ function catchThrowsProvisioningError(
       const inner = ts.isAwaitExpression(node.expression)
         ? node.expression.expression
         : node.expression;
-      const callee = thisMethodCallName(inner);
+      const callee = thisMethodCallName(inner, methods);
       const target = callee !== null ? methods.get(callee) : undefined;
       if (target?.isProvisioningErrorFactory && target.returnsNever) {
         found = true;
@@ -459,7 +538,7 @@ function delegatedFactoryGuardedClasses(
           ? node.expression.expression
           : node.expression
         : undefined;
-    const callee = expr ? thisMethodCallName(expr) : null;
+    const callee = expr ? thisMethodCallName(expr, methods) : null;
     const target = callee !== null ? methods.get(callee) : undefined;
     if (
       target &&
@@ -529,7 +608,7 @@ function catchGuardedClasses(
  * that raises internally.
  *
  * KNOWN LIMITATION: capture-then-rethrow (`catch { captured = err; }` … later
- * `throw captured;`) reads as a swallow here. Real at `glue-provider.ts`, where
+ * `throw captured;`) reads as a swallow here. Real at `glue/trigger.ts`, where
  * an outer wrap covers it. Widening to a dataflow analysis is not worth it;
  * the outer-wrap check is what protects those sites.
  */
@@ -543,7 +622,7 @@ function catchSwallows(clause: ts.CatchClause, methods: ReadonlyMap<string, Clas
     }
     if (ts.isExpressionStatement(n)) {
       const inner = ts.isAwaitExpression(n.expression) ? n.expression.expression : n.expression;
-      const callee = thisMethodCallName(inner);
+      const callee = thisMethodCallName(inner, methods);
       if (callee !== null && methods.get(callee)?.returnsNever) {
         raises = true;
         return;
@@ -571,11 +650,19 @@ function isSendCall(node: ts.Node): boolean {
   return ts.isIdentifier(node.expression) && /^waitUntil[A-Z]/.test(node.expression.text);
 }
 
-/** `this.foo(...)` -> `foo`, else null. */
-function thisMethodCallName(node: ts.Node): string | null {
+/**
+ * `this.foo(...)` -> `foo`; `foo.call(this, ...)` -> `foo` when `foo` is a
+ * companion function of the class; else null.
+ */
+function thisMethodCallName(
+  node: ts.Node,
+  methods?: ReadonlyMap<string, ClassMethod>
+): string | null {
   if (!ts.isCallExpression(node)) return null;
   const callee = node.expression;
   if (!ts.isPropertyAccessExpression(callee)) return null;
+  const target = callThisTarget(node);
+  if (target !== null && methods?.get(target)?.companion === true) return target;
   if (callee.expression.kind !== ts.SyntaxKind.ThisKeyword) return null;
   return callee.name.text;
 }
@@ -612,7 +699,7 @@ function collectRaisedControlFlowClasses(
       raised.add(n.expression.text);
       return;
     }
-    const callee = thisMethodCallName(n);
+    const callee = thisMethodCallName(n, methods);
     if (callee !== null && !seen.has(callee)) {
       seen.add(callee);
       const target = methods.get(callee);
@@ -645,8 +732,11 @@ export interface WalkResult {
  *
  * Exported so unit tests can drive it with synthetic classes.
  */
-export function analyzeClass(cls: ts.ClassDeclaration): WalkResult | null {
-  const methods = collectMethods(cls);
+export function analyzeClass(
+  cls: ts.ClassDeclaration,
+  companions: ReadonlyMap<string, ts.FunctionDeclaration> = new Map()
+): WalkResult | null {
+  const methods = collectMethods(cls, companions);
   const update = methods.get('update');
   if (!update) return null;
 
@@ -694,7 +784,7 @@ export function analyzeClass(cls: ts.ClassDeclaration): WalkResult | null {
         // Still descend: arguments can contain further calls.
       }
 
-      const callee = thisMethodCallName(node);
+      const callee = thisMethodCallName(node, methods);
       if (callee !== null) {
         const target = methods.get(callee);
         if (target) walkMethod(target, isProtected);
@@ -703,6 +793,20 @@ export function analyzeClass(cls: ts.ClassDeclaration): WalkResult | null {
         // unobservable, so silently treating the class as send-free would be
         // a false "clean".
         else unresolvedCallees.add(callee);
+      } else {
+        // `<expr>.call(this, ...)` that did not resolve to a companion
+        // function: a delegate whose companion file was not read, one whose
+        // signature `companionFunctions` does not recognise, or a qualified
+        // target (`ns.fn`, `this.impl`) (#5882). The body behind it is
+        // invisible, so the walk must not fall through to a confident `no-aws`.
+        if (
+          ts.isCallExpression(node) &&
+          ts.isPropertyAccessExpression(node.expression) &&
+          node.expression.name.text === 'call' &&
+          node.arguments[0]?.kind === ts.SyntaxKind.ThisKeyword
+        ) {
+          unresolvedCallees.add(callThisTarget(node) ?? node.expression.expression.getText());
+        }
       }
 
       ts.forEachChild(node, (child) => walk(child, isProtected));
@@ -719,14 +823,16 @@ export function analyzeClass(cls: ts.ClassDeclaration): WalkResult | null {
 export function classifySource(
   source: string,
   fileName = 'provider.ts',
-  allowList: ReadonlyMap<string, AllowListEntry> = UPDATE_WRAP_ALLOW_LIST
+  allowList: ReadonlyMap<string, AllowListEntry> = UPDATE_WRAP_ALLOW_LIST,
+  companionSources: readonly string[] = []
 ): ClassClassification[] {
   const sf = ts.createSourceFile(fileName, source, ts.ScriptTarget.ESNext, true, ts.ScriptKind.TS);
   const out: ClassClassification[] = [];
+  const companions = companionFunctions(companionSources);
 
   const visit = (node: ts.Node): void => {
     if (ts.isClassDeclaration(node) && node.name) {
-      const result = analyzeClass(node);
+      const result = analyzeClass(node, companions);
       if (result) {
         const className = node.name.text;
         const sortNames = (s: Set<string>): string[] =>
@@ -755,7 +861,7 @@ export function classifySource(
         // known gap, it just must not fail CI.
         // Ahead of `allow-listed`: a lost edge means the verdict is not
         // trustworthy, and burying it under an allow-list entry would also hide
-        // it from the `unresolved-callee === 0` assertion.
+        // it from `--check` and the `unresolved-callee === 0` assertion.
         else if (unresolved.length > 0) bucket = 'unresolved-callee';
         else if (allowedHits.length > 0) bucket = 'allow-listed';
         else if (!result.sawAnySend) bucket = 'no-aws';
@@ -810,7 +916,9 @@ export function buildReport(classes: readonly ClassClassification[]): UpdateWrap
 }
 
 export function findGaps(report: UpdateWrapCoverageReport): readonly ClassClassification[] {
-  return report.classes.filter((c) => c.bucket === 'gap' || c.bucket === 'unguarded-wrap');
+  return report.classes.filter(
+    (c) => c.bucket === 'gap' || c.bucket === 'unguarded-wrap' || c.bucket === 'unresolved-callee'
+  );
 }
 
 function renderMarkdown(report: UpdateWrapCoverageReport): string {
@@ -844,7 +952,7 @@ function renderMarkdown(report: UpdateWrapCoverageReport): string {
   lines.push(`- **Unguarded wraps (blocks CI): ${report.summary.unguardedWrap}**`);
   lines.push(`- Allow-listed known gaps (does NOT block CI): **${report.summary.allowListed}**`);
   lines.push(
-    `- Unresolved-callee (verdict not trustworthy): **${report.summary.unresolvedCallee}**`
+    `- **Unresolved callees (verdict not trustworthy, blocks CI): ${report.summary.unresolvedCallee}**`
   );
   lines.push('');
 
@@ -944,15 +1052,25 @@ function atomicWrite(path: string, content: string): void {
 const isMainModule = (): boolean =>
   Boolean(process.argv[1]) && resolve(process.argv[1]!) === __filename;
 
-function loadReport(): UpdateWrapCoverageReport {
+/** The matrix as `gen:update-wrap-coverage` builds it from the real tree. */
+export function loadReport(): UpdateWrapCoverageReport {
   const classes: ClassClassification[] = [];
   for (const file of readdirSync(PROVIDERS_DIR).sort()) {
     if (!file.endsWith('.ts') || file.endsWith('.d.ts')) continue;
     const src = readFileSync(join(PROVIDERS_DIR, file), 'utf8');
-    classes.push(...classifySource(src, file));
+    const companions = companionFiles(join(PROVIDERS_DIR, file)).map((f) => readFileSync(f, 'utf8'));
+    classes.push(...classifySource(src, file, UPDATE_WRAP_ALLOW_LIST, companions));
   }
   for (const abs of EXTRA_PROVIDER_FILES) {
-    classes.push(...classifySource(readFileSync(abs, 'utf8'), abs.slice(repoRoot.length + 1)));
+    const companions = companionFiles(abs).map((f) => readFileSync(f, 'utf8'));
+    classes.push(
+      ...classifySource(
+        readFileSync(abs, 'utf8'),
+        abs.slice(repoRoot.length + 1),
+        UPDATE_WRAP_ALLOW_LIST,
+        companions
+      )
+    );
   }
   return buildReport(classes);
 }
@@ -971,13 +1089,18 @@ function main(): void {
           'swallow a typed control-flow error the deploy engine matches by class.\n' +
           'Wrap the call like the same provider create(), keep the typed pass-through,\n' +
           'OR add an UPDATE_WRAP_ALLOW_LIST entry with a rationale in\n' +
-          'scripts/gen-update-wrap-coverage.ts.\n\n'
+          'scripts/gen-update-wrap-coverage.ts.\n' +
+          'An unresolved callee means the walk could not see a body update() reaches\n' +
+          '(an inherited method, or a `fn.call(this, ...)` delegate whose `this:` function\n' +
+          'is not in the provider companion directory): make it resolvable instead.\n\n'
       );
       for (const c of gaps) {
         const detail =
           c.bucket === 'gap'
             ? `unwrapped send in ${c.unwrappedSendMethods.join(', ')}`
-            : `unguarded wrap in ${c.unguardedWrapMethods.join(', ')}`;
+            : c.bucket === 'unguarded-wrap'
+              ? `unguarded wrap in ${c.unguardedWrapMethods.join(', ')}`
+              : `unresolved callee ${c.unresolvedCallees.join(', ')}`;
         process.stderr.write(`  ${c.className} (${c.file}): ${detail}\n`);
       }
       process.exit(1);
@@ -988,9 +1111,6 @@ function main(): void {
         `${report.summary.noAws} no-aws` +
         (report.summary.allowListed > 0
           ? `, ${report.summary.allowListed} allow-listed KNOWN gaps still open`
-          : '') +
-        (report.summary.unresolvedCallee > 0
-          ? `, ${report.summary.unresolvedCallee} unresolved-callee`
           : '') +
         ').\n'
     );

@@ -32,10 +32,21 @@ vi.mock('../../../src/utils/logger.js', () => {
 // Output.Value (a literal in these fixtures) straight through, and an
 // Export.Name string is stored under both the output key and the export name.
 vi.mock('../../../src/deployment/intrinsic-function-resolver.js', () => ({
-  IntrinsicFunctionResolver: vi.fn().mockImplementation(() => ({
+  IntrinsicFunctionResolver: vi.fn(() => ({
     getPhysicalIdFallbackCount: vi.fn().mockReturnValue(0),
     resetPhysicalIdFallbackCount: vi.fn(),
-    resolve: vi.fn().mockImplementation((props: unknown) => Promise.resolve(props)),
+    // ...except `${LateValue}`, a placeholder standing for a value the template
+    // does not spell (go-to-k/cdkd#7037: a template's own text is public, so
+    // the late-needle case below needs a carrier that is not template text).
+    resolve: vi.fn().mockImplementation((props: unknown) => {
+      const sub = (v: unknown): unknown =>
+        v !== null && typeof v === 'object' && !Array.isArray(v)
+          ? JSON.stringify(v) === JSON.stringify({ 'Fn::Sub': '${LateValue}' })
+            ? 'late-needle-plaintext'
+            : Object.fromEntries(Object.entries(v).map(([k, x]) => [k, sub(x)]))
+          : v;
+      return Promise.resolve(JSON.stringify(props ?? null).includes('${LateValue}') ? sub(props) : props);
+    }),
     resolveParameters: vi.fn().mockReturnValue({}),
     evaluateConditions: vi.fn().mockResolvedValue({}),
   })),
@@ -71,6 +82,7 @@ describe('DeployEngine - Outputs-only change on a no-resource-diff deploy (#875)
   };
   let mockStateBackend: {
     getState: ReturnType<typeof vi.fn>;
+    listStacks: ReturnType<typeof vi.fn>;
     saveState: ReturnType<typeof vi.fn>;
   };
   let mockLockManager: {
@@ -146,6 +158,7 @@ describe('DeployEngine - Outputs-only change on a no-resource-diff deploy (#875)
     };
     mockStateBackend = {
       getState: vi.fn(),
+      listStacks: vi.fn().mockResolvedValue([]),
       saveState: vi.fn().mockResolvedValue('etag-new'),
     };
     mockExportIndexStore = {
@@ -649,7 +662,7 @@ describe('DeployEngine - Outputs-only change on a no-resource-diff deploy (#875)
         Resources: resources,
         Outputs: {
           Old: { Value: undefined as unknown as string },
-          Plain2: { Value: LATE },
+          Plain2: { Value: { 'Fn::Sub': '${LateValue}' } as unknown as string },
         },
       };
 

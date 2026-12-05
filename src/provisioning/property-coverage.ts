@@ -23,6 +23,10 @@ import { isDeepStrictEqual } from 'node:util';
 import { type PropertyCoverage, PROPERTY_COVERAGE_BY_TYPE } from './property-coverage.generated.js';
 import { hasNoCloudControlHandlers } from './unsupported-types.js';
 import { CREATE_ONLY_PATHS_SNAPSHOT } from './create-only-snapshot.generated.js';
+import { sameRegion } from '../utils/aws-partition.js';
+import { ambientRegion } from '../utils/stack-aws-scope.js';
+import { findSdkUnmodelledNestedProperties } from './sdk-unmodelled-nested-paths.js';
+import { isCfnIgnoredProperty } from './cfn-ignored-registry.js';
 
 export { PROPERTY_COVERAGE_BY_TYPE };
 export type { PropertyCoverage };
@@ -72,7 +76,8 @@ export const UNRECOGNIZED_PROPERTY_RATIONALE = "not in cdkd's CFn schema snapsho
  * The properties that drive the Cloud Control auto-route (issue
  * [#614](https://github.com/go-to-k/cdkd/issues/614)): every SDK-unwired property whose
  * `<Type>:<Prop>` key is NOT in the `--prefer-sdk-route` allow set, plus every
- * {@link findRoutableUnrecognizedProperties} key. THE routing predicate —
+ * {@link findRoutableUnrecognizedProperties} key and every
+ * {@link findValueRoutedProperties} one. THE routing predicate —
  * `getProviderFor`, the sticky-escape, the plan and diff annotations and the
  * recreate validators all read it, so none can disagree with the route.
  *
@@ -91,9 +96,14 @@ export function findActionableSdkUnwired(
   recordedProperties?: Record<string, unknown>,
   options?: UnresolvedValueOption
 ): Array<{ property: string; rationale: string }> {
-  const drops = findSdkUnwiredProperties(resourceType, templateProperties).filter(
-    ({ property }) => !allowedKeys.has(`${resourceType}:${property}`)
-  );
+  const valueRouted = findValueRoutedProperties(resourceType, templateProperties);
+  const drops = (
+    valueRouted.length === 0
+      ? findSdkUnwiredProperties(resourceType, templateProperties)
+      : [...findSdkUnwiredProperties(resourceType, templateProperties), ...valueRouted].sort(
+          (a, b) => a.property.localeCompare(b.property)
+        )
+  ).filter(({ property }) => !allowedKeys.has(`${resourceType}:${property}`));
   const unrecognized = findRoutableUnrecognizedProperties(
     resourceType,
     templateProperties,
@@ -107,6 +117,52 @@ export function findActionableSdkUnwired(
     ...unrecognized.map((property) => ({ property, rationale: UNRECOGNIZED_PROPERTY_RATIONALE })),
   ].sort((a, b) => a.property.localeCompare(b.property));
 }
+
+/** Rationale of the `aws-cn` cross-region read replica's route (go-to-k/cdkd#5640). */
+export const AWS_CN_CROSS_REGION_REPLICA_RATIONALE =
+  "an aws-cn cross-region read replica: RDS in China honours its PreSignedUrl, which the AWS SDK for JavaScript signs for the commercial amazonaws.com host rather than the amazonaws.com.cn one CloudFormation's handler signs for";
+
+/**
+ * Handled properties whose VALUE the SDK provider cannot send correctly, so
+ * that value keeps the Cloud Control route. Routing only: the record and diff
+ * narrowings read {@link findSdkUnwiredProperties}, where the key stays
+ * handled, so nothing narrows it away.
+ *
+ * go-to-k/cdkd#5640: an `AWS::RDS::DBInstance` whose `SourceDBInstanceIdentifier`
+ * is an `aws-cn` ARN in another region than the one deploying it. RDS honours
+ * the cross-region `PreSignedUrl` in China, and `@aws-sdk/middleware-sdk-rds`
+ * builds it for `rds.<region>.amazonaws.com` whatever the partition. The same
+ * holds for an `AWS::RDS::DBCluster` `ReplicationSourceIdentifier`
+ * (go-to-k/cdkd#5639), which the middleware presigns for CreateDBCluster. A region
+ * the scope cannot name (`ambientRegion`) counts as another. Only a RESOLVED
+ * string is read: a raw template value behind an intrinsic is not gated.
+ *
+ * go-to-k/cdkd#6690: a nested member the shipped AWS SDK client does not model
+ * ({@link findSdkUnmodelledNestedProperties}).
+ */
+export function findValueRoutedProperties(
+  resourceType: string,
+  templateProperties: Record<string, unknown> | undefined
+): Array<{ property: string; rationale: string }> {
+  const nested = findSdkUnmodelledNestedProperties(resourceType, templateProperties);
+  const property = CROSS_REGION_REPLICA_SOURCE_KEYS[resourceType];
+  if (property === undefined) return nested;
+  const source = templateProperties?.[property];
+  if (typeof source !== 'string' || !source.startsWith('arn:aws-cn:')) return nested;
+  // `sameRegion` answers false for an unknown (`undefined`) own region.
+  if (sameRegion(ambientRegion(), source.split(':')[3])) return nested;
+  return [...nested, { property, rationale: AWS_CN_CROSS_REGION_REPLICA_RATIONALE }];
+}
+
+/**
+ * The replica source key `@aws-sdk/middleware-sdk-rds` presigns a
+ * cross-region `PreSignedUrl` from, per type: go-to-k/cdkd#5640 for a DB
+ * instance, go-to-k/cdkd#5639 for a DB cluster (`CreateDBCluster`).
+ */
+const CROSS_REGION_REPLICA_SOURCE_KEYS: Readonly<Record<string, string>> = {
+  'AWS::RDS::DBInstance': 'SourceDBInstanceIdentifier',
+  'AWS::RDS::DBCluster': 'ReplicationSourceIdentifier',
+};
 
 /**
  * The {@link findUnrecognizedProperties} keys that route the resource through
@@ -124,6 +180,9 @@ export function findActionableSdkUnwired(
  * - a READ-ONLY key — CloudFormation IGNORES one set in a template rather than
  *   rejecting it, so routing it would turn a working deploy into a failing one;
  * - a key in the `--prefer-sdk-route` allow set;
+ * - a key the deploy pre-flight confirmed CloudFormation IGNORES on this type
+ *   (`cfn-ignored-properties.ts`, #7587): Cloud Control would refuse it where
+ *   CloudFormation deploys;
  * - every key on a type Cloud Control cannot take over (`ccRouteUnavailable`,
  *   or `NON_PROVISIONABLE`) — `getProviderFor` would otherwise REFUSE a
  *   template it deploys today;
@@ -166,6 +225,7 @@ export function findRoutableUnrecognizedProperties(
     (property) =>
       !coverage.readOnly.has(property) &&
       !allowedKeys.has(`${resourceType}:${property}`) &&
+      !isCfnIgnoredProperty(resourceType, property) &&
       !(
         recordedProperties != null &&
         typeof recordedProperties === 'object' &&
@@ -252,7 +312,11 @@ export function findAcceptedSdkUnwired(
       templateProperties,
       allowedKeys,
       recordedProperties
-    ).length > 0
+    ).length > 0 ||
+    // A value route moves the resource as a drop does (#6690).
+    findValueRoutedProperties(resourceType, templateProperties).some(
+      ({ property }) => !allowedKeys.has(`${resourceType}:${property}`)
+    )
   ) {
     return [];
   }
@@ -307,7 +371,7 @@ export function withoutSdkUnwiredProperties(
  * [#2750](https://github.com/go-to-k/cdkd/issues/2750)).
  *
  * Narrowing only the record and not the desired side is the failure mode the
- * `canonicalizeDesiredProperties` contract in `src/types/resource.ts` spells
+ * `canonicalizeDesiredProperties` contract in `src/types/resource/provider.ts` spells
  * out for issue [#1591](https://github.com/go-to-k/cdkd/issues/1591): the
  * template's key resurfaces as a change on EVERY later deploy, and for a
  * create-only property that change is a REPLACEMENT — a destroy-and-recreate
@@ -559,6 +623,19 @@ function askedUnchanged(
 }
 
 /**
+ * Handled create-only keys the SDK provider validates but never SENDS, so a
+ * resource built before they were handled lacks nothing AWS would hold:
+ * {@link findHandledUnwrittenCreateOnly} must not read them as unwritten, or
+ * the deploy refuses with a replacement nothing needs. `SourceRegion` on both
+ * RDS types (go-to-k/cdkd#5640, #5639) only picks the presigned URL's region,
+ * which the AWS SDK for JavaScript derives from the source ARN instead.
+ */
+export const HANDLED_NEVER_SENT_CREATE_ONLY: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ['AWS::RDS::DBInstance', new Set(['SourceRegion'])],
+  ['AWS::RDS::DBCluster', new Set(['SourceRegion'])],
+]);
+
+/**
  * The keys a state record NAMES in `acceptedCreateOnlyDrops` (`evidence`) and
  * still holds, that this type's SDK provider now WRITES (issue
  * [#5572](https://github.com/go-to-k/cdkd/issues/5572)). Sorted by property.
@@ -573,6 +650,9 @@ function askedUnchanged(
  * only), so the flag cannot keep it quiet: the SDK route would send it, and
  * sending a create-only value means creating the resource again.
  *
+ * A key in {@link HANDLED_NEVER_SENT_CREATE_ONLY} never counts: the provider
+ * sends it on no path, so AWS holding nothing for it is the handled state.
+ *
  * Only a key the committed snapshot still marks create-only AT THE TOP LEVEL
  * counts: the writer only ever named top-level create-only keys. One a schema refresh made mutable is an ordinary addition: the
  * next update sends it, and the writer must then stop naming it, or every
@@ -586,6 +666,7 @@ export function findHandledUnwrittenCreateOnly(
   if (evidence.size === 0) return [];
   const handled = getPropertyCoverage(resourceType)?.handled;
   if (handled === undefined) return [];
+  const neverSent = HANDLED_NEVER_SENT_CREATE_ONLY.get(resourceType);
   const createOnlyRoots = new Set(
     (CREATE_ONLY_PATHS_SNAPSHOT.get(resourceType) ?? [])
       .filter((path) => path.length === 1)
@@ -595,6 +676,7 @@ export function findHandledUnwrittenCreateOnly(
     .filter(
       (property) =>
         handled.has(property) &&
+        neverSent?.has(property) !== true &&
         createOnlyRoots.has(property) &&
         Object.hasOwn(recordedProperties, property)
     )

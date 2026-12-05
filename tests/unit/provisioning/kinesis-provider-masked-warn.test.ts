@@ -25,7 +25,7 @@ vi.mock('@aws-sdk/client-kinesis', async () => {
   );
   return {
     ...actual,
-    KinesisClient: vi.fn().mockImplementation(() => ({
+    KinesisClient: vi.fn(() => ({
       send: mockSend,
       config: { region: () => Promise.resolve('us-east-1') },
     })),
@@ -40,7 +40,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: warnSpy,
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -64,7 +64,9 @@ const TYPE = 'AWS::Kinesis::Stream';
 const ACTIVE = {
   StreamDescription: { StreamName: 'mystream', StreamStatus: 'ACTIVE', StreamARN: 'arn:describe' },
 };
-const SUMMARY = { StreamDescriptionSummary: { StreamARN: 'arn:summary', OpenShardCount: 1 } };
+const SUMMARY = {
+  StreamDescriptionSummary: { StreamARN: 'arn:summary', StreamStatus: 'ACTIVE', OpenShardCount: 1 },
+};
 
 /** Distinctive, >= 8 chars, and a substring of nothing else in the message. */
 const SECRET_PLAINTEXT = 'kinesis2178-metrics-plaintext';

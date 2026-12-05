@@ -8,7 +8,7 @@ vi.mock('@aws-sdk/client-appsync', async () => {
   );
   return {
     ...actual,
-    AppSyncClient: vi.fn().mockImplementation(() => ({
+    AppSyncClient: vi.fn(() => ({
       send: mockSend,
       config: { region: () => Promise.resolve('us-east-1') },
     })),
@@ -21,7 +21,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -180,12 +180,11 @@ describe('AppSyncProvider.update', () => {
       expect(mockSend).not.toHaveBeenCalled();
     });
 
-    it('clears LogConfig via FieldLogLevel: NONE when template removes the field (B1)', async () => {
+    it('clears LogConfig by omitting it when template removes the field (B1, #7538)', async () => {
       // B1: `cdkd drift --revert` clearing a console-added LogConfig.
-      // `properties.LogConfig === undefined` AND `previousProperties.LogConfig`
-      // is set — cdkd cannot omit logConfig on UpdateGraphqlApi (AWS treats
-      // an omitted field as "no change"), so the canonical disable is
-      // `FieldLogLevel: NONE` carrying the previous role ARN through.
+      // `UpdateGraphqlApi` resets an omitted member (measured, #7538), leaving
+      // NO log config — CloudFormation's end state; a `FieldLogLevel: NONE`
+      // block would keep one.
       mockSend.mockResolvedValueOnce({}); // UpdateGraphqlApi
 
       const newProps = {
@@ -206,10 +205,7 @@ describe('AppSyncProvider.update', () => {
       expect(mockSend).toHaveBeenCalledTimes(1);
       const cmd = mockSend.mock.calls[0]?.[0];
       expect(cmd).toBeInstanceOf(UpdateGraphqlApiCommand);
-      expect(cmd.input.logConfig).toEqual({
-        cloudWatchLogsRoleArn: 'arn:aws:iam::1:role/AppSyncLog',
-        fieldLogLevel: 'NONE',
-      });
+      expect(cmd.input).not.toHaveProperty('logConfig');
     });
 
     it('no-op when XrayEnabled is undefined on both sides (M1)', async () => {
@@ -345,6 +341,7 @@ describe('AppSyncProvider.update', () => {
   describe('GraphQLSchema', () => {
     it('issues StartSchemaCreation when Definition diffs', async () => {
       mockSend.mockResolvedValueOnce({});
+      mockSend.mockResolvedValueOnce({ status: 'SUCCESS' }); // GetSchemaCreationStatus (#7127)
 
       const newProps = {
         ApiId: 'api-1',
@@ -357,7 +354,7 @@ describe('AppSyncProvider.update', () => {
 
       await provider.update('L', 'api-1', 'AWS::AppSync::GraphQLSchema', newProps, oldProps);
 
-      expect(mockSend).toHaveBeenCalledTimes(1);
+      expect(mockSend).toHaveBeenCalledTimes(2);
       const cmd = mockSend.mock.calls[0]?.[0];
       expect(cmd).toBeInstanceOf(StartSchemaCreationCommand);
       expect(cmd.input.apiId).toBe('api-1');
@@ -419,6 +416,7 @@ describe('AppSyncProvider.update', () => {
     it('a recorded secret reference resolving to the same API id is no ApiId change', async () => {
       // go-to-k/cdkd#4275: the physical id (the API id) decides.
       mockSend.mockResolvedValueOnce({});
+      mockSend.mockResolvedValueOnce({ status: 'SUCCESS' }); // GetSchemaCreationStatus (#7127)
       await provider.update(
         'L',
         'api-1',
@@ -429,7 +427,7 @@ describe('AppSyncProvider.update', () => {
           Definition: 'type Query { b: String }',
         }
       );
-      expect(mockSend).toHaveBeenCalledTimes(1);
+      expect(mockSend).toHaveBeenCalledTimes(2);
       expect(mockSend.mock.calls[0]?.[0]).toBeInstanceOf(StartSchemaCreationCommand);
       expect(mockSend.mock.calls[0]?.[0].input.apiId).toBe('api-1');
     });
@@ -802,7 +800,8 @@ describe('AppSyncProvider.update', () => {
         { ApiId: 'api-1', Definition: 'type Query { b: String }' },
       ],
     ])('omits attributes on %s', async (resourceType, physicalId, next, previous) => {
-      mockSend.mockResolvedValue({});
+      // `status` answers the #7127 schema-status read.
+      mockSend.mockResolvedValue({ status: 'SUCCESS' });
       const result = await provider.update('L', physicalId, resourceType, next, previous);
       expect(Object.hasOwn(result, 'attributes')).toBe(false);
     });

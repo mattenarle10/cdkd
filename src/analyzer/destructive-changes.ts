@@ -1,7 +1,23 @@
 import type { CloudFormationTemplate } from '../types/resource.js';
-import { shouldRetainResource, type ResourceChange, type ResourceState } from '../types/state.js';
+import {
+  shouldRetainResource,
+  type ResourceChange,
+  type ResourceState,
+  type StackState,
+} from '../types/state.js';
 import { displayIdent, displaySafe } from '../utils/display-safe.js';
 import { movedToHint, type MovedTo } from './refactor-hints.js';
+import { providerReplacementOldDeleted } from './diff-calculator/provider-replacement.js';
+import {
+  isInlinePolicyType,
+  isSupersededHeld,
+  supersededResourcesOf,
+} from '../deployment/superseded-resources.js';
+import { replacesDeleteFirst } from '../deployment/delete-first-replacement-types.js';
+import {
+  plannedEarlyDeleteNote,
+  type PlannedEarlyDelete,
+} from '../deployment/rollback-executor/early-deleted-old.js';
 
 /**
  * What a destructive change does to the existing physical resource. The same
@@ -23,6 +39,20 @@ export interface DestructiveChange {
   impact: DestructiveImpact;
   /** A removal a `cdkd refactor` would keep: where the resource reappears (go-to-k/cdkd#5203). */
   movedTo?: MovedTo;
+  /**
+   * go-to-k/cdkd#6713: a `WILL_REPLACE` (or a delete-first type's
+   * `MAY_REPLACE`, go-to-k/cdkd#6958) whose old copy the deploy deletes
+   * before it succeeds, so a failed deploy's rollback re-creates it from its
+   * recorded properties only ({@link plannedEarlyDelete}).
+   */
+  earlyDelete?: PlannedEarlyDelete;
+  /**
+   * go-to-k/cdkd#7235: not a template change but the old copy an earlier
+   * deploy's replacement left in `supersededResources`, which the next deploy
+   * deletes ({@link pendingOldCopyDeletes}). `logicalId` is the replaced
+   * resource's, so the live record under it is the new copy.
+   */
+  oldCopy?: true;
 }
 
 /** Not a physical resource, so removing or replacing it destroys nothing. */
@@ -39,7 +69,8 @@ const PATH_METADATA_KEY = 'aws:cdk:path';
  *   deploy and a destroy both keep — {@link shouldRetainResource}).
  * - An `UPDATE` whose recorded type differs from the template's, or that
  *   changes a create-only property, replaces it. That is the same test the
- *   deploy engine's replacement decision applies.
+ *   deploy engine's replacement decision applies. So does one the provider
+ *   carries out by re-creating the resource (`providerReplacement`).
  * - A replacement CEILING (a `requiresReplacement` the diff set on a value it
  *   could not resolve yet, marked `inPlacePropagated` / `replacementPropagated`)
  *   is "may be replaced": only the deploy learns whether the value moves. It
@@ -77,12 +108,66 @@ export function findDestructiveChanges(
     // state.json is hand-editable: a non-string recorded path is ignored.
     const recorded = typeof record?.constructPath === 'string' ? record.constructPath : undefined;
     const constructPath = constructPathOf(template, change.logicalId) ?? recorded;
+    // go-to-k/cdkd#6958: a delete-first type's order is its type's, so a
+    // replacement the deploy may make (a VPC's attachment while the VPC
+    // itself is replaced) carries the note too.
+    const earlyDelete =
+      impact === 'WILL_REPLACE' ||
+      (impact === 'MAY_REPLACE' && replacesDeleteFirst(resourceType, change.resourceType))
+        ? plannedEarlyDelete(change, resourceType, template, recreateTargets)
+        : undefined;
     found.push({
       stackName,
       logicalId: change.logicalId,
       resourceType,
       ...(constructPath !== undefined && { constructPath }),
       impact,
+      ...(earlyDelete !== undefined && { earlyDelete }),
+    });
+  }
+  return found;
+}
+
+/**
+ * go-to-k/cdkd#7235: the old copies of replaced resources an earlier deploy
+ * could not delete yet (it failed after the replacement, or the delete did),
+ * kept in `supersededResources`. Every deploy, an unchanged one included,
+ * deletes them, so a preview of that deploy and its destructive gates must
+ * count them, though no template change does. One a record holds again is
+ * dropped by the deploy, not deleted (`isSupersededHeld`), so it is left out.
+ * One held for its consumers (go-to-k/cdkd#7017) is listed: whether the
+ * deploy may delete it is read from other stacks, and a gate errs on the
+ * side of asking. Reads state only, no AWS call.
+ *
+ * `state` is the record the diff or deploy reads, rollback-orphan records it
+ * adopted included in `resources`.
+ */
+export function pendingOldCopyDeletes(
+  stackName: string,
+  state:
+    | {
+        readonly supersededResources?: StackState['supersededResources'] | undefined;
+        readonly resources?: Readonly<Record<string, ResourceState>> | undefined;
+      }
+    | null
+    | undefined
+): DestructiveChange[] {
+  const rows = state?.supersededResources;
+  if (rows === undefined) return [];
+  const resources = state?.resources ?? {};
+  const found: DestructiveChange[] = [];
+  for (const entry of supersededResourcesOf({ supersededResources: rows })) {
+    const { resourceType, constructPath } = entry.state;
+    if (IGNORED_RESOURCE_TYPES.has(resourceType)) continue;
+    if (isSupersededHeld(entry, resources)) continue;
+    found.push({
+      stackName,
+      logicalId: entry.logicalId,
+      resourceType,
+      // state.json is hand-editable: a non-string recorded path is ignored.
+      ...(typeof constructPath === 'string' && { constructPath }),
+      impact: 'WILL_DESTROY',
+      oldCopy: true,
     });
   }
   return found;
@@ -98,6 +183,8 @@ function destructiveImpactOf(
     case 'UPDATE': {
       if (record !== undefined && record.resourceType !== change.resourceType)
         return 'WILL_REPLACE';
+      // go-to-k/cdkd#6509: the provider's `update()` re-creates it.
+      if (change.providerReplacement !== undefined) return 'WILL_REPLACE';
       let mayReplace = false;
       for (const pc of change.propertyChanges ?? []) {
         if (!pc.requiresReplacement) continue;
@@ -117,6 +204,53 @@ function destructiveImpactOf(
   }
 }
 
+/**
+ * go-to-k/cdkd#6713: whether this replacement deletes the old copy before the
+ * deploy succeeds, as far as the plan can tell from the template, the state
+ * and the flags; it reads nothing from AWS. It notes the replacements
+ * `earlyDeletedOld`, the rollback's verdict, will report, and may name the
+ * order more exactly: an SNS subscription's journal records no order, so the
+ * rollback says `during-deploy` where the plan knows `before-create`.
+ *
+ *
+ * - a `--recreate-via-*` target is destroyed, then created, unless the
+ *   template keeps it (`UpdateReplacePolicy: Retain`);
+ * - a provider replacement (`providerReplacement`: an SNS subscription, a
+ *   renamed Route 53 record set) is re-created inside `update()`;
+ * - an IAM inline policy never is noted: its record restores it whole;
+ * - a gateway attachment, a subnet route table association or an Elastic
+ *   IP association (`replacesDeleteFirst`, go-to-k/cdkd#6958) is deleted,
+ *   then created,
+ *   unless the template keeps it (`UpdateReplacePolicy: Retain`).
+ *
+ * A create-first replacement waits for the cleanup phase. What the plan
+ * cannot see is left out: a new resource that takes the old one's physical
+ * id and type (only its create returns the id), the fallback after an update
+ * AWS rejects, and `--replace`'s delete-first after a name collision.
+ */
+function plannedEarlyDelete(
+  change: ResourceChange,
+  oldType: string,
+  template: CloudFormationTemplate | undefined,
+  recreateTargets: ReadonlySet<string>
+): PlannedEarlyDelete | undefined {
+  if (isInlinePolicyType(oldType)) return undefined;
+  if (change.changeType !== 'UPDATE') return undefined;
+  const resources = template?.Resources;
+  const keepsOld =
+    resources !== undefined &&
+    Object.hasOwn(resources, change.logicalId) &&
+    resources[change.logicalId]?.UpdateReplacePolicy === 'Retain';
+  if (recreateTargets.has(change.logicalId)) {
+    return keepsOld ? undefined : 'recreate';
+  }
+  if (replacesDeleteFirst(oldType, change.resourceType)) {
+    return keepsOld ? undefined : 'before-create';
+  }
+  if (change.providerReplacement === undefined || oldType !== change.resourceType) return undefined;
+  return providerReplacementOldDeleted(change.resourceType);
+}
+
 /** The template resource's `aws:cdk:path` metadata, if it declares one. */
 export function constructPathOf(
   template: CloudFormationTemplate | undefined,
@@ -126,6 +260,31 @@ export function constructPathOf(
   if (resources === undefined || !Object.hasOwn(resources, logicalId)) return undefined;
   const path = resources[logicalId]?.Metadata?.[PATH_METADATA_KEY];
   return typeof path === 'string' && path !== '' ? path : undefined;
+}
+
+/**
+ * go-to-k/cdkd#7005: the removals a deploy keeps in AWS (`WILL_ORPHAN`), so a
+ * change summary can show them as orphaned rather than deleted.
+ */
+export function orphanedLogicalIds(changes: readonly DestructiveChange[]): Set<string> {
+  return new Set(changes.filter((c) => c.impact === 'WILL_ORPHAN').map((c) => c.logicalId));
+}
+
+/**
+ * The `N to create, N to update, N to delete` summary. `delete` counts only
+ * the removals the deploy destroys; the ones it keeps in AWS are a separate
+ * `to orphan` term, printed only when there are any (go-to-k/cdkd#7005).
+ */
+export function formatChangeCounts(counts: {
+  create: number;
+  update: number;
+  delete: number;
+  orphan: number;
+}): string {
+  return (
+    `${counts.create} to create, ${counts.update} to update, ${counts.delete} to delete` +
+    (counts.orphan > 0 ? `, ${counts.orphan} to orphan` : '')
+  );
 }
 
 /** The impact in a few words, as the AWS CDK CLI words it. */
@@ -152,7 +311,10 @@ export function formatDestructiveChange(change: DestructiveChange): string {
     change.constructPath !== undefined ? `${displaySafe(displayPath(change.constructPath))} ` : '';
   return (
     `${displayIdent(change.stackName)}: ${displaySafe(change.resourceType)} ${path}` +
-    `${displayIdent(change.logicalId)} ${describeDestructiveImpact(change.impact)}` +
+    `${displayIdent(change.logicalId)}` +
+    (change.oldCopy === true ? ' (the old copy an earlier deploy replaced)' : '') +
+    ` ${describeDestructiveImpact(change.impact)}` +
+    (change.earlyDelete !== undefined ? ` — ${plannedEarlyDeleteNote(change.earlyDelete)}` : '') +
     (change.movedTo !== undefined ? movedToHint(change.movedTo) : '')
   );
 }

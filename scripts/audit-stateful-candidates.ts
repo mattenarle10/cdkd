@@ -26,9 +26,9 @@
  *      `src/analyzer/diff-calculator.ts` consults the hand-authored
  *      `ReplacementRulesRegistry` first and falls back to
  *      `create-only-properties.ts`'s schema resolution for every type the
- *      registry does not cover, which is all but three of tier 2
- *      (`AWS::ApiGateway::RestApi`, `AWS::EC2::Volume`, `AWS::Lambda::Version`
- *      have rules; the other 1369 take the schema fallback). A registry rule is
+ *      registry does not cover, which is all but two of tier 2
+ *      (`AWS::EC2::Volume` and `AWS::Lambda::Version` have rules; the rest
+ *      take the schema fallback). A registry rule is
  *      deliberately NOT an exemption here: it makes the replacement
  *      classification more certain, not less.
  *   2. At least one DATA-BEARING SIGNAL fires on the schema's own property
@@ -412,13 +412,6 @@ export const NOT_GUARDED: ReadonlyMap<string, string> = new Map([
       'whatever hosted zone the user points at, which the delete does not touch.',
   ],
   [
-    'AWS::AppConfig::Environment',
-    '(c) An environment holds deployment HISTORY and the `Monitors` list; the ' +
-      'configuration content lives under a ConfigurationProfile (guarded) and its ' +
-      'hosted versions. Nothing the environment itself stores survives a redeploy ' +
-      'anyway.',
-  ],
-  [
     'AWS::AppRunner::Service',
     '(c) A stateless container service. Its `SourceConfiguration` points at an image ' +
       'repository or a code repository that outlives the service, and the running ' +
@@ -561,6 +554,18 @@ export const NOT_GUARDED: ReadonlyMap<string, string> = new Map([
     '(c) A poll endpoint: a name and an encryption configuration. Task tokens held ' +
       'against it are in-flight work, not stored content, and the state machines that ' +
       'schedule them are separate resources.',
+  ],
+  [
+    'AWS::DAX::Cluster',
+    '(c) A write-through CACHE in front of DynamoDB: every item it serves is written ' +
+      'to the DynamoDB tables, which are separate resources. A recreate starts it cold ' +
+      'and loses nothing the tables cannot serve again.',
+  ],
+  [
+    'AWS::DMS::ReplicationInstance',
+    '(c) Replication COMPUTE: its storage holds task logs and changes in flight between ' +
+      'endpoints. The source and target databases hold the data, and the replication ' +
+      'tasks are separate resources.',
   ],
 ]);
 

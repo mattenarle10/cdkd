@@ -99,9 +99,10 @@ The walkthrough has eight steps. Steps 1 to 6 make a working provider. Step 7
 adds two optional methods, and step 8 is the tests and the bookkeeping a pull
 request needs.
 
-For a larger provider that manages sub-resources, read `iam-role-provider.ts`.
-It attaches managed policies and writes inline policies on create, diffs them
-on update, and removes them before it deletes the role.
+For a larger provider that manages sub-resources, read `iam-role-provider.ts`
+and its companion directory `iam-role/`. It attaches managed policies and
+writes inline policies on create, diffs them on update, and removes them
+before it deletes the role.
 
 ### 1. Create the file and the client
 
@@ -237,7 +238,9 @@ Five things in this method apply to every provider:
 
 - **The name.** When the template gives no name, `generatedNameFor`
   (`src/provisioning/resource-name.ts`) names the resource by the type's rule
-  in `FALLBACK_NAME_RULES` (length, characters, case, any prefix). A Cloud
+  in `FALLBACK_NAME_RULES` (length, characters, case, any prefix, any suffix
+  the properties require, such as a FIFO queue's `.fifo`: pass the properties
+  as `{ properties }`). A Cloud
   Control create fills the name from the same rule, so the resource is named
   the same on either route; a new type gets a rule there, and the
   `generated-name-route-parity` and `generated-name-limits` unit tests list it.
@@ -270,7 +273,8 @@ Five things in this method apply to every provider:
   puts the error's class and a `--verbose` pointer in the message, and sends
   AWS's text, masked, to the debug log. The body is a few lines; here
   `wrapDocDBFailure` in `docdb-shared.ts` holds it, and `wrapCaughtError` in
-  `rds-provider.ts` is the same body inline:
+  `rds/calls.ts` (the body `RDSProvider.wrapCaughtError` delegates to) is the
+  same body inline:
 
   ```ts
   private wrapCaughtError(
@@ -484,8 +488,8 @@ shows both methods for this provider.
 
 ### 8. Test it and finish the pull request
 
-The provider now works, but a pull request needs four more things. Each one is
-a section of [Testing and shipping a provider](provider-development-testing.md):
+The provider now works, but a pull request needs five more things. The first
+four are sections of [Testing and shipping a provider](provider-development-testing.md):
 
 1. Fetch the type's CloudFormation schema, and account for every property in
    it. The `property-coverage` unit test fails until you do.
@@ -493,6 +497,12 @@ a section of [Testing and shipping a provider](provider-development-testing.md):
 3. Add an integration fixture that deploys and destroys the type in real AWS.
 4. List the type in the supported-resources tables, regenerate the coverage
    matrix, and add a changelog entry.
+5. Record what the type's CloudFormation delete handler removes before the
+   delete, and how `delete()` meets it, in the
+   [delete-blocker inventory](provider-rules.md#preparing-a-delete-the-way-the-cloudformation-handler-does).
+   The `delete-blocker-inventory` unit test fails until you do. Also record
+   whether the delete leaves the resource holding its name, in the
+   [name-hold inventory](provider-rules.md#waiting-out-a-name-the-delete-still-holds).
 
 Then run the checks, and go through
 [the rules every provider obeys](provider-development-reference.md#rules-every-provider-obeys):

@@ -50,10 +50,10 @@ vi.mock('../../../src/provisioning/create-only-properties.js', async () => {
   const actual = await vi.importActual<
     typeof import('../../../src/provisioning/create-only-properties.js')
   >('../../../src/provisioning/create-only-properties.js');
-  return { ...actual, getCreateOnlyPropertyPaths: vi.fn().mockResolvedValue(['Name']) };
+  return { ...actual, getCreateOnlyPropertyPaths: vi.fn(async () => ['Name']) };
 });
 vi.mock('../../../src/provisioning/write-only-properties.js', () => ({
-  tryGetTopLevelWriteOnlyProperties: vi.fn().mockResolvedValue([]),
+  tryGetTopLevelWriteOnlyProperties: vi.fn(async () => []),
 }));
 vi.mock('node:readline/promises', () => ({
   createInterface: vi.fn(() => ({ question: vi.fn(async () => 'n'), close: vi.fn() })),
@@ -292,6 +292,7 @@ describe('a pasted ` -> ` line redirects nothing (#4239)', () => {
     await resolveFromS3BucketIntrinsic(
       {
         logicalId: 'Agent',
+        stack: { stackName: 'S' },
         codeArtifact: { s3Source: { bucketIntrinsic: { Ref: 'Bucket' } } },
       } as never,
       { buildCrossStackResolver: async () => undefined } as never,

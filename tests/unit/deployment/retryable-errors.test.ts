@@ -3,7 +3,9 @@ import {
   IAM_PROPAGATION_ERROR_MESSAGE_PATTERNS,
   NAME_COOLDOWN_ERROR_MESSAGE_PATTERNS,
   RETRYABLE_ERROR_MESSAGE_PATTERNS,
+  RESOURCE_POLICY_PRINCIPAL_PATTERNS,
   isIamPropagationError,
+  isResourcePolicyPrincipalError,
   isMarkedNonRetryable,
   isNameCollisionError,
   isNameCollisionErrorFrom,
@@ -99,6 +101,23 @@ describe('isRetryableTransientError', () => {
       [
         'Firehose is unable to assume role arn:aws:iam::111:role/FirehoseDeliveryRole. Please check the role provided.',
         'Firehose IAM propagation',
+      ],
+      // IoT topic rule created through Cloud Control seconds after its action
+      // role (issue #6559); AWS's sentence is verbatim from the failed deploy.
+      [
+        'CREATE failed for Rule: AWS IoT (iot.amazonaws.com) is unable to assume role (sts:AssumeRole) on resource: arn:aws:iam::111122223333:role/Stack-RuleRole85A02A56-f2fd560c1d1b.  If the role was just created or updated, please try again in a few seconds. (Service: Iot, Status Code: 400, Request ID: 1b3a151b-ff73-4914-81fb-aa175db27ff2) (SDK Attempt Count: 1)',
+        'IoT topic rule IAM propagation',
+      ],
+      // DataSync S3 location created through Cloud Control seconds after its
+      // bucket access role (issue #6573); AWS's sentence is verbatim from the
+      // failed deploy.
+      [
+        'CREATE failed for LocSrc: Invalid request provided: Invalid IAM role, arn:aws:iam::111122223333:role/Stack-Role1ABCC5F0-542ae8bc0a1b. DataSync service was unable to perform sts:AssumeRole. (Service: DataSync, Status Code: 400, Request ID: 56209a0d-eb08-44cc-b6c5-5bec992e71af) (SDK Attempt Count: 1)',
+        'DataSync S3 location IAM propagation',
+      ],
+      [
+        'CREATE failed for LocSrc: Invalid request provided: DataSync location access test failed: could not perform s3:ListObjectsV2 on bucket cdkddatasynclocationrole-srcbucket613e28a1-3f120b676f56. Access denied. Ensure bucket access role has s3:ListBucket permission. (Service: DataSync, Status Code: 400, Request ID: 71019c4f-1504-4663-b17e-c184801938e5) (SDK Attempt Count: 1)',
+        'DataSync S3 location access test IAM propagation',
       ],
       // Glue Crawler / Job / Trigger same-stack role IAM-propagation race:
       // the Glue create is issued before the just-created role's trust policy
@@ -241,6 +260,12 @@ describe('isRetryableTransientError', () => {
       [
         'Failed to create EMR Cluster Cluster: Invalid InstanceProfile: MyStack-EmrEc2InstanceProfile.',
         'EMR fresh-instance-profile propagation',
+      ],
+      // go-to-k/cdkd#6740: Auto Scaling's spelling, on a launch configuration
+      // created right after its instance profile (Cloud Control route).
+      [
+        'CREATE failed for AsgLaunchConfig6D4F96BB: Invalid IamInstanceProfile: MyStack-AsgInstanceProfile-3d868a09fc9f (Service: AutoScaling, Status Code: 400, SDK Attempt Count: 1)',
+        'Auto Scaling fresh-instance-profile propagation',
       ],
       // EMR AddInstanceGroups / RunJobFlow surfaces the SAME fresh-instance-
       // profile race with a different sentence when the profile exists but its
@@ -436,6 +461,84 @@ describe('isRetryableTransientError', () => {
       // ...and on the DENSE cadence, which is what makes the ~8s window fit:
       // the generic 1s/2s/4s/8s grid would overshoot it.
       expect(isIamPropagationError(logAccess)).toBe(true);
+    });
+
+    it('retries the SFN .sync managed-rule rejection as IAM propagation (#6081)', () => {
+      // A live A/B (us-east-1, 2026-11-10) against an absent
+      // `StepFunctionsGetEventsForBatchJobsRule`: with the events grants
+      // ABSENT this sentence never clears; with them PUT it clears after ~11s
+      // and the IDENTICAL call succeeds. AWS's sentence is verbatim from the
+      // failed `cdkd deploy`; the prefix is StepFunctionsProvider.create's.
+      const managedRule =
+        "Failed to create Step Functions state machine Parent8B210403: 'arn:aws:iam::111122223333:role/MyStack-ParentRole5F0C366C-f5bd44602564' is not authorized to create managed-rule.";
+      expect(isRetryableTransientError(new Error(managedRule), managedRule)).toBe(true);
+      expect(isIamPropagationError(managedRule)).toBe(true);
+      // The negation is part of the anchor: an affirmative sentence is no error.
+      const affirmative = "'arn:aws:iam::111122223333:role/r' is authorized to create managed-rule.";
+      expect(isRetryableTransientError(new Error(affirmative), affirmative)).toBe(false);
+      expect(isIamPropagationError(affirmative)).toBe(false);
+    });
+
+    it('retries the Logs subscription filter Lambda-permission rejection on the dense cadence (#6989)', () => {
+      // Verbatim from a failed `cdkd deploy` (Cloud Control route) that
+      // replaced the filter's destination function; a re-run succeeded.
+      const lambdaDest =
+        'UPDATE failed for LgSubD4ECBAA9: Invalid request provided: AWS::Logs::SubscriptionFilter. Could not execute the lambda function. Make sure you have given CloudWatch Logs permission to execute your function. (Service: CloudWatchLogs, Status Code: 400, Request ID: ab38a6b0-cca6-4b4d-b161-14a8ab4370f2) (SDK Attempt Count: 1)';
+      expect(isRetryableTransientError(new Error(lambdaDest), lambdaDest)).toBe(true);
+      expect(isIamPropagationError(lambdaDest)).toBe(true);
+      // The CloudWatch Logs clause carries the match: the same first sentence
+      // naming another service's permission stays unmatched.
+      const other =
+        'Could not execute the lambda function. Make sure you have given Kinesis Firehose permission to execute your function.';
+      expect(isRetryableTransientError(new Error(other), other)).toBe(false);
+    });
+
+    it('retries the IoT topic rule assume-role rejection on the dense cadence (#6559)', () => {
+      const iot =
+        'CREATE failed for Rule: AWS IoT (iot.amazonaws.com) is unable to assume role (sts:AssumeRole) on resource: arn:aws:iam::111122223333:role/Stack-RuleRole. If the role was just created or updated, please try again in a few seconds. (Service: Iot, Status Code: 400)';
+      expect(isRetryableTransientError(new Error(iot), iot)).toBe(true);
+      expect(isIamPropagationError(iot)).toBe(true);
+      // The service name is the anchor: another principal's assume-role
+      // refusal in the same shape stays permanent.
+      const other =
+        'User: arn:aws:iam::111122223333:user/u is unable to assume role (sts:AssumeRole) on resource: arn:aws:iam::111122223333:role/r because of an explicit deny';
+      expect(isRetryableTransientError(new Error(other), other)).toBe(false);
+      expect(isIamPropagationError(other)).toBe(false);
+    });
+
+    it('retries the DataSync S3 location assume-role rejection on the dense cadence (#6573)', () => {
+      const ds =
+        'CREATE failed for LocSrc: Invalid request provided: Invalid IAM role, arn:aws:iam::111122223333:role/Stack-Role1ABCC5F0-542ae8bc0a1b. DataSync service was unable to perform sts:AssumeRole. (Service: DataSync, Status Code: 400, Request ID: 56209a0d-eb08-44cc-b6c5-5bec992e71af) (SDK Attempt Count: 1)';
+      expect(isRetryableTransientError(new Error(ds), ds)).toBe(true);
+      expect(isIamPropagationError(ds)).toBe(true);
+      // The service name is the anchor: another service's refusal that does not
+      // carry DataSync's sentence stays permanent.
+      const other =
+        'Invalid request provided: Invalid IAM role, arn:aws:iam::111122223333:role/r. The role is malformed. (Service: DataSync, Status Code: 400)';
+      expect(isRetryableTransientError(new Error(other), other)).toBe(false);
+      expect(isIamPropagationError(other)).toBe(false);
+    });
+
+    it('retries the DataSync location access-test refusal on the dense cadence (#6573)', () => {
+      const ds =
+        'CREATE failed for LocSrc: Invalid request provided: DataSync location access test failed: could not perform s3:ListObjectsV2 on bucket cdkddatasynclocationrole-srcbucket613e28a1-3f120b676f56. Access denied. Ensure bucket access role has s3:ListBucket permission. (Service: DataSync, Status Code: 400, Request ID: 71019c4f-1504-4663-b17e-c184801938e5) (SDK Attempt Count: 1)';
+      expect(isRetryableTransientError(new Error(ds), ds)).toBe(true);
+      expect(isIamPropagationError(ds)).toBe(true);
+      const other = 'Invalid request provided: Invalid location uri. (Service: DataSync, Status Code: 400)';
+      expect(isRetryableTransientError(new Error(other), other)).toBe(false);
+      expect(isIamPropagationError(other)).toBe(false);
+    });
+
+    it('retries the Budgets action execution-role assume rejection on the dense cadence (#6845)', () => {
+      const budgets =
+        'CREATE failed for BudgetStopAction: Budgets permission required to assume [ExecutionRole: arn:aws:iam::111122223333:role/Stack-BudgetActionRole1ABCC5F0-542ae8bc0a1b]. Please follow the instruction to grant assumeRole access to [Service Principal: budgets.amazonaws.com] or [Service Principal: actions.budgets.amazonaws.com]. (Service: Budgets, Status Code: 400)';
+      expect(isRetryableTransientError(new Error(budgets), budgets)).toBe(true);
+      expect(isIamPropagationError(budgets)).toBe(true);
+      // The service name is the anchor: another Budgets refusal stays permanent.
+      const other =
+        'Invalid request provided: ActionThreshold value is invalid. (Service: Budgets, Status Code: 400)';
+      expect(isRetryableTransientError(new Error(other), other)).toBe(false);
+      expect(isIamPropagationError(other)).toBe(false);
     });
 
     it('does not retry an SFN error that carries neither propagation phrase', () => {
@@ -1352,6 +1455,34 @@ describe('isRecreateRetryableError', () => {
   });
 });
 
+describe('isResourcePolicyPrincipalError (#7428)', () => {
+  it('is a subset of the IAM-propagation patterns, so the engine retries the same wordings', () => {
+    expect(RESOURCE_POLICY_PRINCIPAL_PATTERNS.length).toBeGreaterThanOrEqual(5);
+    for (const p of RESOURCE_POLICY_PRINCIPAL_PATTERNS) {
+      expect(IAM_PROPAGATION_ERROR_MESSAGE_PATTERNS).toContain(p);
+    }
+  });
+
+  it.each([
+    'MalformedPolicyDocumentException: This resource policy contains an unsupported principal.',
+    "Invalid parameter at 'PolicyText' failed to satisfy constraint: 'Principal not found'",
+    'Provided principal is not valid. Please input a valid principal and retry the request.',
+    'Policy contains invalid Principal block.',
+    'Policy contains an invalid principal',
+    'ValidationException: One or more parameter values were invalid: Invalid principal in policy document.',
+  ])('matches %s', (message) => {
+    expect(isResourcePolicyPrincipalError(message)).toBe(true);
+  });
+
+  it.each([
+    'User: arn:aws:iam::1:user/x is not authorized to perform: ecr:SetRepositoryPolicy',
+    'Invalid repository policy provided',
+    'Policy contains invalid action.',
+  ])('leaves %s to fail at once', (message) => {
+    expect(isResourcePolicyPrincipalError(message)).toBe(false);
+  });
+});
+
 describe('isIamPropagationError', () => {
   it.each([
     // EC2 RunInstances against a just-created instance profile (the measured
@@ -1374,8 +1505,28 @@ describe('isIamPropagationError', () => {
     ['User: arn:aws:iam::1:user/x is not authorized to perform: sts:AssumeRole', 'authz'],
     ['Invalid principal in policy', 'S3 bucket policy'],
     ['Invalid parameter: Policy Error: PrincipalNotFound', 'SNS topic policy'],
+    // Issue #7428: the same fresh-principal race, AWS's exact wording per service.
+    [
+      'MalformedPolicyDocumentException: This resource policy contains an unsupported principal.',
+      'Secrets Manager resource policy',
+    ],
+    [
+      "InvalidParameterException: Invalid parameter at 'PolicyText' failed to satisfy constraint: 'Principal not found'",
+      'ECR repository policy',
+    ],
+    [
+      'Provided principal is not valid. Please input a valid principal and retry the request.',
+      'Backup vault access policy',
+    ],
+    ['InvalidPolicyException: Policy contains invalid Principal block.', 'EFS file system policy'],
+    ['ValidationException: Policy contains an invalid principal', 'EventBridge bus policy'],
+    [
+      'ValidationException: One or more parameter values were invalid: Invalid principal in policy document.',
+      'DynamoDB resource policy',
+    ],
     ['Caught ServiceAccessDeniedException for ECSInfrastructureRole[arn:...]', 'ECS CC API'],
     ['Invalid InstanceProfile: EmrRole.', 'EMR'],
+    ['Invalid IamInstanceProfile: AsgProfile', 'Auto Scaling launch configuration'],
     ['Failed to authorize instance profile arn:aws:iam::1:instance-profile/p.', 'EMR authorize'],
     // IAM-to-IAM eventual consistency: CreateAccessKey right after the same
     // deploy's CreateUser (issue #1323 — User + AccessKey in one stack).
@@ -1421,6 +1572,10 @@ describe('isIamPropagationError', () => {
       'SQS cooldown',
     ],
     ['The function could not be updated due to a concurrent update operation', 'Lambda lock'],
+    [
+      'The operation cannot be performed at this time. An update is in progress for resource: arn:aws:lambda:us-east-1:123456789012:function:MyStack-Fn',
+      'Lambda update in progress (#6401)',
+    ],
   ])('does not classify %j as IAM propagation (%s)', (message) => {
     expect(isIamPropagationError(message)).toBe(false);
     expect(isRetryableTransientError(new Error(message), message)).toBe(true);
@@ -1438,6 +1593,29 @@ describe('isIamPropagationError', () => {
     expect(isIamPropagationError(message)).toBe(false);
     expect(isRetryableTransientError(new Error(message), message)).toBe(false);
   });
+});
+
+describe('Cognito SMS-role sns:Publish propagation (#5809)', () => {
+  // Measured verbatim on real AWS (us-east-1) against a role without the grant.
+  const AWS_TEXT = 'Role does not have permission to publish with SNS';
+  const WRAPPED = `Failed to create Cognito User Pool RacedUserPool: ${AWS_TEXT}`;
+
+  it('is matched by exactly the sns:Publish pattern', () => {
+    const matching = IAM_PROPAGATION_ERROR_MESSAGE_PATTERNS.filter((p) => WRAPPED.includes(p));
+    expect(matching).toEqual(['does not have permission to publish with SNS']);
+    expect(isIamPropagationError(WRAPPED)).toBe(true);
+    expect(isRetryableTransientError(new Error(WRAPPED), WRAPPED)).toBe(true);
+  });
+
+  // The neighbouring entries this text must NOT be carried by: the #2901
+  // trust entry and the generic IAM-permission phrasing.
+  it.each(['does not have a trust relationship allowing', 'does not have required permissions'])(
+    'is NOT matched by the neighbour pattern %j',
+    (neighbour) => {
+      expect(IAM_PROPAGATION_ERROR_MESSAGE_PATTERNS).toContain(neighbour);
+      expect(WRAPPED.includes(neighbour)).toBe(false);
+    }
+  );
 });
 
 describe('Cognito SMS-role trust propagation (#2901)', () => {
@@ -1696,6 +1874,29 @@ describe('Lambda CapacityProvider security-group propagation (#3227)', () => {
   });
 });
 
+// Lambda NetworkConnector (issue #6775): the operator-role rejection moves to
+// a different wording on a different handler.
+describe('Lambda NetworkConnector operator role (issue #6775)', () => {
+  const CLAUSE = 'due to invalid ConnectorOperatorRole permissions';
+  const OBSERVED =
+    'CREATE failed for Connector: Encountered unauthorized operation while calling EC2 ' +
+    `${CLAUSE} (Service: LambdaCore, Status Code: 400, Request ID: fd876e38-1ea3-4905-a28f-34edf22664cc)`;
+
+  it('classifies the observed wording as IAM propagation and as retryable, via its own entry only', () => {
+    expect(isIamPropagationError(OBSERVED)).toBe(true);
+    expect(isRetryableTransientError(new Error(OBSERVED), OBSERVED)).toBe(true);
+    expect(RETRYABLE_ERROR_MESSAGE_PATTERNS.filter((p) => OBSERVED.includes(p))).toEqual([CLAUSE]);
+  });
+
+  it('does not retry the same prefix without the ConnectorOperatorRole clause', () => {
+    const other =
+      'CREATE failed for Connector: Encountered unauthorized operation while calling EC2 ' +
+      '(Service: LambdaCore, Status Code: 400)';
+    expect(isIamPropagationError(other)).toBe(false);
+    expect(isRetryableTransientError(new Error(other), other)).toBe(false);
+  });
+});
+
 /**
  * AWS::ECS::Gateway infrastructure-role propagation (issue #5661).
  *
@@ -1939,6 +2140,77 @@ describe('API Gateway v2 per-API mutation contention (#1607)', () => {
 
   it('does not classify an unrelated API Gateway 400 as retryable', () => {
     const msg = 'Failed to create API Gateway V2 Route R: Invalid route key specified';
+    expect(isRetryableTransientError(new Error(msg), msg)).toBe(false);
+  });
+});
+
+describe('EventBridge (eventsv2) per-bus Subscriber contention (#6944)', () => {
+  // The inner `CREATE failed ...` message cut from the first live failure's
+  // log line (2026-11-24, ap-northeast-1, cdkd 0.368.1): one of three
+  // AWS::EventsV2::Subscriber siblings of one event bus, created in parallel
+  // through Cloud Control. Six siblings then failed the same way on 4 of 4
+  // deploys, on a different subset each time.
+  const createMsg =
+    'CREATE failed for Subfilter: This resource was modified concurrently. Please retry your request. ' +
+    '(Service: EventBridgeV2, Status Code: 409, Request ID: bf0a41b3-effc-4cc5-aa28-6aae3aa99c29) (SDK Attempt Count: 1)';
+
+  it('classifies the concurrent-modification 409 as retryable', () => {
+    expect(isRetryableTransientError(new Error(createMsg), createMsg)).toBe(true);
+  });
+
+  // These cases model a Cloud Control handler failure without structured SDK
+  // error information (error name, HTTP status) and verify that the message
+  // is sufficient for the handler codes below. The code Cloud Control
+  // reported live was not captured.
+  it.each([undefined, 'ResourceConflict', 'GeneralServiceException', 'AlreadyExists'])(
+    'retries it as a Cloud Control handler failure (ccErrorCode %s)',
+    (code) => {
+      const error = new CloudControlOperationFailedError(
+        createMsg,
+        'AWS::EventsV2::Subscriber',
+        'Subfilter',
+        undefined,
+        code,
+        'CREATE'
+      );
+      expect(isRetryableTransientError(error, error.message)).toBe(true);
+    }
+  );
+
+  it('retries it when an outer wrapper keeps the sentence in its own message', () => {
+    const cause = new CloudControlOperationFailedError(
+      createMsg,
+      'AWS::EventsV2::Subscriber',
+      'Subfilter',
+      undefined,
+      undefined,
+      'CREATE'
+    );
+    const wrapped = new Error(`Failed to create resource Subfilter: ${createMsg}`, { cause });
+    expect(isRetryableTransientError(wrapped, wrapped.message)).toBe(true);
+  });
+
+  it('matches by exactly its own entry', () => {
+    // No broader pattern already covers the sentence, so removing the entry
+    // is what stops the retry.
+    expect(RETRYABLE_ERROR_MESSAGE_PATTERNS.filter((p) => createMsg.includes(p))).toEqual([
+      'This resource was modified concurrently',
+    ]);
+  });
+
+  it('keeps the pattern out of the dense IAM-propagation cadence', () => {
+    // Load-shaped contention: the service is asking for backoff.
+    expect(isIamPropagationError(createMsg)).toBe(false);
+  });
+
+  it('does not classify an unrelated EventBridge 409 as retryable', () => {
+    // Verbatim from the same session: deleting a bus that still has a
+    // Subscriber. A dependency refusal (the Subscriber has to be deleted or
+    // revoked first), not contention between parallel calls.
+    const msg =
+      'DELETE failed for Bus: The event bus cannot be deleted because it has one or more subscribers that are ' +
+      'not revoked. Delete or revoke them and retry. (Service: EventBridgeV2, Status Code: 409, ' +
+      'Request ID: e6a5766e-01d3-4a56-a6af-8f1131254d9e) (SDK Attempt Count: 1)';
     expect(isRetryableTransientError(new Error(msg), msg)).toBe(false);
   });
 });
@@ -2564,3 +2836,50 @@ describe('wrapMaskedAwsError (issue #4244)', () => {
   });
 });
 
+describe('Lambda update-in-progress ResourceConflictException (#6401)', () => {
+  // Lambda's wording, byte-identical from AWS Emulator, for an update sent
+  // while the function's previous update is still `LastUpdateStatus: InProgress`.
+  const IN_PROGRESS =
+    'The operation cannot be performed at this time. An update is in progress for resource: arn:aws:lambda:us-east-1:123456789012:function:MyStack-Fn';
+
+  // The Lambda provider's `wrapMaskedError` shape when AWS's wording is
+  // withheld: only the error name reaches the message, and the stamp tells the
+  // classifier to read the cause chain (what the live `drift --revert` hit).
+  const wrapped = (awsMessage: string): ProvisioningError =>
+    markRedactedCause(
+      new ProvisioningError(
+        'Failed to update Lambda function Fn: ResourceConflictException',
+        'AWS::Lambda::Function',
+        'Fn',
+        'MyStack-Fn',
+        awsSdkError(awsMessage)
+      )
+    );
+
+  it('classifies the bare AWS message as retryable', () => {
+    expect(isRetryableTransientError(awsSdkError(IN_PROGRESS), IN_PROGRESS)).toBe(true);
+  });
+
+  it('retries the provider-wrapped error and succeeds once the update settles', async () => {
+    let calls = 0;
+    const op = async (): Promise<string> => {
+      calls++;
+      if (calls === 1) throw wrapped(IN_PROGRESS);
+      return 'ok';
+    };
+    await expect(withRetry(op, 'Fn', { sleep: () => Promise.resolve() })).resolves.toBe('ok');
+    expect(calls).toBe(2);
+  });
+
+  it('keeps a ResourceConflictException name collision non-retryable', async () => {
+    let calls = 0;
+    const op = async (): Promise<never> => {
+      calls++;
+      throw wrapped('Function already exist: MyStack-Fn');
+    };
+    await expect(withRetry(op, 'Fn', { sleep: () => Promise.resolve() })).rejects.toThrow(
+      'Failed to update Lambda function Fn'
+    );
+    expect(calls).toBe(1);
+  });
+});

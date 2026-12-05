@@ -84,6 +84,7 @@ requirements.
 | `--watch` | off | Reload the container when the source changes. |
 | `--platform <platform>` | `linux/arm64` | `linux/amd64` or `linux/arm64`. |
 | `--assume-role [arn]` | off | Run the agent under the runtime's execution role. |
+| `--emulate-role-via <arn>` | — | Role to emulate the execution role through when its assume is refused. See [When the role does not trust you](local-emulation.md#when-the-role-does-not-trust-you). |
 | `--no-assume-role` | — | Explicitly keep your own credentials. |
 | `--no-pull` | off | Skip `docker pull`. |
 | `--no-build` | off | Reuse the image built last time. |
@@ -115,7 +116,8 @@ binds to.
 > (the container's credentials, `{{resolve:...}}` references, what
 > `--from-cfn-stack` reads and any `--assume-role` hop) use your own identity,
 > not the role. No startup warning applies. When your own credentials are not
-> a static access key, the container receives none and cdkd warns once. See
+> a static access key, cdkd warns once, and the container gets what your
+> credential chain resolves without the `AWS_*` variables, which hold the role. See
 > [Credentials and --role-arn](cli-reference-credentials.md#role-arn-with-cdkd-local).
 
 ## Target resolution
@@ -277,9 +279,9 @@ as it is and installs no dependencies, so they must already be in the bundle.
 
 | Code | Meaning |
 | --- | --- |
-| `0` | Stopped by `SIGTERM`. |
 | `1` | An error. |
 | `130` | Stopped by {kbd:ctrl+c}, or the picker was cancelled. |
+| `143` | Stopped by `SIGTERM`. |
 
 An error here is a runtime that does not exist, a synthesis failure, an image
 that would not build or pull, a container that was not ready within

@@ -75,6 +75,7 @@ Docker is required. See [Local Execution](local-emulation.md#requirements).
 | `--debug-port <port>` | off | Wait for a Node debugger on this port. See [`--debug-port`](#debug-port). |
 | `--assume-role [arn]` | off | Run the handler under the function's execution role. See [`--assume-role`](#assume-role-run-under-the-deployed-execution-role). |
 | `--no-assume-role` | — | Keep your own credentials and silence the hint to use `--assume-role`. |
+| `--emulate-role-via <arn>` | — | Role to emulate the execution role through when its assume is refused. See [`--assume-role`](#assume-role-run-under-the-deployed-execution-role). |
 | `--no-pull` | off | Skip `docker pull`. See [`--no-pull` and `--no-build`](#no-pull-and-no-build-by-code-path). |
 | `--no-build` | off | Skip `docker build` for a container-image Lambda. |
 | `--layer-role-arn <arn>` | — | Role to assume before downloading a layer named by ARN. See [Lambda layers](#lambda-layers). |
@@ -106,10 +107,15 @@ flags.
 
 **A container image built locally.** `--no-build` reuses the
 `cdkd-local-invoke-<hash>` image that an earlier run built. It is an error
-when that image is not in the local registry. `--no-pull` has no effect.
+when that image is not in the local registry. `--no-pull` affects only the
+Runtime Interface Emulator, as below.
 
 **A container image pulled from ECR.** `--no-pull` skips the pull. It is an
 error when the image is not cached. `--no-build` has no effect.
+
+**Either kind of container image.** `--no-pull` also skips pulling the image
+cdkd copies the Runtime Interface Emulator out of. See
+[Images without the Runtime Interface Emulator](#images-without-the-runtime-interface-emulator).
 
 ## Target resolution
 
@@ -128,8 +134,8 @@ cdkd local invoke Handler
 
 [Naming the target](local-emulation.md#naming-the-target) has the full rules.
 
-When the target matches nothing, the error lists every Lambda in the stack,
-so you can copy a valid one.
+When the target matches nothing, the error lists every Lambda in the stack
+and in its nested stacks, so you can copy a valid one.
 
 ### Edge case: a Custom Resource
 
@@ -140,7 +146,8 @@ that Lambda directly.
 ## Runtimes and images
 
 cdkd runs a ZIP Lambda in the AWS base image for its runtime, with your code
-mounted into it. A container-image Lambda runs in its own image.
+mounted into it. A container-image Lambda runs in its own image, under a
+Runtime Interface Emulator that cdkd mounts into it.
 
 ### Supported runtimes
 
@@ -199,12 +206,45 @@ cdkd applies the function's `ImageConfig` to the container:
 
 | Template field | Effect |
 | --- | --- |
-| `ImageConfig.Command` | Becomes the container `CMD`. |
-| `ImageConfig.EntryPoint` | Becomes `--entrypoint <first>`, with the rest as arguments. |
+| `ImageConfig.Command` | Replaces the image's own `CMD`. |
+| `ImageConfig.EntryPoint` | Replaces the image's own `ENTRYPOINT`. |
 | `ImageConfig.WorkingDirectory` | Becomes `--workdir`. |
 
-With no `EntryPoint`, the image's own entrypoint runs. A container-image
-Lambda ignores `Layers`, as it does on AWS.
+A field you leave out keeps the image's own value. A container-image Lambda
+ignores `Layers`, as it does on AWS.
+
+#### Images without the Runtime Interface Emulator
+
+cdkd invokes the function through the AWS Lambda Runtime Interface Emulator
+(RIE). The AWS Lambda base images ship one, but an image on any other base,
+such as distroless or Alpine with a Lambda runtime client, does not. So cdkd
+runs every container-image Lambda under an RIE of its own:
+
+- It mounts the RIE read-only at `/var/rapid/aws-lambda-rie` and makes it the
+  entrypoint.
+- It hands the RIE the image's `ENTRYPOINT` followed by its `CMD`, each
+  replaced by its `ImageConfig` field when set, as the program to run.
+- It leaves an image alone whose program already starts an RIE: any word of
+  that `ENTRYPOINT` + `CMD` is named `aws-lambda-rie` or starts with it, which
+  covers an init wrapper such as `["/tini", "--"]` starting the RIE from the
+  `CMD`.
+
+An image whose entrypoint is a script that always starts its own RIE cannot
+be recognised, and its emulator then fails to bind port 8080. Start the RIE
+in such a script only when `AWS_LAMBDA_RUNTIME_API` is unset, as the AWS base
+images do.
+
+The RIE comes from `public.ecr.aws/lambda/provided:al2023`. On first use per
+architecture, cdkd pulls that image and copies the binary to
+`$XDG_CACHE_HOME/cdkd/lambda-rie/` (or `~/.cache/cdkd/lambda-rie/`). Later runs
+reuse the copy. Delete that directory to fetch a fresh one. Under `--no-pull`,
+the copy comes from a local `provided:al2023` image only.
+
+When cdkd cannot get the RIE, for example offline with nothing cached, it
+warns once and runs the image as built. An AWS base image still works then.
+
+An invoke that a server other than the RIE answers, with HTTP 404 or 405,
+fails with an error instead of returning that server's body as the result.
 
 ## Environment variables
 
@@ -236,12 +276,23 @@ Each entry of the function's `Environment.Variables` is handled by its kind:
 | Literal | Passed through | Passed through |
 | Intrinsic (`Ref`, `Fn::GetAtt`, `Fn::Sub`, `Fn::Join`, `Fn::ImportValue`) | Dropped with a warning | The deployed value, or dropped with a warning |
 | Pseudo parameter (`${AWS::AccountId}`, `${AWS::Region}`, `${AWS::Partition}`, `${AWS::URLSuffix}`) | Dropped with a warning | Resolved from STS and the region |
+| `${AWS::StackName}` | Dropped with a warning | The deployed stack name |
 | `{{resolve:...}}` dynamic reference | Looked up with your credentials | Looked up with your credentials |
 
 An intrinsic is dropped under a state flag when the source cannot supply its
 value. A `{{resolve:...}}` lookup that fails stops the invoke before the
 container starts. An entry in the `--env-vars` file overrides any of the four
 kinds.
+
+Under either state flag, cdkd checks a value another stack exports, read
+through `Fn::ImportValue` (or, under `--from-state`, `Fn::GetStackOutput`),
+for the producer stack's secrets. A value holding one (an
+`AWS::AppSync::ApiKey`'s key, an `AWS::IAM::AccessKey`'s `SecretAccessKey`)
+still reaches the container. It is passed off the `docker run` command line,
+as a `-e KEY` argument with no value. So is a value cdkd cannot check, such as
+a producer stack it cannot read. The check is the one
+[`cdkd local run-task`](local-run-task.md#values-another-stack-exports)
+applies, with the same IAM reads under `--from-cfn-stack` and the same limits.
 
 cdkd also sets the variables the Lambda runtime normally provides, so that
 the handler's `context` object looks real: `AWS_LAMBDA_FUNCTION_NAME`,
@@ -302,9 +353,28 @@ When you omit the flag and pass `--from-state`, cdkd logs the deployed role's
 ARN once, so that you can run again with the flag. `--no-assume-role` keeps
 your credentials and suppresses that log line.
 
+To run as the real role, its trust policy must allow you to assume it. The
+execution role CDK creates by default trusts only `lambda.amazonaws.com`.
+[Trusting yourself in the role](local-emulation.md#trusting-yourself-in-the-role)
+shows how to add a trust statement.
+
+Without that statement the assume is refused, and cdkd emulates the role
+instead: it gets credentials for you with the role's policies as session
+policies, and warns that this is an approximation. An IAM user needs nothing
+more. With other credentials, such as IAM Identity Center, also pass
+`--emulate-role-via <arn>` naming a role you can assume.
+[When the role does not trust you](local-emulation.md#when-the-role-does-not-trust-you)
+lists what the emulation does not reproduce and when it is skipped.
+
+```bash
+cdkd local invoke MyStack/Handler --from-state --assume-role \
+  --emulate-role-via arn:aws:iam::123456789012:role/DeveloperRole
+```
+
 The flag is a development aid and does not enforce anything. If the role
-cannot be assumed, or the ARN read from state is not a well-formed role ARN,
-cdkd warns and runs the handler with your credentials.
+can be neither assumed nor emulated, or the ARN read from state is not a
+well-formed role ARN, cdkd warns and runs the handler with your credentials.
+The handler then runs with your own permissions, not the role's.
 
 ## Lambda layers
 
@@ -368,6 +438,7 @@ pipe through `tail -1`.
 | `0` | The emulator answered, whether the handler returned a result or an error payload. |
 | `1` | cdkd failed before or after the handler ran: Docker missing, image pull or build failed, target not found, an invalid flag value, or the container not answering. |
 | `130` | {kbd:ctrl+c}. The container and temporary directories are removed first. |
+| `143` | Stopped by `SIGTERM`, after the same cleanup. |
 
 A handler that throws still exits `0`, because on AWS a thrown handler also
 produces a response, one that carries an error structure. To detect a handler

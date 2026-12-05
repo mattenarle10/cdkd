@@ -12,23 +12,23 @@ vi.mock('@aws-sdk/client-cognito-identity-provider', async () => {
   const actual = await vi.importActual('@aws-sdk/client-cognito-identity-provider');
   return {
     ...actual,
-    CognitoIdentityProviderClient: vi.fn().mockImplementation(() => ({
+    CognitoIdentityProviderClient: vi.fn(() => ({
       send: mockSend,
       config: { region: () => Promise.resolve('us-east-1') },
     })),
   };
 });
 
-const { childLogger } = vi.hoisted(() => ({
-  childLogger: {
+const { childLogger } = vi.hoisted(() => {
+  const childLogger = {
     debug: vi.fn(),
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn(),
-  },
-}));
-childLogger.child.mockReturnValue(childLogger);
+    child: vi.fn((): unknown => childLogger),
+  };
+  return { childLogger };
+});
 
 vi.mock('../../../src/utils/logger.js', () => ({
   getLogger: () => ({
@@ -183,10 +183,11 @@ describe('CognitoUserPoolProvider.update — removed members (#1160)', () => {
       expect(sent('SetUserPoolMfaConfigCommand')).toHaveLength(0);
     });
 
+    // A previous side that also declared a factor block is #7128's reset
+    // (cognito-provider-mfa-factor-removal-7128.test.ts), not this arm.
     it('sends nothing extra when the previous side was OFF or undeclared', async () => {
       await update({}, { MfaConfiguration: 'OFF' });
       await update({}, {});
-      await update({}, { MfaConfiguration: 'OFF', EnabledMfas: ['SOFTWARE_TOKEN_MFA'] });
 
       expect(sent('SetUserPoolMfaConfigCommand')).toHaveLength(0);
       expect(warnings().filter((w) => w.includes('turned MFA OFF'))).toHaveLength(0);

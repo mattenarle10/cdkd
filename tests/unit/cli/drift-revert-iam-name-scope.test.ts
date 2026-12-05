@@ -1,4 +1,11 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vite-plus/test';
+
+// go-to-k/cdkd#7025 step 6: this file's fake AWS keeps answering the drifted
+// read after an update, so the post-revert re-read is stubbed out here; it is
+// covered by `tests/unit/cli/drift-revert-verify-7025.test.ts`.
+vi.mock('../../../src/cli/commands/drift/revert-verify.js', () => ({
+  verifyRevertedStack: vi.fn(async () => ({ notApplied: 0, unverified: 0 })),
+}));
 import type { StackState } from '../../../src/types/state.js';
 
 /**
@@ -39,7 +46,7 @@ vi.mock('../../../src/cli/config-loader.js', () => ({
 
 const mockIamSend = vi.hoisted(() => vi.fn());
 vi.mock('../../../src/utils/aws-clients.ts', () => ({
-  AwsClients: vi.fn().mockImplementation(() => ({
+  AwsClients: vi.fn(() => ({
     get s3() {
       return {};
     },
@@ -59,7 +66,7 @@ const mockSaveState = vi.hoisted(() => vi.fn(async (..._args: unknown[]) => '"et
 const mockGetState = vi.fn<() => Promise<{ state: StackState; etag: string } | null>>();
 const mockListStacks = vi.fn<() => Promise<Array<{ stackName: string; region?: string }>>>();
 vi.mock('../../../src/state/s3-state-backend.js', () => ({
-  S3StateBackend: vi.fn().mockImplementation(() => ({
+  S3StateBackend: vi.fn(() => ({
     destroyClient: vi.fn(),
     getState: mockGetState,
     listStacks: mockListStacks,
@@ -69,7 +76,7 @@ vi.mock('../../../src/state/s3-state-backend.js', () => ({
 }));
 
 vi.mock('../../../src/state/lock-manager.js', () => ({
-  LockManager: vi.fn().mockImplementation(() => ({
+  LockManager: vi.fn(() => ({
     acquireLock: vi.fn(async () => true),
     getLockInfo: vi.fn(async () => null),
     releaseLock: vi.fn(async () => undefined),
@@ -78,7 +85,7 @@ vi.mock('../../../src/state/lock-manager.js', () => ({
 
 const mockGetProvider = vi.hoisted(() => vi.fn());
 vi.mock('../../../src/provisioning/provider-registry.js', () => ({
-  ProviderRegistry: vi.fn().mockImplementation(() => ({
+  ProviderRegistry: vi.fn(() => ({
     getProvider: (type: string) => mockGetProvider(type),
     getProviderFor: (input: { resourceType: string }) => ({
       provider: mockGetProvider(input.resourceType),
@@ -95,7 +102,7 @@ vi.mock('../../../src/provisioning/register-providers.js', () => ({
 }));
 
 vi.mock('../../../src/provisioning/cloud-control-provider.js', () => ({
-  CloudControlProvider: vi.fn().mockImplementation(() => ({
+  CloudControlProvider: vi.fn(() => ({
     readCurrentState: vi.fn(async () => undefined),
   })),
 }));
@@ -502,8 +509,11 @@ describe('drift keeps the recorded IAM name (issues #4023, #4081)', () => {
       );
       // The ordinary drift IS accepted — the marker that the write ran...
       expect(bags.some((bag) => bag['Description'] === 'changed out of band')).toBe(true);
-      // ...and the live name is written into neither bag.
-      expect(bags.map((bag) => bag['RoleName'])).not.toContain(ROLE_ID);
+      // ...and the live name never reaches `properties`. A record with no
+      // baseline gets one captured from the readback (go-to-k/cdkd#6125), which
+      // holds the live name as every observed capture does; the comparison
+      // canonicalizes a derived name either way.
+      expect(record.properties['RoleName']).toBe('my-role');
     }
     expect(lines(errorSpy)).toBe('');
   });

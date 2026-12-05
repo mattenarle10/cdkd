@@ -30,7 +30,7 @@ vi.mock('../../../src/cli/config-loader.js', () => ({
 }));
 
 vi.mock('../../../src/utils/aws-clients.ts', () => ({
-  AwsClients: vi.fn().mockImplementation(() => ({
+  AwsClients: vi.fn(() => ({
     get s3() {
       return {};
     },
@@ -44,7 +44,7 @@ const mockVerifyBucketExists = vi.fn<() => Promise<void>>();
 const mockListRawKeys = vi.fn<(prefix: string) => Promise<string[]>>();
 const mockGetRawObject = vi.fn<(key: string) => Promise<string | null>>();
 vi.mock('../../../src/state/s3-state-backend.js', () => ({
-  S3StateBackend: vi.fn().mockImplementation(() => ({
+  S3StateBackend: vi.fn(() => ({
     destroyClient: vi.fn(),
     prefix: 'cdkd',
     verifyBucketExists: mockVerifyBucketExists,
@@ -243,6 +243,46 @@ describe('events --json keeps stdout to the payload (issue #2280)', () => {
     expect(stdout).toContain('\\u2028');
     const events = JSON.parse(stdout) as Array<{ reason?: string }>;
     expect(events.map((e) => e.reason)).toEqual([reason]);
+  });
+
+  // go-to-k/cdkd#6694: a physical id that IS a bearer credential is masked
+  // here as in `state show`; any other id is printed exactly.
+  it('--run <id> --json masks a wait condition handle URL and keeps other ids', async () => {
+    const url =
+      'https://b.s3.amazonaws.com/wait-condition-signals/H-x.json?X-Amz-Signature=0123456789abcdef';
+    mockGetRawObject.mockImplementation(async (key: string) => {
+      if (key === INDEX_KEY) return JSON.stringify({ runs: [RUN_SUMMARY] });
+      if (key === RUN_KEY) {
+        return [
+          {
+            eventType: 'RESOURCE_SUCCEEDED',
+            timestamp: RUN_SUMMARY.startedAt,
+            logicalId: 'Handle',
+            resourceType: 'AWS::CloudFormation::WaitConditionHandle',
+            physicalId: url,
+          },
+          {
+            eventType: 'RESOURCE_SUCCEEDED',
+            timestamp: RUN_SUMMARY.startedAt,
+            logicalId: 'Bucket',
+            resourceType: 'AWS::S3::Bucket',
+            physicalId: 'my-bucket',
+          },
+        ]
+          .map((e) => JSON.stringify(e))
+          .join('\n');
+      }
+      return null;
+    });
+
+    const { stdout, error } = await runEvents(['TestStack', '--run', RUN_SUMMARY.runId, '--json']);
+
+    expect(error).toBeUndefined();
+    const events = JSON.parse(stdout) as Array<{ physicalId?: string }>;
+    expect(events.map((e) => e.physicalId)).toEqual([
+      'https://b.s3.amazonaws.com/wait-condition-signals/H-x.json?****cdef',
+      'my-bucket',
+    ]);
   });
 
   it('--json run listing escapes a planted CSI in a stored run field and round-trips it', async () => {

@@ -10,6 +10,7 @@ import {
 import { getLogger } from '../../utils/logger.js';
 import { describeAwsFailure, safeStringify } from '../../utils/aws-failure-text.js';
 import { safeMsg } from '../../utils/display-safe.js';
+import { cdkdRemedy, proseQuoted } from '../../utils/pasteable-command.js';
 import { getAwsClients } from '../../utils/aws-clients.js';
 import { ProvisioningError } from '../../utils/error-handler.js';
 import {
@@ -21,7 +22,14 @@ import {
 import { stringifyValue } from '../../utils/stringify.js';
 import { assertRegionMatch, type DeleteContext } from '../region-check.js';
 import { definedAttributes } from '../attribute-map.js';
+import { otherSurvivingRecordsOfType } from '../surviving-holders.js';
 import { maskerOrIdentity } from '../masked-retry-logger.js';
+import {
+  planSubscriptionAttributes,
+  wireAttributeValue,
+} from './sns-subscription/attribute-plan.js';
+import { confirmTopicMembership } from './sns-subscription/topic-membership.js';
+import { isDriftRevert, revertReplacementRefusal } from '../revert-no-replace.js';
 import type {
   CreateContext,
   UpdateContext,
@@ -32,6 +40,7 @@ import type {
   ResourceImportInput,
   ResourceImportResult,
   ResourceNotFound,
+  ReadCurrentStateContext,
 } from '../../types/resource.js';
 import { RESOURCE_NOT_FOUND } from '../../types/resource.js';
 
@@ -54,84 +63,8 @@ import { RESOURCE_NOT_FOUND } from '../../types/resource.js';
 export const SNS_SUBSCRIPTION_DELETE_THREW_REASON =
   'the Unsubscribe call did not complete, so the old subscription is unproven';
 
-/**
- * The attributes `SetSubscriptionAttributes` changes in place (go-to-k/cdkd#4853),
- * in the order an update applies them: `FilterPolicy` before
- * `FilterPolicyScope`, so a cleared policy is gone before its scope returns to
- * the default. `TopicArn` / `Protocol` / `Endpoint` are create-only.
- */
-const MUTABLE_ATTRIBUTES = [
-  'RawMessageDelivery',
-  'FilterPolicy',
-  'FilterPolicyScope',
-  'RedrivePolicy',
-  'DeliveryPolicy',
-  'ReplayPolicy',
-  'SubscriptionRoleArn',
-] as const;
-
-/**
- * The value that clears an attribute dropped from the template, for the ones
- * where AWS documents one. An attribute missing here (`DeliveryPolicy`,
- * `ReplayPolicy`, `SubscriptionRoleArn`) is removed by re-creating the
- * subscription without it, as before go-to-k/cdkd#4853.
- */
-const RESET_VALUES: Readonly<Record<string, string>> = {
-  RawMessageDelivery: 'false',
-  FilterPolicy: '',
-  FilterPolicyScope: 'MessageAttributes',
-  RedrivePolicy: '',
-};
-
 /** The create-only identity of a subscription; a change to one is a replacement. */
 const CREATE_ONLY_FIELDS = ['TopicArn', 'Protocol', 'Endpoint'] as const;
-
-/**
- * A template value in the string form `Subscribe` / `SetSubscriptionAttributes`
- * take: policies as JSON, a boolean as `"true"` / `"false"`. `undefined` for an
- * absent value.
- */
-function toAttributeValue(key: string, value: unknown): string | undefined {
-  if (value === undefined) return undefined;
-  if (
-    key === 'FilterPolicy' ||
-    key === 'RedrivePolicy' ||
-    key === 'DeliveryPolicy' ||
-    key === 'ReplayPolicy'
-  ) {
-    return typeof value === 'string' ? value : JSON.stringify(value);
-  }
-  return stringifyValue(value);
-}
-
-/**
- * Does AWS already hold `desired` for attribute `name`? A JSON policy compares
- * parsed, and an absent value equals the attribute's default (AWS omits
- * `RawMessageDelivery` on an email subscription, where setting it is refused).
- */
-function sameAttributeValue(name: string, desired: string, current: string | undefined): boolean {
-  if (current === undefined) return desired === RESET_VALUES[name];
-  if (desired === current) return true;
-  try {
-    return JSON.stringify(JSON.parse(desired)) === JSON.stringify(JSON.parse(current));
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Will the subscription hold no `FilterPolicy` once `plan` is applied? Either
- * the plan clears it, or the plan leaves it and AWS holds none (a desired
- * policy the plan does not set already equals what AWS holds).
- */
-function filterPolicyCleared(
-  plan: ReadonlyArray<readonly [string, string]>,
-  current: Record<string, string>
-): boolean {
-  const planned = plan.find(([name]) => name === 'FilterPolicy');
-  if (planned !== undefined) return planned[1] === '';
-  return current['FilterPolicy'] === undefined || current['FilterPolicy'] === '';
-}
 
 /**
  * AWS SNS Subscription Provider
@@ -178,17 +111,27 @@ export class SNSSubscriptionProvider implements ResourceProvider {
     this.snsClient = awsClients.sns;
   }
 
-  /**
-   * Create an SNS subscription
-   */
-  async create(
+  /** `create()`'s pre-flight, run before a destroy-then-create replacement's delete (go-to-k/cdkd#7627). */
+  refuseCreate(
     logicalId: string,
     resourceType: string,
     properties: Record<string, unknown>,
     context?: CreateContext
-  ): Promise<ResourceCreateResult> {
-    this.logger.debug(`Creating SNS subscription ${logicalId}`);
+  ): void {
+    this.createPreflight(logicalId, resourceType, properties, context);
+  }
 
+  /**
+   * `create()`'s pre-flight: every check it makes on the bag before any AWS
+   * call. It makes no call, so a destroy-then-create replacement runs it
+   * before deleting the old subscription (`refuseCreate`, go-to-k/cdkd#7627).
+   */
+  private createPreflight(
+    logicalId: string,
+    resourceType: string,
+    properties: Record<string, unknown>,
+    _context?: CreateContext
+  ): { topicArn: string; protocol: string; endpoint: string } {
     const topicArn = properties['TopicArn'] as string | undefined;
     const protocol = properties['Protocol'] as string | undefined;
     const endpoint = properties['Endpoint'] as string | undefined;
@@ -216,6 +159,26 @@ export class SNSSubscriptionProvider implements ResourceProvider {
         logicalId
       );
     }
+    return { topicArn, protocol, endpoint };
+  }
+
+  /**
+   * Create an SNS subscription
+   */
+  async create(
+    logicalId: string,
+    resourceType: string,
+    properties: Record<string, unknown>,
+    context?: CreateContext
+  ): Promise<ResourceCreateResult> {
+    this.logger.debug(`Creating SNS subscription ${logicalId}`);
+
+    const { topicArn, protocol, endpoint } = this.createPreflight(
+      logicalId,
+      resourceType,
+      properties,
+      context
+    );
 
     try {
       const attributes: Record<string, string> = {};
@@ -372,20 +335,42 @@ export class SNSSubscriptionProvider implements ResourceProvider {
       properties,
       context
     );
-    if (plan === undefined) {
+    if (!Array.isArray(plan)) {
+      // go-to-k/cdkd#6638: a revert never replaces the subscription (a new
+      // SubscriptionArn, and the messages published between the delete and
+      // the create are lost).
+      if (isDriftRevert(context)) {
+        throw revertReplacementRefusal(resourceType, logicalId, plan.replace);
+      }
       return this.replace(logicalId, physicalId, resourceType, properties, context);
     }
     const mask = maskerOrIdentity(context?.maskSecrets);
-    for (const [name, value] of plan) {
+    // go-to-k/cdkd#7715: a pending subscription's policy-and-scope change
+    // clears the held policy first; a later call failing leaves it unfiltered.
+    let policyCleared = false;
+    for (const [index, [name, value]] of plan.entries()) {
       try {
         await this.snsClient.send(
           new SetSubscriptionAttributesCommand({
             SubscriptionArn: physicalId,
             AttributeName: name,
-            AttributeValue: value,
+            AttributeValue: wireAttributeValue(name, value),
           })
         );
+        // Only a clear a later call of this plan was to replace with a policy.
+        if (name === 'FilterPolicy') {
+          policyCleared =
+            value === '' &&
+            plan.slice(index + 1).some(([later, v]) => later === 'FilterPolicy' && v !== '');
+        }
       } catch (error) {
+        // Conditional wording: true whether a retry later sets the policy, an
+        // automatic rollback restores the old one, or nothing runs again.
+        if (policyCleared) {
+          this.logger.warn(
+            safeMsg`SNS subscription ${logicalId}: its FilterPolicy was cleared before this call failed; if the update does not complete, it filters nothing until the subscription is updated again (${proseQuoted(cdkdRemedy('cdkd rollback', '--revert-failed'), '`')} restores the previous policy, a re-run sets the new one)`
+          );
+        }
         throw this.wrapMaskedAwsCallError(
           mask,
           error,
@@ -409,26 +394,34 @@ export class SNSSubscriptionProvider implements ResourceProvider {
 
   /**
    * The `SetSubscriptionAttributes` calls that bring the live subscription to
-   * `properties`, in order, or `undefined` when the change must replace it.
+   * `properties`, in order, or why the change must replace it (`replace`).
    *
    * Computed against what AWS holds, never `previousProperties`: a
    * `cdkd drift --revert` hands the record as both bags while AWS differs, and
-   * a recorded value can be a mask. `undefined` (replace) for:
+   * a recorded value can be a mask. Replace for:
    * - the `PendingConfirmation` placeholder id, which names no subscription
    *   attributes can be set on;
    * - a subscription AWS no longer has (`NotFound`), or a readback with no
    *   attributes, so it is created again as before;
-   * - a subscription still `PendingConfirmation` (an email / http(s) endpoint
-   *   not yet confirmed), which has nothing to lose by being re-created;
    * - a create-only field differing from AWS (the engine replaces such a
    *   template change itself, so this is a rollback revert, or a record whose
    *   physical id names a subscription of another topic or endpoint);
    * - an attribute dropped from the template with no reset in
-   *   {@link RESET_VALUES};
+   *   `RESET_VALUES` (`sns-subscription/attribute-plan.ts`);
    * - a new (non-empty) `FilterPolicy` and a `FilterPolicyScope` change in one
    *   plan, whether the template declares the scope or dropped it: `Subscribe`
    *   applies them together, two calls would apply one at a time against the
    *   other's old value.
+   *
+   * A subscription still `PendingConfirmation` (an email / http(s) endpoint not
+   * yet confirmed) keeps its ARN like any other (go-to-k/cdkd#7715): SNS sets
+   * every mutable attribute on it, while a re-creation fails, as SNS refuses to
+   * unsubscribe it and refuses the same endpoint subscribed again with
+   * different attributes (all measured on real AWS). Its policy-and-scope
+   * change therefore stays in place too (`planSubscriptionAttributes`), and a
+   * change that still needs a re-creation of the same endpoint is refused with
+   * the reason. A create-only change still replaces: the new endpoint is a new
+   * subscription, and the pending one is left to expire, as on a delete.
    *
    * Any other readback failure is thrown, never answered with a replacement.
    */
@@ -438,9 +431,11 @@ export class SNSSubscriptionProvider implements ResourceProvider {
     resourceType: string,
     properties: Record<string, unknown>,
     context: UpdateContext | undefined
-  ): Promise<Array<[string, string]> | undefined> {
+  ): Promise<Array<[string, string]> | { replace: string }> {
     if (physicalId === 'PendingConfirmation' || physicalId === 'pending confirmation') {
-      return undefined;
+      return {
+        replace: 'its record names the PendingConfirmation placeholder, not a subscription',
+      };
     }
     let current: Record<string, string> | undefined;
     try {
@@ -449,7 +444,9 @@ export class SNSSubscriptionProvider implements ResourceProvider {
       );
       current = response?.Attributes;
     } catch (error) {
-      if (error instanceof NotFoundException) return undefined;
+      if (error instanceof NotFoundException) {
+        return { replace: 'AWS no longer has the subscription' };
+      }
       throw this.wrapMaskedAwsCallError(
         maskerOrIdentity(context?.maskSecrets),
         error,
@@ -459,47 +456,32 @@ export class SNSSubscriptionProvider implements ResourceProvider {
         physicalId
       );
     }
-    if (current === undefined || current['PendingConfirmation'] === 'true') return undefined;
+    if (current === undefined) return { replace: 'AWS returned no attributes for it' };
     for (const field of CREATE_ONLY_FIELDS) {
       const desired = properties[field];
-      if (desired !== undefined && stringifyValue(desired) !== current[field]) return undefined;
-    }
-    const plan: Array<[string, string]> = [];
-    for (const name of MUTABLE_ATTRIBUTES) {
-      const desired = toAttributeValue(name, properties[name]);
-      const now = current[name];
-      if (desired !== undefined) {
-        if (!sameAttributeValue(name, desired, now)) plan.push([name, desired]);
-        continue;
+      if (desired !== undefined && stringifyValue(desired) !== current[field]) {
+        return { replace: `its ${field} differs from the live subscription's` };
       }
-      // Dropped from the template: clear what AWS still holds.
-      if (now === undefined || now === '') continue;
-      // A scope without a policy filters nothing, and SNS may refuse to set
-      // one on a subscription with no policy: leave it for the next policy.
-      if (name === 'FilterPolicyScope' && filterPolicyCleared(plan, current)) continue;
-      const reset = RESET_VALUES[name];
-      if (reset === undefined) return undefined;
-      if (now !== reset) plan.push([name, reset]);
     }
-    // A new policy and a scope change in one plan, whatever the template
-    // declares (a dropped scope resets too): two calls would evaluate the new
-    // policy against the OLD scope between them, and a failed second call
-    // would leave a pair neither side asked for. Either order has that gap (a
-    // scope set first is refused against the old policy's shape), so
-    // `Subscribe` sets them together. An EMPTY policy is exempt: cleared
-    // first, the subscription filters nothing between the calls. A scope the
-    // template DECLARES is still sent onto a subscription left with no policy
-    // (only raw CloudFormation spells that; CDK pairs a scope with a policy),
-    // and if SNS refuses it the deploy fails with the error, masked.
-    const policy = plan.find(([name]) => name === 'FilterPolicy');
-    if (
-      policy !== undefined &&
-      policy[1] !== '' &&
-      plan.some(([name]) => name === 'FilterPolicyScope')
-    ) {
-      return undefined;
+    // The attribute half is shared with `cdkd diff` (go-to-k/cdkd#6509), which
+    // plans the same change against the state record.
+    const pendingConfirmation = current['PendingConfirmation'] === 'true';
+    const planned = planSubscriptionAttributes(current, properties, { pendingConfirmation });
+    // A drift revert keeps its own refusal (`update()`), which names the revert.
+    if (planned.kind === 'replace' && pendingConfirmation && !isDriftRevert(context)) {
+      throw markNonRetryable(
+        new ProvisioningError(
+          `Cannot update SNS subscription ${logicalId}: ${planned.reason}, so it must be ` +
+            `re-created, and SNS can neither unsubscribe a subscription still pending ` +
+            `confirmation nor subscribe the same endpoint again with different attributes. ` +
+            `Confirm the subscription, or wait for SNS to expire it (about 3 days), and re-run.`,
+          resourceType,
+          logicalId,
+          physicalId
+        )
+      );
     }
-    return plan;
+    return planned.kind === 'replace' ? { replace: planned.reason } : planned.calls;
   }
 
   /**
@@ -586,7 +568,7 @@ export class SNSSubscriptionProvider implements ResourceProvider {
     // subscription so the resource stays traceable.
     //
     // The premise is deliberately "not destroyed", NOT "no AWS call was
-    // issued" — `ResourceDeleteResult`'s own contract (src/types/resource.ts)
+    // issued" — `ResourceDeleteResult`'s own contract (src/types/resource/results.ts)
     // warns that reading it the second way is a mistake callers build on,
     // since a recursing provider can report `skipped` AFTER deleting other
     // things. Abort is right under the weaker premise too: whatever the
@@ -749,6 +731,22 @@ export class SNSSubscriptionProvider implements ResourceProvider {
       return;
     }
 
+    // go-to-k/cdkd#7371: `Subscribe` hands back the existing subscription, so
+    // a construct renamed (its new logical id created before this old one is
+    // deleted) leaves two records of one subscription ARN. Unsubscribing it
+    // would remove the subscription the surviving record describes.
+    const holder = otherSurvivingRecordsOfType(resourceType, logicalId).find(
+      ([, record]) => record.physicalId === physicalId
+    );
+    if (holder !== undefined) {
+      this.logger.info(
+        mask(
+          safeMsg`SNS subscription ${logicalId}: ${mask(physicalId)} is also held by ${holder[0]} of this stack, so it was left in place`
+        )
+      );
+      return;
+    }
+
     try {
       await this.snsClient.send(
         new UnsubscribeCommand({
@@ -843,14 +841,23 @@ export class SNSSubscriptionProvider implements ResourceProvider {
    * as strings.
    *
    * Returns `RESOURCE_NOT_FOUND` when the subscription is gone
-   * (`NotFoundException`), and `undefined` for the special
-   * "PendingConfirmation" case where the `SubscriptionArn` has not yet been
-   * confirmed and `Attributes` is null.
+   * (`NotFoundException`), or when its topic no longer lists it
+   * (`confirmTopicMembership`, go-to-k/cdkd#6711: SNS keeps answering
+   * `GetSubscriptionAttributes` for a subscription whose topic was deleted),
+   * and `undefined` for the special "PendingConfirmation" case where the
+   * `SubscriptionArn` has not yet been confirmed and `Attributes` is null.
+   *
+   * The membership read is skipped on the capture right after cdkd's own write
+   * (`context.afterOwnWrite`), so an ordinary deploy issues no extra call: the
+   * write just proved the subscription. Every other read (drift, import,
+   * `state refresh-observed`) makes it.
    */
   async readCurrentState(
     physicalId: string,
     _logicalId: string,
-    _resourceType: string
+    _resourceType: string,
+    _properties?: Record<string, unknown>,
+    context?: ReadCurrentStateContext
   ): Promise<Record<string, unknown> | ResourceNotFound | undefined> {
     // The literal "PendingConfirmation" placeholder (issue #1301 — e.g. state
     // adopted via `cdkd import --resource <id>=PendingConfirmation`) is not a
@@ -872,6 +879,17 @@ export class SNSSubscriptionProvider implements ResourceProvider {
       throw err;
     }
     if (!attributes) return undefined;
+
+    const topicArn = attributes['TopicArn'];
+    if (context?.afterOwnWrite !== true && topicArn) {
+      const membership = await confirmTopicMembership(
+        this.snsClient,
+        topicArn,
+        physicalId,
+        attributes
+      );
+      if (membership === 'gone') return RESOURCE_NOT_FOUND;
+    }
 
     const result: Record<string, unknown> = {};
     if (attributes['TopicArn'] !== undefined) result['TopicArn'] = attributes['TopicArn'];

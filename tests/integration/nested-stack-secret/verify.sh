@@ -73,6 +73,12 @@
 #           registered (#3114, then masked `port:***`). Since #3156 the parent's
 #           carry records a whole-value entry for this frame, so the lines are
 #           masked WHOLE (`***`) -- a live signal that the carry certified it.
+#   #6893 - a sub-floor secret in the nested ROW's own `Tags`. The `Child`
+#           row carries `tag:` + a token resolving to 2 characters (`tag:w4`),
+#           which since #6871 reaches every child resource as a stack tag.
+#           The provider's substring carry could not hand it down below
+#           MIN_NEEDLE_LENGTH, so the child persisted `tag:w4`; the parent's
+#           recorder now certifies the frame and the child persists it.
 #
 # THREE deploys, and the third is not decoration. Phases 1-2b only ever reach
 # `NestedStackProvider.create` and a no-op, so the deploy engine's UPDATE call
@@ -352,6 +358,35 @@ if [ "${PIN_SSM_VALUE}" = "${PIN_VALUE}" ] || [ "${PIN_SSM_VALUE}" = "${PIN_JOIN
   echo "FAIL: PIN_SSM_VALUE must differ from PIN_VALUE and PIN_JOIN_VALUE, or another arm's whole-value entry masks it and this arm is vacuous" >&2
   exit 1
 fi
+# The #6893 row-tag frame: an EIGHTH JSON key (`pintag`) the parent's `Child`
+# row embeds in its own `Tags` as a LITERAL frame, `tag:` + token. The row's
+# tags become the child's stack tags (#6871), and below MIN_NEEDLE_LENGTH the
+# provider's substring carry could not hand the frame down, so every child
+# resource persisted `tag:w4`. Kept in sync with the stack's row-tag override
+# and the secret JSON below; its OWN value for the reason PIN_JOIN_VALUE gives.
+PIN_TAG_KEY="cdkd-pintag"
+PIN_TAG_VALUE="w4"
+PIN_TAG_EXPR="{{resolve:secretsmanager:${SECRET_NAME}:SecretString:pintag::}}"
+PIN_TAG_FRAMED_VALUE="tag:${PIN_TAG_VALUE}"
+PIN_TAG_FRAMED_EXPR="tag:${PIN_TAG_EXPR}"
+if [ -z "${PIN_TAG_VALUE}" ] || [ "${#PIN_TAG_VALUE}" -ge 4 ]; then
+  echo "FAIL: PIN_TAG_VALUE must be 1-3 characters, or this arm tests the substring carry (or nothing) instead" >&2
+  exit 1
+fi
+if [ "${PIN_TAG_VALUE}" = "${PIN_VALUE}" ] || [ "${PIN_TAG_VALUE}" = "${PIN_JOIN_VALUE}" ] || [ "${PIN_TAG_VALUE}" = "${PIN_SSM_VALUE}" ]; then
+  echo "FAIL: PIN_TAG_VALUE must differ from the other sub-floor values, or another arm's entry masks it and this arm is vacuous" >&2
+  exit 1
+fi
+# The same arm's SECOND tag, spelled as an `Fn::Join` with the account `Ref`
+# inside the token (the CDK `secretValueFromJson` shape), on a NINTH JSON key.
+PIN_TAG_JOIN_KEY="cdkd-pintagjoin"
+PIN_TAG_JOIN_VALUE="v6"
+PIN_TAG_JOIN_FRAMED_VALUE="tagj:${PIN_TAG_JOIN_VALUE}"
+PIN_TAG_JOIN_FRAMED_EXPR="tagj:{{resolve:secretsmanager:${SECRET_NAME}:SecretString:pintagjoin::}}"
+if [ "${#PIN_TAG_JOIN_VALUE}" -ge 4 ] || [ "${PIN_TAG_JOIN_VALUE}" = "${PIN_TAG_VALUE}" ] || [ "${PIN_TAG_JOIN_VALUE}" = "${PIN_VALUE}" ] || [ "${PIN_TAG_JOIN_VALUE}" = "${PIN_JOIN_VALUE}" ] || [ "${PIN_TAG_JOIN_VALUE}" = "${PIN_SSM_VALUE}" ]; then
+  echo "FAIL: PIN_TAG_JOIN_VALUE must be 1-3 characters and differ from the other sub-floor values" >&2
+  exit 1
+fi
 # The #2291 ROUND-2 arm's EMBEDDING leaf, over the LOSING parameter. Its
 # persisted form must splice HANDOFF_EXPR_A -- not the survivor -- into the
 # connection string, or the desired side (which answers per parameter) never
@@ -411,7 +446,7 @@ esac
 # The pre-existing three are inner-only -- `UNRELATED_LITERAL` legitimately
 # CONTAINS `SECRET_STAGE_VALUE`, which the #2087 assertion above requires, so
 # they must never be compared against each other.
-CDKD_2270_LITERALS="CHILD_PLAIN_OUTPUT_VALUE SHARED_PW_VALUE HANDOFF_PW_VALUE MIXED_PW_VALUE SPANS_PW_VALUE FALL_PW_VALUE FALL_USER_VALUE FALL2_PW_VALUE FALL2_USER_VALUE EMBED_PW_VALUE MULTI_PW_VALUE LIST_PW_VALUE LIST_PUBLIC_VALUE PIN_FRAMED_VALUE PIN_JOIN_FRAMED_VALUE PIN_SSM_FRAMED_VALUE"
+CDKD_2270_LITERALS="CHILD_PLAIN_OUTPUT_VALUE SHARED_PW_VALUE HANDOFF_PW_VALUE MIXED_PW_VALUE SPANS_PW_VALUE FALL_PW_VALUE FALL_USER_VALUE FALL2_PW_VALUE FALL2_USER_VALUE EMBED_PW_VALUE MULTI_PW_VALUE LIST_PW_VALUE LIST_PUBLIC_VALUE PIN_FRAMED_VALUE PIN_JOIN_FRAMED_VALUE PIN_SSM_FRAMED_VALUE PIN_TAG_FRAMED_VALUE PIN_TAG_JOIN_FRAMED_VALUE"
 CDKD_ALL_LITERALS="SECRET_STAGE_VALUE SECURE_PW_VALUE UNRELATED_LITERAL ${CDKD_2270_LITERALS}"
 for mine_name in ${CDKD_2270_LITERALS}; do
   mine="${!mine_name}"
@@ -457,7 +492,7 @@ diag_output() {
   # The BARE 2-character pin is in this regex on purpose, unlike in the FAIL
   # scans: here a false match only withholds diagnostics (the safe direction),
   # while there it would fail a green run on ordinary text.
-  if grep -qE "${SECRET_STAGE_VALUE}|${SECURE_PW_VALUE}|${SHARED_PW_VALUE}|${HANDOFF_PW_VALUE}|${MIXED_PW_VALUE}|${SPANS_PW_VALUE}|${FALL_PW_VALUE}|${FALL_USER_VALUE}|${FALL2_PW_VALUE}|${FALL2_USER_VALUE}|${EMBED_PW_VALUE}|${MULTI_PW_VALUE}|${LIST_PW_VALUE}|${PIN_FRAMED_VALUE}|${PIN_VALUE}|${PIN_JOIN_FRAMED_VALUE}|${PIN_JOIN_VALUE}|${PIN_SSM_FRAMED_VALUE}|${PIN_SSM_VALUE}" <<<"${text}"; then
+  if grep -qE "${SECRET_STAGE_VALUE}|${SECURE_PW_VALUE}|${SHARED_PW_VALUE}|${HANDOFF_PW_VALUE}|${MIXED_PW_VALUE}|${SPANS_PW_VALUE}|${FALL_PW_VALUE}|${FALL_USER_VALUE}|${FALL2_PW_VALUE}|${FALL2_USER_VALUE}|${EMBED_PW_VALUE}|${MULTI_PW_VALUE}|${LIST_PW_VALUE}|${PIN_FRAMED_VALUE}|${PIN_VALUE}|${PIN_JOIN_FRAMED_VALUE}|${PIN_JOIN_VALUE}|${PIN_SSM_FRAMED_VALUE}|${PIN_SSM_VALUE}|${PIN_TAG_FRAMED_VALUE}|${PIN_TAG_VALUE}|${PIN_TAG_JOIN_FRAMED_VALUE}|${PIN_TAG_JOIN_VALUE}" <<<"${text}"; then
     echo "      output: <WITHHELD - it carries a resolved secret, which is itself the bug>" >&2
     return 0
   fi
@@ -555,6 +590,11 @@ assert_child_state_carries_no_plaintext() { # $1 = label, $2 = child state json
     echo "FAIL: ${label}: the child's state.json carries the ssm-framed sub-floor plaintext" >&2
     exit 1
   fi
+  # The #6893 row tag reaches EVERY child resource as a stack tag.
+  if grep -qF "${PIN_TAG_FRAMED_VALUE}" <<<"${scan}" || grep -qF "${PIN_TAG_JOIN_FRAMED_VALUE}" <<<"${scan}"; then
+    echo "FAIL: ${label}: the child's state.json carries a row-tag-framed sub-floor plaintext (issue #6893)" >&2
+    exit 1
+  fi
   echo "    OK: ${label}: no resolved plaintext anywhere else in the child's state.json"
 }
 
@@ -590,7 +630,7 @@ scan_verbose_output() { # scan_verbose_output <label> <text>
   # resolver now masks a sub-floor secret on that line by position (issue
   # #3100), so the exception is gone (issue #3113) and the line itself is
   # asserted masked below.
-  if grep -qE "${SECRET_STAGE_VALUE}|${SECURE_PW_VALUE}|${SHARED_PW_VALUE}|${HANDOFF_PW_VALUE}|${MIXED_PW_VALUE}|${SPANS_PW_VALUE}|${FALL_PW_VALUE}|${FALL_USER_VALUE}|${FALL2_PW_VALUE}|${FALL2_USER_VALUE}|${EMBED_PW_VALUE}|${MULTI_PW_VALUE}|${PIN_FRAMED_VALUE}|${PIN_JOIN_FRAMED_VALUE}|${PIN_SSM_FRAMED_VALUE}" <<<"${text}"; then
+  if grep -qE "${SECRET_STAGE_VALUE}|${SECURE_PW_VALUE}|${SHARED_PW_VALUE}|${HANDOFF_PW_VALUE}|${MIXED_PW_VALUE}|${SPANS_PW_VALUE}|${FALL_PW_VALUE}|${FALL_USER_VALUE}|${FALL2_PW_VALUE}|${FALL2_USER_VALUE}|${EMBED_PW_VALUE}|${MULTI_PW_VALUE}|${PIN_FRAMED_VALUE}|${PIN_JOIN_FRAMED_VALUE}|${PIN_SSM_FRAMED_VALUE}|${PIN_TAG_FRAMED_VALUE}|${PIN_TAG_JOIN_FRAMED_VALUE}" <<<"${text}"; then
     echo "FAIL: ${label}: --verbose printed a resolved secret plaintext" >&2
     exit 1
   fi
@@ -627,6 +667,59 @@ scan_verbose_output() { # scan_verbose_output <label> <text>
     fi
   done
   echo "    OK: ${label}: the parameter debug lines are present, the framed pin's Join line and the child's ssm-framed lines are masked, and no line carries a plaintext"
+}
+
+# THE #7077 ARM. The child's `Piece7077NeverMatches` condition reads a 1-3
+# character piece (`Fn::Select` over `Fn::Split`) of `Mixed7077`, a parameter
+# mixing a secret reference with the parent's `Sep7077` (its default is
+# `PIN_SSM_VALUE`, kept in sync with the stack). The value scan cannot mask
+# that piece; the resolver masks it by provenance. Premises first, so the
+# negative checks cannot pass on a run that never resolved the select.
+# <mode> `child`: the child engine ran, so its lines must be present and
+# masked. `diff`: `cdkd diff --recursive` binds the child's parameters but
+# leaves the condition UNKNOWN (its operand holds a reference the diff never
+# resolves, so it keeps the recorded verdict): the masked binding line must
+# be present. `no-change`: a same-value redeploy, where the parent plans no
+# change and runs no child engine; it must say so. Every mode scans for the
+# piece.
+scan_7077_arm() { # scan_7077_arm <label> <text> <child|diff|no-change>
+  local label="$1" text="$2" mode="$3"
+  if ! grep -qF "Parameter Sep7077: using default value ${PIN_SSM_VALUE}" <<<"${text}"; then
+    echo "FAIL: #7077: ${label}: premise: no 'Parameter Sep7077: using default value ${PIN_SSM_VALUE}' line -- the separator is not the sub-floor pin, so the arm tests nothing" >&2
+    exit 1
+  fi
+  if [ "${mode}" = "diff" ]; then
+    if ! awk 'index($0, "Parameter Mixed7077: using user-provided value ") { n++; if ($0 !~ /Parameter Mixed7077: using user-provided value \*\*\*$/) bad = 1 }
+      END { exit (n == 0 || bad) ? 1 : 0 }' <<<"${text}"; then
+      echo "FAIL: #7077: ${label}: the child's 'Parameter Mixed7077: using user-provided value' lines are absent (the diff did not bind the child) or not masked whole" >&2
+      exit 1
+    fi
+  elif [ "${mode}" = "no-change" ]; then
+    if ! grep -qF 'No changes detected' <<<"${text}"; then
+      echo "FAIL: #7077: ${label}: the same-value redeploy planned a change (no 'No changes detected' line): masking Mixed7077 by provenance must change only what is printed" >&2
+      exit 1
+    fi
+  elif ! grep -qF 'Evaluated condition Piece7077NeverMatches = false' <<<"${text}"; then
+    echo "FAIL: #7077: ${label}: premise: the child never evaluated Piece7077NeverMatches, so its Fn::Select over Mixed7077 was not resolved" >&2
+    exit 1
+  elif ! grep -qF 'Resolved Fn::Select: index *** resolved to ***' <<<"${text}"; then
+    echo "FAIL: #7077: no masked 'Resolved Fn::Select: index *** resolved to ***' line in the ${label} --verbose output -- the piece of Mixed7077 was not masked by provenance" >&2
+    exit 1
+  elif ! awk 'index($0, "Parameter Mixed7077: using user-provided value ") { n++; if ($0 !~ /Parameter Mixed7077: using user-provided value \*\*\*$/) bad = 1 }
+    END { exit (n == 0 || bad) ? 1 : 0 }' <<<"${text}"; then
+    echo "FAIL: #7077: ${label}: the child's 'Parameter Mixed7077: using user-provided value' lines are absent or not masked whole" >&2
+    exit 1
+  fi
+  # Outside every `{{resolve:...}}` span: the piece beside its separator, and
+  # the piece as a quoted Fn::Select / Fn::Split result.
+  local outside
+  outside=$(sed -E 's/\{\{resolve:[^}]*\}\}//g' <<<"${text}")
+  if grep -qF "${PIN_SSM_VALUE}/" <<<"${outside}" \
+    || grep -E 'Resolved Fn::(Select|Split):' <<<"${outside}" | grep -qF "\"${PIN_SSM_VALUE}\""; then
+    echo "FAIL: #7077: the ${label} --verbose output printed the sub-floor piece of Mixed7077 outside a {{resolve:...}} span" >&2
+    exit 1
+  fi
+  echo "    OK: #7077: ${label}: the piece of Mixed7077 is resolved, and every line printing it is masked"
 }
 
 # ONE cleanup handler. A second `trap ... EXIT` would silently REPLACE this one
@@ -715,7 +808,7 @@ cleanup
 # --- Out-of-band secret + SecureString parameter ---------------------------
 echo "==> Creating the secretsmanager secret and the SecureString SSM parameter out of band"
 aws secretsmanager create-secret --name "${SECRET_NAME}" \
-  --secret-string "{\"stage\":\"${SECRET_STAGE_VALUE}\",\"shared\":\"${SHARED_PW_VALUE}\",\"handoff\":\"${HANDOFF_PW_VALUE}\",\"mixed\":\"${MIXED_PW_VALUE}\",\"spans\":\"${SPANS_PW_VALUE}\",\"fall\":\"${FALL_PW_VALUE}\",\"falluser\":\"${FALL_USER_VALUE}\",\"fall2\":\"${FALL2_PW_VALUE}\",\"fall2user\":\"${FALL2_USER_VALUE}\",\"embed\":\"${EMBED_PW_VALUE}\",\"multi\":\"${MULTI_PW_VALUE}\",\"list\":\"${LIST_PW_VALUE}\",\"pin\":\"${PIN_VALUE}\",\"pintwin\":\"${PIN_VALUE}\",\"pinjoin\":\"${PIN_JOIN_VALUE}\"}" \
+  --secret-string "{\"stage\":\"${SECRET_STAGE_VALUE}\",\"shared\":\"${SHARED_PW_VALUE}\",\"handoff\":\"${HANDOFF_PW_VALUE}\",\"mixed\":\"${MIXED_PW_VALUE}\",\"spans\":\"${SPANS_PW_VALUE}\",\"fall\":\"${FALL_PW_VALUE}\",\"falluser\":\"${FALL_USER_VALUE}\",\"fall2\":\"${FALL2_PW_VALUE}\",\"fall2user\":\"${FALL2_USER_VALUE}\",\"embed\":\"${EMBED_PW_VALUE}\",\"multi\":\"${MULTI_PW_VALUE}\",\"list\":\"${LIST_PW_VALUE}\",\"pin\":\"${PIN_VALUE}\",\"pintwin\":\"${PIN_VALUE}\",\"pinjoin\":\"${PIN_JOIN_VALUE}\",\"pintag\":\"${PIN_TAG_VALUE}\",\"pintagjoin\":\"${PIN_TAG_JOIN_VALUE}\"}" \
   --region "${REGION}" >/dev/null
 aws ssm put-parameter --name "${SECURE_PARAM_NAME}" --type SecureString \
   --value "${SECURE_PW_VALUE}" --overwrite --region "${REGION}" >/dev/null
@@ -760,6 +853,7 @@ if [ "${DEPLOY_RC}" -ne 0 ]; then
   exit 1
 fi
 scan_verbose_output "phase 1 deploy" "${DEPLOY_OUT}"
+scan_7077_arm "phase 1 deploy" "${DEPLOY_OUT}" child
 
 CHILD_STATE="$(aws s3 cp "s3://${STATE_BUCKET}/${CHILD_KEY}" - --region "${REGION}")"
 PARENT_STATE="$(aws s3 cp "s3://${STATE_BUCKET}/${PARENT_KEY}" - --region "${REGION}")"
@@ -1324,11 +1418,46 @@ assert_eq "the parent's nested-stack row keeps SubFloorPinSsm as its FRAMED expr
   "$(jq_state "${PARENT_STATE}" '.resources.Child.properties.Parameters.SubFloorPinSsm')" \
   "port:{{resolve:ssm:${PIN_SSM_PARAM_NAME}}}"
 
-if grep -qE "${SECRET_STAGE_VALUE}|${SECURE_PW_VALUE}|${SHARED_PW_VALUE}|${HANDOFF_PW_VALUE}|${MIXED_PW_VALUE}|${SPANS_PW_VALUE}|${FALL_PW_VALUE}|${FALL_USER_VALUE}|${FALL2_PW_VALUE}|${FALL2_USER_VALUE}|${EMBED_PW_VALUE}|${MULTI_PW_VALUE}|${LIST_PW_VALUE}|${PIN_FRAMED_VALUE}|${PIN_JOIN_FRAMED_VALUE}|${PIN_SSM_FRAMED_VALUE}" <<<"${PARENT_STATE}"; then
+if grep -qE "${SECRET_STAGE_VALUE}|${SECURE_PW_VALUE}|${SHARED_PW_VALUE}|${HANDOFF_PW_VALUE}|${MIXED_PW_VALUE}|${SPANS_PW_VALUE}|${FALL_PW_VALUE}|${FALL_USER_VALUE}|${FALL2_PW_VALUE}|${FALL2_USER_VALUE}|${EMBED_PW_VALUE}|${MULTI_PW_VALUE}|${LIST_PW_VALUE}|${PIN_FRAMED_VALUE}|${PIN_JOIN_FRAMED_VALUE}|${PIN_SSM_FRAMED_VALUE}|${PIN_TAG_FRAMED_VALUE}|${PIN_TAG_JOIN_FRAMED_VALUE}" <<<"${PARENT_STATE}"; then
   echo "FAIL: the parent's state.json carries a resolved secret plaintext" >&2
   exit 1
 fi
 echo "    OK: no resolved plaintext in the parent's state.json"
+
+# --- #6893: a sub-floor secret in the nested row's own Tags -----------------
+# The `Child` row's one tag is `tag:` + a token resolving to 2 characters. Since
+# #6871 the provider hands the row's RESOLVED tags to the child as stack tags,
+# and below MIN_NEEDLE_LENGTH its substring carry left `tag:w4` as it was, so
+# every child resource persisted it. The parent's recorder now certifies the
+# literal spelling by position and the provider hands that down instead.
+echo "==> #6893: the row-tag frame reaches the child as its expression"
+assert_eq "premise: the synthesized Child row's first tag is the literal frame" \
+  "$(jq -c '.Resources.Child.Properties.Tags[0]' "${SYNTH_TEMPLATE}")" \
+  "$(jq -cn --arg k "${PIN_TAG_KEY}" --arg v "${PIN_TAG_FRAMED_EXPR}" '{Key: $k, Value: $v}')"
+assert_eq "premise: the synthesized Child row's second tag is an Fn::Join frame with the account Ref inside the token" \
+  "$(jq -r --arg k "${PIN_TAG_JOIN_KEY}" '(.Resources.Child.Properties.Tags | length == 2) and (.Resources.Child.Properties.Tags[1].Key == $k) and (.Resources.Child.Properties.Tags[1].Value["Fn::Join"] | (.[0] == "") and (.[1] | length == 3) and (.[1][0] | startswith("tagj:{{resolve:secretsmanager:")) and (.[1][1] == {"Ref": "AWS::AccountId"}) and (.[1][2] == ":SecretString:pintagjoin::}}"))' "${SYNTH_TEMPLATE}")" "true"
+assert_eq "the parent's nestedStackTags record holds the row tag as its FRAMED expression" \
+  "$(jq_state "${PARENT_STATE}" '.nestedStackTags.Child["cdkd-pintag"] // "<absent>"')" \
+  "${PIN_TAG_FRAMED_EXPR}"
+PIN_TAG_STATE="$(jq_state "${CHILD_STATE}" '(.resources.PinParam.properties.Tags | if type == "array" then (map(select(.Key == "cdkd-pintag"))[0].Value) else .["cdkd-pintag"] end) // "<absent>"')"
+if [ "${PIN_TAG_STATE}" = "${PIN_TAG_FRAMED_VALUE}" ]; then
+  echo "FAIL: PinParam persisted the row tag's framed PLAINTEXT -- the row-tag carry did not reach the child (issue #6893)" >&2
+  exit 1
+fi
+assert_eq "child PinParam persists the row tag as the FRAMED expression" "${PIN_TAG_STATE}" "${PIN_TAG_FRAMED_EXPR}"
+PIN_TAG_JOIN_STATE="$(jq_state "${CHILD_STATE}" '(.resources.PinParam.properties.Tags | if type == "array" then (map(select(.Key == "cdkd-pintagjoin"))[0].Value) else .["cdkd-pintagjoin"] end) // "<absent>"')"
+if [ "${PIN_TAG_JOIN_STATE}" = "${PIN_TAG_JOIN_FRAMED_VALUE}" ]; then
+  echo "FAIL: PinParam persisted the Fn::Join row tag's framed PLAINTEXT (issue #6893)" >&2
+  exit 1
+fi
+assert_eq "child PinParam persists the Fn::Join row tag as the FRAMED expression" "${PIN_TAG_JOIN_STATE}" "${PIN_TAG_JOIN_FRAMED_EXPR}"
+# The child resolves the frame itself, so AWS holds the resolved tag.
+LIVE_PIN_TAG=$(aws ssm list-tags-for-resource --resource-type Parameter --resource-id "${CHILD_PIN_PARAM}" \
+  --region "${REGION}" --query "TagList[?Key=='${PIN_TAG_KEY}'].Value | [0]" --output text)
+assert_eq "the LIVE PinParam carries the row tag's resolved value" "${LIVE_PIN_TAG}" "${PIN_TAG_FRAMED_VALUE}"
+LIVE_PIN_TAG_JOIN=$(aws ssm list-tags-for-resource --resource-type Parameter --resource-id "${CHILD_PIN_PARAM}" \
+  --region "${REGION}" --query "TagList[?Key=='${PIN_TAG_JOIN_KEY}'].Value | [0]" --output text)
+assert_eq "the LIVE PinParam carries the Fn::Join row tag's resolved value" "${LIVE_PIN_TAG_JOIN}" "${PIN_TAG_JOIN_FRAMED_VALUE}"
 
 # --- #2320: an EMBEDDED and a WHOLE-VALUE leaf in ONE resource agree ---------
 # `HandoffMixed` holds `Description: Fn::Sub 'x-${MixedSecretA}'` and
@@ -1851,7 +1980,7 @@ assert_spans_state "${CHILD_STATE}" "after CREATE"
 # the persisted side disagree at a leaf on every run.
 echo "==> Phase 2: a freshly-deployed tree reports NO change"
 set +e
-DIFF_OUT="$(node "${LOCAL_DIST}" diff "${STACK}" --recursive --fail \
+DIFF_OUT="$(node "${LOCAL_DIST}" diff "${STACK}" --recursive --fail --verbose \
   --state-bucket "${STATE_BUCKET}" --region "${REGION}" 2>&1)"
 DIFF_RC=$?
 set -e
@@ -1870,15 +1999,36 @@ if [ "${DIFF_RC}" -ne 0 ]; then
   exit 1
 fi
 echo "    OK: cdkd diff --recursive --fail exited 0"
-if grep -qE "${SECRET_STAGE_VALUE}|${SECURE_PW_VALUE}|${SHARED_PW_VALUE}|${HANDOFF_PW_VALUE}|${MIXED_PW_VALUE}|${SPANS_PW_VALUE}|${FALL_PW_VALUE}|${FALL_USER_VALUE}|${FALL2_PW_VALUE}|${FALL2_USER_VALUE}|${EMBED_PW_VALUE}|${MULTI_PW_VALUE}|${PIN_FRAMED_VALUE}|${PIN_JOIN_FRAMED_VALUE}|${PIN_SSM_FRAMED_VALUE}" <<<"${DIFF_OUT}"; then
+if grep -qE "${SECRET_STAGE_VALUE}|${SECURE_PW_VALUE}|${SHARED_PW_VALUE}|${HANDOFF_PW_VALUE}|${MIXED_PW_VALUE}|${SPANS_PW_VALUE}|${FALL_PW_VALUE}|${FALL_USER_VALUE}|${FALL2_PW_VALUE}|${FALL2_USER_VALUE}|${EMBED_PW_VALUE}|${MULTI_PW_VALUE}|${PIN_FRAMED_VALUE}|${PIN_JOIN_FRAMED_VALUE}|${PIN_SSM_FRAMED_VALUE}|${PIN_TAG_FRAMED_VALUE}|${PIN_TAG_JOIN_FRAMED_VALUE}" <<<"${DIFF_OUT}"; then
   echo "FAIL: the diff output printed a resolved secret plaintext" >&2
   exit 1
 fi
 echo "    OK: the diff printed no resolved plaintext"
+scan_7077_arm "phase 2 diff --recursive" "${DIFF_OUT}" diff
 
 echo "==> Phase 2b: a second deploy is a no-op and does not rewrite the redaction"
-node "${LOCAL_DIST}" deploy "${STACK}" \
-  --state-bucket "${STATE_BUCKET}" --region "${REGION}" --yes
+# `--verbose` and captured for the #7077 arm: a same-value redeploy prints
+# the resolver's lines from its diff pass.
+set +e
+DEPLOY_OUT_2B="$(node "${LOCAL_DIST}" deploy "${STACK}" \
+  --state-bucket "${STATE_BUCKET}" --region "${REGION}" --verbose --yes 2>&1)"
+DEPLOY_RC_2B=$?
+set -e
+if [ "${DEPLOY_RC_2B}" -ne 0 ]; then
+  echo "FAIL: phase 2b deploy exited ${DEPLOY_RC_2B}" >&2
+  diag_output "${DEPLOY_OUT_2B}"
+  exit 1
+fi
+# Not `scan_verbose_output`: a no-op redeploy runs no child engine, so the
+# child's `using user-provided value` / `Resolved Ref to parameter` lines
+# that guard expects never print here. The plaintext scan still runs, and
+# `scan_7077_arm` below asserts the parent's `Sep7077` line, so the capture
+# is not empty.
+if grep -qE "${SECRET_STAGE_VALUE}|${SECURE_PW_VALUE}|${SHARED_PW_VALUE}|${HANDOFF_PW_VALUE}|${MIXED_PW_VALUE}|${SPANS_PW_VALUE}|${FALL_PW_VALUE}|${FALL_USER_VALUE}|${FALL2_PW_VALUE}|${FALL2_USER_VALUE}|${EMBED_PW_VALUE}|${MULTI_PW_VALUE}|${PIN_FRAMED_VALUE}|${PIN_JOIN_FRAMED_VALUE}|${PIN_SSM_FRAMED_VALUE}|${PIN_TAG_FRAMED_VALUE}|${PIN_TAG_JOIN_FRAMED_VALUE}" <<<"${DEPLOY_OUT_2B}"; then
+  echo "FAIL: phase 2b redeploy: --verbose printed a resolved secret plaintext" >&2
+  exit 1
+fi
+scan_7077_arm "phase 2b same-value redeploy" "${DEPLOY_OUT_2B}" no-change
 
 CHILD_STATE2="$(aws s3 cp "s3://${STATE_BUCKET}/${CHILD_KEY}" - --region "${REGION}")"
 assert_eq "child StageParam is STILL the expression after a second deploy" \
@@ -1926,6 +2076,9 @@ if [ "${UPDATE_RC}" -ne 0 ]; then
   diag_output "${UPDATE_OUT}"
   exit 1
 fi
+# The #7077 arm again: the child engine re-runs with Mixed7077 unchanged,
+# through its diff pass and its provisioning pass.
+scan_7077_arm "phase 2c child update" "${UPDATE_OUT}" child
 
 # PROOF THE ARM ACTUALLY RAN, from AWS rather than from the log: if the parent
 # had treated `Child` as NO_CHANGE, the child engine would never have run and
@@ -2079,7 +2232,7 @@ if [ "${PIN_JOIN_STATE3}" = "${PIN_JOIN_FRAMED_VALUE}" ]; then
   exit 1
 fi
 assert_eq "PinJoinParam is STILL the framed expression after the UPDATE" "${PIN_JOIN_STATE3}" "${PIN_JOIN_FRAMED_EXPR}"
-if grep -qE "${SECRET_STAGE_VALUE}|${SECURE_PW_VALUE}|${SHARED_PW_VALUE}|${HANDOFF_PW_VALUE}|${MIXED_PW_VALUE}|${SPANS_PW_VALUE}|${FALL_PW_VALUE}|${FALL_USER_VALUE}|${FALL2_PW_VALUE}|${FALL2_USER_VALUE}|${EMBED_PW_VALUE}|${MULTI_PW_VALUE}|${PIN_FRAMED_VALUE}|${PIN_JOIN_FRAMED_VALUE}|${PIN_SSM_FRAMED_VALUE}" <<<"${PARENT_STATE3}"; then
+if grep -qE "${SECRET_STAGE_VALUE}|${SECURE_PW_VALUE}|${SHARED_PW_VALUE}|${HANDOFF_PW_VALUE}|${MIXED_PW_VALUE}|${SPANS_PW_VALUE}|${FALL_PW_VALUE}|${FALL_USER_VALUE}|${FALL2_PW_VALUE}|${FALL2_USER_VALUE}|${EMBED_PW_VALUE}|${MULTI_PW_VALUE}|${PIN_FRAMED_VALUE}|${PIN_JOIN_FRAMED_VALUE}|${PIN_SSM_FRAMED_VALUE}|${PIN_TAG_FRAMED_VALUE}|${PIN_TAG_JOIN_FRAMED_VALUE}" <<<"${PARENT_STATE3}"; then
   echo "FAIL: the parent's state.json carries a resolved secret plaintext after the update" >&2
   exit 1
 fi

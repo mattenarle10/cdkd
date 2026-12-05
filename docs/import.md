@@ -138,7 +138,17 @@ cdkd import MyStack --migrate-from-cloudformation LegacyCfnStackName --yes
 1. cdkd reads every logical ID and physical id from the CloudFormation stack
    with `DescribeStackResources`. A `--resource` value you pass takes
    precedence over CloudFormation's.
-2. cdkd adopts each resource by that physical id.
+2. cdkd reads the template CloudFormation last deployed with `GetTemplate`,
+   and takes each resource's properties from it (see
+   [Code you changed after the last `cdk deploy`](#code-you-changed-after-the-last-cdk-deploy)).
+   It adopts each resource by its physical id, including one your code
+   removed after that deploy. cdkd checks the resources of the stack and of
+   every nested stack, before reading them in AWS and again before writing
+   state: one missing a property its type requires, or declaring one its type
+   does not have, stops the run before any state is written (with one
+   exception in step 5), as CloudFormation refuses such a template. A
+   condition that reads a nested stack's parameter, or the stack name, is
+   left to the next deploy, which decides it.
 3. cdkd updates the CloudFormation stack so that every resource has
    `DeletionPolicy: Retain` and `UpdateReplacePolicy: Retain`.
 4. When that update completed, cdkd reads the ids again. If a root resource's
@@ -148,7 +158,10 @@ cdkd import MyStack --migrate-from-cloudformation LegacyCfnStackName --yes
    warns with both counts.
 5. cdkd writes state: the root stack first, then each nested stack. A nested
    stack's replaced resource is adopted by its new id when that nested stack is
-   written; one it can no longer import stops the run there.
+   written; one it can no longer import stops the run there. So does a
+   nested stack resource whose properties fail the step 2 check only once
+   recorded from your code instead of the deployed template (a resource it
+   references, which your code removed, could not be imported).
 6. cdkd deletes the CloudFormation stack. Every resource is retained, so
    CloudFormation deletes none of them.
 
@@ -162,6 +175,112 @@ it yourself once you no longer need it.
 
 cdkd holds the stack lock from before the update through the retirement, so a
 concurrent `cdkd deploy` cannot run in between.
+
+### Code you changed after the last `cdk deploy`
+
+The update in step 3 keeps the template CloudFormation last deployed, so AWS
+keeps that configuration. State records each resource's properties from that
+deployed template, not from your current code. A change you made after the last
+`cdk deploy` then shows in the next `cdkd diff`, and `cdkd deploy` applies it,
+as the next `cdk deploy` would have.
+
+cdkd keeps the properties from your current code instead, and warns naming the
+resource, when the deployed ones cannot be resolved against your current
+template:
+
+| Case | Example |
+| --- | --- |
+| They reference something your template no longer declares | A renamed sibling resource, or a changed legacy asset parameter |
+| They reference a sibling whose type changed | A `Ref` to a logical ID you moved to another type |
+| They read another stack's value your code no longer reads | An `Fn::ImportValue` of an export the producer dropped |
+| They use a condition or mapping your template defines differently | A `Conditions` entry you edited |
+| The resource's type changed | A logical ID now used by another type |
+| Your code spells a dynamic reference where the deployed template held a value | A `{{resolve:secretsmanager:...}}` replacing a pasted-in literal |
+| Your code reads a `NoEcho` parameter or attribute where the deployed template held a literal value | A `Ref` to a `NoEcho` parameter replacing a pasted-in literal |
+
+For such a resource, `cdkd diff` does not show your change. Compare the
+resource in AWS with your template before you rely on the record.
+
+For the `NoEcho` row, cdkd treats every attribute of a custom resource and
+every output of a nested stack as possibly `NoEcho`. A deployed literal your
+template still spells somewhere does not count. A key you deleted, or a list
+element you removed (an IAM policy statement, say), in the same change that adds
+a `NoEcho` read beside it cannot be told apart from a renamed key or a moved
+element, so that resource keeps its synthesized properties too.
+
+In a nested stack, a parameter the parent's nested stack resource fills from a
+`NoEcho` parameter, a dynamic reference, or an attribute that may be `NoEcho`
+counts as a `NoEcho` parameter for this row and for the masked id of a removed
+resource below. Where a resource reads one, state holds `***` only when the
+parent fills it from a `NoEcho` parameter (or from an attribute echoing one,
+such as an SSM parameter's `Value`), as `cdkd deploy` writes it.
+
+A resource your code added after the last deploy has nothing in the deployed
+template, so it records your current properties, as before.
+
+A nested stack row records its deployed `TemplateURL` too. When your code
+changed the nested stack after the last deploy, the row shows as an update in
+the next `cdkd diff`, and `cdkd deploy` runs the nested stack, as the next
+`cdk deploy` would have. Pass `--recursive` to `cdkd diff` to see the nested
+stack's own changes.
+
+#### A resource your code removed after the last `cdk deploy`
+
+The CloudFormation stack still holds such a resource, and the next `cdk deploy`
+would have deleted it. The migration adopts it too, from the deployed
+template: its properties, `DependsOn`, `DeletionPolicy` and
+`UpdateReplacePolicy` as last deployed, read before cdkd adds its Retain
+policies (a nested stack's too). The import plan marks it:
+
+```text
+  ✓ OldTopic (AWS::SNS::Topic) (arn:aws:sns:...:old) — removed from the code after the last 'cdk deploy': the next 'cdkd deploy' deletes it
+```
+
+| Its deployed `DeletionPolicy` | Next `cdkd diff` | Next `cdkd deploy` |
+| --- | --- | --- |
+| None, `Delete` or `Snapshot` | `[-]` | Deletes it from AWS |
+| `Retain` or `RetainExceptOnCreate` | `[-] ... [orphan: its DeletionPolicy keeps it in AWS]` | Removes it from state and keeps it in AWS |
+
+A resource whose deployed properties referenced it records those properties
+too, so the deploy updates that resource before it deletes the removed one.
+
+cdkd cannot adopt such a resource when its deployed properties cannot be
+resolved against your current template (the cases in the table above), when
+its type cannot be imported, or when its import fails. The same applies to one
+whose deployed properties reference such a resource. cdkd then warns before
+the confirmation, naming the resource, its type and its physical id (`***` when
+its name is read from a dynamic reference, a `NoEcho` parameter, or an
+attribute that may be `NoEcho`: any custom resource's attribute or nested
+stack's output, so such a resource's id is masked even when the attribute is
+not secret); a nested stack's are warned when that nested stack is written, after
+the confirmation.
+If you continue, it stays in AWS and neither tool manages it. The last line of
+the run then says how many resources were left that way instead of claiming
+that cdkd manages every resource.
+
+When your code renamed a resource, or moved it between the stack and a nested
+stack, and the import finds the same AWS resource under the new logical ID
+(with `--resource`, or by its name), cdkd records it once, under the new ID,
+and the next deploy does not delete it. If the record written first cannot be
+corrected, the run fails before it deletes the CloudFormation stack and names
+the record to remove with `cdkd state orphan`.
+
+A re-run (`--force`) over a stack an earlier run already gave the Retain
+policies cannot tell those from yours. Such a resource records `Retain`, so the
+next deploy keeps it in AWS and drops it from state, and cdkd warns, naming it:
+delete it yourself if its own `DeletionPolicy` would have deleted it.
+
+The plain `cdkd import --dry-run` preview does not list such a resource: only
+the migration adopts it.
+
+The deployed template holds only each resource's own tags; CloudFormation added
+the stack's tags to the resources. State records each taggable resource with
+the tags the CloudFormation stack holds merged in. A nested stack's resources
+get those plus the nested stack resource's own `Tags` as last deployed; a tag
+whose value CloudFormation resolved (a `Ref` to a `NoEcho` parameter, a dynamic
+reference) is not recorded, so no secret reaches state, and the next deploy
+re-sends it. A [stack tag](cli-deploy.md#stack-tags) your code changed after
+the last deploy then shows in the next `cdkd diff`, as any other change does.
 
 ### If the migration stops partway
 
@@ -185,7 +304,7 @@ If the run stops before step 5, cdkd has written no state.
   the old physical id, which is retained and managed by neither tool.
 
 If the run stops during step 5 because a nested stack's replaced resource could
-not be imported, the root stack's state and every nested stack written before
+not be imported, or one of its resources failed the step 2 check, the root stack's state and every nested stack written before
 it are saved, the rest are not, and the CloudFormation stack is not deleted.
 Run the same command again with `--force`, which is needed because state now
 exists.
@@ -346,6 +465,10 @@ same name must use `--resource`. cdkd cannot find resources by the
 `aws:cdk:path` tag, because AWS resources do not carry it: CloudFormation
 keeps the construct path in template metadata.
 
+A resource that names another by `Ref` is looked up after it. Once the other
+resource is imported, its `Ref` value replaces the reference, so a Route 53
+record finds the hosted zone imported in the same run.
+
 [How the lookups can fall short](import-reference.md#how-the-lookups-can-fall-short)
 covers a missing permission and a name built from the account or region.
 
@@ -391,6 +514,15 @@ What orphaning leaves you with depends on how you imported:
 Run `cdkd diff MyStack` before the first deploy. A property that differs
 between AWS and the template shows as a change the next `cdkd deploy` applies,
 and a resource you did not import shows as `to create`.
+
+Each taggable resource is recorded with the stack's
+[stack tags](cli-deploy.md#stack-tags) merged in, as `cdkd deploy` applies them,
+so the first deploy does not re-send tags the resource already holds. cdkd
+does not check that AWS holds them: a resource made by hand, or deployed by a
+cdkd that did not apply stack tags, records tags it lacks, and `cdkd diff` does
+not show them (`cdkd drift` does). A migration records the tags the
+CloudFormation stack holds instead (see
+[above](#code-you-changed-after-the-last-cdk-deploy)).
 [After an import](import-after.md) covers the less common cases.
 
 An import that adopts the physical id the record already holds keeps the
@@ -481,32 +613,37 @@ with no `--resource`, or with `--auto`.
 | --- | --- |
 | ACM | `AWS::CertificateManager::Certificate` |
 | API Gateway v2 | `AWS::ApiGatewayV2::Api` |
+| AppConfig | `AWS::AppConfig::Environment` (explicit `--resource <id>=<ApplicationId>\|<EnvironmentId>` only) |
 | AppSync | `AWS::AppSync::GraphQLApi` |
+| Auto Scaling | `AWS::AutoScaling::AutoScalingGroup` (by `AutoScalingGroupName`; a group without one needs `--resource <id>=<groupName>`) |
 | Bedrock AgentCore | `AWS::BedrockAgentCore::Browser`, `AWS::BedrockAgentCore::CodeInterpreter` |
 | Budgets | `AWS::Budgets::Budget` |
 | CloudFront | `AWS::CloudFront::Distribution` |
 | CloudTrail | `AWS::CloudTrail::Trail` |
-| CloudWatch, Logs | `AWS::CloudWatch::Alarm`, `AWS::Logs::LogGroup` |
+| CloudWatch, Logs | `AWS::CloudWatch::Alarm`, `AWS::Logs::Delivery`, `AWS::Logs::DeliveryDestination`, `AWS::Logs::DeliverySource`, `AWS::Logs::LogGroup` |
 | CodeBuild, CodeCommit | `AWS::CodeBuild::Project`, `AWS::CodeCommit::Repository` |
 | Cognito | `AWS::Cognito::UserPool` |
+| Connect | `AWS::Connect::Instance` (by `InstanceAlias`, which is unique per account and region; otherwise `--resource <id>=<instanceArn>`) |
 | DLM | `AWS::DLM::LifecyclePolicy` |
 | DocumentDB | `AWS::DocDB::DBInstance`, `AWS::DocDB::DBCluster`, `AWS::DocDB::DBSubnetGroup` |
 | DynamoDB | `AWS::DynamoDB::Table`, `AWS::DynamoDB::GlobalTable` |
-| EC2 | `AWS::EC2::VPC`, `AWS::EC2::Subnet`, `AWS::EC2::SecurityGroup`, `AWS::EC2::NatGateway`, `AWS::EC2::EIP`, `AWS::EC2::InternetGateway`, `AWS::EC2::RouteTable`, `AWS::EC2::NetworkAcl`, `AWS::EC2::Instance` |
+| EC2 | `AWS::EC2::VPC`, `AWS::EC2::Subnet`, `AWS::EC2::SecurityGroup`, `AWS::EC2::NatGateway`, `AWS::EC2::EIP`, `AWS::EC2::InternetGateway`, `AWS::EC2::RouteTable`, `AWS::EC2::NetworkAcl`, `AWS::EC2::Instance`, `AWS::EC2::VPCEndpoint` |
 | ECR, ECS | `AWS::ECR::Repository`, `AWS::ECS::Cluster`, `AWS::ECS::Service`, `AWS::ECS::TaskDefinition` |
 | EFS, FSx | `AWS::EFS::FileSystem`, `AWS::EFS::AccessPoint`, `AWS::FSx::FileSystem` |
 | ElastiCache | `AWS::ElastiCache::CacheCluster`, `AWS::ElastiCache::SubnetGroup` |
 | ELB v2 | `AWS::ElasticLoadBalancingV2::LoadBalancer`, `AWS::ElasticLoadBalancingV2::TargetGroup` |
 | EMR | `AWS::EMR::Cluster` |
-| EventBridge, Pipes | `AWS::Events::EventBus`, `AWS::Events::Rule`, `AWS::Pipes::Pipe` |
+| EventBridge, Pipes | `AWS::Events::EventBus`, `AWS::Events::Rule`, `AWS::Events::Archive` (by `ArchiveName`; an archive without one needs `--resource <id>=<archiveName>`, since archives carry no tags), `AWS::Pipes::Pipe` |
+| GameLift | `AWS::GameLift::GameServerGroup` (by `GameServerGroupName`, which is unique per account and region; otherwise `--resource <id>=<groupArn>`) |
 | Glue | `AWS::Glue::Database`, `AWS::Glue::Table`, `AWS::Glue::Job`, `AWS::Glue::Crawler`, `AWS::Glue::Connection`, `AWS::Glue::Trigger`, `AWS::Glue::Workflow`, `AWS::Glue::SecurityConfiguration` |
 | IAM | `AWS::IAM::Role`, `AWS::IAM::ManagedPolicy`, `AWS::IAM::InstanceProfile`, `AWS::IAM::User`, `AWS::IAM::Group` |
 | Kinesis, Firehose | `AWS::Kinesis::Stream`, `AWS::Kinesis::StreamConsumer`, `AWS::KinesisFirehose::DeliveryStream` |
 | KMS | `AWS::KMS::Key`, `AWS::KMS::Alias` |
 | Lambda | `AWS::Lambda::Function`, `AWS::Lambda::LayerVersion` |
+| Lightsail | `AWS::Lightsail::Alarm` (by `AlarmName`) |
 | Neptune | `AWS::Neptune::DBInstance`, `AWS::Neptune::DBCluster`, `AWS::Neptune::DBSubnetGroup` |
 | RDS | `AWS::RDS::DBInstance`, `AWS::RDS::DBCluster`, `AWS::RDS::DBProxy`, `AWS::RDS::DBProxyEndpoint`, `AWS::RDS::DBSubnetGroup` |
-| Route 53 | `AWS::Route53::HostedZone` |
+| Route 53 | `AWS::Route53::HostedZone`, `AWS::Route53::RecordSet` and `AWS::Route53::RecordSetGroup` (by zone, `Name`, `Type` and `SetIdentifier`, each record verified live; the zone may be imported in the same run) |
 | S3 | `AWS::S3::Bucket`, `AWS::S3Express::DirectoryBucket`, `AWS::S3Tables::TableBucket`, `AWS::S3Vectors::VectorBucket` |
 | Secrets Manager, SSM | `AWS::SecretsManager::Secret`, `AWS::SSM::Parameter` |
 | Service Discovery | `AWS::ServiceDiscovery::Service`, `AWS::ServiceDiscovery::PrivateDnsNamespace`, `AWS::ServiceDiscovery::HttpNamespace`, `AWS::ServiceDiscovery::PublicDnsNamespace` |
@@ -526,21 +663,20 @@ of the same name.
 
 | Service | Types |
 | --- | --- |
-| API Gateway | `AWS::ApiGateway::Account`, `AWS::ApiGateway::Authorizer`, `AWS::ApiGateway::Deployment`, `AWS::ApiGateway::Method`, `AWS::ApiGateway::Resource`, `AWS::ApiGateway::Stage` |
+| API Gateway | `AWS::ApiGateway::Account`, `AWS::ApiGateway::Authorizer`, `AWS::ApiGateway::Deployment`, `AWS::ApiGateway::Method`, `AWS::ApiGateway::Resource`, `AWS::ApiGateway::RestApi`, `AWS::ApiGateway::Stage` |
 | API Gateway v2 | `AWS::ApiGatewayV2::Authorizer`, `AWS::ApiGatewayV2::Integration`, `AWS::ApiGatewayV2::Route`, `AWS::ApiGatewayV2::Stage` |
 | AppSync | `AWS::AppSync::ApiKey`, `AWS::AppSync::DataSource`, `AWS::AppSync::GraphQLSchema`, `AWS::AppSync::Resolver` |
 | Bedrock AgentCore | `AWS::BedrockAgentCore::Evaluator`, `AWS::BedrockAgentCore::Runtime` |
-| CloudFormation | `AWS::CloudFormation::CustomResource`, `AWS::CloudFormation::WaitConditionHandle` |
+| CloudFormation | `AWS::CloudFormation::CustomResource`, `AWS::CloudFormation::WaitCondition`, `AWS::CloudFormation::WaitConditionHandle` |
 | CloudFront | `AWS::CloudFront::CloudFrontOriginAccessIdentity`, `AWS::CloudFront::OriginAccessControl` |
 | CloudWatch | `AWS::CloudWatch::AnomalyDetector` |
-| EC2 | `AWS::EC2::NetworkAclEntry`, `AWS::EC2::Route`, `AWS::EC2::SecurityGroupIngress`, `AWS::EC2::SubnetNetworkAclAssociation`, `AWS::EC2::SubnetRouteTableAssociation`, `AWS::EC2::VPCGatewayAttachment` |
+| EC2 | `AWS::EC2::NetworkAclEntry`, `AWS::EC2::Route`, `AWS::EC2::SecurityGroupIngress`, `AWS::EC2::SubnetNetworkAclAssociation`, `AWS::EC2::SubnetRouteTableAssociation`, `AWS::EC2::VPCGatewayAttachment`, `AWS::EC2::VPNGatewayRoutePropagation` |
 | EFS | `AWS::EFS::MountTarget` |
-| ELB v2 | `AWS::ElasticLoadBalancingV2::Listener` |
+| ELB v2 | `AWS::ElasticLoadBalancingV2::Listener`, `AWS::ElasticLoadBalancingV2::ListenerCertificate` |
 | EventBridge Scheduler | `AWS::Scheduler::Schedule` |
 | IAM | `AWS::IAM::AccessKey`, `AWS::IAM::Policy`, `AWS::IAM::UserToGroupAddition` |
 | Lambda | `AWS::Lambda::EventInvokeConfig`, `AWS::Lambda::EventSourceMapping`, `AWS::Lambda::MicrovmImage`, `AWS::Lambda::NetworkConnector`, `AWS::Lambda::Permission`, `AWS::Lambda::Url`, `AWS::Lambda::WebFunctionEndpoint`, `AWS::Lambda::WebFunctionRevision` |
 | RDS | `AWS::RDS::DBProxyTargetGroup` |
-| Route 53 | `AWS::Route53::RecordSet` |
 | S3 | `AWS::S3::BucketPolicy` |
 | S3 Tables | `AWS::S3Tables::Namespace`, `AWS::S3Tables::Table` |
 | SNS, SQS | `AWS::SNS::Subscription`, `AWS::SNS::TopicPolicy`, `AWS::SQS::QueuePolicy` |
@@ -552,7 +688,6 @@ The plan reports these types as `unsupported` and skips them.
 | Resource type | Why |
 | --- | --- |
 | `AWS::CloudFormation::Stack` | A plain import cannot adopt a nested stack. Use `--migrate-from-cloudformation`, which walks the tree. |
-| `AWS::AutoScaling::AutoScalingGroup` | cdkd can create, update, delete and detect drift on the type, but cannot import it. |
 | `AWS::EMR::InstanceGroupConfig`, `AWS::EMR::InstanceFleetConfig` | Each is part of a cluster and has no name of its own. |
 
 ## Related

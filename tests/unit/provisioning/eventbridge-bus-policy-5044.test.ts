@@ -32,7 +32,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: mockWarn,
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return { getLogger: () => ({ child: () => childLogger }) };
 });
@@ -114,6 +114,35 @@ describe('EventBridgeBusProvider Policy (issue #5044)', () => {
       await provider.create('Bus', TYPE, { Name: NAME, Policy: doc });
 
       expect(putPermissionInputs()).toEqual([{ EventBusName: NAME, Policy: doc }]);
+    });
+
+    // go-to-k/cdkd#7428: a principal IAM has not propagated yet is refused for
+    // seconds. PutPermission alone is retried, so the bus is created once.
+    it('retries PutPermission refused for a not-yet-propagated principal, creating the bus once', async () => {
+      let puts = 0;
+      mockSend.mockImplementation((cmd: unknown) => {
+        if (cmd instanceof CreateEventBusCommand) return Promise.resolve({ EventBusArn: BUS_ARN });
+        if (cmd instanceof PutPermissionCommand) {
+          puts += 1;
+          if (puts === 1) {
+            return Promise.reject(
+              Object.assign(new Error('Policy contains an invalid principal'), {
+                name: 'ValidationException',
+              })
+            );
+          }
+        }
+        return Promise.resolve({});
+      });
+
+      const result = await provider.create('Bus', TYPE, { Name: NAME, Policy: policy('s') });
+
+      expect(result.physicalId).toBe(NAME);
+      expect(commandNames()).toEqual([
+        'CreateEventBusCommand',
+        'PutPermissionCommand',
+        'PutPermissionCommand',
+      ]);
     });
 
     it('sends no PutPermission when no Policy is declared', async () => {

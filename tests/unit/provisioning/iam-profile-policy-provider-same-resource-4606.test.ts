@@ -61,6 +61,12 @@ import type { RollbackExecutorContext } from '../../../src/deployment/rollback-e
 import { withPrintingSecrets } from '../../../src/deployment/resource-secrets-scope.js';
 import { recordLogOnlyValue, SECRET_MASK } from '../../../src/deployment/secret-redaction.js';
 import { currentLogLineMasker } from '../../../src/utils/log-line-masker.js';
+import { guardReadRetryDelays } from '../../../src/deployment/guard-read-retry.js';
+
+// go-to-k/cdkd#7269: a throttled identity read is retried; no real waits.
+beforeEach(() => {
+  guardReadRetryDelays.sleep = async () => {};
+});
 
 const CTX = { expectedRegion: 'us-east-1' };
 const ACCOUNT = '123456789012';
@@ -715,14 +721,16 @@ describe.each(KINDS)('delete of a journaled $type already gone (go-to-k/cdkd#460
     expect(mockSend.mock.calls.some(([c]) => K.isDelete(c))).toBe(true);
 
     // Without the flag it is the quiet debug line; in another region, refused.
+    // A record's own delete passes its bag: a managed policy detaches only the
+    // principals it declares (go-to-k/cdkd#7117), here the one IAM lists.
     providerLogger.info.mockClear();
     providerLogger.debug.mockClear();
-    await provider.delete('Orphan', pid, K.type, {}, { expectedRegion: 'us-east-1' });
+    await provider.delete('Orphan', pid, K.type, K.props, { expectedRegion: 'us-east-1' });
     expect(providerLogger.info).not.toHaveBeenCalled();
     expect(skipDebugLines()).toBe(1);
     clientRegion.value = 'eu-west-1';
     await expect(
-      provider.delete('Orphan', pid, K.type, {}, { expectedRegion: 'us-east-1' })
+      provider.delete('Orphan', pid, K.type, K.props, { expectedRegion: 'us-east-1' })
     ).rejects.toThrow(/does not match stack state region us-east-1/);
   });
 

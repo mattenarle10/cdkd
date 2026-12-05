@@ -86,6 +86,11 @@ Stack MyStack:
 - `[~]` marks a resource the deploy would update. Each changed property is
   listed under it with its old and new value.
 - `[-]` marks a resource the deploy would delete.
+- `[-] ... [orphan: its DeletionPolicy keeps it in AWS]` marks a removed
+  resource whose `DeletionPolicy` is `Retain` or `RetainExceptOnCreate`
+  (`RemovalPolicy.RETAIN` / `RETAIN_ON_UPDATE_OR_DELETE` in CDK). The deploy
+  stops managing it and leaves it in AWS. The totals count it under a separate
+  `to orphan` term, for example `0 to create, 1 to update, 1 to delete, 2 to orphan`.
 
 Resources that would not change are not listed. A stack with nothing to do
 prints one line and no block:
@@ -101,6 +106,27 @@ deploy will treat that property.
 
 - `[requires replacement]`: AWS cannot change this property in place, so the
   deploy replaces the whole resource.
+- `[requires replacement: <reason>; deleted, then created again]`: printed
+  under the resource line rather than a property. The change looks like an
+  update, but the deploy deletes the resource and creates it again. An SNS
+  subscription is replaced this way when its `FilterPolicy` and
+  `FilterPolicyScope` change in one deploy, or when its `SubscriptionRoleArn`
+  is removed (a removed `DeliveryPolicy` or `ReplayPolicy` is cleared in
+  place). The subscription gets a
+  new ARN, messages published in between are not delivered, and an email or
+  HTTP(S) endpoint has to confirm the subscription again. A Route 53 record
+  set is replaced this way when its `Name` changes: the old record is deleted
+  and the new one created in one change batch. A `Type` or `SetIdentifier`
+  change uses the same batch but is shown as an update, as CloudFormation
+  shows it, since the name keeps resolving throughout. An IAM role or managed
+  policy is replaced this way when an earlier deploy named it with the
+  stack-name prefix and this one does not; there the line reads `created
+  under the new name, then the old one deleted`, since the new copy is created
+  first. See
+  [Names prefixed with the stack name](#names-prefixed-with-the-stack-name).
+  Since the old resource is gone before the deploy succeeds, the line ends
+  `— a failed deploy's rollback does not restore what AWS held for it beyond
+  its recorded properties`.
 - `(known after deploy)`: the new value refers to a resource this deploy will
   create, so the value does not exist yet.
 - `[metadata only, no AWS API call]`: a `DeletionPolicy` or
@@ -127,6 +153,11 @@ before. They refer to another resource, and that resource is changing.
   resource it reads records (that resource was replaced or updated in an
   earlier deploy). The deploy sends the update when the value it reads now
   differs.
+- `[reads a resource this deploy changes]`: the property's own text changed
+  too, and it also reads a resource that is being replaced or updated. Its
+  `new:` side is the template value marked `(known after deploy)`, because the
+  value it reads is known only once that resource has changed. Its `old:` side
+  is the recorded value in full.
 - `[may require replacement]`: appears on a propagated line when the property
   cannot change in place. If the value it reads moves, the deploy replaces
   this resource.
@@ -189,6 +220,53 @@ resource still exists under the recorded physical ID, and that no other cdkd
 stack claims it. If another stack does claim it, the diff reports the problem
 under `Blocking` and exits `3`.
 
+### An old resource an earlier deploy replaced
+
+```text
+0 to create, 0 to update, 0 to delete
+1 old resource(s) an earlier deploy replaced, to delete: Role1ABCC5F0 (AWS::IAM::Role)
+```
+
+A replacement creates the new resource first and deletes the old one after the
+deploy succeeds. When that deploy fails first (under `--no-rollback`), or the
+delete fails, cdkd keeps the old resource in state, and the next deploy deletes
+it, even when nothing else changed. The diff names each such resource on this
+line. It counts for `--fail` and for `--fail-on=destructive`
+(`will be destroyed`), and `cdkd deploy --require-approval=destructive` or
+`any-change` asks before deleting it. A resource the stack holds again (a
+rollback took it back) is dropped from state without a delete, so it is not
+listed. A nested stack's old copies are deleted by a deploy that runs that
+nested stack, so the diff lists them only when the deploy runs it (its row is
+created or changes a property) or removes it, which deletes them with it. An
+old copy a deploy could not delete keeps its nested stack's row changed (its
+record counts it pending), so the next deploy runs that nested stack, and the
+diff lists it, until the delete succeeds.
+
+### Names prefixed with the stack name
+
+```text
+  [~] NamedRole (AWS::IAM::Role)
+      [requires replacement: its name drops the stack-name prefix an earlier --prefix-user-supplied-names deploy gave it; created under the new name first, the old one deleted once the deploy succeeds, or kept under UpdateReplacePolicy: Retain]
+```
+
+A stack deployed with `--prefix-user-supplied-names`, or with a cdkd older
+than v0.94.0, holds `MyStack-my-role` for a role you named `my-role`. A deploy
+without the flag renames such an IAM role or managed policy when it updates
+it: it creates `my-role` first and deletes `MyStack-my-role` once every other
+change succeeded, as CloudFormation replaces a renamed resource. The diff
+previews the same naming as the deploy, so each such row shows as a
+replacement, counts for `--fail-on=destructive` and is listed in `--json`'s
+`destructiveChanges`. Its readers show as updated, since the name they read
+changes.
+
+Pass `--prefix-user-supplied-names` to preview the deploy that keeps the
+prefix: it shows the opposite rename for a role or policy recorded under the
+bare name. `cdkd diff` reads `CDKD_PREFIX_USER_SUPPLIED_NAMES=true` and
+`cdk.json` `context.cdkd.prefixUserSuppliedNames` too, as `cdkd deploy` does.
+A prefixed resource the deploy does not change is not renamed, and the other
+types keep their prefixed name. See
+[cdkd deploy: names prefixed before v0.94.0](cli-deploy-tuning-name-migration.md).
+
 ### `(moved to ...)`: a rename `cdkd refactor` would keep
 
 ```text
@@ -200,7 +278,11 @@ same type and the same properties, so it is most likely the same resource
 renamed or moved. A deploy would delete it and create a new one;
 [`cdkd refactor`](cli-refactor.md) keeps it instead. The note appears only
 when the pair is unambiguous: one removal and one addition match each other
-and nothing else. A move between stacks is noted when both stacks are in the
+and nothing else. A pair whose added side references a resource the deploy
+changes gets no note: as in `cdk refactor`, that is a new resource. A CDK
+`fn.currentVersion` after a code change and an API Gateway deployment after a
+method change both get a new logical ID while their own properties stay the
+same. A move between stacks is noted when both stacks are in the
 diff (`cdkd diff OldStack NewStack`, or `--all`), deploy to the same account
 and region, and already have cdkd state: `cdkd refactor` never moves a
 resource into a stack that was never deployed. A nested stack's rows get no
@@ -248,6 +330,7 @@ Running the diff again does not clear exit `3`. One of these has to be fixed:
 | Condition | What to do |
 | --- | --- |
 | A resource to adopt from a rollback is claimed by another cdkd stack | Remove it from the stack that should not own it. |
+| The resource holding the name of one to adopt from a rollback is not the one cdkd created | Adopt it with `cdkd import` if it belongs in this stack; otherwise free the name. |
 | Part of the state record cannot be read | Repair the state record. |
 | The record of a resource to adopt from a rollback is damaged | Repair the state record. |
 | A resource's `Type` changes to or from `AWS::CloudFormation::Stack` | Give the new resource a different logical ID, or remove it in one deploy and add the replacement in the next. |
@@ -288,10 +371,15 @@ The full rules are in
 | `--json` | off | Emit the diff as JSON. See [cdkd diff: JSON output](cli-diff-json.md). |
 | `--use-cdk-bootstrap-assets` | off | Compare against the CDK bootstrap asset destinations verbatim, skipping cdkd's asset-storage redirection. |
 | `--no-cfn-fallback` | fallback on | Do not fall back to CloudFormation when a cross-stack reference is missing from cdkd state. See [`--no-cfn-fallback` (deploy / diff)](cli-deploy-safety-ci-flags.md#no-cfn-fallback-deploy-diff). |
-| `--region <region>` | AWS profile / `AWS_REGION` | Deprecated, still honored. Prefer `AWS_REGION` or your AWS profile. |
+| `--update-policy`, `--no-update-policy` | skipped | Preview the `UpdatePolicy` attributes `cdkd deploy --update-policy` honors: an Auto Scaling group's `AutoScalingReplacingUpdate` shows as a replacement. Per-app: `cdk.json` `context.cdkd.updatePolicy`. See [`UpdatePolicy` is opt-in](supported-features.md#updatepolicy-is-opt-in). |
+| `--replace-resource <logicalId>` | — | Preview `cdkd deploy --replace-resource`: the named resource shows as the replacement that deploy plans, its readers updated or replaced, with the same refusals. Repeatable. See [`--replace-resource`](cli-deploy-safety.md#replace-resource-deploy). |
+| `--prefix-user-supplied-names` | off | Preview `cdkd deploy --prefix-user-supplied-names`: keep the stack-name prefix on declared names. Without it, a role or managed policy an earlier deploy prefixed shows as the replacement the deploy makes when it updates it. Also read from `CDKD_PREFIX_USER_SUPPLIED_NAMES` and `cdk.json`. See [Names prefixed with the stack name](#names-prefixed-with-the-stack-name). |
+| `-t`, `--tags <key=value>` | the stack's tags | Preview with these tags in place of each stack's own, as `cdkd deploy --tags` applies them. Repeatable. Also read from `tags` in `cdk.json`. See [Stack tags](cli-deploy.md#stack-tags). |
+| `--region <region>` | AWS profile / `AWS_REGION` | The region for a stack without `env.region`. See [Region resolution](cli-reference-region.md). |
 
 `cdkd diff` also accepts the flags every command shares: `--app`,
-`--state-bucket`, `--state-prefix`, `--context`, `--profile`, `--role-arn`,
+`--state-bucket`, `--state-prefix`, `--context`, `--lookups` /
+`--no-lookups`, `--profile`, `--role-arn`,
 `--verbose`. See the [CLI Reference](cli-reference.md).
 
 ## Stack selection
@@ -397,6 +485,23 @@ ID, and the impact. The impact is one of:
 
 An orphaned resource stays in AWS, and cdkd stops managing it. `may be
 replaced` fails the check too. `AWS::CDK::Metadata` is never reported.
+
+A replacement that deletes the old resource before the deploy succeeds adds
+when it does so, and that a failed deploy's rollback does not restore what AWS
+held for the old resource beyond its recorded properties:
+
+```text
+MyStack: AWS::SNS::Subscription Sub SubF2C4E4F8 will be replaced — the deploy deletes the old resource before creating its replacement, so a failed deploy's rollback does not restore what AWS held for it beyond its recorded properties
+```
+
+The diff notes an SNS subscription, a renamed Route 53 record set, or an IAM
+role or managed policy losing its stack-name prefix, which its provider
+re-creates; the `cdkd deploy` approval prompt notes a
+`--recreate-via-*` target too. Every other replacement creates the new
+resource first and deletes the old one after the deploy succeeds. The cases
+only the deploy can see are not noted:
+[Reversing a replacement](cli-rollback-limitations.md#reversing-a-replacement)
+lists them.
 
 The construct path of a removed resource comes from state, where the last
 deploy recorded it. Older cdkd releases did not record paths. A stack one of

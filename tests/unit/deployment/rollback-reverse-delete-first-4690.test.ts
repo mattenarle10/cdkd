@@ -24,6 +24,11 @@ import { withRetry } from '../../../src/deployment/retry.js';
 import { markDeleteFirstBlocked, deleteFirstBlocker } from '../../../src/deployment/rollback-executor/plan.js';
 import { RollbackInlinePolicyWriters } from '../../../src/deployment/inline-policy-claims.js';
 import { PASTE_PAYLOADS, expectNoCommandBesideDisplay } from '../utils/paste-harness.js';
+import { getCurrentResourceSecrets } from '../../../src/deployment/resource-secrets-scope.js';
+import {
+  currentNameGeneration,
+  getExplicitSkipPrefix,
+} from '../../../src/provisioning/resource-name/stack-scope.js';
 
 // Single-attempt pass-through so a retried create does not sleep.
 vi.mock('../../../src/deployment/retry.js', async (importOriginal) => {
@@ -144,6 +149,164 @@ describe('reversing a delete-first replacement (go-to-k/cdkd#4690)', () => {
     expect(result.failures).toBe(0);
   });
 
+  // go-to-k/cdkd#7627: a re-create the provider refuses before any AWS call
+  // (`refuseCreate`) is refused before the new resource is deleted, so the
+  // logical id keeps a resource.
+  it("runs the re-create's pre-flight before deleting the new resource", async () => {
+    const m = portModel();
+    const refusal = new Error('Tags of the old record is not a list of tags');
+    const refuseCreate = vi.fn((..._args: unknown[]) => {
+      m.calls.push('refuseCreate');
+      throw refusal;
+    });
+    (m.provider as Record<string, unknown>)['refuseCreate'] = refuseCreate;
+    const state: Record<string, ResourceState> = { Listener: rec('listener-new', { provisionedBy: 'sdk' }) };
+    const result = await replayRollback([op(true)], state, 'S', m.ctx);
+    expect(m.calls).toEqual(['refuseCreate']);
+    expect(refuseCreate.mock.calls[0]![3]).toMatchObject({ replayingState: true });
+    expect(result.failures).toBe(1);
+    expect(state['Listener']!.physicalId).toBe('listener-new');
+    expect([...m.live]).toEqual(['listener-new']);
+  });
+
+  // go-to-k/cdkd#7632: a re-create refused after an AWS read
+  // (`refuseCreateAfterReads`) is awaited before the new resource is deleted.
+  it("awaits the re-create's read-side pre-flight before deleting the new resource", async () => {
+    const m = portModel();
+    const refuseCreateAfterReads = vi.fn(async (..._args: unknown[]) => {
+      await Promise.resolve();
+      m.calls.push('refuseCreateAfterReads');
+      throw new Error('another owner holds the name the old record names');
+    });
+    (m.provider as Record<string, unknown>)['refuseCreateAfterReads'] = refuseCreateAfterReads;
+    const state: Record<string, ResourceState> = { Listener: rec('listener-new', { provisionedBy: 'sdk' }) };
+    const result = await replayRollback([op(true)], state, 'S', m.ctx);
+    expect(m.calls).toEqual(['refuseCreateAfterReads']);
+    // The replay's context, plus the new copy the reversal deletes next.
+    expect(refuseCreateAfterReads.mock.calls[0]![3]).toMatchObject({
+      replayingState: true,
+      replacedPhysicalId: 'listener-new',
+      replacedResourceType: 'AWS::ElasticLoadBalancingV2::Listener',
+      replacedProperties: PROPS,
+    });
+    expect(result.failures).toBe(1);
+    expect(state['Listener']!.physicalId).toBe('listener-new');
+    expect([...m.live]).toEqual(['listener-new']);
+  });
+
+  it('deletes the new resource once the read-side pre-flight passes, in the create scope', async () => {
+    const m = portModel();
+    const scopes: unknown[] = [];
+    // The name-prefix scope (`inOriginalPrefix`): the OLD record's name
+    // generation and the skip-prefix flag the re-create derives names under.
+    const prefixes: unknown[][] = [];
+    const prefixScope = () => [currentNameGeneration('Listener'), getExplicitSkipPrefix()];
+    (m.provider as Record<string, unknown>)['refuseCreateAfterReads'] = vi.fn(async () => {
+      await Promise.resolve();
+      m.calls.push('refuseCreateAfterReads');
+      scopes.push(getCurrentResourceSecrets());
+      prefixes.push(prefixScope());
+    });
+    const create = m.provider.create.getMockImplementation()!;
+    m.provider.create.mockImplementation(async () => {
+      scopes.push(getCurrentResourceSecrets());
+      prefixes.push(prefixScope());
+      return create();
+    });
+    const state: Record<string, ResourceState> = { Listener: rec('listener-new', { provisionedBy: 'sdk' }) };
+    // The old record's generation differs from the scope's default (0), so a
+    // hook outside `inOriginalPrefix` reads another one.
+    const replaced = op(true);
+    replaced.previousState = { ...replaced.previousState!, nameGeneration: 3 };
+    const result = await replayRollback([replaced], state, 'S', m.ctx);
+    expect(m.calls).toEqual(['refuseCreateAfterReads', 'delete listener-new', 'create']);
+    expect(result.failures).toBe(0);
+    expect(scopes).toHaveLength(2);
+    expect(scopes[0]).toBeDefined();
+    expect(scopes[0]).toBe(scopes[1]);
+    expect(prefixes).toHaveLength(2);
+    expect(prefixes[1]![0]).toBe(3);
+    expect(prefixes[0]).toEqual(prefixes[1]);
+  });
+
+  // A transient failure on one of its reads is retried (the re-create's own
+  // inner loop) before the new resource is deleted.
+  it("retries the re-create's read-side pre-flight before deleting the new resource", async () => {
+    const m = portModel();
+    let attempts = 0;
+    (m.provider as Record<string, unknown>)['refuseCreateAfterReads'] = vi.fn(async () => {
+      await Promise.resolve();
+      attempts += 1;
+      m.calls.push(`refuseCreateAfterReads ${attempts}`);
+      if (attempts === 1) throw new Error('Rate exceeded');
+    });
+    vi.mocked(withRetry).mockImplementation(async (fn: () => Promise<unknown>) => {
+      try {
+        return await fn();
+      } catch {
+        return await fn();
+      }
+    });
+    try {
+      const state: Record<string, ResourceState> = { Listener: rec('listener-new', { provisionedBy: 'sdk' }) };
+      const result = await replayRollback([op(true)], state, 'S', m.ctx);
+      expect(m.calls).toEqual([
+        'refuseCreateAfterReads 1',
+        'refuseCreateAfterReads 2',
+        'delete listener-new',
+        'create',
+      ]);
+      expect(result.failures).toBe(0);
+    } finally {
+      vi.mocked(withRetry).mockImplementation((fn: () => Promise<unknown>) => fn());
+    }
+  });
+
+  it("runs the read-side pre-flight once for a provider that opts out of the outer retry, as its create", async () => {
+    const m = portModel();
+    (m.provider as Record<string, unknown>)['disableOuterRetry'] = true;
+    (m.provider as Record<string, unknown>)['refuseCreateAfterReads'] = vi.fn(async () => {
+      await Promise.resolve();
+      m.calls.push('refuseCreateAfterReads');
+      throw new Error('Rate exceeded');
+    });
+    const retried = vi.fn((fn: () => Promise<unknown>) => fn());
+    vi.mocked(withRetry).mockImplementation(retried);
+    try {
+      const state: Record<string, ResourceState> = { Listener: rec('listener-new', { provisionedBy: 'sdk' }) };
+      const result = await replayRollback([op(true)], state, 'S', m.ctx);
+      // One attempt, no retry loop, and the new resource is kept.
+      expect(m.calls).toEqual(['refuseCreateAfterReads']);
+      expect(retried).not.toHaveBeenCalled();
+      expect(result.failures).toBe(1);
+    } finally {
+      vi.mocked(withRetry).mockImplementation((fn: () => Promise<unknown>) => fn());
+    }
+  });
+
+  it('deletes the new resource and re-creates the old one when the pre-flight accepts it', async () => {
+    const m = portModel();
+    // The pre-flight runs in the create's own secret scope (its masking).
+    const scopes: unknown[] = [];
+    const refuseCreate = vi.fn(() => {
+      m.calls.push('refuseCreate');
+      scopes.push(getCurrentResourceSecrets());
+    });
+    (m.provider as Record<string, unknown>)['refuseCreate'] = refuseCreate;
+    const create = m.provider.create.getMockImplementation()!;
+    m.provider.create.mockImplementation(async () => {
+      scopes.push(getCurrentResourceSecrets());
+      return create();
+    });
+    const state: Record<string, ResourceState> = { Listener: rec('listener-new', { provisionedBy: 'sdk' }) };
+    const result = await replayRollback([op(true)], state, 'S', m.ctx);
+    expect(m.calls).toEqual(['refuseCreate', 'delete listener-new', 'create']);
+    expect(result.failures).toBe(0);
+    expect(scopes).toHaveLength(2);
+    expect(scopes[0]).toBeDefined();
+    expect(scopes[0]).toBe(scopes[1]);
+  });
+
   it('deletes the new resource before re-creating the old one', async () => {
     const m = portModel();
     const state: Record<string, ResourceState> = { Listener: rec('listener-new', { provisionedBy: 'sdk' }) };
@@ -200,9 +363,11 @@ describe('reversing a delete-first replacement (go-to-k/cdkd#4690)', () => {
     const m = portModel();
     const state: Record<string, ResourceState> = { Listener: rec('listener-new', { provisionedBy: 'sdk' }) };
     await replayRollback([op(true)], state, 'S', m.ctx);
-    const outer = vi
-      .mocked(withRetry)
-      .mock.calls.filter((c) => (c[2] as { isRetryable?: unknown } | undefined)?.isRetryable !== undefined);
+    // go-to-k/cdkd#7532: not the new resource's delete loop (the 5 s schedule).
+    const outer = vi.mocked(withRetry).mock.calls.filter((c) => {
+      const o = c[2] as { isRetryable?: unknown; initialDelayMs?: number } | undefined;
+      return o?.isRetryable !== undefined && o.initialDelayMs !== 5_000;
+    });
     // One outer loop: the delete-first route makes no create-first attempt.
     expect(outer).toHaveLength(1);
     const isRetryable = (outer[0]![2] as { isRetryable: (m: string) => boolean }).isRetryable;
@@ -261,7 +426,10 @@ describe('reversing a delete-first replacement (go-to-k/cdkd#4690)', () => {
       'S',
       ctx
     );
-    expect(warns, warns.join('|')).toEqual([]);
+    // Only go-to-k/cdkd#6713's advisory: the old queue was deleted first.
+    expect(warns, warns.join('|')).toEqual([
+      expect.stringContaining('the deploy deleted the old resource before creating its replacement'),
+    ]);
     expect(result.failures).toBe(0);
     expect(result.warnings).toBe(0);
     expect(del).toHaveBeenCalledTimes(1);
@@ -1082,6 +1250,120 @@ describe('the delete-first guard ignores what a gone record shares with others (
     expect(ownRefusals).toEqual([]);
     expect(del.mock.calls.map((c) => (c as unknown[])[1])).toContain('q-new');
     expect(state['Q']!.physicalId).toBe('q-new');
+    expect(result.failures).toBe(0);
+  });
+});
+
+/**
+ * go-to-k/cdkd#7233: a schedule moved to a replaced group is replaced
+ * delete-first, and its reversal is kept create-first because its old
+ * `GroupName` names the group the same deploy replaced. The re-create in the
+ * old group returns the old id (a schedule's id is its bare name), which is a
+ * NEW schedule, not the live new one: the new schedule is deleted from the new
+ * group and the record names the old group again. Kept as the live new
+ * schedule, the record named the new group while AWS held the old one, so the
+ * next deploy planned no change for the schedule and its cleanup deleted the
+ * old group with the schedule inside.
+ */
+describe('a schedule whose group the rolled-back deploy replaced (go-to-k/cdkd#7233)', () => {
+  const SCHEDULE = 'AWS::Scheduler::Schedule';
+  const GROUP = 'AWS::Scheduler::ScheduleGroup';
+  const NAME = 'nightly';
+  const props = (group: string) => ({
+    Name: NAME,
+    GroupName: group,
+    ScheduleExpression: 'rate(1 day)',
+    FlexibleTimeWindow: { Mode: 'OFF' },
+  });
+  const scheduleRecord = (group: string): ResourceState => ({
+    physicalId: NAME,
+    resourceType: SCHEDULE,
+    provisionedBy: 'sdk',
+    properties: props(group),
+    attributes: {},
+    dependencies: ['Group'],
+  });
+  const groupRecord = (name: string): ResourceState => ({
+    physicalId: name,
+    resourceType: GROUP,
+    provisionedBy: 'sdk',
+    properties: { Name: name },
+    attributes: {},
+    dependencies: [],
+  });
+
+  function model() {
+    // Schedules keyed by `<group>/<name>`: the name is unique only per group.
+    const live = new Set<string>(['group-two/nightly']);
+    const calls: string[] = [];
+    const scheduleProvider = {
+      create: vi.fn(async (_l: string, _t: string, p: Record<string, unknown>) => {
+        calls.push(`create ${String(p['GroupName'])}/${NAME}`);
+        live.add(`${String(p['GroupName'])}/${NAME}`);
+        return { physicalId: NAME, attributes: {} };
+      }),
+      delete: vi.fn(
+        async (_l: string, _id: string, _t: string, p: Record<string, unknown> | undefined) => {
+          calls.push(`delete ${String(p?.['GroupName'])}/${NAME}`);
+          live.delete(`${String(p?.['GroupName'])}/${NAME}`);
+        }
+      ),
+      update: vi.fn(),
+    };
+    const groupProvider = {
+      create: vi.fn(async () => ({ physicalId: 'group-one', attributes: {} })),
+      delete: vi.fn(async () => undefined),
+      update: vi.fn(),
+    };
+    const m = portModel();
+    const warns: string[] = [];
+    (m.ctx.logger as unknown as { warn: ReturnType<typeof vi.fn> }).warn.mockImplementation(
+      (w: string) => warns.push(w)
+    );
+    (m.ctx.providerRegistry as unknown as { getProviderFor: unknown }).getProviderFor = (r: {
+      resourceType: string;
+    }) => ({ provider: r.resourceType === GROUP ? groupProvider : scheduleProvider });
+    return { ctx: m.ctx, calls, live, warns, scheduleProvider };
+  }
+
+  const ops = (): CompletedOperation[] => [
+    {
+      logicalId: 'Group',
+      changeType: 'UPDATE',
+      resourceType: GROUP,
+      provisionedBy: 'sdk',
+      physicalId: 'group-two',
+      properties: { Name: 'group-two' },
+      previousState: groupRecord('group-one'),
+      oldResourceRetained: false,
+    },
+    {
+      logicalId: 'Schedule',
+      changeType: 'UPDATE',
+      resourceType: SCHEDULE,
+      provisionedBy: 'sdk',
+      physicalId: NAME,
+      properties: props('group-two'),
+      previousState: scheduleRecord('group-one'),
+      oldResourceRetained: false,
+      oldDeletedBeforeCreate: true,
+    },
+  ];
+
+  it('re-creates the schedule in the old group, deletes the new one, and records the old group', async () => {
+    const m = model();
+    const state: Record<string, ResourceState> = {
+      Group: groupRecord('group-two'),
+      Schedule: scheduleRecord('group-two'),
+    };
+
+    const result = await replayRollback(ops(), state, 'S', m.ctx);
+
+    expect(m.warns.join('\n')).toContain('not deleting the new Schedule first');
+    expect(m.warns.join('\n')).not.toContain('returned the LIVE new resource');
+    expect(m.calls).toEqual(['create group-one/nightly', 'delete group-two/nightly']);
+    expect([...m.live]).toEqual(['group-one/nightly']);
+    expect(state['Schedule']).toMatchObject({ physicalId: NAME, properties: props('group-one') });
     expect(result.failures).toBe(0);
   });
 });

@@ -59,6 +59,9 @@ assert_gone() { # usage: assert_gone "<leak description>" aws <service> <read-ve
 # ---------------------------------------------------------------------------
 
 cd "$(dirname "$0")"
+# The NEW binary writes the LOWEST schema version a record's shape needs, not
+# its newest one (state-schema-version.sh, #7178, #7201).
+. ../state-schema-version.sh
 
 PRODUCER_STACK="CdkdSchemaV7ToV8MigrationProducer"
 CONSUMER_STACK="CdkdSchemaV7ToV8MigrationConsumer"
@@ -114,6 +117,40 @@ fi
 
 if [ ! -f "${LOCAL_DIST}" ]; then
   echo "FAIL: local v8 binary not built at ${LOCAL_DIST} — run 'vp run build' from repo root first" >&2
+  exit 1
+fi
+
+# The schema version the LOCAL binary writes. It was 8 when this fixture was
+# written; a later bump moves it, so the local-binary phases assert "the
+# current version", not a literal (go-to-k/cdkd#5733). Read from the BUILT
+# binary (the `schema-v9-to-v10-migration` fixture's derivation, verbatim):
+# the readable list's LAST entry is the version a binary writes.
+LOCAL_SCHEMA_VERSION="$(cat ../../../dist/*.js 2>/dev/null | awk '
+  !inside && !done && /STATE_SCHEMA_VERSIONS_READABLE = \[/ {
+    inside = 1
+    sub(/.*STATE_SCHEMA_VERSIONS_READABLE = \[/, "")
+  }
+  inside {
+    line = $0
+    closes = (line ~ /\]/)
+    sub(/\].*/, "", line)
+    n = split(line, parts, ",")
+    for (i = 1; i <= n; i++) {
+      gsub(/[^0-9]/, "", parts[i])
+      if (parts[i] != "") last = parts[i]
+    }
+    if (closes) { inside = 0; done = 1 }
+  }
+  END { if (done) print last }
+')"
+case "${LOCAL_SCHEMA_VERSION}" in
+  '' | *[!0-9]*)
+    echo "FAIL: could not read the readable schema versions from the built dist/ (is it built?)" >&2
+    exit 1
+    ;;
+esac
+if [ "${LOCAL_SCHEMA_VERSION}" -lt 8 ]; then
+  echo "FAIL: the local binary writes schema ${LOCAL_SCHEMA_VERSION}; this fixture needs a v8+ local binary" >&2
   exit 1
 fi
 
@@ -202,12 +239,18 @@ CDKD_TEST_SCHEMA_PHASE=v8 node "${LOCAL_DIST}" deploy "${CONSUMER_STACK}" \
 
 CONSUMER_V8_STATE=$(aws s3 cp "s3://${STATE_BUCKET}/${CONSUMER_STATE_KEY}" - 2>/dev/null)
 CONSUMER_V8_VERSION=$(echo "${CONSUMER_V8_STATE}" | jq -r '.version')
-if [ "${CONSUMER_V8_VERSION}" != "8" ]; then
-  echo "FAIL: consumer state.version after v8 deploy is ${CONSUMER_V8_VERSION}, expected 8" >&2
+# The local binary writes the version the record's shape needs, not its newest (#7201).
+CONSUMER_V8_EXPECTED=$(printf '%s\n' "${CONSUMER_V8_STATE}" | expected_state_schema_version -)
+if [ -z "${CONSUMER_V8_EXPECTED}" ]; then
+  echo "FAIL: could not derive the expected schema version from the consumer's state.json" >&2
+  exit 1
+fi
+if [ "${CONSUMER_V8_VERSION}" != "${CONSUMER_V8_EXPECTED}" ]; then
+  echo "FAIL: consumer state.version after v8 deploy is ${CONSUMER_V8_VERSION}, expected ${CONSUMER_V8_EXPECTED} (the version its records' shape needs: 18 versionsSent / 17 noEchoValueMacs / 16)" >&2
   echo "${CONSUMER_V8_STATE}" | jq .
   exit 1
 fi
-echo "    OK: consumer state.version == 8 after v8 deploy (transparent upgrade)"
+echo "    OK: consumer state.version == ${CONSUMER_V8_EXPECTED} after v8 deploy (transparent upgrade, the version its records' shape needs)"
 
 # The v8 binary must have populated outputReads with one entry that
 # names the producer + region + output. This is the load-bearing

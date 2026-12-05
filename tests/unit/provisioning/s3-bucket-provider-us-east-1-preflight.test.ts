@@ -30,7 +30,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: warnSpy,
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -465,7 +465,7 @@ describe('S3BucketProvider us-east-1 create pre-flight (issue #2241)', () => {
     it('re-throws a ProvisioningError before classifying, as the catch of last resort', async () => {
       const { readFileSync } = await import('node:fs');
       const src = readFileSync(
-        new URL('../../../src/provisioning/providers/s3-bucket-provider.ts', import.meta.url),
+        new URL('../../../src/provisioning/providers/s3-bucket/create.ts', import.meta.url),
         'utf-8'
       );
 

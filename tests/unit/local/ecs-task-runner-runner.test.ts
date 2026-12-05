@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
+import * as path from 'node:path';
 import type {
   ResolvedEcsContainer,
   ResolvedEcsTask,
@@ -218,7 +219,7 @@ const networkStubs = vi.hoisted(() => ({
     const env: Record<string, string> = {
       ECS_CONTAINER_METADATA_URI_V4: `http://169.254.170.2/v4/${opts.containerName}`,
     };
-    if (opts.roleArn) env['AWS_CONTAINER_CREDENTIALS_RELATIVE_URI'] = `/role/${opts.roleArn}`;
+    if (opts.roleArn) env['AWS_CONTAINER_CREDENTIALS_RELATIVE_URI'] = '/creds';
     if (opts.region) env['AWS_REGION'] = opts.region;
     return env;
   }),
@@ -252,7 +253,8 @@ vi.mock('../../../src/utils/docker-cmd.js', async () => {
   const actual = await vi.importActual<typeof import('../../../src/utils/docker-cmd.js')>(
     '../../../src/utils/docker-cmd.js'
   );
-  dockerCmdStubs.runDockerStreaming.mockImplementation(actual.runDockerStreaming);
+  // `vi.fn(impl)`: a reset restores the real helper.
+  dockerCmdStubs.runDockerStreaming = vi.fn(actual.runDockerStreaming);
   return { ...actual, runDockerStreaming: dockerCmdStubs.runDockerStreaming };
 });
 
@@ -262,7 +264,8 @@ const manifestStubs = vi.hoisted(() => ({
   loadManifest: vi.fn(
     async (
       _cdkOut: string,
-      _stack: string
+      _stack: string,
+      _fileName?: string
     ): Promise<{
       dockerImages: Record<string, { source: { directory: string } }>;
     } | null> => ({
@@ -275,13 +278,83 @@ const manifestStubs = vi.hoisted(() => ({
 }));
 vi.mock('../../../src/assets/asset-manifest-loader.js', () => ({
   AssetManifestLoader: class {
-    async loadManifest(cdkOut: string, stack: string): Promise<unknown> {
-      return manifestStubs.loadManifest(cdkOut, stack);
+    // The real lookup: the file the stack record names, so a Stage manifest
+    // (named after the artifact id, not the stack) is found (cdkd#5872).
+    async loadStackManifest(
+      stack: { stackName: string; assetManifestPath?: string },
+      fallbackDir: string
+    ): Promise<unknown> {
+      return stack.assetManifestPath
+        ? manifestStubs.loadManifest(
+            path.dirname(stack.assetManifestPath),
+            stack.stackName,
+            path.basename(stack.assetManifestPath)
+          )
+        : manifestStubs.loadManifest(fallbackDir, stack.stackName);
     }
   },
 }));
 
+// go-to-k/cdkd#6142: cdk-local's forwarder readiness wait runs its own docker
+// client (an external module the `node:child_process` mock does not reach), so
+// it reads the forwarder's status line from `captured.responder` instead.
+vi.mock('cdk-local/internal', async () => {
+  const actual = await vi.importActual<typeof import('cdk-local/internal')>('cdk-local/internal');
+  return {
+    ...actual,
+    awaitLoopbackForwarderStatus: async (name: string) => {
+      captured.events.push(`docker logs ${name}`);
+      const out = (await captured.responder?.('docker', ['logs', name])) as
+        | { stdout?: string }
+        | undefined;
+      const [kind, port, reason, upstream] = (out?.stdout ?? '').trim().split(' ').slice(1);
+      if (kind === 'READY') return { name, ok: true, upstream: port };
+      if (kind === 'FAIL') {
+        return { name, ok: false, failedPort: Number(port), reason, upstream };
+      }
+      throw new Error('The loopback forwarder container exited before reporting: gone');
+    },
+  };
+});
+
+// go-to-k/cdkd#6203: the profile / `~/.aws/config` region the container
+// region chain samples last. Undefined by default so no case reads the host's
+// real config.
+const regionStubs = vi.hoisted(() => ({
+  profileRegion: undefined as string | undefined,
+  /** The profile each sample was made with. */
+  profiles: [] as Array<string | undefined>,
+}));
+vi.mock('../../../src/cli/region-options.js', async () => {
+  const actual = await vi.importActual<typeof import('../../../src/cli/region-options.js')>(
+    '../../../src/cli/region-options.js'
+  );
+  return {
+    ...actual,
+    resolveSdkDefaultRegion: async (profile?: string) => {
+      regionStubs.profiles.push(profile);
+      return regionStubs.profileRegion;
+    },
+  };
+});
+
+// go-to-k/cdkd#6132 / #6142: the forwarder image pull the start loop runs
+// before a namespace-owning forwarder starts.
+const wiringStubs = vi.hoisted(() => ({
+  prepare: vi.fn(async () => {}),
+}));
+vi.mock('../../../src/local/local-aws-wiring.js', async () => {
+  const actual = await vi.importActual<typeof import('../../../src/local/local-aws-wiring.js')>(
+    '../../../src/local/local-aws-wiring.js'
+  );
+  return {
+    ...actual,
+    prepareLocalLoopbackForwarder: wiringStubs.prepare,
+  };
+});
+
 import {
+  EcsTaskInterruptedError,
   IN_FLIGHT_STEP_TIMEOUT_MS,
   cleanupEcsRun,
   createEcsRunState,
@@ -429,6 +502,39 @@ describe('runEcsTask — image preparation (G1)', () => {
     expect(runCall.args).toContain('busybox:latest');
   });
 
+  // go-to-k/cdkd#5768: an --image-override tag is local-only, so it is never pulled.
+  it('imageOverrideByContainer → uses the override tag, no pull, siblings unaffected', async () => {
+    captured.responder = happyDockerResponder();
+    const app = makeContainer({
+      name: 'app',
+      image: { kind: 'ecr', uri: '1.dkr.ecr.us-east-1.amazonaws.com/r:t', account: '1', region: 'us-east-1' },
+    });
+    const side = makeContainer({
+      name: 'side',
+      essential: false,
+      image: { kind: 'public', uri: 'busybox:latest' },
+    });
+    await runEcsTask(
+      makeTask({ containers: [app, side] }),
+      { ...baseOptions(), imageOverrideByContainer: new Map([['app', 'cdkl-override-x:local']]) },
+      createEcsRunState()
+    );
+    expect(ecrStubs.pullEcrImage).not.toHaveBeenCalled();
+    expect(dockerRunnerStubs.pullImage).toHaveBeenCalledWith('busybox:latest', true);
+    const images = dockerRunCalls().map((c) => c.args);
+    expect(images.some((a) => a.includes('cdkl-override-x:local'))).toBe(true);
+  });
+
+  it('same-stack-ecr image kind with no override → refuses with its reason before any docker run', async () => {
+    const c = makeContainer({
+      image: { kind: 'same-stack-ecr', repoLogicalId: 'Repo', unresolvedReason: 'needs state: Repo' },
+    });
+    await expect(
+      runEcsTask(makeTask({ containers: [c] }), baseOptions(), createEcsRunState())
+    ).rejects.toThrow('needs state: Repo');
+    expect(dockerRunCalls()).toHaveLength(0);
+  });
+
   it('ecr image kind → routes through pullEcrImage and propagates region', async () => {
     captured.responder = happyDockerResponder();
     ecrStubs.pullEcrImage.mockImplementationOnce(async (uri) => `${uri}-pulled-tag`);
@@ -506,7 +612,11 @@ describe('runEcsTask — image preparation (G1)', () => {
     });
     const state = createEcsRunState();
     await runEcsTask(task, baseOptions(), state);
-    expect(manifestStubs.loadManifest).toHaveBeenCalledWith('/tmp/cdk.out', 'S1');
+    expect(manifestStubs.loadManifest).toHaveBeenCalledWith(
+      '/tmp/cdk.out',
+      'S1',
+      'S1.assets.json'
+    );
     expect(dockerBuildStubs.buildDockerImage).toHaveBeenCalledTimes(1);
     // Post-PR signature: `buildDockerImage(asset, cdkOutDir, options)` where
     // `options.tag` carries the deterministic local tag (was the 3rd positional
@@ -536,13 +646,21 @@ describe('runEcsTask — image preparation (G1)', () => {
         artifactId: 'S1',
         template: { Resources: {} },
         dependencyNames: [],
-        assetManifestPath: '/tmp/cdk.out/assembly-MyStage/S1.assets.json',
+        // A Stage manifest is named after the artifact id, not the stack.
+        assetManifestPath: '/tmp/cdk.out/assembly-MyStage/MyStageS1A1B2C3D4.assets.json',
         assetOutdir: '/tmp/cdk.out',
       },
     });
     const state = createEcsRunState();
     await runEcsTask(task, baseOptions(), state);
 
+    // The manifest is read from the file the assembly names, never rebuilt
+    // from `stackName` (cdkd#5872).
+    expect(manifestStubs.loadManifest).toHaveBeenCalledWith(
+      '/tmp/cdk.out/assembly-MyStage',
+      'S1',
+      'MyStageS1A1B2C3D4.assets.json'
+    );
     const [, ctx, opts] = dockerBuildStubs.buildDockerImage.mock.calls[0]!;
     // Resolved against the MANIFEST's directory...
     expect(ctx).toBe('/tmp/cdk.out/assembly-MyStage');
@@ -1191,6 +1309,7 @@ describe('cleanupEcsRun — keepRunning + ordering (G2)', () => {
         { name: 'a', id: 'cid-a' },
         { name: 'b', id: 'cid-b' },
       ],
+      forwarders: [],
       logStreams: [],
     };
     await cleanupEcsRun(state, { keepRunning: true });
@@ -1228,6 +1347,7 @@ describe('cleanupEcsRun — keepRunning + ordering (G2)', () => {
         { name: 'a', id: 'cid-a' },
         { name: 'b', id: 'cid-b' },
       ],
+      forwarders: [],
       logStreams: [],
     };
     await expect(cleanupEcsRun(state, { keepRunning: false })).resolves.toBeUndefined();
@@ -1255,6 +1375,7 @@ describe('cleanupEcsRun — keepRunning + ordering (G2)', () => {
       network: { networkName: 'n', sidecarContainerId: 's', sidecarIp: '169.254.170.2' },
       dockerVolumeNames: ['vol-1', 'vol-2'],
       startedContainers: [{ name: 'a', id: 'cid-a' }],
+      forwarders: [],
       logStreams: [],
     };
     await cleanupEcsRun(state, { keepRunning: false });
@@ -1285,6 +1406,7 @@ describe('cleanupEcsRun — keepRunning + ordering (G2)', () => {
       },
       dockerVolumeNames: [],
       startedContainers: [],
+      forwarders: [],
       logStreams: [],
     };
     await cleanupEcsRun(state, { keepRunning: false });
@@ -1305,6 +1427,7 @@ describe('cleanupEcsRun — keepRunning + ordering (G2)', () => {
       },
       dockerVolumeNames: [],
       startedContainers: [],
+      forwarders: [],
       logStreams: [],
     };
     await cleanupEcsRun(state, { keepRunning: false });
@@ -1325,6 +1448,7 @@ describe('cleanupEcsRun — keepRunning + ordering (G2)', () => {
       network: undefined,
       dockerVolumeNames: ['vol-1', 'vol-2'],
       startedContainers: [],
+      forwarders: [],
       logStreams: [],
     };
     await cleanupEcsRun(state, { keepRunning: false });
@@ -1512,6 +1636,141 @@ describe('runEcsTask — secret values stay off argv (issue #2183)', () => {
     expect((runCall.opts as { env?: Record<string, string> }).env?.['DB_PASS']).toBe(
       'resolved-DB_PASS'
     );
+  });
+});
+
+describe('runEcsTask — a secret --env-vars gives is not fetched (go-to-k/cdkd#5756)', () => {
+  const SECRET_ARN = 'arn:aws:secretsmanager:us-east-1:999999999999:secret:other-account';
+
+  function fetchedNames(): string[] {
+    return secretsStubs.resolveEcsSecrets.mock.calls.flatMap((call) =>
+      (call[0] as { name: string }[]).map((e) => e.name)
+    );
+  }
+
+  it.each([
+    ['the container key', { app: { DB_PASS: 'local-pass' } }],
+    ['the Parameters key', { Parameters: { DB_PASS: 'local-pass' } }],
+  ])(
+    'skips the fetch when %s overrides it, and keeps the override value off argv',
+    async (_label, envOverrides) => {
+      captured.responder = (_cmd: string, args: string[]) =>
+        args[0] === 'run' ? { stdout: 'cid\n' } : { stdout: '' };
+      const c = makeContainer({
+        name: 'app',
+        secrets: [
+          { name: 'DB_PASS', valueFrom: SECRET_ARN },
+          { name: 'API_KEY', valueFrom: 'arn:aws:secretsmanager:us-east-1:1:secret:api' },
+        ],
+      });
+      await runEcsTask(
+        makeTask({ containers: [c] }),
+        { ...baseOptions(), envOverrides },
+        createEcsRunState()
+      );
+
+      // The overridden secret is not fetched; its sibling still is.
+      expect(fetchedNames()).toEqual(['API_KEY']);
+      const runCall = dockerRunCalls()[0]!;
+      const joined = runCall.args.join(' ');
+      // The override value for a declared secret is still a secret: a
+      // value-less `-e DB_PASS` on argv, the value in the spawn env.
+      expect(runCall.args).toContain('DB_PASS');
+      expect(joined).not.toContain('local-pass');
+      const env = (runCall.opts as { env?: Record<string, string> }).env;
+      expect(env?.['DB_PASS']).toBe('local-pass');
+      expect(env?.['API_KEY']).toBe('resolved-API_KEY');
+    }
+  );
+
+  it('skips the fetch for a null clear, and the container gets no such key', async () => {
+    captured.responder = (_cmd: string, args: string[]) =>
+      args[0] === 'run' ? { stdout: 'cid\n' } : { stdout: '' };
+    const c = makeContainer({
+      name: 'app',
+      secrets: [{ name: 'DB_PASS', valueFrom: SECRET_ARN }],
+    });
+    await runEcsTask(
+      makeTask({ containers: [c] }),
+      { ...baseOptions(), envOverrides: { app: { DB_PASS: null } } },
+      createEcsRunState()
+    );
+    expect(fetchedNames()).toEqual([]);
+    const runCall = dockerRunCalls()[0]!;
+    expect(runCall.args).not.toContain('DB_PASS');
+    expect((runCall.opts as { env?: Record<string, string> }).env?.['DB_PASS']).toBeUndefined();
+  });
+
+  it('keeps an --env-vars value for a DROPPED secret off argv', async () => {
+    captured.responder = (_cmd: string, args: string[]) =>
+      args[0] === 'run' ? { stdout: 'cid\n' } : { stdout: '' };
+    // The resolver dropped DB_PASS (intrinsic ValueFrom, no state source), so
+    // it is absent from `secrets`; the override still carries a secret.
+    const c = makeContainer({ name: 'app', droppedSecretNames: ['DB_PASS'] });
+    await runEcsTask(
+      makeTask({ containers: [c] }),
+      { ...baseOptions(), envOverrides: { app: { DB_PASS: 'local-pass' } } },
+      createEcsRunState()
+    );
+    const runCall = dockerRunCalls()[0]!;
+    expect(runCall.args).toContain('DB_PASS');
+    expect(runCall.args.join(' ')).not.toContain('local-pass');
+    expect((runCall.opts as { env?: Record<string, string> }).env?.['DB_PASS']).toBe('local-pass');
+  });
+
+  it('still fetches a secret whose override is an object (applyOverrideMap ignores it)', async () => {
+    captured.responder = (_cmd: string, args: string[]) =>
+      args[0] === 'run' ? { stdout: 'cid\n' } : { stdout: '' };
+    const c = makeContainer({
+      name: 'app',
+      secrets: [{ name: 'DB_PASS', valueFrom: SECRET_ARN }],
+    });
+    await runEcsTask(
+      makeTask({ containers: [c] }),
+      {
+        ...baseOptions(),
+        envOverrides: { app: { DB_PASS: {} as unknown as string } },
+      },
+      createEcsRunState()
+    );
+    expect(fetchedNames()).toEqual(['DB_PASS']);
+  });
+
+  it("still fetches a secret another container's override names", async () => {
+    captured.responder = (_cmd: string, args: string[]) =>
+      args[0] === 'run' ? { stdout: 'cid\n' } : { stdout: '' };
+    const c = makeContainer({
+      name: 'app',
+      secrets: [{ name: 'DB_PASS', valueFrom: SECRET_ARN }],
+    });
+    await runEcsTask(
+      makeTask({ containers: [c] }),
+      { ...baseOptions(), envOverrides: { other: { DB_PASS: 'local-pass' } } },
+      createEcsRunState()
+    );
+    expect(fetchedNames()).toEqual(['DB_PASS']);
+  });
+});
+
+describe('runEcsTask — a task role keeps the network on 169.254.170.0/24 (go-to-k/cdkd#5763)', () => {
+  it('drops a subnetOctet when a task role is set', async () => {
+    await runEcsTask(
+      makeTask({ containers: [makeContainer()] }),
+      { ...baseOptions(), subnetOctet: 171, taskRoleArn: 'arn:aws:iam::123:role/r' },
+      createEcsRunState()
+    );
+    const opts = networkStubs.createTaskNetwork.mock.calls[0]![0] as { subnetOctet?: number };
+    expect(opts.subnetOctet).toBeUndefined();
+  });
+
+  it('forwards a subnetOctet without a task role', async () => {
+    await runEcsTask(
+      makeTask({ containers: [makeContainer()] }),
+      { ...baseOptions(), subnetOctet: 171 },
+      createEcsRunState()
+    );
+    const opts = networkStubs.createTaskNetwork.mock.calls[0]![0] as { subnetOctet?: number };
+    expect(opts.subnetOctet).toBe(171);
   });
 });
 
@@ -1717,6 +1976,22 @@ describe('runEcsTask under finch on macOS (issue #3600)', () => {
     expect(secretsStubs.resolveEcsSecrets).not.toHaveBeenCalled();
     expect(networkStubs.createTaskNetwork).not.toHaveBeenCalled();
     expect(captured.calls).toHaveLength(0);
+  });
+
+  // go-to-k/cdkd#5756: a DROPPED secret reaches the container only through an
+  // `--env-vars` override, so it is refused only when one names it.
+  it('refuses an --env-vars value for a dropped secret, and not the dropped name alone', async () => {
+    const c = makeContainer({ name: 'app', droppedSecretNames: ['DB_PASS'] });
+    await expect(
+      runEcsTask(
+        makeTask({ containers: [c] }),
+        { ...baseOptions(), envOverrides: { app: { DB_PASS: 'local-pass' } } },
+        createEcsRunState()
+      )
+    ).rejects.toThrow(/Container app: refusing to forward secret\(s\) DB_PASS under CDK_DOCKER=finch/);
+    await expect(
+      runEcsTask(makeTask({ containers: [c] }), baseOptions(), createEcsRunState())
+    ).resolves.toBeDefined();
   });
 
   it('names every refused container in one error, not only the first', async () => {
@@ -2143,5 +2418,379 @@ describe('cleanupEcsRun while a docker step is in flight (issue #4495)', () => {
     expect(state.inFlight).toBeUndefined();
     await cleanupEcsRun(state, { keepRunning: false });
     expect(dockerRunnerStubs.removeContainer).toHaveBeenCalledWith('c1');
+  });
+});
+
+describe('runEcsTask — namespace-owning loopback forwarder (go-to-k/cdkd#6142)', () => {
+  const emulatorWiring = {
+    mode: 'emulator' as const,
+    emulatorEndpoint: { url: 'https://127.0.0.1:9297', hostname: '127.0.0.1', port: 9297, loopback: true },
+    env: { AWS_ENDPOINT_URL: 'https://127.0.0.1:9297' },
+    scrubEnvKeys: [],
+    mounts: [],
+    loopbackPorts: [9297],
+    probeHealth: false,
+    emulatorCredentials: { accessKeyId: 'EMULATORKEY000000000', secretAccessKey: 's' },
+    dispose: () => {},
+  };
+  const forwardWiring = {
+    mode: 'forward' as const,
+    env: { AWS_ENDPOINT_URL: 'http://127.0.0.1:4566' },
+    scrubEnvKeys: [],
+    mounts: [],
+    loopbackPorts: [4566],
+    probeHealth: false,
+    dispose: () => {},
+  };
+
+  /** A docker responder: forwarders report `status`, workloads get `c<n>`. */
+  function responder(status: string) {
+    let seq = 0;
+    return (_cmd: string, args: string[]) => {
+      if (args[0] === 'run') {
+        const name = args[args.indexOf('--name') + 1]!;
+        return { stdout: name.endsWith('-awsfwd') ? `fwd-${name}\n` : `c${++seq}\n` };
+      }
+      if (args[0] === 'logs') return { stdout: `${status}\n` };
+      if (args[0] === 'wait') return { stdout: '0\n' };
+      return { stdout: '' };
+    };
+  }
+  const runs = () => captured.calls.filter((c) => c.args[0] === 'run').map((c) => c.args);
+  const isForwarder = (a: string[]) => a[a.indexOf('--name') + 1]!.endsWith('-awsfwd');
+
+  afterEach(async () => {
+    const { setActiveWorkloadAwsWiring } = await import('cdk-local/internal');
+    setActiveWorkloadAwsWiring(undefined);
+    wiringStubs.prepare.mockClear();
+  });
+
+  it('starts the forwarder FIRST with the network identity, then the container in its namespace', async () => {
+    const { setActiveWorkloadAwsWiring } = await import('cdk-local/internal');
+    setActiveWorkloadAwsWiring(emulatorWiring);
+    captured.responder = responder('CDKL-FWD READY 192.168.65.254');
+    const c = makeContainer({
+      name: 'app',
+      image: { kind: 'public', uri: 'busybox:latest' },
+      portMappings: [{ containerPort: 80, hostPort: 8080, protocol: 'tcp' }],
+      links: ['db:database'],
+    });
+    const state = createEcsRunState();
+    await runEcsTask(
+      makeTask({ containers: [c] }),
+      {
+        ...baseOptions(),
+        networkAliasesByContainer: new Map([['app', ['app.svc']]]),
+        hostGatewayExtraHosts: [{ host: 'host.docker.internal', ip: '192.168.65.254' }],
+      },
+      state
+    );
+    expect(wiringStubs.prepare).toHaveBeenCalledTimes(1);
+    const [fwd, workload] = runs();
+    // The forwarder ran first, readiness was read, and only then the workload.
+    expect(isForwarder(fwd!)).toBe(true);
+    const fwdName = fwd![fwd!.indexOf('--name') + 1]!;
+    const order = captured.events.filter((e) => /^docker (run|logs) /.test(e));
+    expect(order[0]).toMatch(/^docker run .*-awsfwd/);
+    expect(order[1]).toBe(`docker logs ${fwdName}`);
+    expect(order[2]).toMatch(/^docker run -d --name cdkd-local-/);
+    // The forwarder carries what Docker refuses on a joiner.
+    const pairs = (a: string[], flag: string) =>
+      a.flatMap((x, i) => (x === flag ? [a[i + 1]] : []));
+    expect(pairs(fwd!, '--network')).toEqual(['cdkd-local-task-fake']);
+    expect(pairs(fwd!, '--network-alias')).toEqual(['app', 'app.svc']);
+    expect(pairs(fwd!, '-p')).toEqual(['127.0.0.1:8080:80/tcp']);
+    // Plus the real SQS host blocks under --aws-emulator (go-to-k/cdkd#6257).
+    const fwdHosts = pairs(fwd!, '--add-host');
+    expect(fwdHosts[0]).toBe('host.docker.internal:192.168.65.254');
+    expect(fwdHosts).toContain('sqs.us-east-1.amazonaws.com:127.0.0.1');
+    expect(pairs(fwd!, '--link')).toEqual(['db:database']);
+    expect(fwd).not.toContain('--pid');
+    expect(fwd!.slice(-2)).toEqual(['9297', 'tcp']);
+    // The workload joins the forwarder and carries none of them.
+    expect(pairs(workload!, '--network')).toEqual([`container:${fwdName}`]);
+    for (const flag of ['--network-alias', '-p', '--add-host', '--link']) {
+      expect(workload).not.toContain(flag);
+    }
+    expect(workload).toContain('busybox:latest');
+    expect(state.forwarders).toEqual([
+      { name: fwdName, id: `fwd-${fwdName}`, container: fwdName.replace(/-awsfwd$/, ''), joined: true },
+    ]);
+  });
+
+  it('removes the forwarders after the containers at teardown', async () => {
+    const { setActiveWorkloadAwsWiring } = await import('cdk-local/internal');
+    setActiveWorkloadAwsWiring(emulatorWiring);
+    captured.responder = responder('CDKL-FWD READY x');
+    const state = createEcsRunState();
+    const c = makeContainer({ image: { kind: 'public', uri: 'busybox:latest' } });
+    await runEcsTask(makeTask({ containers: [c] }), baseOptions(), state);
+    const fwdId = state.forwarders[0]!.id;
+    const order: string[] = [];
+    dockerRunnerStubs.removeContainer.mockImplementation(async (id: string) => {
+      order.push(id);
+    });
+    await cleanupEcsRun(state, { keepRunning: false });
+    expect(order).toEqual(['c1', fwdId]);
+    expect(state.forwarders).toEqual([]);
+  });
+
+  it('keeps the joined forwarders under --keep-running, and removes one nothing joined', async () => {
+    const state = createEcsRunState();
+    state.startedContainers.push({ name: 'a', id: 'c1' });
+    state.forwarders.push({ name: 'a-awsfwd', id: 'f1', container: 'a', joined: true });
+    state.forwarders.push({ name: 'b-awsfwd', id: 'f2', container: 'b', joined: false });
+    await cleanupEcsRun(state, { keepRunning: true });
+    expect(dockerRunnerStubs.removeContainer.mock.calls.map((c) => c[0])).toEqual(['f2']);
+    expect(state.forwarders.map((f) => f.id)).toEqual(['f1']);
+  });
+
+  const portInUse = (_cmd: string, args: string[]) =>
+    args[0] === 'run'
+      ? { err: new Error('exit 125'), stderr: 'Bind for 127.0.0.1:8080 failed: port is already allocated' }
+      : { stdout: '' };
+
+  it('under --aws-emulator a failed forwarder docker run is the container start failure', async () => {
+    const { setActiveWorkloadAwsWiring } = await import('cdk-local/internal');
+    setActiveWorkloadAwsWiring(emulatorWiring);
+    captured.responder = portInUse;
+    const state = createEcsRunState();
+    const c = makeContainer({ name: 'app', image: { kind: 'public', uri: 'busybox:latest' } });
+    const err = await runEcsTask(makeTask({ containers: [c] }), baseOptions(), state).catch(
+      (e: unknown) => e as Error
+    );
+    expect(err).toBeInstanceOf(DockerRunnerError);
+    expect((err as Error).message).toMatch(
+      /^docker run failed for container 'app' \(its loopback AWS forwarder.*port is already allocated/
+    );
+    expect(runs()).toHaveLength(1);
+    expect(state.forwarders).toEqual([]);
+  });
+
+  it('under a forwarded endpoint a failed forwarder docker run warns and the container starts on its own network', async () => {
+    const { setActiveWorkloadAwsWiring } = await import('cdk-local/internal');
+    setActiveWorkloadAwsWiring(forwardWiring);
+    const base = responder('unused');
+    captured.responder = (cmd: string, args: string[]) =>
+      args[0] === 'run' && isForwarder(args)
+        ? { err: new Error('exit 125'), stderr: 'Unable to find image locally' }
+        : base(cmd, args);
+    const state = createEcsRunState();
+    const c = makeContainer({ name: 'app', image: { kind: 'public', uri: 'busybox:latest' } });
+    await runEcsTask(makeTask({ containers: [c] }), baseOptions(), state);
+    const workload = runs().find((a) => !isForwarder(a))!;
+    expect(workload[workload.indexOf('--network') + 1]).toBe('cdkd-local-task-fake');
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringMatching(/Unable to find image locally/));
+    expect(state.forwarders).toEqual([]);
+  });
+
+  it('warns for EACH container whose forwarder fails to start, not once per run', async () => {
+    const { setActiveWorkloadAwsWiring } = await import('cdk-local/internal');
+    setActiveWorkloadAwsWiring(forwardWiring);
+    const base = responder('unused');
+    captured.responder = (cmd: string, args: string[]) =>
+      args[0] === 'run' && isForwarder(args)
+        ? { err: new Error('exit 125'), stderr: 'Unable to find image locally' }
+        : base(cmd, args);
+    const a = makeContainer({ name: 'a', essential: true, image: { kind: 'public', uri: 'busybox:latest' } });
+    const b = makeContainer({ name: 'b', essential: false, image: { kind: 'public', uri: 'busybox:latest' } });
+    await runEcsTask(makeTask({ containers: [a, b] }), baseOptions(), createEcsRunState());
+    const starts = warnSpy.mock.calls.filter((c) => /Unable to find image locally/.test(String(c[0])));
+    expect(starts).toHaveLength(2);
+    expect(String(starts[0]![0])).toContain("container 'a'");
+    expect(String(starts[1]![0])).toContain("container 'b'");
+  });
+
+  it('still warns once per port for a FAIL report across containers', async () => {
+    const { setActiveWorkloadAwsWiring } = await import('cdk-local/internal');
+    setActiveWorkloadAwsWiring(forwardWiring);
+    captured.responder = responder('CDKL-FWD FAIL 4566 ECONNREFUSED 192.168.65.254');
+    const a = makeContainer({ name: 'a', essential: true, image: { kind: 'public', uri: 'busybox:latest' } });
+    const b = makeContainer({ name: 'b', essential: false, image: { kind: 'public', uri: 'busybox:latest' } });
+    await runEcsTask(makeTask({ containers: [a, b] }), baseOptions(), createEcsRunState());
+    const fails = warnSpy.mock.calls.filter((c) => /cannot reach port 4566/.test(String(c[0])));
+    expect(fails).toHaveLength(1);
+  });
+
+  it('names the endpoint port clash when the essential container exits non-zero', async () => {
+    const { setActiveWorkloadAwsWiring } = await import('cdk-local/internal');
+    setActiveWorkloadAwsWiring(forwardWiring);
+    const base = responder('CDKL-FWD READY x');
+    captured.responder = (cmd: string, args: string[]) =>
+      args[0] === 'wait' ? { stdout: '1\n' } : base(cmd, args);
+    const c = makeContainer({
+      name: 'app',
+      image: { kind: 'public', uri: 'busybox:latest' },
+      portMappings: [{ containerPort: 4566, hostPort: 4566, protocol: 'tcp' }],
+    });
+    const result = await runEcsTask(makeTask({ containers: [c] }), baseOptions(), createEcsRunState());
+    expect(result.exitCode).toBe(1);
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringMatching(/app exited with code 1 and listens on port 4566.*loopback AWS endpoint's port/)
+    );
+  });
+
+  it('a ^C during the readiness wait stops the task and leaves the forwarder for teardown', async () => {
+    const { setActiveWorkloadAwsWiring } = await import('cdk-local/internal');
+    setActiveWorkloadAwsWiring(emulatorWiring);
+    const state = createEcsRunState();
+    const base = responder('CDKL-FWD READY x');
+    captured.responder = (cmd: string, args: string[]) => {
+      if (args[0] === 'logs') state.closing = true;
+      return base(cmd, args);
+    };
+    const c = makeContainer({ image: { kind: 'public', uri: 'busybox:latest' } });
+    await expect(runEcsTask(makeTask({ containers: [c] }), baseOptions(), state)).rejects.toBeInstanceOf(
+      EcsTaskInterruptedError
+    );
+    expect(runs().filter((a) => !isForwarder(a))).toEqual([]);
+    expect(state.forwarders).toHaveLength(1);
+    expect(state.forwarders[0]!.joined).toBe(false);
+  });
+
+  it('removes the forwarder when its container fails to start, even under --keep-running', async () => {
+    const { setActiveWorkloadAwsWiring } = await import('cdk-local/internal');
+    setActiveWorkloadAwsWiring(emulatorWiring);
+    const base = responder('CDKL-FWD READY x');
+    captured.responder = (cmd: string, args: string[]) =>
+      args[0] === 'run' && !isForwarder(args)
+        ? { err: new Error('exit 125'), stderr: 'no such image' }
+        : base(cmd, args);
+    const state = createEcsRunState();
+    const c = makeContainer({ image: { kind: 'public', uri: 'busybox:latest' } });
+    await expect(
+      runEcsTask(makeTask({ containers: [c] }), baseOptions({ keepRunning: true }), state)
+    ).rejects.toThrow(/docker run failed for container 'app'/);
+    expect(dockerRunnerStubs.removeContainer).toHaveBeenCalledWith(expect.stringMatching(/-awsfwd$/));
+    expect(state.forwarders).toEqual([]);
+  });
+
+  it('under --aws-emulator a FAIL removes the forwarder and starts no container', async () => {
+    const { setActiveWorkloadAwsWiring } = await import('cdk-local/internal');
+    setActiveWorkloadAwsWiring(emulatorWiring);
+    captured.responder = responder('CDKL-FWD FAIL 9297 ECONNREFUSED 192.168.65.254');
+    const state = createEcsRunState();
+    const c = makeContainer({ image: { kind: 'public', uri: 'busybox:latest' } });
+    await expect(runEcsTask(makeTask({ containers: [c] }), baseOptions(), state)).rejects.toThrow(
+      /--aws-emulator https:\/\/127\.0\.0\.1:9297: containers cannot reach port 9297/
+    );
+    expect(runs().filter((a) => !isForwarder(a))).toEqual([]);
+    expect(dockerRunnerStubs.removeContainer).toHaveBeenCalledWith(
+      expect.stringMatching(/-awsfwd$/)
+    );
+    expect(state.forwarders).toEqual([]);
+  });
+
+  it('under a forwarded endpoint a FAIL warns once and starts the container on its own network', async () => {
+    const { setActiveWorkloadAwsWiring } = await import('cdk-local/internal');
+    setActiveWorkloadAwsWiring(forwardWiring);
+    captured.responder = responder('CDKL-FWD FAIL 4566 ECONNREFUSED 192.168.65.254');
+    const state = createEcsRunState();
+    const c = makeContainer({
+      name: 'app',
+      image: { kind: 'public', uri: 'busybox:latest' },
+      portMappings: [{ containerPort: 80, hostPort: 8080, protocol: 'tcp' }],
+    });
+    await runEcsTask(makeTask({ containers: [c] }), baseOptions(), state);
+    const workload = runs().find((a) => !isForwarder(a))!;
+    expect(workload[workload.indexOf('--network') + 1]).toBe('cdkd-local-task-fake');
+    expect(workload).toContain('-p');
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringMatching(/cannot reach port 4566/));
+    expect(state.forwarders).toEqual([]);
+  });
+
+  it('starts no forwarder with no wiring active', async () => {
+    captured.responder = responder('unused');
+    const c = makeContainer({ image: { kind: 'public', uri: 'busybox:latest' } });
+    await runEcsTask(makeTask({ containers: [c] }), baseOptions(), createEcsRunState());
+    expect(wiringStubs.prepare).not.toHaveBeenCalled();
+    const [workload] = runs();
+    expect(runs()).toHaveLength(1);
+    expect(workload![workload!.indexOf('--network') + 1]).toBe('cdkd-local-task-fake');
+  });
+});
+
+// go-to-k/cdkd#6203: a deployed ECS task always has `AWS_REGION`; only
+// `--region` used to reach the container, so a region from the shell or
+// `~/.aws/config` never did and the task's first SDK call failed.
+describe('runEcsTask — container region (go-to-k/cdkd#6203)', () => {
+  const KEYS = ['AWS_REGION', 'AWS_DEFAULT_REGION'] as const;
+  let saved: Record<string, string | undefined>;
+  beforeEach(() => {
+    saved = Object.fromEntries(KEYS.map((k) => [k, process.env[k]]));
+    for (const k of KEYS) delete process.env[k];
+    regionStubs.profileRegion = undefined;
+    networkStubs.buildMetadataEnv.mockClear();
+    captured.responder = (_cmd, args) => {
+      if (args[0] === 'run') return { stdout: 'c1\n' };
+      if (args[0] === 'wait') return { stdout: '0\n' };
+      return { stdout: '' };
+    };
+  });
+  afterEach(() => {
+    for (const k of KEYS) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
+    regionStubs.profileRegion = undefined;
+  });
+
+  async function regionHandedToContainer(
+    over: Partial<RunEcsTaskOptions> = {},
+    stackRegion?: string
+  ): Promise<string | undefined> {
+    networkStubs.buildMetadataEnv.mockClear();
+    captured.calls = [];
+    const task = makeTask();
+    if (stackRegion !== undefined) task.stack = { ...task.stack, region: stackRegion };
+    await runEcsTask(task, baseOptions(over), createEcsRunState());
+    const call = networkStubs.buildMetadataEnv.mock.calls[0]![0] as { region?: string };
+    const run = dockerRunCalls()[0]!.args;
+    if (call.region !== undefined) expect(run).toContain(`AWS_REGION=${call.region}`);
+    return call.region;
+  }
+
+  it('the profile / ~/.aws/config region reaches the container with nothing else set', async () => {
+    regionStubs.profileRegion = 'us-east-1';
+    expect(await regionHandedToContainer()).toBe('us-east-1');
+  });
+
+  it('the host AWS_REGION reaches the container', async () => {
+    process.env['AWS_REGION'] = 'eu-west-1';
+    regionStubs.profileRegion = 'us-east-1';
+    expect(await regionHandedToContainer()).toBe('eu-west-1');
+  });
+
+  it('the host AWS_DEFAULT_REGION reaches the container when AWS_REGION is unset', async () => {
+    process.env['AWS_DEFAULT_REGION'] = 'eu-central-1';
+    expect(await regionHandedToContainer()).toBe('eu-central-1');
+  });
+
+  it('--region wins over the host variables and is folded', async () => {
+    process.env['AWS_REGION'] = 'eu-west-1';
+    expect(await regionHandedToContainer({ region: 'AP-NORTHEAST-1' })).toBe('ap-northeast-1');
+  });
+
+  it("the stack's own region, then the state record's, sit above the profile", async () => {
+    regionStubs.profileRegion = 'us-east-1';
+    expect(await regionHandedToContainer({}, 'us-west-2')).toBe('us-west-2');
+    expect(await regionHandedToContainer({ stateRecordRegion: 'sa-east-1' })).toBe('sa-east-1');
+  });
+
+  it("the stack's own region wins over the state record's", async () => {
+    expect(await regionHandedToContainer({ stateRecordRegion: 'sa-east-1' }, 'us-west-2')).toBe(
+      'us-west-2'
+    );
+  });
+
+  it('samples the --profile region with that profile', async () => {
+    regionStubs.profileRegion = 'us-east-1';
+    regionStubs.profiles.length = 0;
+    expect(await regionHandedToContainer({ profile: 'p' })).toBe('us-east-1');
+    expect(regionStubs.profiles).toEqual(['p']);
+  });
+
+  it('leaves the container region-less when nothing names a region', async () => {
+    expect(await regionHandedToContainer()).toBeUndefined();
   });
 });

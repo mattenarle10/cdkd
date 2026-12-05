@@ -42,6 +42,7 @@ import {
   IntrinsicFunctionResolver,
   type ResolverContext,
 } from '../../../src/deployment/intrinsic-function-resolver.js';
+import { readExportSource } from './_export-source.js';
 
 describe('refuseTransientContextIfUnsafe', () => {
   it('passes through when no context overrides are supplied', () => {
@@ -133,7 +134,7 @@ describe('filterTemplateForImport', () => {
     };
     const result = filterTemplateForImport(template, [
       { logicalId: 'KeepMe', resourceType: 'AWS::S3::Bucket', physicalId: 'b', resourceIdentifier: { BucketName: 'b' } },
-    ]);
+    ], true, undefined);
     expect(result['Resources']).toEqual({
       KeepMe: { Type: 'AWS::S3::Bucket', Properties: { BucketName: 'b' } },
     });
@@ -165,7 +166,7 @@ describe('filterTemplateForImport', () => {
         physicalId: 'MyStack-user-declared-name',
         resourceIdentifier: { RoleName: 'MyStack-user-declared-name' },
       },
-    ]);
+    ], true, undefined);
     const role = (result['Resources'] as Record<string, Record<string, unknown>>)['Role']!;
     const properties = role['Properties'] as Record<string, unknown>;
     expect(properties['RoleName']).toBe('MyStack-user-declared-name');
@@ -200,7 +201,7 @@ describe('filterTemplateForImport', () => {
         physicalId: 'CdkSampleStack-MyRoleF44D44CF',
         resourceIdentifier: { RoleName: 'CdkSampleStack-MyRoleF44D44CF' },
       },
-    ]);
+    ], true, undefined);
     const role = (result['Resources'] as Record<string, Record<string, unknown>>)['Role']!;
     const properties = role['Properties'] as Record<string, unknown>;
     expect(properties).not.toHaveProperty('RoleName');
@@ -236,7 +237,7 @@ describe('filterTemplateForImport', () => {
         resourceIdentifier: { ApiId: 'api-xyz', IntegrationId: 'integ-abc' },
         propertiesOverlay: { ApiId: 'api-xyz' },
       },
-    ]);
+    ], true, undefined);
     const integration = (result['Resources'] as Record<string, Record<string, unknown>>)[
       'Integration'
     ]!;
@@ -269,7 +270,7 @@ describe('filterTemplateForImport', () => {
         physicalId: 'api123|res456|GET',
         resourceIdentifier: { RestApiId: 'api123', ResourceId: 'res456', HttpMethod: 'GET' },
       },
-    ]);
+    ], true, undefined);
     const method = (result['Resources'] as Record<string, Record<string, unknown>>)['Method']!;
     expect(method['Properties']).toEqual({
       RestApiId: 'api123',
@@ -289,7 +290,7 @@ describe('filterTemplateForImport', () => {
     };
     const result = filterTemplateForImport(template, [
       { logicalId: 'Bare', resourceType: 'AWS::S3::Bucket', physicalId: 'b', resourceIdentifier: { BucketName: 'b' } },
-    ]);
+    ], true, undefined);
     expect((result['Resources'] as Record<string, Record<string, unknown>>)['Bare']!['Properties']).toEqual({});
   });
 
@@ -304,7 +305,7 @@ describe('filterTemplateForImport', () => {
     };
     const result = filterTemplateForImport(template, [
       { logicalId: 'A', resourceType: 'AWS::S3::Bucket', physicalId: 'b', resourceIdentifier: { BucketName: 'b' } },
-    ]);
+    ], true, undefined);
     expect(result['AWSTemplateFormatVersion']).toBe('2010-09-09');
     expect(result['Description']).toBe('test');
     expect(result['Parameters']).toEqual({ P: { Type: 'String' } });
@@ -330,7 +331,7 @@ describe('filterTemplateForImport', () => {
     };
     const result = filterTemplateForImport(template, [
       { logicalId: 'Keep', resourceType: 'AWS::S3::Bucket', physicalId: 'b', resourceIdentifier: { BucketName: 'b' } },
-    ]);
+    ], true, undefined);
     expect('Outputs' in result).toBe(false);
   });
 
@@ -341,7 +342,7 @@ describe('filterTemplateForImport', () => {
     };
     const result = filterTemplateForImport(template, [
       { logicalId: 'Keep', resourceType: 'AWS::S3::Bucket', physicalId: 'b', resourceIdentifier: { BucketName: 'b' } },
-    ]);
+    ], true, undefined);
     expect('Outputs' in result).toBe(false);
   });
 
@@ -351,7 +352,7 @@ describe('filterTemplateForImport', () => {
     };
     const result = filterTemplateForImport(template, [
       { logicalId: 'Keep', resourceType: 'AWS::S3::Bucket', physicalId: 'b', resourceIdentifier: { BucketName: 'b' } },
-    ]);
+    ], true, undefined);
     expect('Outputs' in result).toBe(false);
   });
 });
@@ -1395,7 +1396,7 @@ describe('splitCompositePhysicalId — issue #1771 types', () => {
         },
       },
     };
-    const phase1 = filterTemplateForImport(structuredClone(template), [entry]);
+    const phase1 = filterTemplateForImport(structuredClone(template), [entry], true, undefined);
     const phase1Props = (
       (phase1['Resources'] as Record<string, Record<string, unknown>>)['Eip'] as Record<
         string,
@@ -1714,7 +1715,7 @@ describe('invokePreDeleteHandler', () => {
   // Inline policy attachments are per-target (Roles / Users / Groups).
   // The handler walks each target list and issues the appropriate Delete
   // call. NoSuchEntityException is idempotent (matches IAMPolicyProvider.
-  // delete in src/provisioning/providers/iam-policy-provider.ts).
+  // delete in src/provisioning/providers/iam-policy/delete.ts).
 
   it('AWS::IAM::Policy handler walks Roles and issues DeleteRolePolicy per role', async () => {
     const sendCalls: { cmdName: string; input: Record<string, unknown> }[] = [];
@@ -2920,7 +2921,6 @@ describe('reportDriftBaselineGaps', () => {
   });
 
   it('the unreadable-bag warning carries the account flags it is handed, and none without them', async () => {
-    const { readFileSync } = await import('node:fs');
     const run = (recovery?: { profile: string; stateBucket: string; statePrefix: string }) => {
       const logger = makeLogger();
       reportDriftBaselineGaps(
@@ -2940,10 +2940,7 @@ describe('reportDriftBaselineGaps', () => {
     ).toBe(true);
     expect(run().endsWith('cdkd state show S --stack-region us-east-1 --json')).toBe(true);
     // Both command call sites hand over the command's own context.
-    const source = readFileSync(
-      new URL('../../../src/cli/commands/export.ts', import.meta.url),
-      'utf8'
-    );
+    const source = readExportSource();
     const calls = source.split('reportDriftBaselineGaps(').slice(1);
     // The definition plus two call sites.
     expect(calls).toHaveLength(3);
@@ -4594,12 +4591,7 @@ describe('buildCdkdStateStackTree (issue #464 PR B1)', () => {
    * the same trust boundary and have their own case below (go-to-k/cdkd#3375).
    */
   it('renders no record-, template- or CLI-derived name RAW in any message (go-to-k/cdkd#3328, go-to-k/cdkd#3371)', async () => {
-    const { readFileSync } = await import('node:fs');
-    const { fileURLToPath } = await import('node:url');
-    const source = readFileSync(
-      fileURLToPath(new URL('../../../src/cli/commands/export.ts', import.meta.url)),
-      'utf-8'
-    );
+    const source = readExportSource();
 
     // Derived from the CODE in BOTH directions: the receivers this file reads a
     // name off, AND the property names that name is CARRIED under. The minted
@@ -4801,12 +4793,7 @@ describe('buildCdkdStateStackTree (issue #464 PR B1)', () => {
    * value but gives it no boundary.
    */
   it('renders no record BODY value without a boundary in any message (go-to-k/cdkd#3375)', async () => {
-    const { readFileSync } = await import('node:fs');
-    const { fileURLToPath } = await import('node:url');
-    const source = readFileSync(
-      fileURLToPath(new URL('../../../src/cli/commands/export.ts', import.meta.url)),
-      'utf-8'
-    );
+    const source = readExportSource();
     // One regex PER BRANCH, each with its own floor where the tree has sites,
     // so one broken branch cannot hide behind another's matches
     // (go-to-k/cdkd#3910). `attributes[`, `resourceIdentifier` and

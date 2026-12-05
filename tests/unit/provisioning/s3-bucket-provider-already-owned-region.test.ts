@@ -33,7 +33,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -140,6 +140,28 @@ describe('S3BucketProvider BucketAlreadyOwnedByYou region guard (issue #2227)', 
       // The discriminator: ONE call total. No readback round trip, and nothing
       // configured against the foreign bucket.
       expect(sentCommands()).toEqual(['CreateBucketCommand']);
+    });
+
+    it('threads the 409 itself as the refusal\'s cause', async () => {
+      // The refusal is raised through the class's `refuseForeignRegionAdopt`
+      // delegator (its body lives in `s3-bucket/adopt.ts`); a delegator that
+      // dropped its `cause` argument would leave the transient-error
+      // classifiers nothing to walk.
+      const createError = ownedElsewhere('us-west-2');
+      mockSend.mockRejectedValueOnce(createError);
+
+      const err = await provider
+        .create('MyBucket', RESOURCE_TYPE, { BucketName: BUCKET })
+        .then(
+          () => undefined,
+          (e: unknown) => e
+        );
+      expect(err).toBeInstanceOf(Error);
+      expect((err as Error).message).toMatch(/Refusing to adopt existing S3 bucket/);
+      // create()'s operation wrap carries the refusal as ITS cause.
+      const refusal = (err as Error).cause as Error;
+      expect(refusal.message).toMatch(/^Refusing to adopt existing S3 bucket/);
+      expect(refusal.cause).toBe(createError);
     });
 
     it('names BOTH regions, so the refusal is actionable', async () => {

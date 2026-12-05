@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vite-plus/test';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import ts from 'typescript-v6';
 
@@ -173,6 +173,9 @@ describe('persistStateAfterOutputFailure (#3361)', () => {
     const backend = {
       saveState: vi.fn().mockRejectedValue(unconvertible()),
       getState: vi.fn().mockResolvedValue(null),
+      // go-to-k/cdkd#7523: the retry is reached only over this process's own write.
+      readOwnStateWrite: vi.fn().mockResolvedValue({ kind: 'own', etag: 'etag-own' }),
+      stackRef: vi.fn((stack: string, region: string) => `${stack} (${region})`),
     };
     const engine = makeEngine(backend);
     const current: StackState = {
@@ -295,16 +298,38 @@ describe('no handler in the slice stringifies its caught value with String() (#3
   const FILES: Readonly<Record<string, Readonly<Partial<Record<Shape, number>>>>> = {
     'src/deployment/deploy-engine/create.ts': { catchClause: 3 },
     'src/deployment/deploy-engine/delete.ts': { catchClause: 1 },
-    'src/deployment/deploy-engine/deploy-flow.ts': { catchClause: 8 },
-    'src/deployment/deploy-engine/execute.ts': { catchClause: 10 },
+    // `executeDeployment`, split into `execute/` (go-to-k/cdkd#5835): the entry
+    // and the two modules holding its bound handlers. The family case below scans the rest.
+    'src/deployment/deploy-engine/execute.ts': { catchClause: 7 },
+    'src/deployment/deploy-engine/execute/provision-node.ts': { catchClause: 1 },
+    'src/deployment/deploy-engine/execute/rollback-after-failure.ts': { catchClause: 2 },
     'src/deployment/deploy-engine/observed-capture.ts': { thenRejection: 1 },
-    'src/deployment/deploy-engine/outputs.ts': { catchClause: 2 },
+    // The Outputs pass, split into `outputs/` (go-to-k/cdkd#5835): both of its
+    // handlers live in `resolveOutputs`'s module. The family case below scans the rest.
+    'src/deployment/deploy-engine/outputs/resolve.ts': { catchClause: 2 },
     'src/deployment/deploy-engine/provision.ts': { catchClause: 1 },
-    'src/deployment/deploy-engine/replacement.ts': { catchClause: 5 },
-    'src/deployment/deploy-engine/rollback.ts': { catchClause: 6 },
-    'src/deployment/deploy-engine/update-in-place.ts': { catchClause: 3 },
-    'src/deployment/deploy-engine/update-replace.ts': { catchClause: 3 },
-    'src/cli/commands/diff-recursive.ts': { catchClause: 4 },
+    // The replacement arms, split into `replacement/` (go-to-k/cdkd#5835): the
+    // four modules holding its five handlers. The family case below scans the rest.
+    'src/deployment/deploy-engine/replacement/create-first.ts': { catchClause: 1 },
+    'src/deployment/deploy-engine/replacement/delete-first.ts': { catchClause: 2 },
+    'src/deployment/deploy-engine/replacement/delete-replaced.ts': { catchClause: 1 },
+    'src/deployment/deploy-engine/replacement/name-change.ts': { catchClause: 1 },
+    // `rollback.ts`, split into `rollback/` (go-to-k/cdkd#5835): the two
+    // modules holding its six handlers. The family case below scans the rest.
+    'src/deployment/deploy-engine/rollback/settle.ts': { catchClause: 5 },
+    'src/deployment/deploy-engine/rollback/journal-write.ts': { catchClause: 1 },
+    // `updateInPlace`, split into `update-in-place/` (go-to-k/cdkd#5835): the
+    // update's own handler stays in the entry, the fallback's two moved.
+    'src/deployment/deploy-engine/update-in-place.ts': { catchClause: 1 },
+    'src/deployment/deploy-engine/update-in-place/replace-fallback.ts': { catchClause: 2 },
+    // `updateByReplacement`, split into `update-replace/` (go-to-k/cdkd#5835):
+    // its three handlers moved with the two arms. The family case below scans the rest.
+    'src/deployment/deploy-engine/update-replace/recreate.ts': { catchClause: 1 },
+    'src/deployment/deploy-engine/update-replace/create-first.ts': { catchClause: 2 },
+    // `cdkd diff`'s walk, split into `diff-recursive/` (go-to-k/cdkd#5835): the
+    // two modules holding its four handlers. The family case below scans the rest.
+    'src/cli/commands/diff-recursive/nested-template.ts': { catchClause: 2 },
+    'src/cli/commands/diff-recursive/parameters-conditions.ts': { catchClause: 2 },
   };
 
   function scan(file: string): { handlers: Record<Shape, number>; offenders: string[] } {
@@ -397,5 +422,148 @@ describe('no handler in the slice stringifies its caught value with String() (#3
       expect(handlers[shape as Shape], shape).toBeGreaterThanOrEqual(floor);
     }
     expect(offenders).toEqual([]);
+  });
+
+  it('the barrel and every module of src/cli/commands/diff-recursive/ (read recursively)', () => {
+    // A handler added to ANY file of the walk is scanned, not only the two
+    // named above: the barrel itself, and each module under the directory. The
+    // floor is the family's total on the pre-split file.
+    const dir = 'src/cli/commands/diff-recursive/';
+    const modules = readdirSync(join(process.cwd(), dir), { recursive: true, encoding: 'utf8' })
+      .filter((name) => name.endsWith('.ts'))
+      .map((name) => `${dir}${name.split('\\').join('/')}`);
+    expect(modules.length, 'the directory read found no modules').toBeGreaterThan(2);
+    const files = ['src/cli/commands/diff-recursive.ts', ...modules];
+    let catchClauses = 0;
+    for (const file of files) {
+      const { handlers, offenders } = scan(file);
+      catchClauses += handlers.catchClause;
+      expect(offenders, file).toEqual([]);
+    }
+    expect(catchClauses).toBeGreaterThanOrEqual(4);
+  });
+
+  it('the entry and every module of src/deployment/deploy-engine/execute/ (read recursively)', () => {
+    // As above, for `executeDeployment`'s split (go-to-k/cdkd#5835). The floor
+    // is the family's total on the pre-split file.
+    const dir = 'src/deployment/deploy-engine/execute/';
+    const modules = readdirSync(join(process.cwd(), dir), { recursive: true, encoding: 'utf8' })
+      .filter((name) => name.endsWith('.ts'))
+      .map((name) => `${dir}${name.split('\\').join('/')}`);
+    expect(modules.length, 'the directory read found no modules').toBeGreaterThanOrEqual(6);
+    const files = ['src/deployment/deploy-engine/execute.ts', ...modules];
+    let catchClauses = 0;
+    for (const file of files) {
+      const { handlers, offenders } = scan(file);
+      catchClauses += handlers.catchClause;
+      expect(offenders, file).toEqual([]);
+    }
+    expect(catchClauses).toBeGreaterThanOrEqual(10);
+  });
+
+  it('the deploy flow and every module of src/deployment/deploy-engine/deploy-flow/ (read recursively)', () => {
+    // `doDeployWithPrefetch`'s phases, split into `deploy-flow/`
+    // (go-to-k/cdkd#5835): every file of the flow is scanned. The floor is the
+    // family's total on the pre-split file.
+    const dir = 'src/deployment/deploy-engine/deploy-flow/';
+    const modules = readdirSync(join(process.cwd(), dir), { recursive: true, encoding: 'utf8' })
+      .filter((name) => name.endsWith('.ts'))
+      .map((name) => `${dir}${name.split('\\').join('/')}`);
+    expect(modules.length, 'the directory read found no modules').toBeGreaterThan(2);
+    const files = ['src/deployment/deploy-engine/deploy-flow.ts', ...modules];
+    let catchClauses = 0;
+    for (const file of files) {
+      const { handlers, offenders } = scan(file);
+      catchClauses += handlers.catchClause;
+      expect(offenders, file).toEqual([]);
+    }
+    expect(catchClauses).toBeGreaterThanOrEqual(8);
+  });
+
+  it('the entry and every module of src/deployment/deploy-engine/replacement/ (read recursively)', () => {
+    // As above, for `replacement.ts`'s split (go-to-k/cdkd#5835). The floor
+    // is the family's total on the pre-split file.
+    const dir = 'src/deployment/deploy-engine/replacement/';
+    const modules = readdirSync(join(process.cwd(), dir), { recursive: true, encoding: 'utf8' })
+      .filter((name) => name.endsWith('.ts'))
+      .map((name) => `${dir}${name.split('\\').join('/')}`);
+    expect(modules.length, 'the directory read found no modules').toBeGreaterThanOrEqual(7);
+    const files = ['src/deployment/deploy-engine/replacement.ts', ...modules];
+    let catchClauses = 0;
+    for (const file of files) {
+      const { handlers, offenders } = scan(file);
+      catchClauses += handlers.catchClause;
+      expect(offenders, file).toEqual([]);
+    }
+    expect(catchClauses).toBeGreaterThanOrEqual(5);
+  });
+
+  it('the entry and every module of src/deployment/deploy-engine/update-replace/ (read recursively)', () => {
+    // As above, for `updateByReplacement`'s split (go-to-k/cdkd#5835). The
+    // floor is the family's total on the pre-split file.
+    const dir = 'src/deployment/deploy-engine/update-replace/';
+    const modules = readdirSync(join(process.cwd(), dir), { recursive: true, encoding: 'utf8' })
+      .filter((name) => name.endsWith('.ts'))
+      .map((name) => `${dir}${name.split('\\').join('/')}`);
+    expect(modules.length, 'the directory read found no modules').toBeGreaterThanOrEqual(4);
+    const files = ['src/deployment/deploy-engine/update-replace.ts', ...modules];
+    let catchClauses = 0;
+    for (const file of files) {
+      const { handlers, offenders } = scan(file);
+      catchClauses += handlers.catchClause;
+      expect(offenders, file).toEqual([]);
+    }
+    expect(catchClauses).toBeGreaterThanOrEqual(3);
+  });
+
+  it('the entry and every module of src/deployment/deploy-engine/outputs/ (read recursively)', () => {
+    // The Outputs pass, split into `outputs/` (go-to-k/cdkd#5835). The pre-split
+    // file was scanned whole, so the `x instanceof Error ? ... : String(x)`
+    // ternary check still covers `handleOutputResolutionFailure`'s `error`
+    // PARAMETER in `failure.ts`, and a handler added to any file is scanned.
+    // Per-file floors: each named module must be among the files read (a
+    // rename cannot drop it), and the family's total is the pre-split file's.
+    const dir = 'src/deployment/deploy-engine/outputs/';
+    const entry = 'src/deployment/deploy-engine/outputs.ts';
+    const FLOORS: Readonly<Record<string, number>> = {
+      [entry]: 0,
+      [`${dir}failure.ts`]: 0,
+      [`${dir}resolve.ts`]: 2,
+      [`${dir}run-state.ts`]: 0,
+    };
+    const modules = readdirSync(join(process.cwd(), dir), { recursive: true, encoding: 'utf8' })
+      .filter((name) => name.endsWith('.ts'))
+      .map((name) => `${dir}${name.split('\\').join('/')}`);
+    expect(modules.length, 'the directory read found no modules').toBeGreaterThanOrEqual(3);
+    const files = [entry, ...modules];
+    for (const named of Object.keys(FLOORS)) {
+      expect(files, 'a named module of the family was not read').toContain(named);
+    }
+    let catchClauses = 0;
+    for (const file of files) {
+      const { handlers, offenders } = scan(file);
+      catchClauses += handlers.catchClause;
+      expect(handlers.catchClause, file).toBeGreaterThanOrEqual(FLOORS[file] ?? 0);
+      expect(offenders, file).toEqual([]);
+    }
+    expect(catchClauses).toBeGreaterThanOrEqual(2);
+  });
+
+  it('the entry and every module of src/deployment/deploy-engine/rollback/ (read recursively)', () => {
+    // As above, for `deploy-engine/rollback.ts`'s split (go-to-k/cdkd#5835).
+    // The floor is the family's total on the pre-split file.
+    const dir = 'src/deployment/deploy-engine/rollback/';
+    const modules = readdirSync(join(process.cwd(), dir), { recursive: true, encoding: 'utf8' })
+      .filter((name) => name.endsWith('.ts'))
+      .map((name) => `${dir}${name.split('\\').join('/')}`);
+    expect(modules.length, 'the directory read found no modules').toBeGreaterThanOrEqual(8);
+    const files = ['src/deployment/deploy-engine/rollback.ts', ...modules];
+    let catchClauses = 0;
+    for (const file of files) {
+      const { handlers, offenders } = scan(file);
+      catchClauses += handlers.catchClause;
+      expect(offenders, file).toEqual([]);
+    }
+    expect(catchClauses).toBeGreaterThanOrEqual(6);
   });
 });

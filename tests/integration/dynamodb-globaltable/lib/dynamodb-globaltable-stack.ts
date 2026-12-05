@@ -63,9 +63,9 @@ import * as sqs from 'aws-cdk-lib/aws-sqs';
  *                            PROVISIONED, so it structurally cannot reach
  *                            the `OnDemandThroughputOverride` arm). Add the
  *                            replica with a ceiling, CHANGE the ceiling,
- *                            then DROP it — the last asserting the live
- *                            value is UNCHANGED and cdkd warned, since AWS
- *                            offers no way to clear the override. Same
+ *                            then DROP it — the last asserting the
+ *                            override is CLEARED, as CloudFormation clears
+ *                            it (go-to-k/cdkd#7749). Same
  *                            `CDKD_INTEG_MULTI_REGION=1` gate.
  *
  * The values can be combined comma-separated, e.g.
@@ -277,11 +277,9 @@ export class DynamoDBGlobalTableStack extends cdk.Stack {
         replicas: [
           {
             region: 'eu-west-1',
-            // The `dropped` round declares the replica with NO ceiling. AWS
-            // offers no way to CLEAR a replica-level override (a -1 sentinel
-            // stores literally; an empty block wedges the table — both
-            // live-probed on issue #1436), so cdkd must leave the old value
-            // in effect and WARN rather than corrupt the table.
+            // The `dropped` round declares the replica with NO ceiling, which
+            // cdkd clears with `MaxReadRequestUnits: -1`, as CloudFormation
+            // does (go-to-k/cdkd#7749).
             ...(declaresCeiling && { maxReadRequestUnits: onDemandCeiling }),
           },
         ],
@@ -981,7 +979,12 @@ export class DynamoDBGlobalTableStack extends cdk.Stack {
       replicas: [
         {
           region: this.region,
-          readProvisionedThroughputSettings: { readCapacityUnits: 1 },
+          // go-to-k/cdkd#7749: `drop-replica-read` removes the replica's read
+          // capacity, which CloudFormation fails on a PROVISIONED table; cdkd
+          // must refuse it before any call (verify.sh step 4f2).
+          ...(!updateMode.includes('drop-replica-read') && {
+            readProvisionedThroughputSettings: { readCapacityUnits: 1 },
+          }),
           globalSecondaryIndexes: Array.from({ length: DELETE_RETRY_INDEX_COUNT }, (_, i) => ({
             indexName: deleteRetryIndex(i),
             readProvisionedThroughputSettings: { readCapacityUnits: 1 },
@@ -990,6 +993,81 @@ export class DynamoDBGlobalTableStack extends cdk.Stack {
       ],
     });
     gsiDeleteRetryTable.applyRemovalPolicy(cdk.RemovalPolicy.DESTROY);
+
+    // go-to-k/cdkd#7743 / #7744: three edits cdkd used to get wrong. The
+    // `ue-drop-nonkey` and `ue-drop-ttl-name` modes render edits DynamoDB
+    // cannot apply (CloudFormation fails both), which cdkd must refuse before
+    // any call instead of reporting success; `ue-drop-ssetype` drops SSEType
+    // beside the kept replica key, which CloudFormation applies by keeping KMS.
+    const unappliedEditsTable = new ddb.CfnGlobalTable(this, 'UnappliedEditsTable', {
+      keySchema: [{ attributeName: 'pk', keyType: 'HASH' }],
+      attributeDefinitions: [
+        { attributeName: 'pk', attributeType: 'S' },
+        { attributeName: 'gpk', attributeType: 'S' },
+      ],
+      billingMode: 'PAY_PER_REQUEST',
+      globalSecondaryIndexes: [
+        {
+          indexName: 'byGpk',
+          keySchema: [{ attributeName: 'gpk', keyType: 'HASH' }],
+          projection: {
+            projectionType: 'INCLUDE',
+            nonKeyAttributes: updateMode.includes('ue-drop-nonkey') ? ['a'] : ['a', 'b'],
+          },
+        },
+      ],
+      timeToLiveSpecification: updateMode.includes('ue-drop-ttl-name')
+        ? { enabled: true }
+        : { enabled: true, attributeName: 'expiresAt' },
+      sseSpecification: updateMode.includes('ue-drop-ssetype')
+        ? { sseEnabled: true }
+        : { sseEnabled: true, sseType: 'KMS' },
+      replicas: [
+        { region: this.region, sseSpecification: { kmsMasterKeyId: 'alias/aws/dynamodb' } },
+      ],
+    });
+    unappliedEditsTable.applyRemovalPolicy(cdk.RemovalPolicy.DESTROY);
+    // go-to-k/cdkd#7743 / #7744, the AWS::DynamoDB::Table twins:
+    // `ue-tb-drop-ttl-name` must be refused, and `ue-tb-drop-ssetype` (SSEType
+    // dropped beside the kept alias key) applied by keeping KMS.
+    const unappliedEditsPlainTable = new ddb.CfnTable(this, 'UnappliedEditsPlainTable', {
+      keySchema: [{ attributeName: 'pk', keyType: 'HASH' }],
+      attributeDefinitions: [{ attributeName: 'pk', attributeType: 'S' }],
+      billingMode: 'PAY_PER_REQUEST',
+      timeToLiveSpecification: updateMode.includes('ue-tb-drop-ttl-name')
+        ? { enabled: true }
+        : { enabled: true, attributeName: 'expiresAt' },
+      sseSpecification: updateMode.includes('ue-tb-drop-ssetype')
+        ? { sseEnabled: true, kmsMasterKeyId: 'alias/aws/dynamodb' }
+        : { sseEnabled: true, sseType: 'KMS', kmsMasterKeyId: 'alias/aws/dynamodb' },
+    });
+    unappliedEditsPlainTable.applyRemovalPolicy(cdk.RemovalPolicy.DESTROY);
+    // go-to-k/cdkd#7743: a CREATE enabling TTL with no AttributeName, on each
+    // table type. CloudFormation fails both creates; cdkd must refuse them
+    // before CreateTable. Rendered only by their modes, whose deploys fail.
+    // allow-mode-gated-drop: its CREATE is refused before CreateTable, so no record exists for a later deploy to delete.
+    if (updateMode.includes('ue-create-ttl-gt')) {
+      new ddb.CfnGlobalTable(this, 'UeTtlCreateGt', {
+        keySchema: [{ attributeName: 'pk', keyType: 'HASH' }],
+        attributeDefinitions: [{ attributeName: 'pk', attributeType: 'S' }],
+        billingMode: 'PAY_PER_REQUEST',
+        replicas: [{ region: this.region }],
+        timeToLiveSpecification: { enabled: true },
+      }).applyRemovalPolicy(cdk.RemovalPolicy.DESTROY);
+    }
+    // allow-mode-gated-drop: its CREATE is refused before CreateTable, so no record exists for a later deploy to delete.
+    if (updateMode.includes('ue-create-ttl-tb')) {
+      new ddb.CfnTable(this, 'UeTtlCreateTb', {
+        keySchema: [{ attributeName: 'pk', keyType: 'HASH' }],
+        attributeDefinitions: [{ attributeName: 'pk', attributeType: 'S' }],
+        billingMode: 'PAY_PER_REQUEST',
+        timeToLiveSpecification: { enabled: true },
+      }).applyRemovalPolicy(cdk.RemovalPolicy.DESTROY);
+    }
+    new cdk.CfnOutput(this, 'UnappliedEditsTableName', {
+      value: unappliedEditsTable.ref,
+      description: 'GlobalTable for the issues #7743 / #7744 refusal and SSEType arms',
+    });
 
     new cdk.CfnOutput(this, 'WarmCoercionTableName', {
       value: warmCoercionTable.ref,

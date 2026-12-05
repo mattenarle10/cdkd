@@ -76,12 +76,34 @@ const SLOW_CC_OPERATION_TIMEOUTS: Record<string, SlowOperationTimeouts> = {
     update: 60 * MINUTE_MS,
     delete: 60 * MINUTE_MS,
   },
+  // A single-shard db.t4g.small cluster took 13.5 minutes to create and, in
+  // the next run, outlived the flat 15-minute poll cap (go-to-k/cdkd#7515's
+  // integ, us-east-1); CloudFormation's create handler allows 3 days.
+  'AWS::MemoryDB::Cluster': {
+    create: 60 * MINUTE_MS,
+    delete: 60 * MINUTE_MS,
+  },
+  // An Image Builder image's create is the whole build (launch, components,
+  // AMI snapshot): a one-component AL2023 build outlived the flat 15-minute
+  // poll cap (go-to-k/cdkd#7547, us-east-1).
+  'AWS::ImageBuilder::Image': {
+    create: 60 * MINUTE_MS,
+    delete: 60 * MINUTE_MS,
+  },
   'AWS::RDS::DBInstance': {
     create: 60 * MINUTE_MS,
     delete: 60 * MINUTE_MS,
   },
   'AWS::RDS::DBCluster': {
     create: 60 * MINUTE_MS,
+    // A Multi-AZ DB cluster's instance class or storage change is an in-place
+    // update the provider waits out (go-to-k/cdkd#5639). RDS rolls it across
+    // the three member instances one at a time, with a failover; a
+    // db.c6gd.medium to large change was still on its third instance after 30
+    // minutes (rds-multiaz-cluster integ, us-east-1). 90 minutes leaves
+    // headroom for larger classes; CloudFormation's own update handler allows
+    // 36 hours (schema `handlers.update.timeoutInMinutes` 2160).
+    update: 90 * MINUTE_MS,
     delete: 60 * MINUTE_MS,
   },
   // A TimeToLive change inside DynamoDB's TTL rate-limit interval is re-sent

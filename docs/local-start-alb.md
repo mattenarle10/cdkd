@@ -73,12 +73,26 @@ requirements.
 | Flag | Default | Description |
 | --- | --- | --- |
 | `[targets...]` | picker | The load balancers to serve. |
-| `--lb-port <listenerPort=hostPort...>` | same port | Bind one listener on another host port. Repeatable. |
+| `--lb-port <listenerPort=hostPort>` | same port | Bind one listener on another host port. Repeatable. |
+| `--assume-host <[listenerPort=]host>` | request `Host` | Treat every request as if it carried this `Host`, for routing and for the target. Repeatable. |
 | `--tls` | off | Serve HTTPS listeners over HTTPS. |
 | `--tls-cert <path>` | — | PEM server certificate. Requires `--tls-key`. |
 | `--tls-key <path>` | — | PEM private key. Requires `--tls-cert`. |
 | `--bearer-token <jwt>` | — | Token added to a request that has no `Authorization` header. |
 | `--no-verify-auth` | off | Treat every request as authenticated. |
+
+`--assume-host` lets a browser that sends `Host: localhost:8443` reach a
+listener rule that matches only a production host name
+(`host-header: api.example.com`). Host-header conditions see the assumed host,
+and the ECS replica or Lambda target receives it as `Host`, as it would behind
+the deployed load balancer. `<listenerPort>=<host>` (for example
+`443=api.example.com`) applies to one listener and wins over a bare `<host>`.
+Other rule conditions are unaffected, and a redirect action keeps the request's
+own `Host` so the browser stays on the local front door.
+
+```bash
+cdkd local start-alb MyStack/MyAlb --lb-port 443=8443 --assume-host api.example.com
+```
 
 `--tls-cert` and `--tls-key` each imply `--tls`. The TLS flags are explained
 under [TLS termination](#tls-termination) and the last two under
@@ -99,20 +113,25 @@ mean what they mean on that command, and that page explains them:
 | `--no-logs` | off | Do not stream container output. |
 | `--cluster <name>` | `cdkd-local` | Cluster name the replicas report, and the Docker network prefix. |
 | `--assume-role [arn]` | off | Give the containers the task role's credentials. |
+| `--emulate-role-via <arn>` | — | Role to emulate the task role through when its assume is refused. See [When the role does not trust you](local-emulation.md#when-the-role-does-not-trust-you). |
 | `--platform <platform>` | from the task definition | Force `linux/amd64` or `linux/arm64`. |
 | `--no-pull` | off | Skip `docker pull` for every image. |
 | `--no-build` | off | Reuse the image built last time for a CDK asset. |
 | `--ecr-role-arn <arn>` | — | Role to assume before authenticating to ECR. |
-| `--image-override <service=dockerfile or dockerfile...>` | — | Build a service's image from a local Dockerfile. |
-| `--image-build-arg <KEY=VAL...>` | — | `docker build --build-arg` for override builds. |
-| `--image-build-secret <id=src...>` | — | `docker build --secret` for override builds. |
-| `--image-target <stage or svc=stage...>` | — | `docker build --target` for override builds. |
+| `--image-override <service=dockerfile or dockerfile>` | — | Build a service's image from a local Dockerfile. |
+| `--image-build-arg <KEY=VAL>` | — | `docker build --build-arg` for override builds. |
+| `--image-build-secret <id=src>` | — | `docker build --secret` for override builds. |
+| `--image-target <stage or svc=stage>` | — | `docker build --target` for override builds. |
+| `--image-context <dir or svc=dir>` | the Dockerfile's directory | `docker build` context for override builds. |
 | `--no-interactive-overrides` | off | Do not prompt for Dockerfiles at startup. |
 | `--strict-overrides` | off | Refuse to start while a service still runs a deployed image. |
 
 `--shadow-ready-timeout` can also be set with the
 `CDKD_SHADOW_READY_TIMEOUT_MS` environment variable, and the flag wins when
-both are set. `--assume-task-role` is a deprecated alias of `--assume-role`.
+both are set. `--assume-task-role` is a deprecated alias of `--assume-role`;
+how it reaches the containers, and why every service must resolve to the same
+task role, is described under
+[start-service's network](local-start-service.md#the-network-and-its-helper-container).
 The override flags are explained in
 [Image overrides for local ECS services](local-start-service-image-overrides.md).
 
@@ -161,6 +180,16 @@ of the load balancer.
 | Actions | `forward`, `redirect`, `fixed-response` |
 | Authentication actions | `authenticate-cognito`, `authenticate-oidc` |
 | Target groups | ECS services, Lambda functions |
+
+Condition values must be literal strings, with one exception: a `host-header`
+value naming the load balancer's own DNS name
+(`ListenerCondition.hostHeaders([alb.loadBalancerDnsName])`) matches any
+`Host`, because every request that reaches the local front door is addressed
+to it. On AWS a request by IP misses that rule and gets the default action;
+locally it matches. Any other value cdkd cannot resolve locally (a `Ref` to a
+parameter, another load balancer's DNS name, `Fn::Join`, `Fn::ImportValue`,
+a `Fn::Split` value list)
+skips the whole rule with a warning.
 
 A `forward` action can send to one target group or split requests across
 several by weight. `TCP`, `UDP` and `TLS` listeners belong to Network Load
@@ -238,8 +267,38 @@ Two flags save you from sending a token on every request:
   verified on that token.
 - `--no-verify-auth` turns the check off, so every request passes.
 
-When the action that follows an authentication action cannot be served, the
-authentication action is skipped as well, with a warning.
+An authentication action is never skipped. CDK's
+`ListenerAction.authenticateCognito({ userPool, userPoolClient, ... })` writes
+the pool ARN as `Fn::GetAtt` and the client id as `Ref`. With `--from-state`
+or `--from-cfn-stack`, cdkd resolves those references to the deployed values,
+and the token is verified as it would be with literal values. Without a state
+source, or when a value cannot be resolved, cdkd warns at startup and keeps
+the guard: a request without a token still gets a `401`, but a token is
+admitted without verification. When only the client id cannot be resolved,
+the token's signature, issuer and expiry are verified and its audience is not.
+
+A listener rule that carries an authentication action, or may carry one, and
+is attached to a listener in the same stack is never dropped, so its requests
+never fall through to an unguarded rule or to the default action. A rule
+attached to another stack's listener, through a literal ARN, an
+`Fn::ImportValue` or a `Ref` to a parameter, is not served, with a warning.
+When cdkd cannot determine part of a rule on a listener in the stack, it warns
+at startup and widens the rule instead:
+
+- **A condition it cannot evaluate** is dropped, and the rule answers `503`
+  over its remaining conditions, or over every request when none is left. A
+  rule with no condition to route on answers `503` to every request.
+- **An action it cannot serve** makes the rule answer `503`. This covers an
+  authentication action followed by a `forward` to a target group outside the
+  stack, or by an action type that is not served.
+- **A priority that is not a literal** sorts the rule before every other rule.
+
+On the listener's default action, the same cases refuse every request that
+no rule matches.
+
+The guards are resolved once at startup, so restart the command after you
+deploy the stack. `--no-verify-auth` serves every route without a guard, but a
+rule kept as a `503` still answers `503`.
 
 ## State sources
 
@@ -286,8 +345,8 @@ throughout.
 {kbd:ctrl+c} or `SIGTERM` closes the front-door servers, then removes every
 replica, the sidecar and the shared network.
 
-A second signal exits at once and skips the cleanup, so containers can be left
-behind. [Local Execution](local-emulation.md) shows how to find and remove
+A second signal prints that cdkd is still shutting down. A third exits at
+once and skips the cleanup, so containers can be left behind. [Local Execution](local-emulation.md) shows how to find and remove
 them.
 
 ## Exit codes
@@ -295,7 +354,8 @@ them.
 | Code | Meaning |
 | --- | --- |
 | `1` | An error, or a cancelled picker. |
-| `130` | Stopped by {kbd:ctrl+c} or `SIGTERM`. |
+| `130` | Stopped by {kbd:ctrl+c}. |
+| `143` | Stopped by `SIGTERM`. |
 
 There is no exit `0`, because the command runs until it receives a signal. An
 error here is a target that does not resolve, a synthesis failure, a Docker or

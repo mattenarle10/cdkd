@@ -92,10 +92,12 @@ Daily, on `bot/cfn-schema-refresh/<YYYY-MM-DD>`:
 
    **A cycle that only REMOVES properties gets an entry too**, because it
    ships a delta of its own: a withdrawn property loses the row that made it
-   route through Cloud Control and becomes unrecognized. A new resource, or a
-   changed value, still routes and Cloud Control rejects the key AWS withdrew;
-   an existing resource carrying it unchanged stays on the SDK path with a
-   warn. The entry says which of the two things
+   route through Cloud Control and becomes unrecognized. On a type the
+   undeclared-property pre-flight checks (#7573), any template still carrying
+   it is refused before deploy, since the live schema lacks it too. Elsewhere a
+   new resource, or a changed value, still routes and Cloud Control rejects
+   the key AWS withdrew; an existing resource carrying it unchanged stays on
+   the SDK path with a warn. The entry says which of the two things
    follows for each type — it keeps auto-routing on another property, or a new
    resource of that type without the withdrawn key returns to the SDK path
    while one already recorded `provisionedBy: 'cc-api'` stays where it is. A property the provider
@@ -239,7 +241,7 @@ through.
 | Check | What an addition did |
 | --- | --- |
 | `property-coverage` | AWS re-added a property a provider had written off with a `bogusTolerated` rationale, so the rationale is now false |
-| `audit:sdk-attr-coverage:check` | A new read-only `*Arn` / `*Url` on a type that had none, which a cross-resource `Fn::GetAtt` cannot resolve |
+| `audit:sdk-attr-coverage:check` | A new read-only `*Arn` / `*ARN` / `*Url` / `*URL` on a type that had none, which a cross-resource `Fn::GetAtt` cannot resolve |
 | `audit:enrichment-coverage:check` | A new computed attribute on a Cloud-Control type that nothing populates on read |
 | `fixture-consumer-tests` | A unit test asserting something about a specific type's schema no longer matches the capture |
 | `sdk-wire-coverage` | A new nested key under a top-level an SDK provider handles, which no wire bag carries yet (the section lists the paths); or a changed `type` / `enum` that a wire bag's value no longer matches |
@@ -315,6 +317,12 @@ never clears one. It has two blocking findings:
 A new nested key the provider never forwards, or sends in a spelling the SDK
 does not model, is not this check's finding: the `sdk-wire-coverage` suites catch it, and the pull
 request's `sdk-wire-coverage` section lists the paths (see the table above).
+
+| Option | Meaning | Choose it when |
+| --- | --- | --- |
+| Wire it, and add it to a wire bag | The SDK provider sends it | The current SDK client models the member |
+| Declare it in `src/provisioning/sdk-unmodelled-nested-paths.ts` | A template carrying it routes through Cloud Control, which sends it | The SDK provider does not send the member (often because the current SDK client does not model it yet); remove the entry once the provider sends it |
+| Add a `nestedExempt` entry | No bag carries it, for the stated reason | The member cannot appear in a valid template on this path (read-only, refused by CloudFormation, legacy) |
 
 For a `definition-member-missing`, rule out the installed SDK
 simply lagging the service before allow-listing anything — an entry added over

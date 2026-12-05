@@ -8,7 +8,7 @@ vi.mock('@aws-sdk/client-firehose', async () => {
   );
   return {
     ...actual,
-    FirehoseClient: vi.fn().mockImplementation(() => ({
+    FirehoseClient: vi.fn(() => ({
       send: mockSend,
       config: { region: () => Promise.resolve('us-east-1') },
     })),
@@ -21,7 +21,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -109,11 +109,10 @@ describe('FirehoseProvider read-update round-trip', () => {
     });
   });
 
-  it('always emits Tags (even when ListTagsForDeliveryStream fails on a non-NotFound error)', async () => {
-    // Per docs/provider-rules.md#readcurrentstate-for-drift-detection: omitting `Tags` on the
-    // failure path means the comparator's state-keys-only walk skips
-    // Tags forever, hiding console-side tag adds from drift on the
-    // unlucky run that hit the Tags API throttle.
+  it('rejects when ListTagsForDeliveryStream fails on a non-NotFound error (go-to-k/cdkd#6759)', async () => {
+    // A `[]` here would read as "has no tags" and report every recorded tag
+    // removed; omitting the key would leave Tags never compared. The read
+    // fails instead, so `cdkd drift` reports the stream not compared.
     mockSend
       .mockResolvedValueOnce({
         DeliveryStreamDescription: {
@@ -123,9 +122,9 @@ describe('FirehoseProvider read-update round-trip', () => {
       })
       .mockRejectedValueOnce(new Error('throttled'));
 
-    const observed = (await provider.readCurrentState(PHYSICAL_ID, 'L', RESOURCE_TYPE)) as Record<string, unknown> | undefined;
-    expect(observed).toBeDefined();
-    expect(observed?.Tags).toEqual([]);
+    await expect(provider.readCurrentState(PHYSICAL_ID, 'L', RESOURCE_TYPE)).rejects.toThrow(
+      'throttled'
+    );
   });
 
   it('round-trip: update() no-op when before/after are identical (no destination + no tag diff) — only DescribeDeliveryStream for attributes', async () => {
@@ -415,6 +414,19 @@ describe('FirehoseProvider.update — ExtendedS3 destination (#477)', () => {
         }
       )
     ).rejects.toBeInstanceOf(ResourceUpdateNotSupportedError);
+  });
+
+  it('names the bare --replace for a destination-type switch, not the stateful pair (go-to-k/cdkd#6245)', async () => {
+    const error = await provider
+      .update(
+        'L',
+        PHYSICAL_ID,
+        RESOURCE_TYPE,
+        { RedshiftDestinationConfiguration: { ClusterJDBCURL: 'jdbc:redshift://...' } },
+        { ExtendedS3DestinationConfiguration: { BucketArn: 'arn:aws:s3:::dest-bucket' } }
+      )
+      .catch((e: unknown) => e);
+    expect(String((error as Error).message)).toContain('Re-deploy with cdkd deploy --replace.');
   });
 });
 

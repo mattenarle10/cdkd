@@ -50,9 +50,11 @@
  * [#3136](https://github.com/go-to-k/cdkd/issues/3136) found the same
  * hand-quoted `'${value}'` shape at four more sites that are NOT protected-arm
  * remedies at all — two partial-create cleanup warnings
- * (`ssm-parameter-provider.ts`, `s3-bucket-provider.ts`, the latter sharing one
- * clause between its two arms) and one import refusal
- * (`ssm-parameter-provider.ts`'s `refuseUnwritableParameterId`) — so the right
+ * (`ssm-parameter-provider.ts`'s — since removed: the tags ride on PutParameter
+ * (go-to-k/cdkd#4971), so no call follows it whose failure needs a cleanup —
+ * and `s3-bucket/shared.ts`'s, one clause shared by its two arms) and one
+ * import refusal
+ * (`ssm-parameter/import.ts`'s `refuseUnwritableParameterId`) — so the right
  * question for a NEW caller is not "can it use
  * {@link protectedReplacementAdvice} instead" but "is the value it pastes
  * cdkd-MINTED with a proven charset". Where it is not, it belongs here — through
@@ -60,7 +62,7 @@
  * the tagged-template {@link pasteableAwsCommand} (same gate) for a command
  * naming several values or one mid-command, which is how the provider sites
  * of issue #3136's second half render.
- * `efs-provider.ts`'s `aws efs describe-access-points --query
+ * `efs/access-point.ts`'s `aws efs describe-access-points --query
  * "AccessPoints[?ClientToken=='<token>']"` is the recorded counter-example and
  * deliberately does NOT route through this: the token comes from
  * `acquireIdempotencyToken`, which mints `cdkd-<sha256 hex>` and nothing else,
@@ -88,7 +90,7 @@
  *
  *   **State only what has been measured, per field.** This text used to assert
  *   that Cognito's `UpdateUserPool` "resets every member it is not sent" —
- *   AWS's own blanket wording, which `cognito-provider.ts`'s
+ *   AWS's own blanket wording, which `cognito/mfa-apply.ts`'s
  *   `readLiveMfaConfiguration` ledger shows holds FIELD BY FIELD and is FALSE
  *   for at least two (`MfaConfiguration` and both `Policies` sub-keys survive
  *   omission; `AutoVerifiedAttributes` does not). Issue
@@ -338,7 +340,7 @@ export function renderDisableCommand<
   Caveat extends string = string,
 >(disable: ProtectedReplacementDisableCommand<Before, After, Caveat>): string {
   // EXPORTED since issue [#2669] for the one caller that owns its own sentence
-  // (`logs-loggroup-provider.ts`), and exported OVER THE CONSTRAINED shape:
+  // (`logs-loggroup/update.ts`), and exported OVER THE CONSTRAINED shape:
   // the generic signature keeps `CdkdAuthoredLiteral` in force for a direct
   // caller exactly as {@link protectedReplacementAdvice} keeps it for the
   // five, so a template-derived `before` / `after` is a COMPILE error at both

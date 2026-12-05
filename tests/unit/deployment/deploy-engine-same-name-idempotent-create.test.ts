@@ -21,7 +21,7 @@ vi.mock('p-limit', () => ({
 }));
 
 vi.mock('../../../src/deployment/intrinsic-function-resolver.js', () => ({
-  IntrinsicFunctionResolver: vi.fn().mockImplementation(() => ({
+  IntrinsicFunctionResolver: vi.fn(() => ({
     getPhysicalIdFallbackCount: vi.fn().mockReturnValue(0),
     resetPhysicalIdFallbackCount: vi.fn(),
     resolve: vi.fn().mockImplementation((value: unknown) => Promise.resolve(value)),
@@ -262,6 +262,8 @@ describe('DeployEngine — same-name replacement with a name-idempotent Create A
         deletionPolicy: 'Delete',
         recordedAttributes: {},
         maskSecrets: expect.any(Function),
+        // go-to-k/cdkd#6772: a refusal naming a sibling the stack retained.
+        maskStackSecretNames: expect.any(Function),
       }
     );
     expect(stateResources['Queue']!.physicalId).toBe(NEW_URL);
@@ -301,8 +303,13 @@ describe('DeployEngine — same-name replacement with a name-idempotent Create A
         expectedRegion: 'us-east-1',
         forceDataDelete: false,
         deletionPolicy: 'Delete',
+        // go-to-k/cdkd#6770: only the delete-first strips the holders; the
+        // create-first delete above carries no such field.
+        stackHoldersStillAttached: true,
         recordedAttributes: {},
         maskSecrets: expect.any(Function),
+        // go-to-k/cdkd#6772: a refusal naming a sibling the stack retained.
+        maskStackSecretNames: expect.any(Function),
       }
     );
     // State reflects the re-created resource with the NEW properties.

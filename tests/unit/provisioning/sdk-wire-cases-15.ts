@@ -37,7 +37,7 @@ import { DocDBSubnetGroupProvider } from '../../../src/provisioning/providers/do
  */
 const fresh = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
 
-const SRC = 'fsx-filesystem-provider.ts';
+const SRC = 'fsx-filesystem';
 /** The Windows bag's DNS aliases, which the armed file system holds (go-to-k/cdkd#5469). */
 const WINDOWS_ALIASES = ['fs1.example.com', 'fs2.example.com'];
 const FS_ID = 'fs-0123456789abcdef0';
@@ -56,7 +56,7 @@ const TAGS = [
  * `DescribeFileSystems`, so the create wait and the update-action wait settle
  * on their first poll, and carrying the ARN the tag calls need. A create is
  * answered with a file system created AFTER this create's first send, so the
- * token-ownership gate (${SRC}:871-897) takes it.
+ * token-ownership gate (${SRC}/create.ts, create) takes it.
  */
 function armFs(): void {
   const created = () => ({
@@ -103,9 +103,10 @@ function armFs(): void {
 
 /**
  * Variant sub-properties outside the `UpdateFileSystem` mutable sets
- * (${SRC}:91-169): the schema marks none create-only, but `update()` refuses
- * any change to one before any call with a `--replace` pointer
- * (`ResourceUpdateNotSupportedError`, ${SRC}:1570-1576). Marked create-only
+ * (${SRC}/shared.ts, the *_MUTABLE_SUBPROPS sets): the schema marks none
+ * create-only, but `update()` refuses any change to one before any call with
+ * a `--replace` pointer (`ResourceUpdateNotSupportedError`,
+ * ${SRC}/variant-diff.ts, computeVariantConfigDiff). Marked create-only
  * here so the update probes skip them, as the engine's `--replace` would;
  * `describeFsxExtras` pins the refusal.
  */
@@ -298,15 +299,16 @@ const FROM_BACKUP_BAG: Bag = {
  * A mutable member REMOVED from the template (issue #1160): `UpdateFileSystem`
  * keeps a field it is not sent and none of these has a safe constant reset, so
  * `update()` sends nothing for it and names it in its own warning
- * (${SRC}:254-270, 1296-1301, 1356-1361, 1577-1580).
+ * (${SRC}/shared.ts leftInPlaceWarning, ${SRC}/update.ts update, and
+ * ${SRC}/variant-diff.ts computeVariantConfigDiff).
  */
 const LEFT_IN_PLACE = (name: string, measured: string): string =>
-  `left in place with a warning naming ${name} (issue #1160, ${SRC}:254-270, 1296-1301, 1356-1361, 1577-1580): ${measured}`;
-const CFN_KEEPS = `CloudFormation keeps the value too (CFn A/B, ${SRC}:272-330)`;
-/** Measured kept by CloudFormation only on `shape` (${SRC}:368-431); a union bag is not that shape, so `update()` warns with the unmeasured line (${SRC}:492-494). */
+  `left in place with a warning naming ${name} (issue #1160, ${SRC}/shared.ts leftInPlaceWarning, ${SRC}/update.ts update, and ${SRC}/variant-diff.ts computeVariantConfigDiff): ${measured}`;
+const CFN_KEEPS = `CloudFormation keeps the value too (CFn A/B, ${SRC}/shared.ts CFN_KEEPS_ON_REMOVAL)`;
+/** Measured kept by CloudFormation only on `shape` (${SRC}/shared.ts CFN_KEEPS_ON_REMOVAL_FOR_SHAPE); a union bag is not that shape, so `update()` warns with the unmeasured line (${SRC}/shared.ts leftInPlaceWarning). */
 const CFN_KEEPS_OTHER_SHAPE = (shape: string): string =>
-  `CloudFormation keeps the value only on the measured shape (${shape}; CFn A/B, ${SRC}:368-431); this bag is not that shape, so the warning claims nothing about CloudFormation (${SRC}:492-494)`;
-const CFN_UNMEASURED = `CFn unmeasured, so the warning claims nothing about CloudFormation (${SRC}:293-296, 492-494)`;
+  `CloudFormation keeps the value only on the measured shape (${shape}; CFn A/B, ${SRC}/shared.ts CFN_KEEPS_ON_REMOVAL_FOR_SHAPE); this bag is not that shape, so the warning claims nothing about CloudFormation (${SRC}/shared.ts leftInPlaceWarning)`;
+const CFN_UNMEASURED = `CFn unmeasured, so the warning claims nothing about CloudFormation (${SRC}/shared.ts leftInPlaceWarning)`;
 
 const leftInPlace = (
   entries: Record<string, string>
@@ -322,7 +324,7 @@ const leftInPlace = (
  * Harness mechanics, not delivery: `update-vary` of a scalar DIRECTLY under a
  * variant block diffs against a previous side lacking the WHOLE block, so the
  * block's update-refused members (`VARIANT_REFUSED`) change too and
- * `update()` refuses both sides before any call (${SRC}:1570-1576). The
+ * `update()` refuses both sides before any call (${SRC}/variant-diff.ts computeVariantConfigDiff). The
  * value reaches the wire on update through `update-add` and on create through
  * `create-vary`.
  */
@@ -330,16 +332,16 @@ const blockVary = (block: string, keys: readonly string[]): Record<string, strin
   Object.fromEntries(
     keys.map((k) => [
       `update-vary:${block}.${k}`,
-      `the varied update's previous side lacks the whole ${block}, so whichever of its update-refused members (${VARIANT_REFUSED[block]!.join(', ')}) the bag declares change as well and update() refuses both sides before any call (${SRC}:1570-1576); the value is observed by update-add and create-vary`,
+      `the varied update's previous side lacks the whole ${block}, so whichever of its update-refused members (${VARIANT_REFUSED[block]!.join(', ')}) the bag declares change as well and update() refuses both sides before any call (${SRC}/variant-diff.ts computeVariantConfigDiff); the value is observed by update-add and create-vary`,
     ])
   );
 
 const UNSUPPORTED_TYPE: Throw = {
-  why: `create() refuses a create with no FileSystemType (and no BackupId) before any call (${SRC}:740-755)`,
+  why: `create() refuses a create with no FileSystemType (and no BackupId) before any call (${SRC}/create.ts create)`,
   says: /FileSystemType '\(unset\)' is not supported by cdkd/,
 };
 
-const OPTIONS_DELETE_ONLY = `OpenZFSConfiguration.Options is a DeleteFileSystem option, not a create or update input (CFn "Update requires: No interruption"): create() never sends it and update() skips it, so a change only lands in the record delete() reads (go-to-k/cdkd#5431, ${SRC}:1566-1569, 1840-1853, 1904-1918); describeFsxExtras pins the delete`;
+const OPTIONS_DELETE_ONLY = `OpenZFSConfiguration.Options is a DeleteFileSystem option, not a create or update input (CFn "Update requires: No interruption"): create() never sends it and update() skips it, so a change only lands in the record delete() reads (go-to-k/cdkd#5431, ${SRC}/variant-diff.ts computeVariantConfigDiff, ${SRC}/delete.ts toDeleteOpenZFSOptions); describeFsxExtras pins the delete`;
 
 const FSX_CASE: TypeCase = {
   resourceType: TYPE,
@@ -372,7 +374,7 @@ const FSX_CASE: TypeCase = {
           'LustreConfiguration.MetadataConfiguration': CFN_KEEPS,
           'LustreConfiguration.ThroughputCapacity': CFN_KEEPS_OTHER_SHAPE('INTELLIGENT_TIERING storage on both sides'),
           'LustreConfiguration.DataReadCacheConfiguration': CFN_KEEPS_OTHER_SHAPE('INTELLIGENT_TIERING storage on both sides'),
-          'LustreConfiguration.LogConfiguration': `${CFN_UNMEASURED}; go-to-k/cdkd#5430 (${SRC}:106-110)`,
+          'LustreConfiguration.LogConfiguration': `${CFN_UNMEASURED}; go-to-k/cdkd#5430 (${SRC}/shared.ts LUSTRE_MUTABLE_SUBPROPS)`,
         }),
         ...blockVary('LustreConfiguration', [
           'AutoImportPolicy',
@@ -471,7 +473,7 @@ const FSX_CASE: TypeCase = {
         ...leftInPlace({
           StorageCapacity: CFN_KEEPS,
           StorageType: CFN_KEEPS,
-          NetworkType: `CloudFormation refuses this removal on this bag's shape (MULTI_AZ_1 with EndpointIpv6AddressRange still declared, ${SRC}:433-443); cdkd leaves it in place`,
+          NetworkType: `CloudFormation refuses this removal on this bag's shape (MULTI_AZ_1 with EndpointIpv6AddressRange still declared, ${SRC}/shared.ts cfnRefusesRemoval); cdkd leaves it in place`,
           'OpenZFSConfiguration.EndpointIpv6AddressRange': CFN_KEEPS_OTHER_SHAPE('NetworkType removed in the same deploy'),
           'OpenZFSConfiguration.ThroughputCapacity': CFN_KEEPS_OTHER_SHAPE('a NetworkType other than DUAL'),
           'OpenZFSConfiguration.AutomaticBackupRetentionDays': CFN_KEEPS,
@@ -531,6 +533,11 @@ const FSX_CASE: TypeCase = {
  */
 
 const NEPTUNE_SRC = 'neptune-provider.ts';
+const NEPTUNE_SHARED_SRC = 'neptune/shared.ts';
+const NEPTUNE_SUBNET_GROUP_SRC = 'neptune/subnet-group.ts';
+const NEPTUNE_CLUSTER_CREATE_SRC = 'neptune/cluster-create.ts';
+const NEPTUNE_CLUSTER_UPDATE_SRC = 'neptune/cluster-update.ts';
+const NEPTUNE_INSTANCE_SRC = 'neptune/instance.ts';
 const ALL_DIRECTIONS = ['create', 'update-add', 'update-remove'];
 const NEPTUNE_TAGS = [
   { Key: 'k1', Value: 'v1' },
@@ -547,11 +554,11 @@ const DEFAULT_SG = 'sg-default';
 
 /** A Modify* call that only sends what `next` declares: a removal sends nothing. */
 const KEPT_5004 = (key: string): string =>
-  `left in place on removal: Modify* treats an absent member as "no change", and a CloudFormation A/B (#5004) measured a removed ${key} KEPT (${NEPTUNE_SRC}, CLUSTER_KEPT_ON_REMOVAL / INSTANCE_KEPT_ON_REMOVAL)`;
+  `left in place on removal: Modify* treats an absent member as "no change", and a CloudFormation A/B (#5004) measured a removed ${key} KEPT (${NEPTUNE_SHARED_SRC}, CLUSTER_KEPT_ON_REMOVAL / INSTANCE_KEPT_ON_REMOVAL)`;
 
 /** As {@link KEPT_5004}, measured by the #5544 A/B; update() also names it in a warning. */
 const KEPT_5544 = (key: string): string =>
-  `left in place on removal and warned about: Modify* treats an absent member as "no change", and a CloudFormation A/B (#5544) measured a removed ${key} KEPT (${NEPTUNE_SRC}, CLUSTER_KEPT_ON_REMOVAL / INSTANCE_KEPT_ON_REMOVAL)`;
+  `left in place on removal and warned about: Modify* treats an absent member as "no change", and a CloudFormation A/B (#5544) measured a removed ${key} KEPT (${NEPTUNE_SHARED_SRC}, CLUSTER_KEPT_ON_REMOVAL / INSTANCE_KEPT_ON_REMOVAL)`;
 
 // --- AWS::Neptune::DBSubnetGroup -----------------------------------------------
 
@@ -593,11 +600,11 @@ const NEPTUNE_SUBNET_GROUP_CASE: TypeCase = {
       },
       expectedSilent: {
         'update-remove:SubnetIds':
-          `SubnetIds is required by the schema (#top required), so no deployable template removes it; update() sends only a declared non-empty list (${NEPTUNE_SRC}:437-442, 456)`,
+          `SubnetIds is required by the schema (#top required), so no deployable template removes it; update() sends only a declared non-empty list (${NEPTUNE_SUBNET_GROUP_SRC}, updateDBSubnetGroup)`,
         ...Object.fromEntries(
           [0, 1].map((i) => [
             `update-remove:SubnetIds.${i}`,
-            `ModifyDBSubnetGroup sends the WHOLE desired list from next, never reading prev, so an element removal is delivered by next alone (update-add observes it; ${NEPTUNE_SRC}:441-456)`,
+            `ModifyDBSubnetGroup sends the WHOLE desired list from next, never reading prev, so an element removal is delivered by next alone (update-add observes it; ${NEPTUNE_SUBNET_GROUP_SRC}, updateDBSubnetGroup)`,
           ])
         ),
       },
@@ -671,13 +678,13 @@ function neptuneArmCluster(_physicalId: string, bag: Bag): void {
 /**
  * `Port` is read-only in the schema (`readOnlyProperties`), but older CDK
  * emits it; both create and update send `DBPort` when declared and fall back
- * to `Port` only without it (${NEPTUNE_SRC}:572-580, 722-727). Beside `DBPort`,
+ * to `Port` only without it (${NEPTUNE_CLUSTER_CREATE_SRC} and ${NEPTUNE_CLUSTER_UPDATE_SRC}). Beside `DBPort`,
  * `Port` therefore never reaches the wire, by design.
  */
-const PORT_SHADOWED = `DBPort wins when both are declared: Port is read-only in the schema and only a fallback for older CDK output (${NEPTUNE_SRC}:572-580, 722-727)`;
+const PORT_SHADOWED = `DBPort wins when both are declared: Port is read-only in the schema and only a fallback for older CDK output (${NEPTUNE_CLUSTER_CREATE_SRC} and ${NEPTUNE_CLUSTER_UPDATE_SRC})`;
 
 /** A port removal sends nothing: CloudFormation keeps the live port (#1160 A/B, 8183 stayed 8183). */
-const PORT_KEPT = `left in place on removal: a CloudFormation A/B (#1160) showed a removed DBPort KEEPS the live port, so update() sends no reset and warns (${NEPTUNE_SRC}, CLUSTER_KEPT_ON_REMOVAL)`;
+const PORT_KEPT = `left in place on removal: a CloudFormation A/B (#1160) showed a removed DBPort KEEPS the live port, so update() sends no reset and warns (${NEPTUNE_SHARED_SRC}, CLUSTER_KEPT_ON_REMOVAL)`;
 
 /** An entry without its RoleArn is refused before any call: the gap is what gets detached. */
 const ROLES_REFUSED: Throw = {
@@ -693,17 +700,17 @@ const SCALING_REFUSED: Throw = {
 
 /** As {@link KEPT_5004}, measured by the #2762 A/B; update() also names it in a warning. */
 const KEPT_2762 = (key: string): string =>
-  `left in place on removal and warned about: Modify* treats an absent member as "no change", and a CloudFormation A/B (#2762) measured a removed ${key} KEPT (${NEPTUNE_SRC})`;
+  `left in place on removal and warned about: Modify* treats an absent member as "no change", and a CloudFormation A/B (#2762) measured a removed ${key} KEPT (${NEPTUNE_SHARED_SRC})`;
 
 /** Kept by ModifyDBCluster / ModifyDBInstance, and named in update()'s own warning. */
 const KEPT_UNMEASURED = (key: string): string =>
-  `left in place on removal and warned about: Modify* treats an absent member as "no change", and no CloudFormation A/B has measured ${key} yet (#2762), so the warning claims no parity (${NEPTUNE_SRC}, CLUSTER_UNMEASURED_ON_REMOVAL / INSTANCE_UNMEASURED_ON_REMOVAL)`;
+  `left in place on removal and warned about: Modify* treats an absent member as "no change", and no CloudFormation A/B has measured ${key} yet (#2762), so the warning claims no parity (${NEPTUNE_SHARED_SRC}, CLUSTER_UNMEASURED_ON_REMOVAL / INSTANCE_UNMEASURED_ON_REMOVAL)`;
 
 /** Valid only beside AllowMajorVersionUpgrade, on a major EngineVersion change. */
-const MAJOR_UPGRADE_ONLY = `sent only with a major EngineVersion change, which no bag spells; neptune-provider-backfill-2762.test.ts covers that arm. CreateDBCluster has no such member (${NEPTUNE_SRC}, updateDBCluster)`;
+const MAJOR_UPGRADE_ONLY = `sent only with a major EngineVersion change, which no bag spells; neptune-provider-backfill-2762.test.ts covers that arm. CreateDBCluster has no such member (${NEPTUNE_CLUSTER_UPDATE_SRC}, updateDBCluster)`;
 
 /** No create member, and no live value to reset: ModifyDBInstance takes it per call. */
-const INSTANCE_MODIFY_ONLY = `CreateDBInstance has no such member, and the schema calls it write-only: it only reaches ModifyDBInstance (${NEPTUNE_SRC}, updateDBInstance)`;
+const INSTANCE_MODIFY_ONLY = `CreateDBInstance has no such member, and the schema calls it write-only: it only reaches ModifyDBInstance (${NEPTUNE_INSTANCE_SRC}, updateDBInstance)`;
 
 /** What a restore bag's update removals keep, as the full bag's do. */
 const RESTORE_KEPT: Record<string, string> = {
@@ -712,7 +719,7 @@ const RESTORE_KEPT: Record<string, string> = {
   'update-remove:DBClusterParameterGroupName': KEPT_5544('DBClusterParameterGroupName'),
   'update-remove:NetworkType': KEPT_UNMEASURED('NetworkType'),
   'update-remove:ServerlessScalingConfiguration': KEPT_UNMEASURED('ServerlessScalingConfiguration'),
-  'update-remove:VpcSecurityGroupIds.0': `ModifyDBCluster sends the WHOLE desired list from next (${NEPTUNE_SRC}), so only a whole-list removal reads prev`,
+  'update-remove:VpcSecurityGroupIds.0': `ModifyDBCluster sends the WHOLE desired list from next (${NEPTUNE_CLUSTER_UPDATE_SRC}), so only a whole-list removal reads prev`,
 };
 
 /** The refusals of a restore bag's one-tag list and scaling block. */
@@ -820,7 +827,7 @@ const NEPTUNE_CLUSTER_CASE: TypeCase = {
         ...Object.fromEntries(
           [0, 1].map((i) => [
             `update-remove:VpcSecurityGroupIds.${i}`,
-            `ModifyDBCluster sends the WHOLE desired list from next (${NEPTUNE_SRC}:1535-1536), so an element removal is delivered by next alone (update-add observes it); only a whole-list removal reads prev (the VPC default group, :1537-1605)`,
+            `ModifyDBCluster sends the WHOLE desired list from next (${NEPTUNE_CLUSTER_UPDATE_SRC}, updateDBCluster), so an element removal is delivered by next alone (update-add observes it); only a whole-list removal reads prev (the VPC default group, dbClusterSecurityGroupsToSend)`,
           ])
         ),
       },
@@ -851,7 +858,7 @@ const NEPTUNE_CLUSTER_CASE: TypeCase = {
         'update-add:Port': PORT_SHADOWED,
         'update-remove:Port': PORT_SHADOWED,
         'update-vary:Port': PORT_SHADOWED,
-        'update-remove:DBPort': `removing DBPort falls back to the declared Port, which update() sends from next (${NEPTUNE_SRC}:722-727), so no DBPort reset is due`,
+        'update-remove:DBPort': `removing DBPort falls back to the declared Port, which update() sends from next (${NEPTUNE_CLUSTER_UPDATE_SRC}, updateDBCluster), so no DBPort reset is due`,
       },
     },
     {
@@ -925,7 +932,7 @@ const NEPTUNE_CLUSTER_CASE: TypeCase = {
         RestoreToTime: '2026-11-02T07:50:50Z',
       },
       expectedSilent: {
-        'create-vary:RestoreToTime': `the harness's varied value is no timestamp, so it is refused before any call; neptune-provider-backfill-2762.test.ts pins the refusal and the Date a real one sends (${NEPTUNE_SRC}, readClusterRestore)`,
+        'create-vary:RestoreToTime': `the harness's varied value is no timestamp, so it is refused before any call; neptune-provider-backfill-2762.test.ts pins the refusal and the Date a real one sends (${NEPTUNE_SHARED_SRC}, readClusterRestore)`,
       },
     },
   ],
@@ -983,7 +990,7 @@ const NEPTUNE_INSTANCE_CASE: TypeCase = {
         AllowMajorVersionUpgrade: true,
       },
       expectedSilent: {
-        'update-remove:DBInstanceClass': `DBInstanceClass is required by the schema (#top required), so no deployable template removes it; update() sends only a declared value (${NEPTUNE_SRC}, updateDBInstance)`,
+        'update-remove:DBInstanceClass': `DBInstanceClass is required by the schema (#top required), so no deployable template removes it; update() sends only a declared value (${NEPTUNE_INSTANCE_SRC}, updateDBInstance)`,
         'update-remove:AutoMinorVersionUpgrade': KEPT_5004('AutoMinorVersionUpgrade'),
         'update-remove:DeletionProtection': `not a CloudFormation property of AWS::Neptune::DBInstance (#5004), so never reset on removal; the pass-through is kept as is (${NEPTUNE_SRC}, removalHandledInUpdate)`,
         'update-remove:DBParameterGroupName': KEPT_5544('DBParameterGroupName'),
@@ -1007,6 +1014,11 @@ const NEPTUNE_INSTANCE_CASE: TypeCase = {
  */
 
 const DOCDB_SRC = 'docdb-provider.ts';
+// The DocDB provider's code split out of it, in its companion directory.
+const DOCDB_SHARED_SRC = 'docdb/shared.ts';
+const DOCDB_CLUSTER_CREATE_SRC = 'docdb/cluster-create.ts';
+const DOCDB_CLUSTER_UPDATE_SRC = 'docdb/cluster-update.ts';
+const DOCDB_INSTANCE_SRC = 'docdb/instance.ts';
 const SUBNET_SRC = 'docdb-subnet-group-provider.ts';
 
 const DOCDB_TAGS = [
@@ -1035,7 +1047,7 @@ const DOCDB_CLUSTER_ARN = `arn:aws:rds:us-east-1:${ACCOUNT}:cluster:${DOCDB_CLUS
  * poll and the tag diff has an ARN. An update that SENDS a new Port or group
  * list is answered as applied (the value the ModifyDBCluster just carried),
  * so `waitForClusterPortApplied` / `waitForSecurityGroupsApplied`
- * (docdb-provider.ts) settle on their first poll too. No member instances, so
+ * (docdb/wait.ts) settle on their first poll too. No member instances, so
  * the member waits have nothing to poll.
  */
 function docdbArmCluster(_physicalId: string, bag: Bag): void {
@@ -1109,7 +1121,7 @@ function docdbArmCluster(_physicalId: string, bag: Bag): void {
  */
 const GLOBAL_CLUSTER_REFUSED = {
   says: /Changing GlobalClusterIdentifier to a different global cluster is not supported/,
-  why: `ModifyDBCluster has no GlobalClusterIdentifier member and CloudFormation refuses an add or change too, so one the live cluster does not show is refused before any write (CFn A/B, go-to-k/cdkd#5628, ${DOCDB_SRC} planGlobalClusterUpdate)`,
+  why: `ModifyDBCluster has no GlobalClusterIdentifier member and CloudFormation refuses an add or change too, so one the live cluster does not show is refused before any write (CFn A/B, go-to-k/cdkd#5628, ${DOCDB_CLUSTER_UPDATE_SRC} planGlobalClusterUpdate)`,
 };
 
 const kept = (why: string): string =>
@@ -1117,9 +1129,9 @@ const kept = (why: string): string =>
 
 /** Named in a warning that claims no parity: no A/B has measured the removal. */
 const DOCDB_UNMEASURED = (key: string): string =>
-  `and no CloudFormation A/B has measured a removed ${key} (#2762), so update() warns without claiming parity (${DOCDB_SRC} DOCDB_CLUSTER_UNMEASURED_ON_REMOVAL)`;
+  `and no CloudFormation A/B has measured a removed ${key} (#2762), so update() warns without claiming parity (${DOCDB_SHARED_SRC} DOCDB_CLUSTER_UNMEASURED_ON_REMOVAL)`;
 
-const ROTATE_MODIFY_ONLY = `CreateDBCluster has no such member: it only reaches ModifyDBCluster (${DOCDB_SRC} rotateMasterUserPassword)`;
+const ROTATE_MODIFY_ONLY = `CreateDBCluster has no such member: it only reaches ModifyDBCluster (${DOCDB_SHARED_SRC} rotateMasterUserPassword)`;
 
 /** What a restore bag's update removals keep, as the full bag's do (go-to-k/cdkd#5628). */
 const DOCDB_RESTORE_KEPT = (keys: string[]): Record<string, string> =>
@@ -1127,7 +1139,7 @@ const DOCDB_RESTORE_KEPT = (keys: string[]): Record<string, string> =>
     keys.map((key) => [
       `update-remove:${key}`,
       kept(
-        `and CloudFormation keeps the live value too, warned about by update() (CFn A/B, #5004 / #1160 / go-to-k/cdkd#5543 / #2762, ${DOCDB_SRC} DOCDB_CLUSTER_KEPT_ON_REMOVAL)`
+        `and CloudFormation keeps the live value too, warned about by update() (CFn A/B, #5004 / #1160 / go-to-k/cdkd#5543 / #2762, ${DOCDB_SHARED_SRC} DOCDB_CLUSTER_KEPT_ON_REMOVAL)`
       ),
     ])
   );
@@ -1137,7 +1149,7 @@ const DOCDB_GROUPS_WHOLE = (count: number): Record<string, string> =>
   Object.fromEntries(
     Array.from({ length: count }, (_, i) => [
       `update-remove:VpcSecurityGroupIds.${i}`,
-      `the desired group list is sent whole from next (${DOCDB_SRC} updateDBCluster, sendVpcSgIds), so a dropped element reaches the wire through next, which update-add observes`,
+      `the desired group list is sent whole from next (${DOCDB_CLUSTER_UPDATE_SRC} updateDBCluster, sendVpcSgIds), so a dropped element reaches the wire through next, which update-add observes`,
     ])
   );
 
@@ -1153,7 +1165,7 @@ const DOCDB_CREATE_ONLY_REQUEST = (key: string): Record<string, string> =>
 /** A source with no time is refused before any call, as CloudFormation refuses it. */
 const DOCDB_POINT_IN_TIME_REFUSED = {
   says: /restore needs RestoreToTime or UseLatestRestorableTime: true/,
-  why: `a SourceDBClusterIdentifier with no time is refused before any call, as CloudFormation refuses it (measured, go-to-k/cdkd#5628, ${DOCDB_SRC} readDocDBClusterRestore)`,
+  why: `a SourceDBClusterIdentifier with no time is refused before any call, as CloudFormation refuses it (measured, go-to-k/cdkd#5628, ${DOCDB_SHARED_SRC} readDocDBClusterRestore)`,
 };
 
 const DOCDB_SCALING_THROWS: Record<string, Throw> = Object.fromEntries(
@@ -1250,19 +1262,19 @@ const DOCDB_CLUSTER_CASE: TypeCase = {
           ].map((key) => [
             `update-remove:${key}`,
             kept(
-              `and CloudFormation keeps the live value too, warned about by update() (CFn A/B, #5004 / #1160 / go-to-k/cdkd#5543 / #2762, ${DOCDB_SRC} DOCDB_CLUSTER_KEPT_ON_REMOVAL)`
+              `and CloudFormation keeps the live value too, warned about by update() (CFn A/B, #5004 / #1160 / go-to-k/cdkd#5543 / #2762, ${DOCDB_SHARED_SRC} DOCDB_CLUSTER_KEPT_ON_REMOVAL)`
             ),
           ])
         ),
         'update-remove:NetworkType': kept(DOCDB_UNMEASURED('NetworkType')),
         'update-vary:GlobalClusterIdentifier': GLOBAL_CLUSTER_REFUSED.why,
         'update-remove:MasterUserPassword': kept(
-          `and a removed password sends nothing: any supplied password is a master-credential reset, and removal cannot synthesize one (go-to-k/cdkd#5153, ${DOCDB_SRC} masterUserPasswordToSend)`
+          `and a removed password sends nothing: any supplied password is a master-credential reset, and removal cannot synthesize one (go-to-k/cdkd#5153, ${DOCDB_SHARED_SRC} masterUserPasswordToSend)`
         ),
         ...Object.fromEntries(
           [0, 1].map((i) => [
             `update-remove:VpcSecurityGroupIds.${i}`,
-            `the desired group list is sent whole from next (${DOCDB_SRC} updateDBCluster, sendVpcSgIds), so a dropped element reaches the wire through next, which update-add observes`,
+            `the desired group list is sent whole from next (${DOCDB_CLUSTER_UPDATE_SRC} updateDBCluster, sendVpcSgIds), so a dropped element reaches the wire through next, which update-add observes`,
           ])
         ),
       },
@@ -1295,12 +1307,12 @@ const DOCDB_CLUSTER_CASE: TypeCase = {
       expectedSilent: {
         'create:RotateMasterUserPassword': ROTATE_MODIFY_ONLY,
         'create-vary:RotateMasterUserPassword': ROTATE_MODIFY_ONLY,
-        'update-remove:RotateMasterUserPassword': `a request, not a setting: a removal has nothing to reset (${DOCDB_SRC} rotateMasterUserPassword)`,
+        'update-remove:RotateMasterUserPassword': `a request, not a setting: a removal has nothing to reset (${DOCDB_SHARED_SRC} rotateMasterUserPassword)`,
         'update-remove:ManageMasterUserPassword': kept(
           DOCDB_UNMEASURED('ManageMasterUserPassword')
         ),
         'update-remove:MasterUserSecretKmsKeyId': kept(
-          `and CloudFormation keeps the key too, warned about by update() (CFn A/B, #2762, ${DOCDB_SRC} DOCDB_CLUSTER_KEPT_ON_REMOVAL)`
+          `and CloudFormation keeps the key too, warned about by update() (CFn A/B, #2762, ${DOCDB_SHARED_SRC} DOCDB_CLUSTER_KEPT_ON_REMOVAL)`
         ),
       },
     },
@@ -1335,12 +1347,12 @@ const DOCDB_CLUSTER_CASE: TypeCase = {
         ...DOCDB_GROUPS_WHOLE(2),
         'update-remove:NetworkType': kept(DOCDB_UNMEASURED('NetworkType')),
         'update-remove:MasterUserPassword': kept(
-          `and a removed password sends nothing: any supplied password is a master-credential reset, and removal cannot synthesize one (go-to-k/cdkd#5153, ${DOCDB_SRC} masterUserPasswordToSend)`
+          `and a removed password sends nothing: any supplied password is a master-credential reset, and removal cannot synthesize one (go-to-k/cdkd#5153, ${DOCDB_SHARED_SRC} masterUserPasswordToSend)`
         ),
         ...Object.fromEntries(
           ['create', 'create-vary'].map((direction) => [
             `${direction}:MasterUsername`,
-            `a restore keeps its source's user name, as CloudFormation's does: neither restore call has the member, and a differing one is warned about (measured, go-to-k/cdkd#5628, ${DOCDB_SRC} warnRestoredDifferences)`,
+            `a restore keeps its source's user name, as CloudFormation's does: neither restore call has the member, and a differing one is warned about (measured, go-to-k/cdkd#5628, ${DOCDB_CLUSTER_CREATE_SRC} warnRestoredDifferences)`,
           ])
         ),
       },
@@ -1374,7 +1386,7 @@ const DOCDB_CLUSTER_CASE: TypeCase = {
         'update-remove:NetworkType': kept(DOCDB_UNMEASURED('NetworkType')),
         ...DOCDB_CREATE_ONLY_REQUEST('RestoreType'),
         ...DOCDB_CREATE_ONLY_REQUEST('UseLatestRestorableTime'),
-        'create-vary:UseLatestRestorableTime': `the harness's varied false leaves the source with no time, which is refused before any call, as CloudFormation refuses it (measured, go-to-k/cdkd#5628, ${DOCDB_SRC} readDocDBClusterRestore)`,
+        'create-vary:UseLatestRestorableTime': `the harness's varied false leaves the source with no time, which is refused before any call, as CloudFormation refuses it (measured, go-to-k/cdkd#5628, ${DOCDB_SHARED_SRC} readDocDBClusterRestore)`,
       },
       expectedRemovalThrows: {
         ...TAG_THROWS(ALL_DIRECTIONS, 1),
@@ -1390,7 +1402,7 @@ const DOCDB_CLUSTER_CASE: TypeCase = {
       },
       expectedSilent: {
         ...DOCDB_CREATE_ONLY_REQUEST('RestoreToTime'),
-        'create-vary:RestoreToTime': `the harness's varied value is no timestamp with a zone, so it is refused before any call; docdb-provider-restore-5628.test.ts pins the refusal and the Date a real one sends (${DOCDB_SRC} readDocDBClusterRestore)`,
+        'create-vary:RestoreToTime': `the harness's varied value is no timestamp with a zone, so it is refused before any call; docdb-provider-restore-5628.test.ts pins the refusal and the Date a real one sends (${DOCDB_SHARED_SRC} readDocDBClusterRestore)`,
       },
       expectedRemovalThrows: { 'create:RestoreToTime': DOCDB_POINT_IN_TIME_REFUSED },
     },
@@ -1427,10 +1439,10 @@ function docdbArmInstance(): void {
   });
 }
 
-const DOCDB_INSTANCE_KEPT_2762 = `left in place on removal and warned about, as CloudFormation keeps it (CFn A/B, #2762, ${DOCDB_SRC} DOCDB_INSTANCE_KEPT_ON_REMOVAL)`;
+const DOCDB_INSTANCE_KEPT_2762 = `left in place on removal and warned about, as CloudFormation keeps it (CFn A/B, #2762, ${DOCDB_SHARED_SRC} DOCDB_INSTANCE_KEPT_ON_REMOVAL)`;
 
 /** Valid beside a certificate change only; no bag spells one with the flag alone varied. */
-const RESTART_WITH_CERTIFICATE = `sent only beside a CACertificateIdentifier change, and CreateDBInstance has no such member; docdb-provider-backfill-2762.test.ts covers that arm (${DOCDB_SRC} updateDBInstance)`;
+const RESTART_WITH_CERTIFICATE = `sent only beside a CACertificateIdentifier change, and CreateDBInstance has no such member; docdb-provider-backfill-2762.test.ts covers that arm (${DOCDB_INSTANCE_SRC} updateDBInstance)`;
 
 const DOCDB_INSTANCE_CASE: TypeCase = {
   resourceType: 'AWS::DocDB::DBInstance',
@@ -1456,8 +1468,8 @@ const DOCDB_INSTANCE_CASE: TypeCase = {
         EnablePerformanceInsights: true,
       },
       expectedSilent: {
-        'update-remove:DBInstanceClass': `DBInstanceClass is required by the CloudFormation schema, so no deployable template removes it; update() sends only a declared value (${DOCDB_SRC} updateDBInstance)`,
-        'update-remove:PreferredMaintenanceWindow': `left in place on removal and warned about, as CloudFormation keeps it (CFn A/B, go-to-k/cdkd#5543, ${DOCDB_SRC} DOCDB_INSTANCE_KEPT_ON_REMOVAL)`,
+        'update-remove:DBInstanceClass': `DBInstanceClass is required by the CloudFormation schema, so no deployable template removes it; update() sends only a declared value (${DOCDB_INSTANCE_SRC} updateDBInstance)`,
+        'update-remove:PreferredMaintenanceWindow': `left in place on removal and warned about, as CloudFormation keeps it (CFn A/B, go-to-k/cdkd#5543, ${DOCDB_SHARED_SRC} DOCDB_INSTANCE_KEPT_ON_REMOVAL)`,
         'update-remove:CACertificateIdentifier': DOCDB_INSTANCE_KEPT_2762,
         'update-remove:EnablePerformanceInsights': DOCDB_INSTANCE_KEPT_2762,
         ...Object.fromEntries(
@@ -1465,7 +1477,7 @@ const DOCDB_INSTANCE_CASE: TypeCase = {
             (direction) => [`${direction}:CertificateRotationRestart`, RESTART_WITH_CERTIFICATE]
           )
         ),
-        'update-remove:AutoMinorVersionUpgrade': `left in place on removal: the member is inert on DocumentDB ("does not apply to Amazon DocumentDB"), so a reset would change nothing (${DOCDB_SRC} updateDBInstance)`,
+        'update-remove:AutoMinorVersionUpgrade': `left in place on removal: the member is inert on DocumentDB ("does not apply to Amazon DocumentDB"), so a reset would change nothing (${DOCDB_INSTANCE_SRC} updateDBInstance)`,
       },
       expectedRemovalThrows: TAG_REFUSALS,
     },

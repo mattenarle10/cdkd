@@ -6,9 +6,6 @@ import {
   DescribeEventBusCommand,
   ListRulesCommand,
   ListTagsForResourceCommand,
-  RemoveTargetsCommand,
-  DeleteRuleCommand,
-  ListTargetsByRuleCommand,
   PutPermissionCommand,
   TagResourceCommand,
   UntagResourceCommand,
@@ -29,12 +26,18 @@ import {
 } from '../auxiliary-failure.js';
 import { reportCreatedResource } from '../created-resource-sink.js';
 import {
+  markNonRetryable,
   markRedactedCause,
   relayedNameCollision,
   wrapMaskedAwsError,
 } from '../../deployment/retryable-errors.js';
-import { maskerOrIdentity, type MaskerFn } from '../masked-retry-logger.js';
-import { markDeleteStarted } from '../delete-started.js';
+import {
+  createMaskedRetryLogger,
+  maskerOrIdentity,
+  type MaskerFn,
+} from '../masked-retry-logger.js';
+import { withResourcePolicyPrincipalRetry } from '../../deployment/retry.js';
+import { isInterruptedWaitError, startInterruptWatch } from '../interrupt-watch.js';
 import { assertRegionMatch, type DeleteContext } from '../region-check.js';
 import { markNotGone } from '../not-gone.js';
 import { normalizeAwsTagsToCfn, resolveExplicitPhysicalId } from '../import-helpers.js';
@@ -48,10 +51,18 @@ import type {
   ResourceImportInput,
   ResourceImportResult,
   ResourceNotFound,
+  ReadCurrentStateContext,
 } from '../../types/resource.js';
 import { RESOURCE_NOT_FOUND } from '../../types/resource.js';
 import { definedAttributes } from '../attribute-map.js';
 import { withRemovalDefaults } from '../update-removal.js';
+import {
+  declaredMemberDocument,
+  OWN_WRITE_REREAD_DELAYS_MS,
+  policyDocumentMatchesDeclared,
+  settleDeclaredMember,
+  warnUnsettledMember,
+} from '../settle-after-own-write.js';
 
 /**
  * Sanitise a CFn-shape `DeadLetterConfig` (object with optional `Arn`) for
@@ -125,6 +136,8 @@ function sortKeys(value: unknown): unknown {
 export class EventBridgeBusProvider implements ResourceProvider {
   private eventBridgeClient: EventBridgeClient;
   private logger = getLogger().child('EventBridgeBusProvider');
+  /** Re-read schedule of the post-write baseline capture; tests set it to zeros. */
+  protected ownWriteRereadDelaysMs: readonly number[] = OWN_WRITE_REREAD_DELAYS_MS;
 
   handledProperties = new Map<string, ReadonlySet<string>>([
     [
@@ -232,12 +245,23 @@ export class EventBridgeBusProvider implements ResourceProvider {
     return markRedactedCause(build(`${mask(failure.summary)}${relay}`));
   }
 
-  async create(
+  /** `create()`'s pre-flight, run before a destroy-then-create replacement's delete (go-to-k/cdkd#7627). */
+  refuseCreate(
     logicalId: string,
     resourceType: string,
     properties: Record<string, unknown>,
     context?: CreateContext
-  ): Promise<ResourceCreateResult> {
+  ): void {
+    this.createPreflight(logicalId, resourceType, properties, context);
+  }
+
+  /** Every check `create()` makes on the bag before any AWS call. */
+  private createPreflight(
+    logicalId: string,
+    resourceType: string,
+    properties: Record<string, unknown>,
+    _context?: CreateContext
+  ): { tags: ReturnType<typeof refuseMalformedDesiredTags>; name: string } {
     // go-to-k/cdkd#3994: a malformed Tags is refused before any call.
     const tags = refuseMalformedDesiredTags(properties['Tags'], resourceType, logicalId);
     const name = properties['Name'] as string;
@@ -248,6 +272,16 @@ export class EventBridgeBusProvider implements ResourceProvider {
         logicalId
       );
     }
+    return { tags, name };
+  }
+
+  async create(
+    logicalId: string,
+    resourceType: string,
+    properties: Record<string, unknown>,
+    context?: CreateContext
+  ): Promise<ResourceCreateResult> {
+    const { tags, name } = this.createPreflight(logicalId, resourceType, properties, context);
 
     this.logger.debug(`Creating EventBus ${logicalId}: ${name}`);
 
@@ -287,9 +321,27 @@ export class EventBridgeBusProvider implements ResourceProvider {
       // CloudFormation makes it (`PutPermission` with the whole document).
       const policy = policyDocument(properties['Policy']);
       if (policy !== undefined) {
-        await this.eventBridgeClient.send(
-          new PutPermissionCommand({ EventBusName: name, Policy: policy })
-        );
+        // go-to-k/cdkd#7428: EventBridge refuses a principal IAM has not
+        // propagated yet ("Policy contains an invalid principal", about 9 s
+        // for a role this deploy just created). Retried HERE: replaying the
+        // whole create() would collide with the bus this attempt made.
+        const watch = startInterruptWatch(`EventBus ${logicalId} policy`);
+        try {
+          await withResourcePolicyPrincipalRetry(
+            () =>
+              this.eventBridgeClient.send(
+                new PutPermissionCommand({ EventBusName: name, Policy: policy })
+              ),
+            logicalId,
+            {
+              logger: createMaskedRetryLogger(this.logger, context?.maskSecrets),
+              isInterrupted: watch.isInterrupted,
+              onInterrupted: watch.onInterrupted,
+            }
+          );
+        } finally {
+          watch.dispose();
+        }
       }
 
       return {
@@ -516,7 +568,10 @@ export class EventBridgeBusProvider implements ResourceProvider {
       }
     }
 
-    return { physicalId, wasReplaced: false, attributes: {} };
+    // No `attributes`: `Name` is create-only and the `Arn` follows it, so the
+    // recorded set still holds, and a returned `{}` would REPLACE it
+    // (go-to-k/cdkd#7009).
+    return { physicalId, wasReplaced: false };
   }
 
   async delete(
@@ -527,18 +582,15 @@ export class EventBridgeBusProvider implements ResourceProvider {
     context?: DeleteContext
   ): Promise<void> {
     this.logger.debug(`Deleting EventBus ${logicalId}: ${physicalId}`);
-    // go-to-k/cdkd#4946: set once the cleanup has sent a rule or target
-    // removal, so a refused `DeleteEventBus` is never read as a whole survivor.
-    let stripped = false;
+    const mask = maskerOrIdentity(context?.maskSecrets);
 
     try {
-      // First, clean up all rules on this bus (they block deletion)
-      stripped = await this.cleanupRulesOnBus(physicalId);
-
-      // Then delete the bus
-      await this.eventBridgeClient.send(new DeleteEventBusCommand({ Name: physicalId }));
+      await this.deleteBusOnceManagedRulesClear(logicalId, physicalId, resourceType, mask);
       this.logger.debug(`Successfully deleted EventBus ${logicalId}`);
     } catch (error) {
+      // The rule refusal and an interrupted wait are already in their final
+      // shape: wrapping either would hide what it says (go-to-k/cdkd#6479).
+      if (error instanceof ProvisioningError || isInterruptedWaitError(error)) throw error;
       if (error instanceof ResourceNotFoundException) {
         const clientRegion = await this.eventBridgeClient.config.region();
         assertRegionMatch(
@@ -570,7 +622,7 @@ export class EventBridgeBusProvider implements ResourceProvider {
       }
       const cause = error instanceof Error ? error : undefined;
       const failure = this.wrapMaskedError(
-        maskerOrIdentity(context?.maskSecrets),
+        mask,
         error,
         (text) =>
           new ProvisioningError(
@@ -584,10 +636,139 @@ export class EventBridgeBusProvider implements ResourceProvider {
       // The wrap names an AWS failure by its CLASS, which the delete classifiers
       // read as "already deleted" on a `NotFound` needle: only the typed
       // not-found above means this bus is gone (go-to-k/cdkd#2319).
-      const marked =
-        error instanceof Error && error.name.includes('NotFound') ? markNotGone(failure) : failure;
-      throw stripped ? markDeleteStarted(marked) : marked;
+      throw error instanceof Error && error.name.includes('NotFound')
+        ? markNotGone(failure)
+        : failure;
     }
+  }
+
+  /**
+   * How long {@link deleteBusOnceManagedRulesClear} waits out rules an AWS
+   * service manages. A field rather than constants so a suite can shorten it.
+   */
+  managedRuleWait = {
+    pollIntervalMs: 5_000,
+    timeoutMs: 120_000,
+    sleep: (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms)),
+  };
+
+  /**
+   * `DeleteEventBus`, leaving every rule on the bus alone (go-to-k/cdkd#6479).
+   *
+   * AWS refuses to delete a bus that still has rules, and so does
+   * CloudFormation, so a rule this stack does not own keeps the bus: cdkd
+   * refuses, naming the rules, rather than deleting another owner's rules. The
+   * stack's own rules reference the bus and are deleted before it.
+   *
+   * The one wait is for rules an AWS service MANAGES (`ManagedBy`), such as an
+   * archive's or a schema discoverer's: their owner is deleted first and AWS
+   * removes the rule after it, so the bus is retried until they are gone, up
+   * to {@link managedRuleWait}. A refusal that ListRules cannot explain (an
+   * empty listing, more than once) waits the same way, then refuses.
+   */
+  private async deleteBusOnceManagedRulesClear(
+    logicalId: string,
+    busName: string,
+    resourceType: string,
+    mask: MaskerFn
+  ): Promise<void> {
+    const { pollIntervalMs, timeoutMs, sleep } = this.managedRuleWait;
+    const deadline = Date.now() + timeoutMs;
+    const watch = startInterruptWatch(`EventBus ${logicalId} managed-rule wait`);
+    // An empty listing right after a has-rules refusal is retried at once ONCE
+    // (the last rule went between the two calls); a listing that keeps coming
+    // back empty while AWS keeps refusing waits like a managed rule does.
+    let retriedEmptyListing = false;
+    try {
+      for (;;) {
+        try {
+          await this.eventBridgeClient.send(new DeleteEventBusCommand({ Name: busName }));
+          return;
+        } catch (error) {
+          if (!isBusHasRulesRefusal(error)) throw error;
+        }
+        const rules = await this.listRulesOnBus(busName);
+        const unmanaged = rules.filter((rule) => !rule.managedBy);
+        if (unmanaged.length > 0) {
+          throw this.busHasRulesError(
+            logicalId,
+            busName,
+            resourceType,
+            mask,
+            `${unmanaged.length} rule(s) this stack does not delete: ` +
+              `${unmanaged.map((rule) => rule.name).join(', ')}. Delete or move them, then re-run`
+          );
+        }
+        if (Date.now() >= deadline) {
+          const seconds = Math.round(timeoutMs / 1000);
+          throw this.busHasRulesError(
+            logicalId,
+            busName,
+            resourceType,
+            mask,
+            rules.length === 0
+              ? `rules ListRules does not report, ${seconds}s after the first refusal. ` +
+                  'Check the bus for rules, then re-run'
+              : `rule(s) an AWS service manages, still there ${seconds}s later: ` +
+                  `${rules.map((rule) => `${rule.name} (${rule.managedBy})`).join(', ')}. ` +
+                  'AWS removes each when the resource that owns it (an archive, a schema ' +
+                  'discoverer) is deleted; delete that resource if this stack does not own it, ' +
+                  'then re-run'
+          );
+        }
+        if (watch.isInterrupted()) throw watch.onInterrupted();
+        if (rules.length === 0 && !retriedEmptyListing) {
+          retriedEmptyListing = true;
+          continue;
+        }
+        await sleep(pollIntervalMs);
+      }
+    } finally {
+      watch.dispose();
+    }
+  }
+
+  /** Every rule on the bus, with the service that manages it, if any. */
+  private async listRulesOnBus(busName: string): Promise<{ name: string; managedBy?: string }[]> {
+    const rules: { name: string; managedBy?: string }[] = [];
+    let nextToken: string | undefined;
+    do {
+      const page = await this.eventBridgeClient.send(
+        new ListRulesCommand({ EventBusName: busName, NextToken: nextToken })
+      );
+      for (const rule of page.Rules ?? []) {
+        if (rule.Name)
+          rules.push({ name: rule.Name, ...(rule.ManagedBy && { managedBy: rule.ManagedBy }) });
+      }
+      nextToken = page.NextToken;
+    } while (nextToken);
+    return rules;
+  }
+
+  /**
+   * The refusal for a bus that still has rules. Rule names are the user's, so
+   * the already-deleted classifiers must not read one as a not-found
+   * (`markNotGone`), and nothing a retry does removes them (`markNonRetryable`).
+   */
+  private busHasRulesError(
+    logicalId: string,
+    busName: string,
+    resourceType: string,
+    mask: MaskerFn,
+    remaining: string
+  ): ProvisioningError {
+    return markNonRetryable(
+      markNotGone(
+        new ProvisioningError(
+          mask(
+            safeMsg`Failed to delete EventBus ${logicalId}: AWS refuses to delete an event bus that has rules, and ${busName} still has ${remaining}.`
+          ),
+          resourceType,
+          logicalId,
+          busName
+        )
+      )
+    );
   }
 
   getAttribute(physicalId: string, _resourceType: string, attributeName: string): Promise<unknown> {
@@ -599,73 +780,6 @@ export class EventBridgeBusProvider implements ResourceProvider {
       return Promise.resolve(physicalId);
     }
     return Promise.resolve(undefined);
-  }
-
-  /**
-   * Remove all rules and their targets from an event bus before deletion.
-   * Returns whether it found any rule to remove (and so may have removed one).
-   */
-  private async cleanupRulesOnBus(busName: string): Promise<boolean> {
-    let found = false;
-    try {
-      const rulesResponse = await this.eventBridgeClient.send(
-        new ListRulesCommand({ EventBusName: busName })
-      );
-
-      const rules = rulesResponse.Rules ?? [];
-      if (rules.length === 0) return false;
-      found = true;
-
-      this.logger.debug(`Cleaning up ${rules.length} rule(s) on bus ${busName}`);
-
-      for (const rule of rules) {
-        if (!rule.Name) continue;
-
-        // Remove targets first
-        try {
-          const targetsResponse = await this.eventBridgeClient.send(
-            new ListTargetsByRuleCommand({
-              Rule: rule.Name,
-              EventBusName: busName,
-            })
-          );
-
-          const targetIds = (targetsResponse.Targets ?? [])
-            .map((t) => t.Id)
-            .filter((id): id is string => !!id);
-
-          if (targetIds.length > 0) {
-            await this.eventBridgeClient.send(
-              new RemoveTargetsCommand({
-                Rule: rule.Name,
-                EventBusName: busName,
-                Ids: targetIds,
-              })
-            );
-          }
-        } catch {
-          // Best-effort target removal
-        }
-
-        // Delete the rule
-        try {
-          await this.eventBridgeClient.send(
-            new DeleteRuleCommand({
-              Name: rule.Name,
-              EventBusName: busName,
-            })
-          );
-        } catch {
-          // Best-effort rule removal
-        }
-      }
-    } catch (error) {
-      if (error instanceof ResourceNotFoundException) return found;
-      this.logger.debug(
-        `Failed to list rules on bus ${busName}: ${describeAwsFailure(error).detail}`
-      );
-    }
-    return found;
   }
 
   /**
@@ -686,11 +800,47 @@ export class EventBridgeBusProvider implements ResourceProvider {
    * only and not surfaced by `DescribeEventBus`.
    *
    * Returns `RESOURCE_NOT_FOUND` when the bus is gone (`ResourceNotFoundException`).
+   *
+   * On the capture right after cdkd's own write (`context.afterOwnWrite`,
+   * go-to-k/cdkd#6609) a declared `Policy` the read does not show yet
+   * (`PutPermission` is a separate call) is re-read alone until it does
+   * ({@link settleDeclaredMember}); still none after the schedule, the
+   * declared policy is recorded. Settled means every declared statement reads
+   * back: a sibling `AWS::Events::EventBusPolicy` adds its own statements to
+   * the same document, and those never hold the capture. Every other read
+   * takes the first answer.
    */
   async readCurrentState(
     physicalId: string,
-    _logicalId: string,
-    _resourceType: string
+    logicalId: string,
+    _resourceType: string,
+    properties?: Record<string, unknown>,
+    context?: ReadCurrentStateContext
+  ): Promise<Record<string, unknown> | ResourceNotFound | undefined> {
+    const result = await this.readBus(physicalId);
+    const declared =
+      context?.afterOwnWrite === true ? declaredMemberDocument(properties?.['Policy']) : undefined;
+    if (declared === undefined || typeof result !== 'object') return result;
+    const settled = await settleDeclaredMember(
+      result['Policy'] === undefined ? 'absent' : { value: result['Policy'] },
+      async () => {
+        const resp = await this.eventBridgeClient.send(
+          new DescribeEventBusCommand({ Name: physicalId })
+        );
+        return resp.Policy ? { value: parseBusPolicy(resp.Policy) } : 'absent';
+      },
+      (value) => declaredStatementsRead(value, declared),
+      declared,
+      this.ownWriteRereadDelaysMs,
+      () => warnUnsettledMember(this.logger, logicalId, 'AWS::Events::EventBus', 'Policy')
+    );
+    if (typeof settled === 'object') result['Policy'] = settled.value;
+    return result;
+  }
+
+  /** One read of {@link readCurrentState}, the answer taken as AWS gives it. */
+  private async readBus(
+    physicalId: string
   ): Promise<Record<string, unknown> | ResourceNotFound | undefined> {
     try {
       const resp = await this.eventBridgeClient.send(
@@ -712,13 +862,7 @@ export class EventBridgeBusProvider implements ResourceProvider {
         if (resp.LogConfig.Level !== undefined) lc['Level'] = resp.LogConfig.Level;
         if (Object.keys(lc).length > 0) result['LogConfig'] = lc;
       }
-      if (resp.Policy) {
-        try {
-          result['Policy'] = JSON.parse(resp.Policy) as unknown;
-        } catch {
-          result['Policy'] = resp.Policy;
-        }
-      }
+      if (resp.Policy) result['Policy'] = parseBusPolicy(resp.Policy);
       // Tags via ListTagsForResource (needs the bus ARN that DescribeEventBus
       // just returned).
       if (resp.Arn) {
@@ -750,8 +894,15 @@ export class EventBridgeBusProvider implements ResourceProvider {
     const explicit = resolveExplicitPhysicalId(input, 'Name');
     if (explicit) {
       try {
-        await this.eventBridgeClient.send(new DescribeEventBusCommand({ Name: explicit }));
-        return { physicalId: explicit, attributes: {} };
+        const bus = await this.eventBridgeClient.send(
+          new DescribeEventBusCommand({ Name: explicit })
+        );
+        // The set create records, so the stale-attribute heal (which reads
+        // through here) restores it (go-to-k/cdkd#7009).
+        return {
+          physicalId: explicit,
+          attributes: definedAttributes({ Arn: bus.Arn, Name: bus.Name ?? explicit }),
+        };
       } catch (err) {
         if (err instanceof ResourceNotFoundException) return null;
         throw err;
@@ -765,4 +916,50 @@ export class EventBridgeBusProvider implements ResourceProvider {
     // bus reaching here needs an explicit `--resource` override.
     return null;
   }
+}
+
+/**
+ * AWS's refusal of a `DeleteEventBus` while rules remain (measured us-east-1:
+ * `ValidationException: EventBus can't be deleted since it has rules.`). Keyed
+ * on the wording, so a reworded refusal falls through to the plain failure,
+ * which still refuses the delete.
+ */
+function isBusHasRulesRefusal(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    error.name === 'ValidationException' &&
+    /has rules/i.test(error.message)
+  );
+}
+
+/** A `DescribeEventBus` `Policy`, JSON-parsed when it parses. */
+function parseBusPolicy(policy: string): unknown {
+  try {
+    return JSON.parse(policy) as unknown;
+  } catch {
+    return policy;
+  }
+}
+
+/**
+ * Whether every statement of the declared bus policy is in the read one (IAM
+ * spellings folded, statement by statement). A statement the template does
+ * not declare, such as a sibling `AWS::Events::EventBusPolicy`'s, is ignored.
+ */
+function declaredStatementsRead(value: unknown, declared: unknown): boolean {
+  const statements = (doc: unknown): unknown[] | undefined => {
+    if (typeof doc !== 'object' || doc === null || Array.isArray(doc)) return undefined;
+    const s = (doc as Record<string, unknown>)['Statement'];
+    return s === undefined ? undefined : Array.isArray(s) ? s : [s];
+  };
+  const read = statements(value);
+  const want = statements(declared);
+  if (read === undefined || want === undefined) {
+    return policyDocumentMatchesDeclared(value, declared);
+  }
+  return want.every((statement) =>
+    read.some((entry) =>
+      policyDocumentMatchesDeclared({ Statement: [entry] }, { Statement: [statement] })
+    )
+  );
 }

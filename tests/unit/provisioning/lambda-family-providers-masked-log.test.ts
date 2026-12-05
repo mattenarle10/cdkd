@@ -41,7 +41,7 @@ vi.mock('../../../src/utils/aws-clients.js', () => ({
 // whose SDK retry refuses a 5xx); route it to the same mock.
 vi.mock('@aws-sdk/client-lambda', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@aws-sdk/client-lambda')>()),
-  LambdaClient: vi.fn().mockImplementation(() => ({
+  LambdaClient: vi.fn(() => ({
     send: (command: unknown) => mockSend(command),
     config: {},
   })),
@@ -53,7 +53,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: infoSpy,
     warn: warnSpy,
     error: errorSpy,
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -199,7 +199,12 @@ describe('LambdaUrlProvider masked log sinks (issue #2177)', () => {
       },
     });
     const error = await thrown(
-      new LambdaUrlProvider().create('Url', type, { TargetFunctionArn: TINY }, { maskSecrets })
+      new LambdaUrlProvider().create(
+        'Url',
+        type,
+        { TargetFunctionArn: TINY, AuthType: 'AWS_IAM' },
+        { maskSecrets }
+      )
     );
     expectRedactedFailure(error, raw, `function:${TINY}`, 'function:***');
   });
@@ -294,7 +299,7 @@ describe('LambdaUrlProvider masked log sinks (issue #2177)', () => {
       },
     });
     const error = await thrown(
-      new LambdaUrlProvider().create('Url', type, { TargetFunctionArn: ARN_SECRET }, { maskSecrets })
+      new LambdaUrlProvider().create('Url', type, { TargetFunctionArn: ARN_SECRET, AuthType: 'AWS_IAM' }, { maskSecrets })
     );
     expectRedactedFailure(error, raw, ARN_SECRET_NAME);
   });
@@ -386,7 +391,7 @@ describe('LambdaUrlProvider masked log sinks (issue #2177)', () => {
       },
     });
     const error = await thrown(
-      new LambdaUrlProvider().create('Url', type, { TargetFunctionArn: fnArn(LONG) })
+      new LambdaUrlProvider().create('Url', type, { TargetFunctionArn: fnArn(LONG), AuthType: 'AWS_IAM' })
     );
     expect(error.message).toContain(`ResourceNotFoundException. ${VERBOSE_POINTER}`);
     expect(error.message).not.toContain(LONG);
@@ -784,6 +789,34 @@ describe('LambdaEventInvokeConfigProvider masked log sinks (issue #2177)', () =>
     expect((error as { cause?: unknown }).cause).toBe(raw);
   });
 
+  it('masks a short secret function in the rollback-restore warnings (#7538)', async () => {
+    // The restored Put is refused, then the merging Update runs: both the
+    // refusal warning and (with no snapshot) the no-reading warning quote the
+    // physical id.
+    const warned = (): string => warnSpy.mock.calls.map((args) => String(args[0])).join('\n');
+    const failed = { FunctionName: TINY, Qualifier: '$LATEST', MaximumRetryAttempts: 0, MaximumEventAgeInSeconds: 120 };
+    const restored = { FunctionName: TINY, Qualifier: '$LATEST', MaximumEventAgeInSeconds: 120 };
+    fakeLambda({
+      PutFunctionEventInvokeConfigCommand: () => {
+        throw awsAuthored('InvalidParameterValueException', `The destination ARN for ${fnArn(TINY)} is invalid.`);
+      },
+    });
+    await new LambdaEventInvokeConfigProvider().update('Eic', `${TINY}|$LATEST`, type, restored, failed, {
+      maskSecrets,
+      replayingState: true,
+      restoredObservedProperties: { ...failed, MaximumRetryAttempts: 2 },
+    });
+    await new LambdaEventInvokeConfigProvider().update('Eic', `${TINY}|$LATEST`, type, restored, failed, {
+      maskSecrets,
+      replayingState: true,
+    });
+    expect(warned()).toContain('AWS refused the pre-deploy configuration');
+    expect(warned()).toContain('no usable pre-deploy reading');
+    expect(warned()).not.toContain(`${TINY}|`);
+    expect(warned()).toContain('***|');
+    expect(transcript()).not.toContain(`function:${TINY}`);
+  });
+
   it('masks a rotated recorded qualifier on the update line', async () => {
     fakeLambda({});
     await new LambdaEventInvokeConfigProvider().update(
@@ -802,6 +835,11 @@ describe('LambdaEventInvokeConfigProvider masked log sinks (issue #2177)', () =>
   it('masks a short secret desired FunctionName AWS quotes back on an update failure', async () => {
     const raw = awsAuthored('ResourceNotFoundException', `Function not found: ${fnArn(TINY)}`);
     fakeLambda({
+      // go-to-k/cdkd#7538: an update writes through the merging Update, and
+      // its not-found falls back to Put, which a missing function refuses too.
+      UpdateFunctionEventInvokeConfigCommand: () => {
+        throw raw;
+      },
       PutFunctionEventInvokeConfigCommand: () => {
         throw raw;
       },
@@ -840,6 +878,11 @@ describe('LambdaEventInvokeConfigProvider masked log sinks (issue #2177)', () =>
   it('masks a short secret Qualifier AWS quotes back on an update failure (the desired, recorded and self pairs together)', async () => {
     const raw = awsAuthored('ResourceNotFoundException', `No such qualifier :${TINY}`);
     fakeLambda({
+      // go-to-k/cdkd#7538: an update writes through the merging Update, and
+      // its not-found falls back to Put, which a missing function refuses too.
+      UpdateFunctionEventInvokeConfigCommand: () => {
+        throw raw;
+      },
       PutFunctionEventInvokeConfigCommand: () => {
         throw raw;
       },
@@ -865,6 +908,11 @@ describe('LambdaEventInvokeConfigProvider masked log sinks (issue #2177)', () =>
   it('masks a rotated recorded function AWS quotes back by bare name', async () => {
     const raw = awsAuthored('ResourceNotFoundException', `Function not found: ${ROTATED}`);
     fakeLambda({
+      // go-to-k/cdkd#7538: an update writes through the merging Update, and
+      // its not-found falls back to Put, which a missing function refuses too.
+      UpdateFunctionEventInvokeConfigCommand: () => {
+        throw raw;
+      },
       PutFunctionEventInvokeConfigCommand: () => {
         throw raw;
       },
@@ -961,6 +1009,11 @@ describe('LambdaEventInvokeConfigProvider masked log sinks (issue #2177)', () =>
   it('masks the bare name of a QUALIFIED function reference (recorded on update, desired on create)', async () => {
     const raw = awsAuthored('ResourceNotFoundException', `Function not found: ${ROTATED}`);
     fakeLambda({
+      // go-to-k/cdkd#7538: an update writes through the merging Update, and
+      // its not-found falls back to Put, which a missing function refuses too.
+      UpdateFunctionEventInvokeConfigCommand: () => {
+        throw raw;
+      },
       PutFunctionEventInvokeConfigCommand: () => {
         throw raw;
       },
@@ -998,7 +1051,8 @@ describe('LambdaEventInvokeConfigProvider masked log sinks (issue #2177)', () =>
     const physicalId = `${ROTATED}|$LATEST`;
     const raw = awsAuthored('ResourceConflictException', `Conflict on ${ROTATED}`);
     fakeLambda({
-      PutFunctionEventInvokeConfigCommand: () => {
+      // go-to-k/cdkd#7538: an update writes through the merging Update.
+      UpdateFunctionEventInvokeConfigCommand: () => {
         throw raw;
       },
     });
@@ -1101,7 +1155,10 @@ describe('LambdaEventSourceMappingProvider masked log sinks (issue #2177)', () =
 
   it('routes the create path lines through the masker', async () => {
     const spy = spyMasker();
-    fakeLambda({ CreateEventSourceMappingCommand: () => ({ UUID: 'uuid-1' }) });
+    fakeLambda({
+      CreateEventSourceMappingCommand: () => ({ UUID: 'uuid-1' }),
+      GetEventSourceMappingCommand: () => ({ State: 'Enabled' }),
+    });
     await new LambdaEventSourceMappingProvider().create(
       'Esm',
       type,
@@ -1119,6 +1176,7 @@ describe('LambdaEventSourceMappingProvider masked log sinks (issue #2177)', () =
     const spy = spyMasker();
     fakeLambda({
       UpdateEventSourceMappingCommand: () => ({ EventSourceMappingArn: 'arn:esm' }),
+      GetEventSourceMappingCommand: () => ({ State: 'Enabled' }),
     });
     const provider = new LambdaEventSourceMappingProvider();
     const uuid = '11111111-2222-3333-4444-555555555555';
@@ -1157,6 +1215,7 @@ describe('LambdaEventSourceMappingProvider masked log sinks (issue #2177)', () =
     const sink = vi.fn((text: string) => text);
     fakeLambda({
       UpdateEventSourceMappingCommand: () => ({ EventSourceMappingArn: 'arn:esm' }),
+      GetEventSourceMappingCommand: () => ({ State: 'Enabled' }),
     });
     await new LambdaEventSourceMappingProvider().update(
       'Esm',

@@ -9,6 +9,7 @@ import {
 import { displayIdent } from '../utils/display-safe.js';
 import { redactDockerArgvValues } from '../utils/docker-cmd.js';
 import { getLogger } from '../utils/logger.js';
+import { verboseAwareText } from '../utils/aws-failure-text.js';
 
 /**
  * The warnings for everything in an asset manifest that cdkd forwards to
@@ -102,7 +103,8 @@ interface HostPathRef {
  *   `store`, the docker exporter's `context` are not paths); `--cache-to` and
  *   `--cache-from` only under `type=local` (`registry`, `s3`, `azblob`, `gha`
  *   reach the network or take inline values). For the CACHE flags alone there
- *   is a second enumeration to keep in step: `src/utils/docker-cmd.ts`'s
+ *   is a second enumeration to keep in step:
+ *   `src/utils/docker-cmd/argv-redaction.ts`'s
  *   `ARGV_PARAM_LIST_LOCATOR_PARAMS`, consulted under `ARGV_PARAM_LIST_FLAGS`
  *   (`--cache-from` / `--cache-to`), lists the same backends for the
  *   redaction side and agrees — **update both or neither.** `--secret` and
@@ -387,7 +389,10 @@ export function warnManifestExecutable(executable: readonly string[]): void {
   logger.warn(
     `Docker asset source.executable runs a command this asset manifest chose, on ` +
       `this machine: ${displayAssemblyPath(cmd ?? '')}` +
-      (rest.length > 0 ? ` (with ${rest.length} argument(s); --verbose shows them)` : '') +
+      (rest.length > 0
+        ? ` (with ${rest.length} argument(s); ` +
+          verboseAwareText('--verbose shows them)', 'listed in the debug line above)')
+        : '') +
       `. cdkd runs it, matching the CDK CLI — a pre-synthesized assembly is trusted ` +
       `input. Note that this means deploying from a pre-synthesized assembly DOES ` +
       `execute code from it, which the CloudFormation template does not show.`

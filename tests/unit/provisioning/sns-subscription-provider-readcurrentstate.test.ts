@@ -18,7 +18,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -58,6 +58,8 @@ describe('SNSSubscriptionProvider.readCurrentState', () => {
         SubscriptionArn: SUB_ARN,
       },
     });
+    // go-to-k/cdkd#6711: the topic still lists the subscription.
+    mockSend.mockResolvedValueOnce({ Subscriptions: [{ SubscriptionArn: SUB_ARN }] });
 
     const result = await provider.readCurrentState(SUB_ARN, 'L', 'AWS::SNS::Subscription');
 
@@ -89,6 +91,8 @@ describe('SNSSubscriptionProvider.readCurrentState', () => {
         SubscriptionArn: SUB_ARN,
       },
     });
+    // go-to-k/cdkd#6711: the topic still lists the subscription.
+    mockSend.mockResolvedValueOnce({ Subscriptions: [{ SubscriptionArn: SUB_ARN }] });
 
     const result = await provider.readCurrentState(SUB_ARN, 'L', 'AWS::SNS::Subscription');
     expect(result).toEqual({
@@ -113,6 +117,8 @@ describe('SNSSubscriptionProvider.readCurrentState', () => {
         SubscriptionArn: SUB_ARN,
       },
     });
+    // go-to-k/cdkd#6711: the topic still lists the subscription.
+    mockSend.mockResolvedValueOnce({ Subscriptions: [{ SubscriptionArn: SUB_ARN }] });
 
     const result = await provider.readCurrentState(SUB_ARN, 'L', 'AWS::SNS::Subscription');
     expect(result).not.toHaveProperty('FilterPolicyScope');

@@ -13,6 +13,7 @@ import * as sqs from 'aws-cdk-lib/aws-sqs';
  * - AWS::Route53::HealthCheck (HTTP health check)
  * - AWS::Route53::RecordSet with GeoProximityLocation (#609 backfill)
  * - AWS::Route53::CidrCollection (CC-API) + RecordSet with CidrRoutingConfig (#609 backfill)
+ * - AWS::Route53::RecordSet with AZAffinity, changed in place by the REMOVAL phase (#6719)
  * - Resource dependencies (RecordSet depends on HostedZone)
  * - Fn::GetAtt for outputs (HostedZoneId, HostedZone NameServers, HealthCheckId)
  * - The NameServers list read BOTH ways: through Fn::Join, and bare so the
@@ -22,6 +23,10 @@ import * as sqs from 'aws-cdk-lib/aws-sqs';
  *   removal, each waited for (#5465)
  * - RecordSet renames (Name / Type / SetIdentifier) under CDKD_TEST_RENAME (#3741)
  * - A RecordSet whose name contains `|`, its `Ref`, and an in-place update (#3890)
+ * - AWS::Route53::RecordSetGroup: create, add / change / remove / type-swap
+ *   updates, `Ref` and drift (#6530)
+ * - HostedZoneName -> the same zone's HostedZoneId updates a RecordSet and a
+ *   RecordSetGroup in place (#6537)
  * - HostedZone `DelegationSetId` on a reusable delegation set verify.sh makes (#2762)
  *
  * The REMOVAL phase (gated on CDKD_TEST_REMOVAL, issue #1160 route53 batch)
@@ -54,7 +59,8 @@ export class Route53Stack extends cdk.Stack {
     const renameUnswap = renameModes.includes('unswap');
     const renameSwap = renameModes.includes('swap') && !renameUnswap;
     // The geo SetIdentifier keys on `swap` alone, so `unswap` changes only
-    // TypeSwapRecord: 2.7c then reverts exactly the one record it asserts.
+    // TypeSwapRecord and the RecordSetGroup's grp-a: 2.7c then reverts exactly
+    // the two records it asserts.
     const renameGeo = renameModes.includes('swap');
 
     // Query logging requires a log group in us-east-1 whose name starts with
@@ -225,6 +231,26 @@ export class Route53Stack extends cdk.Stack {
     });
     cidrRecord.addDependency(cidrCollection);
 
+    // Issue #6719: an AZ-affinity routing-policy RecordSet (a routing policy,
+    // so it needs a setIdentifier). A raw override, as GeoProximityLocation
+    // above: an aws-cdk-lib without the L1 prop drops an unknown key silently.
+    // The REMOVAL phase changes LocationType in place, so the redeploy UPSERTs
+    // a changed AZAffinity on the same SetIdentifier.
+    const azAffinityRecord = new route53.CfnRecordSet(this, 'AzAffinityRecord', {
+      hostedZoneId: zone.hostedZoneId,
+      name: `aza.cdkd-test-${this.account}.internal`,
+      type: 'A',
+      ttl: '300',
+      resourceRecords: ['198.51.100.9'],
+      setIdentifier: 'aza-1',
+    });
+    azAffinityRecord.addPropertyOverride(
+      'AZAffinity',
+      removal
+        ? { LocationType: 'Global', LocationId: 'global' }
+        : { LocationType: 'Region', LocationId: this.region }
+    );
+
     // Issue #3890: Route 53 accepts `|` in a record name (it stores it as
     // `\174`), and cdkd uses `|` to join its `<zoneId>|<name>|<type>` physical
     // id. Pre-fix the deploy REFUSED this record. The TTL changes under the
@@ -234,8 +260,92 @@ export class Route53Stack extends cdk.Stack {
       name: `sep|pipe.cdkd-test-${this.account}.internal`,
       type: 'A',
       ttl: renameName ? '600' : '300',
-      resourceRecords: ['198.51.100.9'],
+      // go-to-k/cdkd#7132 (verify.sh Phases 2.7d-2.7e): `insync` changes the
+      // value under --full-wait, `insync2` again under the default wait.
+      resourceRecords: [
+        renameModes.includes('insync2')
+          ? '198.51.100.11'
+          : renameModes.includes('insync')
+            ? '198.51.100.10'
+            : '198.51.100.9',
+      ],
     });
+
+    // Issue #6530: a RecordSetGroup is one ChangeResourceRecordSets batch per
+    // write. Addressed by HostedZoneName so the create resolves the zone by
+    // name. Under `name`, grp-b's value changes (UPSERT), grp-c leaves (DELETE)
+    // and grp-d arrives (CREATE); under `swap`, grp-a turns from an A into a
+    // CNAME on the same name, valid only with the DELETE ahead of the CREATE.
+    const groupZoneName = `cdkd-test-${this.account}.internal`;
+    // Under `name` the group switches to the same zone's HostedZoneId, which
+    // updates in place, as in CloudFormation (#6537).
+    const recordGroup = new route53.CfnRecordSetGroup(this, 'RecordGroup', {
+      ...(renameName
+        ? { hostedZoneId: zone.hostedZoneId }
+        : { hostedZoneName: `${groupZoneName}.` }),
+      comment: 'cdkd integ record set group',
+      recordSets: [
+        renameSwap
+          ? {
+              name: `grp-a.${groupZoneName}`,
+              type: 'CNAME',
+              ttl: '300',
+              resourceRecords: ['target.example.com'],
+            }
+          : {
+              name: `grp-a.${groupZoneName}`,
+              type: 'A',
+              ttl: '300',
+              resourceRecords: ['198.51.100.10'],
+            },
+        {
+          name: `grp-b.${groupZoneName}`,
+          type: 'TXT',
+          ttl: '300',
+          resourceRecords: [renameName ? '"v2"' : '"v1"'],
+        },
+        ...(renameName
+          ? [
+              {
+                name: `grp-d.${groupZoneName}`,
+                type: 'A',
+                ttl: '300',
+                resourceRecords: ['198.51.100.13'],
+              },
+            ]
+          : [
+              {
+                name: `grp-c.${groupZoneName}`,
+                type: 'A',
+                ttl: '300',
+                resourceRecords: ['198.51.100.12'],
+              },
+            ]),
+      ],
+    });
+    // The name lookup needs the zone to exist first.
+    recordGroup.node.addDependency(zone);
+
+    // Issue #6537: a RecordSet switching from HostedZoneName to the same
+    // zone's HostedZoneId under `name` updates in place instead of replacing
+    // (a create-first replacement collides with the live record).
+    const zoneKeyRecord = new route53.CfnRecordSet(this, 'ZoneKeyRecord', {
+      ...(renameName
+        ? { hostedZoneId: zone.hostedZoneId }
+        : { hostedZoneName: `${groupZoneName}.` }),
+      name: `zonekey.${groupZoneName}`,
+      type: 'A',
+      ttl: '300',
+      resourceRecords: ['198.51.100.14'],
+    });
+    zoneKeyRecord.node.addDependency(zone);
+    // Phase 2.7c fails the deploy only after the group's CNAME -> A update has
+    // landed, so the rollback it asserts must really undo the group.
+    if (renameModes.includes('inject-fail')) {
+      const failingQueue = this.node.tryFindChild('FailingQueue') as sqs.CfnQueue | undefined;
+      if (!failingQueue) throw new Error('inject-fail mode declares no FailingQueue');
+      failingQueue.addDependency(recordGroup);
+    }
 
     // Outputs
     new cdk.CfnOutput(this, 'HostedZoneId', {
@@ -298,6 +408,12 @@ export class Route53Stack extends cdk.Stack {
     new cdk.CfnOutput(this, 'PipeRecordRef', {
       value: pipeRecord.ref,
       description: 'Ref of the RecordSet whose name contains | — must be the whole record NAME',
+    });
+
+    // Issue #6530: the group's `Ref` is its logical id, never the zone id.
+    new cdk.CfnOutput(this, 'RecordGroupRef', {
+      value: recordGroup.ref,
+      description: 'Ref of the RecordSetGroup — must be the group logical id',
     });
 
     cdk.Tags.of(this).add('Project', 'cdkd');

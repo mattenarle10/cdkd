@@ -1,12 +1,12 @@
 {
   "schemaVersion": 1,
   "summary": {
-    "classifiedCount": 138,
-    "enriched": 47,
+    "classifiedCount": 152,
+    "enriched": 52,
     "noComputedAttr": 18,
     "unenrichedGap": 0,
-    "sdkFallbackGap": 73,
-    "allowListedTypes": 86
+    "sdkFallbackGap": 82,
+    "allowListedTypes": 94
   },
   "types": [
     {
@@ -82,6 +82,30 @@
           "name": "ResourceId",
           "status": "allow-listed",
           "rationale": "primaryIdentifier == physicalId; resolves via the resolver physicalId fallback"
+        }
+      ],
+      "gaps": []
+    },
+    {
+      "resourceType": "AWS::ApiGateway::RestApi",
+      "bucket": "enriched",
+      "sdkBacked": true,
+      "readOnlyProperties": [
+        "RestApiId",
+        "RootResourceId"
+      ],
+      "enrichedKeys": [
+        "RestApiId",
+        "RootResourceId"
+      ],
+      "attributes": [
+        {
+          "name": "RestApiId",
+          "status": "enriched"
+        },
+        {
+          "name": "RootResourceId",
+          "status": "enriched"
         }
       ],
       "gaps": []
@@ -183,6 +207,23 @@
       "readOnlyProperties": [],
       "enrichedKeys": [],
       "attributes": [],
+      "gaps": []
+    },
+    {
+      "resourceType": "AWS::AppConfig::Environment",
+      "bucket": "enriched",
+      "sdkBacked": true,
+      "readOnlyProperties": [
+        "EnvironmentId"
+      ],
+      "enrichedKeys": [],
+      "attributes": [
+        {
+          "name": "EnvironmentId",
+          "status": "allow-listed",
+          "rationale": "primaryIdentifier == physicalId; resolves via the resolver physicalId fallback"
+        }
+      ],
       "gaps": []
     },
     {
@@ -613,6 +654,30 @@
       ]
     },
     {
+      "resourceType": "AWS::CloudFormation::WaitCondition",
+      "bucket": "sdk-fallback-gap",
+      "sdkBacked": true,
+      "readOnlyProperties": [
+        "Data",
+        "Id"
+      ],
+      "enrichedKeys": [],
+      "attributes": [
+        {
+          "name": "Data",
+          "status": "gap"
+        },
+        {
+          "name": "Id",
+          "status": "allow-listed",
+          "rationale": "primaryIdentifier == physicalId; resolves via the resolver physicalId fallback"
+        }
+      ],
+      "gaps": [
+        "Data"
+      ]
+    },
+    {
       "resourceType": "AWS::CloudFormation::WaitConditionHandle",
       "bucket": "enriched",
       "sdkBacked": true,
@@ -851,6 +916,48 @@
       ]
     },
     {
+      "resourceType": "AWS::Connect::Instance",
+      "bucket": "sdk-fallback-gap",
+      "sdkBacked": true,
+      "readOnlyProperties": [
+        "Arn",
+        "CreatedTime",
+        "Id",
+        "InstanceStatus",
+        "ServiceRole"
+      ],
+      "enrichedKeys": [],
+      "attributes": [
+        {
+          "name": "Arn",
+          "status": "allow-listed",
+          "rationale": "primaryIdentifier == physicalId; resolves via the resolver physicalId fallback"
+        },
+        {
+          "name": "CreatedTime",
+          "status": "gap"
+        },
+        {
+          "name": "Id",
+          "status": "gap"
+        },
+        {
+          "name": "InstanceStatus",
+          "status": "gap"
+        },
+        {
+          "name": "ServiceRole",
+          "status": "gap"
+        }
+      ],
+      "gaps": [
+        "CreatedTime",
+        "Id",
+        "InstanceStatus",
+        "ServiceRole"
+      ]
+    },
+    {
       "resourceType": "AWS::DLM::LifecyclePolicy",
       "bucket": "sdk-fallback-gap",
       "sdkBacked": true,
@@ -922,7 +1029,6 @@
       "sdkBacked": true,
       "readOnlyProperties": [
         "Endpoint",
-        "Id",
         "Port"
       ],
       "enrichedKeys": [],
@@ -930,11 +1036,6 @@
         {
           "name": "Endpoint",
           "status": "gap"
-        },
-        {
-          "name": "Id",
-          "status": "allow-listed",
-          "rationale": "primaryIdentifier == physicalId; resolves via the resolver physicalId fallback"
         },
         {
           "name": "Port",
@@ -1369,6 +1470,42 @@
       ]
     },
     {
+      "resourceType": "AWS::EC2::VPCEndpoint",
+      "bucket": "sdk-fallback-gap",
+      "sdkBacked": true,
+      "readOnlyProperties": [
+        "CreationTimestamp",
+        "DnsEntries",
+        "Id",
+        "NetworkInterfaceIds"
+      ],
+      "enrichedKeys": [],
+      "attributes": [
+        {
+          "name": "CreationTimestamp",
+          "status": "gap"
+        },
+        {
+          "name": "DnsEntries",
+          "status": "gap"
+        },
+        {
+          "name": "Id",
+          "status": "allow-listed",
+          "rationale": "primaryIdentifier == physicalId; resolves via the resolver physicalId fallback"
+        },
+        {
+          "name": "NetworkInterfaceIds",
+          "status": "gap"
+        }
+      ],
+      "gaps": [
+        "CreationTimestamp",
+        "DnsEntries",
+        "NetworkInterfaceIds"
+      ]
+    },
+    {
       "resourceType": "AWS::EC2::VPCGatewayAttachment",
       "bucket": "enriched",
       "sdkBacked": true,
@@ -1379,6 +1516,23 @@
       "attributes": [
         {
           "name": "AttachmentType",
+          "status": "allow-listed",
+          "rationale": "primaryIdentifier == physicalId; resolves via the resolver physicalId fallback"
+        }
+      ],
+      "gaps": []
+    },
+    {
+      "resourceType": "AWS::EC2::VPNGatewayRoutePropagation",
+      "bucket": "enriched",
+      "sdkBacked": true,
+      "readOnlyProperties": [
+        "Id"
+      ],
+      "enrichedKeys": [],
+      "attributes": [
+        {
+          "name": "Id",
           "status": "allow-listed",
           "rationale": "primaryIdentifier == physicalId; resolves via the resolver physicalId fallback"
         }
@@ -1584,6 +1738,23 @@
       "gaps": []
     },
     {
+      "resourceType": "AWS::ElasticLoadBalancingV2::ListenerCertificate",
+      "bucket": "enriched",
+      "sdkBacked": true,
+      "readOnlyProperties": [
+        "Id"
+      ],
+      "enrichedKeys": [],
+      "attributes": [
+        {
+          "name": "Id",
+          "status": "allow-listed",
+          "rationale": "primaryIdentifier == physicalId; resolves via the resolver physicalId fallback"
+        }
+      ],
+      "gaps": []
+    },
+    {
       "resourceType": "AWS::ElasticLoadBalancingV2::LoadBalancer",
       "bucket": "sdk-fallback-gap",
       "sdkBacked": true,
@@ -1720,6 +1891,24 @@
       "gaps": []
     },
     {
+      "resourceType": "AWS::Events::Archive",
+      "bucket": "sdk-fallback-gap",
+      "sdkBacked": true,
+      "readOnlyProperties": [
+        "Arn"
+      ],
+      "enrichedKeys": [],
+      "attributes": [
+        {
+          "name": "Arn",
+          "status": "gap"
+        }
+      ],
+      "gaps": [
+        "Arn"
+      ]
+    },
+    {
       "resourceType": "AWS::Events::EventBus",
       "bucket": "sdk-fallback-gap",
       "sdkBacked": true,
@@ -1769,6 +1958,7 @@
         "DNSName",
         "Id",
         "LustreMountName",
+        "OntapInterclusterIpAddresses",
         "ResourceARN",
         "RootVolumeId"
       ],
@@ -1788,6 +1978,10 @@
           "status": "gap"
         },
         {
+          "name": "OntapInterclusterIpAddresses",
+          "status": "gap"
+        },
+        {
           "name": "ResourceARN",
           "status": "gap"
         },
@@ -1799,8 +1993,33 @@
       "gaps": [
         "DNSName",
         "LustreMountName",
+        "OntapInterclusterIpAddresses",
         "ResourceARN",
         "RootVolumeId"
+      ]
+    },
+    {
+      "resourceType": "AWS::GameLift::GameServerGroup",
+      "bucket": "sdk-fallback-gap",
+      "sdkBacked": true,
+      "readOnlyProperties": [
+        "AutoScalingGroupArn",
+        "GameServerGroupArn"
+      ],
+      "enrichedKeys": [],
+      "attributes": [
+        {
+          "name": "AutoScalingGroupArn",
+          "status": "gap"
+        },
+        {
+          "name": "GameServerGroupArn",
+          "status": "allow-listed",
+          "rationale": "primaryIdentifier == physicalId; resolves via the resolver physicalId fallback"
+        }
+      ],
+      "gaps": [
+        "AutoScalingGroupArn"
       ]
     },
     {
@@ -2505,6 +2724,120 @@
       ]
     },
     {
+      "resourceType": "AWS::Lightsail::Alarm",
+      "bucket": "sdk-fallback-gap",
+      "sdkBacked": true,
+      "readOnlyProperties": [
+        "AlarmArn",
+        "State"
+      ],
+      "enrichedKeys": [],
+      "attributes": [
+        {
+          "name": "AlarmArn",
+          "status": "gap"
+        },
+        {
+          "name": "State",
+          "status": "gap"
+        }
+      ],
+      "gaps": [
+        "AlarmArn",
+        "State"
+      ]
+    },
+    {
+      "resourceType": "AWS::Logs::Delivery",
+      "bucket": "sdk-fallback-gap",
+      "sdkBacked": true,
+      "readOnlyProperties": [
+        "Arn",
+        "DeliveryDestinationType",
+        "DeliveryId"
+      ],
+      "enrichedKeys": [],
+      "attributes": [
+        {
+          "name": "Arn",
+          "status": "gap"
+        },
+        {
+          "name": "DeliveryDestinationType",
+          "status": "gap"
+        },
+        {
+          "name": "DeliveryId",
+          "status": "allow-listed",
+          "rationale": "primaryIdentifier == physicalId; resolves via the resolver physicalId fallback"
+        }
+      ],
+      "gaps": [
+        "Arn",
+        "DeliveryDestinationType"
+      ]
+    },
+    {
+      "resourceType": "AWS::Logs::DeliveryDestination",
+      "bucket": "sdk-fallback-gap",
+      "sdkBacked": true,
+      "readOnlyProperties": [
+        "Arn"
+      ],
+      "enrichedKeys": [],
+      "attributes": [
+        {
+          "name": "Arn",
+          "status": "gap"
+        }
+      ],
+      "gaps": [
+        "Arn"
+      ]
+    },
+    {
+      "resourceType": "AWS::Logs::DeliverySource",
+      "bucket": "sdk-fallback-gap",
+      "sdkBacked": true,
+      "readOnlyProperties": [
+        "Arn",
+        "ResourceArns",
+        "Service",
+        "Status",
+        "StatusReason"
+      ],
+      "enrichedKeys": [],
+      "attributes": [
+        {
+          "name": "Arn",
+          "status": "gap"
+        },
+        {
+          "name": "ResourceArns",
+          "status": "gap"
+        },
+        {
+          "name": "Service",
+          "status": "gap"
+        },
+        {
+          "name": "Status",
+          "status": "gap"
+        },
+        {
+          "name": "StatusReason",
+          "status": "gap"
+        }
+      ],
+      "gaps": [
+        "Arn",
+        "ResourceArns",
+        "Service",
+        "Status",
+        "StatusReason"
+      ]
+    },
+    {
       "resourceType": "AWS::Logs::LogGroup",
       "bucket": "sdk-fallback-gap",
       "sdkBacked": true,
@@ -2650,7 +2983,10 @@
         "DBClusterResourceId",
         "Endpoint.Address",
         "Endpoint.Port",
-        "ReadEndpoint.Address"
+        "MasterUserSecret.SecretArn",
+        "ReadEndpoint.Address",
+        "StorageEncryptionType",
+        "StorageThroughput"
       ],
       "attributes": [
         {
@@ -2671,17 +3007,15 @@
         },
         {
           "name": "StorageEncryptionType",
-          "status": "gap"
+          "status": "enriched"
         },
         {
           "name": "StorageThroughput",
-          "status": "gap"
+          "status": "enriched"
         }
       ],
       "gaps": [
-        "DBClusterArn",
-        "StorageEncryptionType",
-        "StorageThroughput"
+        "DBClusterArn"
       ]
     },
     {
@@ -2710,94 +3044,21 @@
       ],
       "enrichedKeys": [
         "Arn",
-        "Endpoint.Address",
-        "Endpoint.HostedZoneId",
-        "Endpoint.Port"
-      ],
-      "attributes": [
-        {
-          "name": "AutomaticRestartTime",
-          "status": "gap"
-        },
-        {
-          "name": "CertificateDetails",
-          "status": "gap"
-        },
-        {
-          "name": "DBInstanceArn",
-          "status": "gap"
-        },
-        {
-          "name": "DBInstanceStatus",
-          "status": "gap"
-        },
-        {
-          "name": "DbiResourceId",
-          "status": "gap"
-        },
-        {
-          "name": "Endpoint",
-          "status": "enriched"
-        },
-        {
-          "name": "InstanceCreateTime",
-          "status": "gap"
-        },
-        {
-          "name": "IsStorageConfigUpgradeAvailable",
-          "status": "gap"
-        },
-        {
-          "name": "LatestRestorableTime",
-          "status": "gap"
-        },
-        {
-          "name": "ListenerEndpoint",
-          "status": "gap"
-        },
-        {
-          "name": "PercentProgress",
-          "status": "gap"
-        },
-        {
-          "name": "ReadReplicaDBClusterIdentifiers",
-          "status": "gap"
-        },
-        {
-          "name": "ReadReplicaDBInstanceIdentifiers",
-          "status": "gap"
-        },
-        {
-          "name": "ResumeFullAutomationModeTime",
-          "status": "gap"
-        },
-        {
-          "name": "SecondaryAvailabilityZone",
-          "status": "gap"
-        },
-        {
-          "name": "StatusInfos",
-          "status": "gap"
-        },
-        {
-          "name": "StorageOperationPercentProgress",
-          "status": "gap"
-        },
-        {
-          "name": "StorageOperationStatus",
-          "status": "gap"
-        }
-      ],
-      "gaps": [
         "AutomaticRestartTime",
-        "CertificateDetails",
-        "DBInstanceArn",
+        "CertificateDetails.CAIdentifier",
+        "CertificateDetails.ValidTill",
         "DBInstanceStatus",
         "DbiResourceId",
+        "Endpoint.Address",
+        "Endpoint.HostedZoneId",
+        "Endpoint.Port",
         "InstanceCreateTime",
         "IsStorageConfigUpgradeAvailable",
         "LatestRestorableTime",
-        "ListenerEndpoint",
+        "ListenerEndpoint.Address",
+        "ListenerEndpoint.HostedZoneId",
+        "ListenerEndpoint.Port",
+        "MasterUserSecret.SecretArn",
         "PercentProgress",
         "ReadReplicaDBClusterIdentifiers",
         "ReadReplicaDBInstanceIdentifiers",
@@ -2806,6 +3067,83 @@
         "StatusInfos",
         "StorageOperationPercentProgress",
         "StorageOperationStatus"
+      ],
+      "attributes": [
+        {
+          "name": "AutomaticRestartTime",
+          "status": "enriched"
+        },
+        {
+          "name": "CertificateDetails",
+          "status": "enriched"
+        },
+        {
+          "name": "DBInstanceArn",
+          "status": "gap"
+        },
+        {
+          "name": "DBInstanceStatus",
+          "status": "enriched"
+        },
+        {
+          "name": "DbiResourceId",
+          "status": "enriched"
+        },
+        {
+          "name": "Endpoint",
+          "status": "enriched"
+        },
+        {
+          "name": "InstanceCreateTime",
+          "status": "enriched"
+        },
+        {
+          "name": "IsStorageConfigUpgradeAvailable",
+          "status": "enriched"
+        },
+        {
+          "name": "LatestRestorableTime",
+          "status": "enriched"
+        },
+        {
+          "name": "ListenerEndpoint",
+          "status": "enriched"
+        },
+        {
+          "name": "PercentProgress",
+          "status": "enriched"
+        },
+        {
+          "name": "ReadReplicaDBClusterIdentifiers",
+          "status": "enriched"
+        },
+        {
+          "name": "ReadReplicaDBInstanceIdentifiers",
+          "status": "enriched"
+        },
+        {
+          "name": "ResumeFullAutomationModeTime",
+          "status": "enriched"
+        },
+        {
+          "name": "SecondaryAvailabilityZone",
+          "status": "enriched"
+        },
+        {
+          "name": "StatusInfos",
+          "status": "enriched"
+        },
+        {
+          "name": "StorageOperationPercentProgress",
+          "status": "enriched"
+        },
+        {
+          "name": "StorageOperationStatus",
+          "status": "enriched"
+        }
+      ],
+      "gaps": [
+        "DBInstanceArn"
       ]
     },
     {
@@ -2940,6 +3278,23 @@
       "readOnlyProperties": [],
       "enrichedKeys": [],
       "attributes": [],
+      "gaps": []
+    },
+    {
+      "resourceType": "AWS::Route53::RecordSetGroup",
+      "bucket": "enriched",
+      "sdkBacked": true,
+      "readOnlyProperties": [
+        "Id"
+      ],
+      "enrichedKeys": [],
+      "attributes": [
+        {
+          "name": "Id",
+          "status": "allow-listed",
+          "rationale": "primaryIdentifier == physicalId; resolves via the resolver physicalId fallback"
+        }
+      ],
       "gaps": []
     },
     {
@@ -3419,7 +3774,6 @@
     }
   ],
   "enrichedWithoutCachedSchema": [
-    "AWS::ApiGateway::RestApi",
     "AWS::Backup::BackupPlan",
     "AWS::Backup::BackupSelection",
     "AWS::Backup::BackupVault",

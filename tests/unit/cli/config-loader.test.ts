@@ -13,9 +13,8 @@ const loggerMock = {
   info: vi.fn(),
   warn: vi.fn(),
   error: vi.fn(),
-  child: vi.fn(),
+  child: vi.fn((): unknown => loggerMock),
 };
-loggerMock.child.mockImplementation(() => loggerMock);
 vi.mock('../../../src/utils/logger.js', () => ({
   getLogger: () => loggerMock,
 }));
@@ -26,6 +25,7 @@ import {
   loadUserCdkJson,
   resolveApp,
   resolveCaptureObservedState,
+  resolveUpdatePolicy,
   resolveSkipPrefix,
   resolveAutoAssetStorage,
   resolveUseCdkBootstrapAssets,
@@ -542,6 +542,33 @@ describe('config-loader', () => {
       const { StateError } = await import('../../../src/utils/error-handler.js');
       await expect(fn(undefined, 'us-east-1')).rejects.toBeInstanceOf(StateError);
     });
+
+    it('under --aws-emulator, explains the restart and keeps the flag on bootstrap (go-to-k/cdkd#6245)', async () => {
+      planS3({ newHead: '404', legacyHead: '404' });
+      const { resolveStateBucketWithDefault: fn } = await import(
+        '../../../src/cli/config-loader.js'
+      );
+      const { buildProgram } = await import('../../../src/cli/program.js');
+      const { resetAwsClientDefaults, setAwsEndpointOverrideSource } = await import(
+        '../../../src/utils/aws-client-defaults.js'
+      );
+      const { setPasteableRunFlags, setPasteableVerbFlags } = await import(
+        '../../../src/utils/pasteable-run-context.js'
+      );
+      buildProgram();
+      setAwsEndpointOverrideSource(() => ({ endpoint: 'https://127.0.0.1:9493' }) as never);
+      setPasteableRunFlags({ awsEmulator: 'https://127.0.0.1:9493' });
+      try {
+        const err = (await fn(undefined, 'us-east-1').catch((e: unknown) => e)) as Error;
+        expect(err.message).toContain('AWS Emulator keeps nothing across restarts');
+        expect(err.message).not.toContain("Run 'cdkd bootstrap'");
+        expect(err.message).toMatch(/\ncdkd bootstrap --aws-emulator=https:\/\/127\.0\.0\.1:9493$/);
+      } finally {
+        resetAwsClientDefaults();
+        setPasteableRunFlags({});
+        setPasteableVerbFlags(undefined);
+      }
+    }, 30_000);
 
     /**
      * go-to-k/cdkd#2100: a bare command's region now comes from the AWS
@@ -1083,6 +1110,42 @@ describe('config-loader', () => {
         JSON.stringify({ context: { cdkd: { captureObservedState: 'yes' } } })
       );
       expect(resolveCaptureObservedState(true)).toBe(true);
+    });
+  });
+
+  describe('resolveUpdatePolicy (go-to-k/cdkd#6437)', () => {
+    const withCdkJson = (updatePolicy: unknown) => {
+      vi.mocked(existsSync).mockReturnValue(true);
+      vi.mocked(readFileSync).mockReturnValue(
+        JSON.stringify({ context: { cdkd: { updatePolicy } } })
+      );
+    };
+
+    it('--update-policy wins over cdk.json false', () => {
+      withCdkJson(false);
+      expect(resolveUpdatePolicy(true)).toBe(true);
+    });
+
+    it('--no-update-policy wins over cdk.json true', () => {
+      withCdkJson(true);
+      expect(resolveUpdatePolicy(false)).toBe(false);
+    });
+
+    it('falls through to the cdk.json boolean when neither flag was passed', () => {
+      withCdkJson(true);
+      expect(resolveUpdatePolicy(undefined)).toBe(true);
+      withCdkJson(false);
+      expect(resolveUpdatePolicy(undefined)).toBe(false);
+    });
+
+    it('stays undefined (the default) with no flag and no cdk.json key', () => {
+      vi.mocked(existsSync).mockReturnValue(false);
+      expect(resolveUpdatePolicy(undefined)).toBeUndefined();
+    });
+
+    it('ignores a non-boolean cdk.json value', () => {
+      withCdkJson('true');
+      expect(resolveUpdatePolicy(undefined)).toBeUndefined();
     });
   });
 

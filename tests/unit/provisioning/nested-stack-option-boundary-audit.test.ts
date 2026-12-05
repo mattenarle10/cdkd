@@ -26,16 +26,36 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, it, expect } from 'vite-plus/test';
+import { companionFiles } from '../../../scripts/provider-companion-files.ts';
 
 const REPO_ROOT = join(import.meta.dirname, '../../..');
 const DEPLOY_ENGINE_OPTIONS = readFileSync(
   join(REPO_ROOT, 'src/deployment/deploy-engine/options.ts'),
   'utf8'
 );
-const NESTED_STACK_PROVIDER = readFileSync(
-  join(REPO_ROOT, 'src/provisioning/providers/nested-stack-provider.ts'),
-  'utf8'
+const NESTED_STACK_PROVIDER_PATH = join(
+  REPO_ROOT,
+  'src/provisioning/providers/nested-stack-provider.ts'
 );
+/**
+ * The ONE file of the provider family (the provider and its companion
+ * directory, go-to-k/cdkd#5835) that holds the spread site, found by its
+ * marker rather than by name so a later move keeps the fence on it. Exactly
+ * one: a second copy of the marker would leave which one the case reads to
+ * file order.
+ */
+const BOUNDARY_MARKER = '// THIS SPREAD IS THE PARENT→CHILD OPTION BOUNDARY.';
+const NESTED_STACK_PROVIDER = ((): string => {
+  const holders = [NESTED_STACK_PROVIDER_PATH, ...companionFiles(NESTED_STACK_PROVIDER_PATH)]
+    .map((file) => readFileSync(file, 'utf8'))
+    .filter((src) => src.includes(BOUNDARY_MARKER));
+  if (holders.length !== 1) {
+    throw new Error(
+      `expected exactly one nested-stack provider file holding the boundary marker, found ${holders.length}`
+    );
+  }
+  return holders[0]!;
+})();
 
 /**
  * Every `DeployEngineOptions` member, as of the audit recorded at the spread
@@ -46,12 +66,16 @@ const AUDITED_MEMBERS = [
   // --- names a stack, or a resource in one (the audit's subject) -------------
   'recreateTargets', // self-scoped: matched only while deploying its `stackName`
   'pinCcApi', // self-scoped: same shape and same reason as recreateTargets (#2719)
+  'replaceResources', // self-scoped: same shape and same reason as pinCcApi (#7079)
   'onCurrentStateLoaded', // self-scoped: the prefix gate returns early on a mismatch
   'onFirstDeployLeftNoRecord', // self-scoped: the registry release returns early on a mismatch (#4705)
   'parentStackInfo', // overwritten by the spread site, must describe THIS child
   'onDestructivePlan', // overwritten to undefined by the spread site: the top-level check covers children (#4705)
+  'onApprovalSettled', // overwritten by the spread site with THIS row's release, so a grandchild never releases its grandparent's hold (#7312)
   'crossPrefixHolder', // inherited: called with the CHILD's own stack name by its automatic rollback; a child never settles (#4705 R6-2)
   'eventRecorder', // carries the top-level run's stack name, by design
+  'consumerCleanupQueue', // inherited: its cleanup is read only by a ROOT engine (#7012); a child's pass waits in the root's queue (#7209)
+  'inRunStacks', // inherited: the RUN's stacks, which a child's in-use export refusal exempts as the parent's does (#6088)
   // --- names no resource ------------------------------------------------------
   'concurrency',
   'dryRun',
@@ -66,6 +90,7 @@ const AUDITED_MEMBERS = [
   'resourceTimeoutByType',
   'unsettledRevertWait', // a wait bound, the same for every child (#5505)
   'captureObservedState',
+  'updatePolicy', // a run-wide on/off naming no resource; a child honors the parent's choice (#6437)
   'assetRedirect',
   'inheritedSecrets',
   'inheritedPhysicalNameCopies', // overwritten from THIS row's bag, ungated (#4819)
@@ -84,6 +109,7 @@ const AUDITED_MEMBERS = [
   'requireApproval', // a run-wide level naming no stack: a child asks for its own changes
   'approveDeployment', // the CLI's prompt; the request it receives names the child stack
   'terminationProtection', // the ROOT stack's setting: a child engine ignores it (`parentStackInfo`)
+  'stackTags', // overwritten by the spread site with THIS child's effective tags (parent's + the row's own, #6871)
 ];
 
 /** The interface body, sliced once and shared by the parse and the fail-closed scan. */
@@ -271,9 +297,7 @@ describe('the parent→child option boundary audit stays complete (#2567)', () =
     // real code a few lines below the spread, so a whole-file `toContain` could
     // not tell "the comment names it" from "the code mentions it" — deleting it
     // from the comment left this case green.
-    const commentStart = NESTED_STACK_PROVIDER.indexOf(
-      '// THIS SPREAD IS THE PARENT→CHILD OPTION BOUNDARY.'
-    );
+    const commentStart = NESTED_STACK_PROVIDER.indexOf(BOUNDARY_MARKER);
     expect(commentStart, 'the parent→child boundary comment was not found').toBeGreaterThan(-1);
     const commentEnd = NESTED_STACK_PROVIDER.indexOf(
       '...(parentCtx.options ?? {}),',

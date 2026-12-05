@@ -20,7 +20,7 @@ export const DEFAULT_STATE_PREFIX = 'cdkd';
  *
  * Homed here for the same layering reason as {@link DEFAULT_STATE_PREFIX}: the
  * PRODUCER is `src/provisioning/providers/custom-resource-provider.ts` and the
- * COLLECTOR is `src/cli/commands/gc.ts`, so a copy in either would be a copy
+ * COLLECTOR is `src/cli/commands/gc/candidates.ts`, so a copy in either would be a copy
  * the other could drift from — and the two spellings would then disagree about
  * which objects exist, which is the only way a sweeper can miss the family it
  * was written for (issue #2052). `src/cli/commands/state-file-keys.ts`
@@ -32,3 +32,13 @@ export const DEFAULT_STATE_PREFIX = 'cdkd';
  * which is stated at the sweep's own call site rather than implied here.
  */
 export const CUSTOM_RESOURCE_RESPONSE_PREFIX = 'custom-resource-responses';
+
+/**
+ * The state-bucket prefix a `AWS::CloudFormation::WaitConditionHandle`'s
+ * pre-signed signal URL points under, one key per handle
+ * (`wait-condition-signals/{logicalId}-{uuid}.json`, go-to-k/cdkd#6694). Each
+ * `cfn-signal` PUT lands as a new object VERSION of that key; the handle's
+ * delete removes the key and its versions. No lifecycle rule expires it: the
+ * handle URL must stay writable for as long as the handle exists.
+ */
+export const WAIT_CONDITION_SIGNAL_PREFIX = 'wait-condition-signals';

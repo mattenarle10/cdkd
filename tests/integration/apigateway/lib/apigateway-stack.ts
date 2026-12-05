@@ -165,6 +165,31 @@ exports.handler = async (event) => {
       identitySource: 'method.request.header.Authorization',
     });
 
+    // go-to-k/cdkd#7538: a TOKEN authorizer whose AuthType,
+    // AuthorizerCredentials, AuthorizerResultTtlInSeconds, IdentitySource and
+    // IdentityValidationExpression are all REMOVED under CDKD_TEST_REMOVAL=true.
+    // CloudFormation keeps all five (real A/B, us-east-1); pre-fix cdkd sent
+    // `replace <path> ''` for each. The companion change renames it, so the
+    // update provably ran. Standalone, like RequestAuthorizer above.
+    const keepAuthorizerRole = new iam.Role(this, 'KeepAuthorizerRole', {
+      assumedBy: new iam.ServicePrincipal('apigateway.amazonaws.com'),
+    });
+    new apigateway.CfnAuthorizer(this, 'KeepAuthorizer', {
+      restApiId: api.restApiId,
+      type: 'TOKEN',
+      name: removal ? 'cdkd-keep-authorizer-renamed' : 'cdkd-keep-authorizer',
+      authorizerUri: `arn:aws:apigateway:${this.region}:lambda:path/2015-03-31/functions/${handler.functionArn}/invocations`,
+      ...(removal
+        ? {}
+        : {
+            authType: 'custom-7538',
+            authorizerCredentials: keepAuthorizerRole.roleArn,
+            authorizerResultTtlInSeconds: 120,
+            identitySource: 'method.request.header.X-Cdkd-Token',
+            identityValidationExpression: '^cdkd-.*$',
+          }),
+    });
+
     // Issue #5408: two fixture-owned user pools and an authorizer that starts
     // as TOKEN, switches to COGNITO_USER_POOLS on pool A under
     // CDKD_TEST_REMOVAL=true (dropping AuthorizerUri), then moves to pool B
@@ -293,7 +318,7 @@ exports.handler = async (event) => {
     // of this fixture from a role someone else set on the account.
     //
     // The Account is a REGION-WIDE singleton: deploying it overwrites the
-    // account's CloudWatch role, and destroy clears it. verify.sh records the
+    // account's CloudWatch role, and destroy leaves it (#7322). verify.sh records the
     // pre-run value and restores it on every exit path.
     //
     // CDKD_TEST_REMOVAL=true synthesizes the Account WITHOUT

@@ -30,7 +30,7 @@ const CARRIER = 'stackInstanceIdCarriedFrom(';
 /** Literals that build a record no state write ever persists. */
 const EXEMPT: ReadonlyArray<{ file: string; marker: string; reason: string }> = [
   {
-    file: 'src/cli/commands/local-start-api.ts',
+    file: 'src/cli/commands/local-start-api/state.ts',
     marker: 'const syntheticState: StackState = {',
     reason: 'an in-memory view for env-var substitution; never saved',
   },
@@ -335,15 +335,25 @@ describe('every StackState builder carries stackInstanceId (go-to-k/cdkd#5064)',
     const files = new Set(builders.map((b) => b.file));
     for (const file of [
       'src/deployment/deploy-engine/deploy-flow.ts',
+      // The no-change save, split out of the flow (go-to-k/cdkd#5835).
+      'src/deployment/deploy-engine/deploy-flow/no-change.ts',
       'src/deployment/deploy-engine/execute.ts',
       'src/deployment/nested-child-journal.ts',
-      'src/cli/commands/import.ts',
-      'src/cli/commands/rollback.ts',
-      'src/cli/commands/drift.ts',
-      'src/cli/commands/scrub.ts',
-      'src/cli/commands/destroy-runner.ts',
-      'src/analyzer/orphan-rewriter.ts',
-      'src/state/s3-state-backend.ts',
+      'src/cli/commands/import/stack-state.ts',
+      // Moved with the rollback split (go-to-k/cdkd#5835).
+      'src/cli/commands/rollback/replay.ts',
+      'src/cli/commands/drift/accept.ts',
+      'src/cli/commands/drift/revert.ts',
+      'src/cli/commands/scrub/nested.ts',
+      'src/cli/commands/scrub/stack-rewrite.ts',
+      // `buildDestroySnapshot`, moved with the destroy-runner split
+      // (go-to-k/cdkd#5835).
+      'src/cli/commands/destroy-runner/under-lock.ts',
+      'src/analyzer/orphan-rewriter/rewrite.ts',
+      // `saveState` and `adoptKeyRegion`, moved out of `s3-state-backend.ts`
+      // (go-to-k/cdkd#5835).
+      'src/state/s3-state-backend/state-record.ts',
+      'src/state/s3-state-backend/legacy.ts',
     ]) {
       expect(files).toContain(file);
     }
@@ -414,7 +424,7 @@ describe('every field-by-field ResourceState writer states the name generation (
       'src/deployment/deploy-engine/create.ts',
       'src/deployment/deploy-engine/update-replace.ts',
       'src/deployment/deploy-engine/update-in-place.ts',
-      'src/cli/commands/import.ts',
+      'src/cli/commands/import/stack-state.ts',
     ]) {
       expect(files).toContain(file);
     }

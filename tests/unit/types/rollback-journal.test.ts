@@ -557,6 +557,34 @@ describe('parseRollbackJournal refuses a malformed operation (issue #3140)', () 
     }
   });
 
+  // go-to-k/cdkd#7367: advice that says nothing was created, so only on a
+  // CREATE that recorded no resource.
+  it('accepts nameTakenAtCreate / nameHeldBy on a CREATE with no physical id only', () => {
+    const taken = { ...op, changeType: 'CREATE', physicalId: undefined, nameTakenAtCreate: true, nameHeldBy: 'TableA' };
+    expect(parseRollbackJournal(journalWith([], [taken]), 'S').segments[0]!.failedOperations![0]).toMatchObject({
+      nameTakenAtCreate: true,
+      nameHeldBy: 'TableA',
+    });
+    expect(messageOf(journalWith([], [{ ...taken, nameTakenAtCreate: 'yes' }]))).toContain(
+      'nameTakenAtCreate must be true when present (got string).'
+    );
+    expect(messageOf(journalWith([], [{ ...taken, nameHeldBy: 7 }]))).toContain(
+      'nameHeldBy must be a non-empty string when present (got number).'
+    );
+    expect(messageOf(journalWith([], [{ ...taken, nameTakenAtCreate: undefined }]))).toContain(
+      'nameHeldBy is only valid beside nameTakenAtCreate.'
+    );
+    for (const misplaced of [
+      { ...taken, changeType: 'UPDATE' },
+      { ...taken, physicalId: 'my-named-table' },
+      { ...taken, pendingCloudControlRequest: { requestToken: 'tok', abandonedAt: 1 } },
+    ]) {
+      expect(messageOf(journalWith([], [misplaced]))).toContain(
+        'nameTakenAtCreate is only valid on a CREATE with no physicalId.'
+      );
+    }
+  });
+
   // go-to-k/cdkd#4604: the pair lets the classifier delete an orphan beside
   // the record it names, so a value outside the engine's shape is planted.
   it('refuses a planted replacedPhysicalId / replacedResourceType pair', () => {
@@ -658,6 +686,19 @@ describe('parseRollbackJournal refuses a malformed operation (issue #3140)', () 
     ).toMatchObject({ wasReplaced: false });
   });
 
+  // go-to-k/cdkd#6120: it picks the in-place revert arm over the re-create.
+  it('refuses an oldPhysicalIdLeftForCleanup other than true', () => {
+    expect(
+      messageOf(journalWith([{ ...op, changeType: 'UPDATE', oldPhysicalIdLeftForCleanup: false }]))
+    ).toContain('oldPhysicalIdLeftForCleanup must be true when present (got boolean).');
+    expect(
+      parseRollbackJournal(
+        journalWith([{ ...op, changeType: 'UPDATE', oldPhysicalIdLeftForCleanup: true }]),
+        'S'
+      ).segments[0]!.operations[0]
+    ).toMatchObject({ oldPhysicalIdLeftForCleanup: true });
+  });
+
   // go-to-k/cdkd#4690: a truthy non-boolean would delete the live new resource
   // before the re-create.
   it('refuses a non-boolean oldDeletedBeforeCreate', () => {
@@ -673,19 +714,38 @@ describe('parseRollbackJournal refuses a malformed operation (issue #3140)', () 
   });
 
   // go-to-k/cdkd#2631: it sends the replay to an AWS read of the old resource.
-  it('refuses an oldResourceMaySurvive outside its two verdicts', () => {
-    for (const planted of ['yes', true]) {
+  // go-to-k/cdkd#6374 adds `'deferred'`: a delete left for the cleanup phase.
+  it('refuses an oldResourceMaySurvive outside its three verdicts', () => {
+    for (const planted of ['yes', true, 'Deferred']) {
       expect(
         messageOf(journalWith([{ ...op, changeType: 'UPDATE', oldResourceMaySurvive: planted }]))
-      ).toContain('oldResourceMaySurvive must be kept or unconfirmed when present');
+      ).toContain('oldResourceMaySurvive must be kept, unconfirmed or deferred when present');
     }
-    for (const verdict of ['kept', 'unconfirmed']) {
+    for (const verdict of ['kept', 'unconfirmed', 'deferred']) {
       expect(
         parseRollbackJournal(
           journalWith([{ ...op, changeType: 'UPDATE', oldResourceMaySurvive: verdict }]),
           'S'
         ).segments[0]!.operations[0]
       ).toMatchObject({ oldResourceMaySurvive: verdict });
+    }
+  });
+
+  // go-to-k/cdkd#6621: the generation a re-adopt must find; absent is valid.
+  it('round-trips an oldResourceIdentity and refuses a non-string or empty one', () => {
+    const identity = 'us-east-1|2026-11-01T01:02:03.000Z';
+    const deferred = { ...op, changeType: 'UPDATE', oldResourceMaySurvive: 'deferred' };
+    expect(
+      parseRollbackJournal(journalWith([{ ...deferred, oldResourceIdentity: identity }]), 'S')
+        .segments[0]!.operations[0]
+    ).toMatchObject({ oldResourceIdentity: identity });
+    expect(
+      parseRollbackJournal(journalWith([deferred]), 'S').segments[0]!.operations[0]
+    ).not.toHaveProperty('oldResourceIdentity');
+    for (const planted of [42, '', { at: 1 }]) {
+      expect(messageOf(journalWith([{ ...deferred, oldResourceIdentity: planted }]))).toContain(
+        'oldResourceIdentity must be a non-empty string when present'
+      );
     }
   });
 
@@ -720,7 +780,7 @@ describe('parseRollbackJournal refuses a malformed operation (issue #3140)', () 
     // argument, which is about lockout and which normalising would not
     // break. Keeping it honest about what it costs: today a journal's
     // `provisionedBy` WINS over the state record's at
-    // `rollback-executor.ts`'s `op.provisionedBy ?? current.provisionedBy`,
+    // `rollback-executor/replay-failed.ts`'s `op.provisionedBy ?? current.provisionedBy`,
     // so a planted value beats a `cc-api` record and routes to the SDK. A
     // later change that wants to normalise here must decide that precedence
     // at the same time, which is exactly why this is pinned rather than left
@@ -783,6 +843,29 @@ describe('parseRollbackJournal — the nested-child fields (issue #3754)', () =>
       previousOutputs: { outputs: { Url: 'u' }, exportNames: ['E'] },
     };
     expect(parseRollbackJournal(body(segment), 'P~C').segments[0]).toMatchObject(segment);
+  });
+
+  // go-to-k/cdkd#7746: the ids a popped newer segment's replay moved.
+  it('round-trips restoredMoves whose ids read as constructor / prototype', () => {
+    const restoredMoves = { constructor: { prototype: 'r0-bprime' } };
+    expect(parseRollbackJournal(body({ restoredMoves }), 'S').segments[0]).toMatchObject({ restoredMoves });
+  });
+
+  it('round-trips restoredMoves', () => {
+    const restoredMoves = { R0: { 'r0-b': 'r0-bprime' } };
+    expect(parseRollbackJournal(body({ restoredMoves }), 'S').segments[0]).toMatchObject({ restoredMoves });
+  });
+
+  it.each([
+    ['an array', [['r0-b', 'r0-bprime']]],
+    ['a non-string target', { R0: { 'r0-b': 7 } }],
+    ['an empty target', { R0: { 'r0-b': '' } }],
+    ['an empty source', { R0: { '': 'r0-bprime' } }],
+    ['a __proto__ source', JSON.parse('{"R0":{"__proto__":"x"}}')],
+  ])('refuses restoredMoves as %s, which would move a reader onto a wrong id', (_what, value) => {
+    expect(() => parseRollbackJournal(body({ restoredMoves: value }), 'S')).toThrow(
+      /segments\[0\]\.restoredMoves must map logical ids/
+    );
   });
 
   // go-to-k/cdkd#4402: the ids a removed newer segment superseded.
@@ -909,6 +992,21 @@ describe('parseRollbackJournal — the nested-child fields (issue #3754)', () =>
       /segments\[0\]\.skipPrefix must be a boolean when present \(got null\)/
     );
   });
+
+  it.each(['previousDependencies', 'templateDependencies'])(
+    'round-trips %s, and refuses anything but logical ids to string arrays (go-to-k/cdkd#6314)',
+    (field) => {
+      const lists = { A: ['B'], C: [] };
+      expect(parseRollbackJournal(body({ [field]: lists }), 'P~C').segments[0]).toMatchObject({
+        [field]: lists,
+      });
+      for (const bad of [['A'], 'x', null, { A: 'B' }, { A: [1] }]) {
+        expect(() => parseRollbackJournal(body({ [field]: bad }), 'P~C')).toThrow(
+          new RegExp(`segments\\[0\\]\\.${field} must map logical ids to string arrays when present`)
+        );
+      }
+    }
+  );
 
   it('round-trips previousCrossStackReads, and refuses a non-object or a non-array list', () => {
     const reads = { imports: [{ exportName: 'E' }], outputReads: [] };

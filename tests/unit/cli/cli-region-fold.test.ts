@@ -1,4 +1,4 @@
-import { readFileSync, readdirSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vite-plus/test';
@@ -10,6 +10,102 @@ import {
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 const COMMANDS_DIR = join(REPO_ROOT, 'src', 'cli', 'commands');
+
+/**
+ * The files a command is read from: `<cmd>.ts`, plus every `.ts` under a
+ * sibling `<cmd>/` directory, recursively. A split command keeps its factory
+ * in `<cmd>.ts` and its handler under `<cmd>/`, so reading the factory alone
+ * would see no fold and no AWS call, and every case below would pass over it.
+ */
+const commandFamily = (file: string): string[] => {
+  const dir = join(COMMANDS_DIR, file.replace(/\.ts$/, ''));
+  if (!existsSync(dir) || !statSync(dir).isDirectory()) return [join(COMMANDS_DIR, file)];
+  return [
+    join(COMMANDS_DIR, file),
+    ...readdirSync(dir, { recursive: true, encoding: 'utf8' })
+      .filter((name) => name.endsWith('.ts'))
+      .map((name) => name.split('\\').join('/'))
+      .sort()
+      .map((name) => join(dir, name)),
+  ];
+};
+
+/**
+ * The call that issues a command's first AWS request. The `cdkd local *`
+ * handlers enter through `activateLocalAwsAndRoleArn` instead: the
+ * `--aws-emulator` wiring, then `applyRoleArnForLocal`
+ * (`.claude/rules/local-engine-role-leak.md`, go-to-k/cdkd#6132).
+ */
+const firstAwsCall = (file: string): string =>
+  file.startsWith('local-') ? 'await activateLocalAwsAndRoleArn(' : 'await applyRoleArnIfSet(';
+
+/** A command's source: its {@link commandFamily}, joined in that order. */
+const commandSource = (file: string): string =>
+  commandFamily(file)
+    .map((f) => readFileSync(f, 'utf8'))
+    .join('\n');
+
+/**
+ * Does `<cmd>.ts` define a command? Derived from the FACTORY, as the
+ * `cdkd local *` population below is: a file with a sibling directory is not
+ * necessarily a command. `diff-recursive.ts` is the helper module `diff.ts`
+ * walks nested stacks through, split into `diff-recursive/`, and it takes no
+ * `--region` of its own.
+ */
+const definesCommand = (file: string): boolean =>
+  /export function create\w*Command\s*\(/.test(readFileSync(join(COMMANDS_DIR, file), 'utf8'));
+
+describe('a split command is read with its directory', () => {
+  const splitModules = readdirSync(COMMANDS_DIR)
+    .filter((f) => f.endsWith('.ts'))
+    .filter((f) => commandFamily(f).length > 1);
+  const families = splitModules.filter(definesCommand);
+  const helpers = splitModules.filter((f) => !definesCommand(f));
+
+  it('finds the split commands — floor, so a derivation that matched nothing cannot pass', () => {
+    expect(families).toEqual(
+      expect.arrayContaining(['drift.ts', 'export.ts', 'gc.ts', 'import.ts', 'local-start-api.ts', 'state.ts'])
+    );
+  });
+
+  it('finds the split helper modules — floor, so the factory predicate is load-bearing', () => {
+    expect(helpers).toEqual(expect.arrayContaining(['diff-recursive.ts']));
+  });
+
+  it.each(helpers)('%s: a split module with no command factory resolves no region of its own', (file) => {
+    // The exclusion above is safe only while this holds: a helper that started
+    // folding or assuming a role would be a command in all but its factory.
+    const source = stripComments(commandSource(file));
+    expect(source).not.toContain('foldRegionOption(');
+    expect(source).not.toContain('applyRoleArnIfSet(');
+  });
+
+  // `cdkd gc` folds per READ rather than in place (its handler says why), so
+  // its family holds the wrapped read instead (go-to-k/cdkd#5835).
+  const FOLDS_PER_READ: Record<string, string> = { 'gc.ts': 'namedCliRegion(options.region)' };
+
+  // `cdkd rollback` neither folds nor assumes a role in its own family: it
+  // takes `--region` only through `regionOption` and hands the
+  // options bag to `setupStateBackend`, which makes its first AWS call
+  // (`applyRoleArnIfSet`). Its family read holds that hand-off instead, and no
+  // role assumption of its own (go-to-k/cdkd#5835).
+  const HANDS_OFF_TO_SETUP: Record<string, string> = {
+    'rollback.ts': 'await setupStateBackend(options)',
+  };
+
+  it.each(families)('%s: the family read holds its fold and its first AWS call', (file) => {
+    // Per command: a family read that lost its directory would hold neither.
+    const source = commandSource(file);
+    const handOff = HANDS_OFF_TO_SETUP[file];
+    if (handOff !== undefined) {
+      expect(source).toContain(handOff);
+      expect(stripComments(source)).not.toContain(firstAwsCall(file));
+      return;
+    }
+    expect(source).toContain(FOLDS_PER_READ[file] ?? 'foldRegionOption(options)');
+    expect(source).toContain(firstAwsCall(file));
+  });
+});
 
 describe('foldRegionOption', () => {
   const saved = { region: process.env['AWS_REGION'], def: process.env['AWS_DEFAULT_REGION'] };
@@ -153,9 +249,10 @@ describe('no CLI command resolves a region without folding it', () => {
   // resolves from `opts.region` and `local-invoke*.ts` from `args.region`, and
   // one of those carries a comment saying it "escapes the handler-entry fold
   // entirely". A pattern hardcoding `options` is blind to exactly the sites
-  // most likely to regress.
+  // most likely to regress. `namedEnvAwsRegion()` is the same variable read
+  // past an `--aws-emulator` default (go-to-k/cdkd#6270), so it counts too.
   const SHAPE =
-    /\b(?:options|opts|args)\.region\s*(?:\|\||\?\?)\s*process\.env(?:\['AWS_REGION'\]|\.AWS_REGION)/g;
+    /\b(?:options|opts|args)\.region\s*(?:\|\||\?\?)\s*(?:process\.env(?:\['AWS_REGION'\]|\.AWS_REGION)|namedEnvAwsRegion\(\))/g;
 
   /**
    * Blank out comments and string literals, PRESERVING length and newlines so
@@ -200,6 +297,8 @@ describe('no CLI command resolves a region without folding it', () => {
   interface Scan {
     violations: string[];
     matches: number;
+    /** Matches of the `namedEnvAwsRegion()` arm; the rest read `process.env`. */
+    helperMatches: number;
     exemptByCanonicalize: number;
     exemptByRaw: number;
   }
@@ -215,10 +314,17 @@ describe('no CLI command resolves a region without folding it', () => {
     // passes preserve length.
     const forMatching = stripNonCode(source, false);
     const forWalkBack = stripNonCode(source, true);
-    const result: Scan = { violations: [], matches: 0, exemptByCanonicalize: 0, exemptByRaw: 0 };
+    const result: Scan = {
+      violations: [],
+      matches: 0,
+      helperMatches: 0,
+      exemptByCanonicalize: 0,
+      exemptByRaw: 0,
+    };
     for (const match of forMatching.matchAll(SHAPE)) {
       const at = match.index;
       result.matches++;
+      if (match[0].includes('namedEnvAwsRegion')) result.helperMatches++;
       const start = Math.max(
         forWalkBack.lastIndexOf(';', at),
         forWalkBack.lastIndexOf('{', at),
@@ -240,17 +346,18 @@ describe('no CLI command resolves a region without folding it', () => {
   };
 
   const files = readdirSync(COMMANDS_DIR).filter((f) => f.endsWith('.ts'));
-  const sources = new Map(files.map((f) => [f, readFileSync(join(COMMANDS_DIR, f), 'utf8')]));
+  const sources = new Map(files.map((f) => [f, commandSource(f)]));
   const totals = [...sources.values()].reduce(
     (acc, src) => {
       const r = scan(src);
       return {
         matches: acc.matches + r.matches,
+        helper: acc.helper + r.helperMatches,
         canon: acc.canon + r.exemptByCanonicalize,
         raw: acc.raw + r.exemptByRaw,
       };
     },
-    { matches: 0, canon: 0, raw: 0 }
+    { matches: 0, helper: 0, canon: 0, raw: 0 }
   );
 
   it('still SEES its input - floors on what the scanner consumes', () => {
@@ -266,6 +373,10 @@ describe('no CLI command resolves a region without folding it', () => {
     // synthetic case's job is to prove its logic discriminates.
     expect(files.length).toBeGreaterThan(20);
     expect(totals.matches).toBeGreaterThanOrEqual(3);
+    // A floor per SHAPE: either arm of the pattern could break while the other
+    // alone kept the total up.
+    expect(totals.matches - totals.helper).toBeGreaterThanOrEqual(1);
+    expect(totals.helper).toBeGreaterThanOrEqual(3);
     expect(totals.canon).toBeGreaterThanOrEqual(1);
   });
 
@@ -273,6 +384,8 @@ describe('no CLI command resolves a region without folding it', () => {
     ["  const region = options.region || process.env['AWS_REGION'] || 'us-east-1';", 1],
     ["  const region = options.region ?? process.env['AWS_REGION'] ?? 'us-east-1';", 1],
     ['  const region = options.region ?? process.env.AWS_REGION ?? undefined;', 1],
+    ['  const region = options.region ?? namedEnvAwsRegion() ?? stackRegion;', 1],
+    ['  const region = canonicalizeRegion(options.region ?? namedEnvAwsRegion());', 0],
     [
       "  const clientRegion = canonicalizeRegion(options.region || process.env['AWS_REGION']);",
       0,
@@ -318,7 +431,7 @@ describe('no CLI command resolves a region without folding it', () => {
  *    modules that merely RECEIVE an already-folded region from their caller
  *    (`deployment-events-run.ts` takes `args.region` from `deploy.ts`), while
  *    missing files using other bag names. The population is now derived from
- *    what actually ACCEPTS the flag — `deprecatedRegionOption` (18 commands)
+ *    what actually ACCEPTS the flag — `regionOption`
  *    plus the four that declare `'--region'` themselves.
  * 2. **Wrong PREDICATE.** The second cut OR'd three whole-file substrings, and
  *    16 of these files contain more than one of them. A review probe deleted
@@ -338,12 +451,12 @@ const stripComments = (source: string): string =>
 
 describe('every handler that accepts --region folds it', () => {
   const files = readdirSync(COMMANDS_DIR).filter((f) => f.endsWith('.ts'));
-  const sources = new Map(files.map((f) => [f, readFileSync(join(COMMANDS_DIR, f), 'utf8')]));
+  const sources = new Map(files.map((f) => [f, commandSource(f)]));
 
   /** Files that actually take a `--region` flag from the user. */
   const regionTaking = files.filter((f) => {
     const code = stripComments(sources.get(f)!);
-    return code.includes('deprecatedRegionOption') || code.includes("'--region");
+    return code.includes('regionOption') || code.includes("'--region");
   });
 
   it('finds the handlers — floor, so an empty list cannot pass as full coverage', () => {
@@ -412,7 +525,9 @@ describe('the raw capture, the fold and the first AWS call stay in order', () =>
     return out;
   };
 
-  it.each(['deploy.ts', 'publish-assets.ts', 'bootstrap.ts'])(
+  // `deploy/command.ts`: `cdkd deploy`'s handler, where both now live
+  // (go-to-k/cdkd#5835). Read on its own, so the order is the order it runs in.
+  it.each(['deploy/command.ts', 'publish-assets.ts', 'bootstrap.ts'])(
     '%s captures the raw spelling before folding',
     (file) => {
       const source = readFileSync(join(COMMANDS_DIR, file), 'utf8');
@@ -428,18 +543,24 @@ describe('the raw capture, the fold and the first AWS call stay in order', () =>
   it.each(readdirSync(COMMANDS_DIR).filter((f) => f.endsWith('.ts')))(
     '%s folds before every AWS call it makes',
     (file) => {
-      const source = readFileSync(join(COMMANDS_DIR, file), 'utf8');
-      const folds = offsets(source, 'foldRegionOption(options)');
-      if (folds.length === 0) return; // covered by the coverage fence above
-      const roleArns = offsets(source, 'await applyRoleArnIfSet(');
-      // Each `applyRoleArnIfSet` must have a fold before it. Handlers with two
-      // of each (`state.ts`, `events.ts`) are the reason this pairs them off
-      // rather than comparing first-to-first.
-      for (const [i, at] of roleArns.entries()) {
-        expect(
-          folds.filter((f) => f < at).length,
-          `${file}: applyRoleArnIfSet #${i + 1} has no fold above it`
-        ).toBeGreaterThanOrEqual(i + 1);
+      if (!commandSource(file).includes('foldRegionOption(options)')) return; // covered by the coverage fence above
+      // Per FILE of the family: the order between two files is the order they
+      // are listed in, not the order they run in, so a fold in one module
+      // cannot vouch for an `applyRoleArnIfSet` in another.
+      for (const member of commandFamily(file)) {
+        const source = stripComments(readFileSync(member, 'utf8'));
+        const name = member.slice(COMMANDS_DIR.length + 1);
+        const folds = offsets(source, 'foldRegionOption(options)');
+        const roleArns = offsets(source, firstAwsCall(file));
+        // Each `applyRoleArnIfSet` must have a fold before it. Handlers with two
+        // of each (`state.ts`, `events.ts`) are the reason this pairs them off
+        // rather than comparing first-to-first.
+        for (const [i, at] of roleArns.entries()) {
+          expect(
+            folds.filter((f) => f < at).length,
+            `${name}: ${firstAwsCall(file)} #${i + 1} has no fold above it in the same file`
+          ).toBeGreaterThanOrEqual(i + 1);
+        }
       }
     }
   );
@@ -450,7 +571,7 @@ describe('the raw capture, the fold and the first AWS call stay in order', () =>
  * [#2522](https://github.com/go-to-k/cdkd/issues/2522).
  *
  * The fence above derives its population from files that NAME a `--region`
- * declaration or `deprecatedRegionOption`, and checks that every read of
+ * declaration or `regionOption`, and checks that every read of
  * `<bag>.region` is wrapped. Four commands were invisible to BOTH halves at
  * once: `local start-{service,alb,cloudfront,agentcore}` inherit `--region`
  * from cdk-local (no declaration here to find) and forward the whole options
@@ -462,7 +583,7 @@ describe('the raw capture, the fold and the first AWS call stay in order', () =>
  * of the two supported ways — in its own handler (`foldRegionOption(options)`
  * or the `options.region = canonicalizeRegion(...)` spelling the four
  * handler-owning commands use) or, when cdk-local owns the handler, by adopting
- * the shared `adoptDeprecatedRegionFlag` wrapper, which installs the
+ * the shared `adoptRegionFlag` wrapper, which installs the
  * `preAction` fold. The BEHAVIOUR of that wrapper is fenced live in
  * `local-shim-region-fold.test.ts`; what this pins is that a NEW shim cannot be
  * added without either.
@@ -486,16 +607,17 @@ describe('every `cdkd local *` command folds the region it forwards (#2522)', ()
   });
 
   it.each(commandFiles)('%s folds --region somewhere', (file) => {
-    const code = stripComments(readFileSync(join(COMMANDS_DIR, file), 'utf8'));
+    // The whole family: a split command's handler lives under `<cmd>/`.
+    const code = stripComments(commandSource(file));
     const foldsInHandler =
       /\bfoldRegionOption\(options\)/.test(code) ||
       /\b(?:options|opts|args)\.region\s*=\s*canonicalizeRegion\(/.test(code);
-    const foldsViaShimWrapper = /\badoptDeprecatedRegionFlag\(/.test(code);
+    const foldsViaShimWrapper = /\badoptRegionFlag\(/.test(code);
     expect(
       foldsInHandler || foldsViaShimWrapper,
       `${file} builds a \`cdkd local\` command but folds --region neither in its own handler ` +
         '(foldRegionOption(options) / options.region = canonicalizeRegion(...)) nor by wrapping ' +
-        'its command in adoptDeprecatedRegionFlag(...). An unfolded region reaches cdk-local\'s ' +
+        'its command in adoptRegionFlag(...). An unfolded region reaches cdk-local\'s ' +
         'SDK clients, the ECR host it synthesizes and the containers it starts (issue #2522).'
     ).toBe(true);
   });
@@ -507,14 +629,14 @@ describe('every `cdkd local *` command folds the region it forwards (#2522)', ()
     const handlerFolders: string[] = [];
     const wrapperFolders: string[] = [];
     for (const file of commandFiles) {
-      const code = stripComments(readFileSync(join(COMMANDS_DIR, file), 'utf8'));
+      const code = stripComments(commandSource(file));
       if (
         /\bfoldRegionOption\(options\)/.test(code) ||
         /\b(?:options|opts|args)\.region\s*=\s*canonicalizeRegion\(/.test(code)
       ) {
         handlerFolders.push(file);
       }
-      if (/\badoptDeprecatedRegionFlag\(/.test(code)) wrapperFolders.push(file);
+      if (/\badoptRegionFlag\(/.test(code)) wrapperFolders.push(file);
     }
     expect(handlerFolders.length).toBeGreaterThanOrEqual(4);
     expect(wrapperFolders.sort()).toEqual([

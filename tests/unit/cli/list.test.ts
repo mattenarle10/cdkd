@@ -4,7 +4,7 @@ import type { StackInfo } from '../../../src/synthesis/assembly-reader.js';
 // Mock Synthesizer — list.ts only uses Synthesizer.synthesize().
 const mockSynthesize = vi.fn();
 vi.mock('../../../src/synthesis/synthesizer.js', () => ({
-  Synthesizer: vi.fn().mockImplementation(() => ({
+  Synthesizer: vi.fn(() => ({
     synthesize: mockSynthesize,
   })),
 }));
@@ -396,7 +396,7 @@ describe('cdkd list', () => {
     expect(error?.message).toBe('__process.exit__');
   });
 
-  it('emits a deprecation warning to stderr when --region is passed (PR 5)', async () => {
+  it('accepts --region without a deprecation warning (issue #6504)', async () => {
     mockSynthesize.mockResolvedValue({
       stacks: [makeStack({ stackName: 'StackA', displayName: 'StackA' })],
       manifest: {},
@@ -406,21 +406,29 @@ describe('cdkd list', () => {
     const { stdout, stderr, error } = await runList(['--region', 'us-east-1']);
 
     expect(error).toBeUndefined();
-    // Command still runs to completion.
     expect(stdout).toBe('StackA\n');
-    // Warning is on stderr, mentions --region and points users at AWS_REGION.
-    expect(stderr).toMatch(/--region is deprecated and will be removed in a future release/);
-    expect(stderr).toMatch(/AWS_REGION/);
+    expect(stderr).not.toMatch(/deprecat/i);
   });
 
-  it('does not emit the deprecation warning when --region is omitted', async () => {
+  // go-to-k/cdkd#5807: a failed context lookup does not change which stacks exist.
+  it('hands the failed-lookup check to the caller and still lists when a lookup failed', async () => {
     mockSynthesize.mockResolvedValue({
-      stacks: [makeStack({ stackName: 'StackA', displayName: 'StackA' })],
+      stacks: [
+        makeStack({
+          stackName: 'StackA',
+          displayName: 'StackA',
+          messages: [{ level: 'error', path: '/StackA', message: 'AccessDenied' }],
+        }),
+      ],
       manifest: {},
       assemblyDir: '/tmp/cdk.out',
+      failedLookups: [{ key: 'ssm:k', error: 'AccessDenied' }],
     });
 
-    const { stderr } = await runList([]);
-    expect(stderr).not.toMatch(/--region is deprecated/);
+    const { stdout, error } = await runList([]);
+
+    expect(mockSynthesize.mock.calls[0]![0]).toMatchObject({ failedLookupsCheckedByCaller: true });
+    expect(error).toBeUndefined();
+    expect(stdout).toBe('StackA\n');
   });
 });

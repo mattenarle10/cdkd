@@ -29,6 +29,7 @@ import { withSkipPrefix, withStackScope } from '../../../src/provisioning/resour
 import { SECRET_MASK } from '../../../src/deployment/secret-redaction.js';
 import { ProviderRegistry } from '../../../src/provisioning/provider-registry.js';
 import { loadProviderClasses, registerAllProviders } from '../../../src/provisioning/register-providers.js';
+import { companionFiles } from '../../../scripts/provider-companion-files.ts';
 
 const providerClasses = await loadProviderClasses();
 
@@ -255,7 +256,7 @@ describe('renderNameHeldElsewhere', () => {
       heldName: 'my-fn',
       heldProperty: 'FunctionName',
       physicalId: 'my-fn',
-    });
+    }, 'AWS::Lambda::Function');
     expect(text).toContain('asks for FunctionName "taken-name"');
     expect(text).toContain('holds FunctionName "my-fn"');
     expect(text).toContain('held by ANOTHER existing resource');
@@ -268,7 +269,7 @@ describe('renderNameHeldElsewhere', () => {
       heldName: undefined,
       heldProperty: undefined,
       physicalId: 'MyStack-Fn',
-    });
+    }, 'AWS::Lambda::Function');
     expect(text).toContain('(MyStack-Fn) does not hold that name');
   });
 
@@ -279,7 +280,7 @@ describe('renderNameHeldElsewhere', () => {
       heldName: 'my-fn',
       heldProperty: 'FunctionName',
       physicalId: 'my-fn',
-    });
+    }, 'AWS::Lambda::Function');
     expect(text).not.toContain('\n');
   });
 });
@@ -580,7 +581,7 @@ describe('replacementOldHoldsSentName', () => {
   it('a nameless SDK create of a type whose provider wraps the generated name is proven through the derived name', () => {
     const cases: Array<[string, string, string]> = [
       ['AWS::Logs::LogGroup', 'LogGroupName', '/cdkd/MyStack-Lg'],
-      ['AWS::SSM::Parameter', 'Name', '/MyStack-Lg'],
+      ['AWS::SSM::Parameter', 'Name', 'MyStack-Lg'],
       ['AWS::S3::Bucket', 'BucketName', 'mystack-lg'],
       ['AWS::CodeCommit::Repository', 'RepositoryName', 'MyStack-Lg'],
     ];
@@ -632,7 +633,7 @@ describe('replacementOldHoldsSentName', () => {
       'AWS::RDS::DBProxyEndpoint': 64,
       'AWS::S3::Bucket': 63,
       'AWS::Scheduler::Schedule': 64,
-      'AWS::SSM::Parameter': 1023 + '/'.length,
+      'AWS::SSM::Parameter': 1023,
     };
     const table = replacementDerivedGeneratedNames();
     expect(Object.keys(table).sort()).toEqual(Object.keys(expected).sort());
@@ -659,7 +660,12 @@ describe('replacementOldHoldsSentName', () => {
     const table = replacementDerivedGeneratedNames();
     expect(Object.keys(table).length).toBeGreaterThanOrEqual(9);
     for (const [type, { file, source }] of Object.entries(table)) {
-      const text = readFileSync(join(process.cwd(), 'src/provisioning/providers', file), 'utf-8');
+      // With the provider's companion files (scripts/provider-companion-files.ts),
+      // which hold the code split out of it.
+      const providerPath = join(process.cwd(), 'src/provisioning/providers', file);
+      const text = [providerPath, ...companionFiles(providerPath)]
+        .map((path) => readFileSync(path, 'utf-8'))
+        .join('\n');
       // Exactly once, and as the fallback of the create's name assignment
       // (`|| ` / `?? ` after the name property), not a copy elsewhere.
       expect(text.split(source).length - 1, `${type}: ${file} occurrences of ${source}`).toBe(1);
@@ -792,7 +798,7 @@ describe('the parent review round of #3979 (helper)', () => {
     const derive = (type: string) => withStackScope({ stackName: 'MyStack', stackInstanceId: undefined, nameGenerations: new Map() }, () => table[type]!.derive('Lg_A.b/C'));
     expect(derive('AWS::S3::Bucket')).toBe('mystack-lg-a.b-c');
     expect(derive('AWS::Logs::LogGroup')).toBe('/cdkd/MyStack-Lg_A-b/C');
-    expect(derive('AWS::SSM::Parameter')).toBe('/MyStack-Lg_A-b/C');
+    expect(derive('AWS::SSM::Parameter')).toBe('MyStack-Lg_A-b/C');
     expect(derive('AWS::CodeCommit::Repository')).toBe('MyStack-Lg-A-b-C');
   });
 
@@ -943,6 +949,7 @@ describe('replacementNameProbe (go-to-k/cdkd#3937)', () => {
       'AWS::ElasticLoadBalancingV2::LoadBalancer',
       'AWS::ElasticLoadBalancingV2::TargetGroup',
       'AWS::Events::Rule',
+      'AWS::Lightsail::Alarm',
       'AWS::Logs::LogGroup',
       'AWS::S3::Bucket',
       'AWS::SNS::Topic',
@@ -1156,12 +1163,12 @@ describe('probeErrorMeansNameHeld / renderReplacementNameChange', () => {
       heldProperty: 'EventBusName',
       physicalId: 'arn',
     };
-    expect(renderReplacementNameChange(change, { Name: 'r' })).toBe(
+    expect(renderReplacementNameChange(change, { Name: 'r' }, 'AWS::Events::Rule')).toBe(
       'The replacement moves rule "r" from bus "busA" to bus "busB", where another rule already holds that name'
     );
-    expect(renderReplacementNameChange(change, { Name: 'a"b' })).toContain('the rule (by its Name)');
+    expect(renderReplacementNameChange(change, { Name: 'a"b' }, 'AWS::Events::Rule')).toContain('the rule (by its Name)');
     const rename = { ...change, property: 'QueueName', desiredName: 'b', heldName: 'a' };
-    expect(renderReplacementNameChange(rename, {})).toContain('asks for QueueName "b"');
+    expect(renderReplacementNameChange(rename, {}, 'AWS::SQS::Queue')).toContain('asks for QueueName "b"');
   });
 
   it('derives a state machine ARN from any ARN of the old resource, or refuses', () => {

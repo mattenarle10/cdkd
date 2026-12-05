@@ -15,7 +15,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -42,6 +42,7 @@ describe('LambdaEventSourceMappingProvider read-update round-trip', () => {
     // the mock generic so the tag-diff branch in update() is satisfied.
     mockSend.mockResolvedValue({
       EventSourceMappingArn: `arn:aws:lambda:us-east-1:123:event-source-mapping:${UUID}`,
+      State: 'Enabled',
     });
   });
 

@@ -1,6 +1,7 @@
 import * as cdk from 'aws-cdk-lib';
 import { Construct } from 'constructs';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
+import * as sqs from 'aws-cdk-lib/aws-sqs';
 
 /**
  * Whole-field removal reset (issue #1155).
@@ -36,12 +37,24 @@ import * as lambda from 'aws-cdk-lib/aws-lambda';
  *    all; TenancyConfig is create-only), and this fixture pins its functions to
  *    fixed names — so a mid-run replacement would turn a property assertion
  *    into a delete/create name-collision test of something else entirely.
+ *
+ * go-to-k/cdkd#7538 rider: phase 2 also removes `Handler`, which
+ * CloudFormation KEEPS (measured A/B), so the live handler must stay
+ * `index.handler`. Under CDKD_TEST_HANDLER_ROLLBACK=true (with
+ * CDKD_TEST_UPDATE=true) the function declares `other.handler` beside a queue
+ * SQS refuses, created after the function, so the deploy rolls back; the
+ * rollback must put back `index.handler`, which the restored record no longer
+ * names, from its observed snapshot. Under CDKD_TEST_RUNTIME_REMOVAL=true
+ * (with CDKD_TEST_UPDATE=true) the function drops `Runtime` beside its
+ * inline code, which CloudFormation fails; cdkd must refuse it and leave
+ * nodejs20.x live.
  */
 export class LambdaConfigFieldRemovalStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props?: cdk.StackProps) {
     super(scope, id, props);
 
     const update = process.env.CDKD_TEST_UPDATE === 'true';
+    const handlerRollback = update && process.env.CDKD_TEST_HANDLER_ROLLBACK === 'true';
 
     // Code-signing config for the #609 CodeSigningConfigArn assertion. The
     // allowed-publisher profile deliberately does NOT exist: AWS validates the
@@ -77,6 +90,24 @@ export class LambdaConfigFieldRemovalStack extends cdk.Stack {
           }),
     });
 
+    const cfnFnHandler = fn.node.defaultChild as lambda.CfnFunction;
+    if (handlerRollback) {
+      cfnFnHandler.addPropertyOverride('Handler', 'other.handler');
+      // Created after the function's update and refused by SQS (the minimum
+      // retention is 60 s), so the deploy rolls the function back (#7538).
+      const doomed = new sqs.CfnQueue(this, 'DoomedQueue', { messageRetentionPeriod: 10 });
+      doomed.addDependency(cfnFnHandler);
+    } else if (update) {
+      // go-to-k/cdkd#7538: CloudFormation keeps a removed Handler.
+      cfnFnHandler.addPropertyDeletionOverride('Handler');
+    }
+    // go-to-k/cdkd#7538: CloudFormation FAILS a template removing Runtime
+    // from an inline-ZipFile function ("Using the ZipFile attribute requires
+    // a runtime to be specified"), so cdkd refuses it before any call.
+    if (update && process.env.CDKD_TEST_RUNTIME_REMOVAL === 'true') {
+      cfnFnHandler.addPropertyDeletionOverride('Runtime');
+    }
+
     if (!update) {
       const cfnFn = fn.node.defaultChild as lambda.CfnFunction;
       // Both are L1 overrides rather than L2 props so the removal phase can
@@ -86,8 +117,8 @@ export class LambdaConfigFieldRemovalStack extends cdk.Stack {
         UpdateRuntimeOn: 'FunctionUpdate',
       });
       cfnFn.addPropertyOverride('CodeSigningConfigArn', codeSigning.ref);
-      // Issue #1160: a removal cdkd does NOT reset (no `removalDefaults`
-      // entry), so the removal phase must WARN naming it, and AWS keeps it.
+      // Issue #6996: CloudFormation resets a removed RecursiveLoop to
+      // `Terminate`, so the removal phase asserts that reset.
       cfnFn.addPropertyOverride('RecursiveLoop', 'Allow');
     }
 

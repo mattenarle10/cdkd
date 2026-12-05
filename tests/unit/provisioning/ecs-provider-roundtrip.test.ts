@@ -28,7 +28,7 @@ vi.mock('@aws-sdk/client-ecs', async (importOriginal) => {
   const orig = (await importOriginal()) as Record<string, unknown>;
   return {
     ...orig,
-    ECSClient: vi.fn().mockImplementation(() => ({
+    ECSClient: vi.fn(() => ({
       send: mockSend,
       config: { region: () => Promise.resolve('us-east-1') },
     })),
@@ -41,7 +41,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -90,11 +90,8 @@ describe('ECSProvider read-update round-trip', () => {
 
   it('Cluster: no-drift round-trip is a logical no-op (no PutClusterCapacityProviders, no Tag* mutation)', async () => {
     // Diff-based providers must produce zero AWS-side mutations when
-    // state == AWS. UpdateCluster uses a truthy gate
-    // `if (CapacityProviders || DefaultCapacityProviderStrategy)`; an
-    // empty-array placeholder is truthy and would call AWS even though
-    // nothing changed. State that holds the same values must stay
-    // mutation-free on round-trip.
+    // state == AWS: PutClusterCapacityProviders is sent only when the
+    // providers or the default strategy changed (go-to-k/cdkd#6562).
     const observed = {
       ClusterName: CLUSTER_NAME,
       CapacityProviders: ['FARGATE'],
@@ -105,8 +102,7 @@ describe('ECSProvider read-update round-trip', () => {
       Tags: [{ Key: 'env', Value: 'prod' }],
     };
 
-    // Mock: PutClusterCapacityProviders → DescribeClusters (for ARN)
-    mockSend.mockResolvedValueOnce({}); // PutClusterCapacityProviders
+    // Mock: DescribeClusters (for ARN) — no Put: the providers are unchanged (#6562).
     mockSend.mockResolvedValueOnce({
       clusters: [{ clusterArn: CLUSTER_ARN, clusterName: CLUSTER_NAME }],
     });
@@ -118,6 +114,7 @@ describe('ECSProvider read-update round-trip', () => {
       (c) => c[0] instanceof TagResourceCommand || c[0] instanceof UntagResourceCommand
     );
     expect(tagSends).toHaveLength(0);
+    expect(mutatingSends()).toHaveLength(0);
   });
 
   it('Cluster: ClusterSettings change fires UpdateClusterCommand with new settings', async () => {
@@ -138,8 +135,7 @@ describe('ECSProvider read-update round-trip', () => {
       ClusterSettings: [{ Name: 'containerInsights', Value: 'enhanced' }],
     };
 
-    // Mock: PutClusterCapacityProviders → UpdateCluster → DescribeClusters.
-    mockSend.mockResolvedValueOnce({});
+    // Mock: UpdateCluster → DescribeClusters (no Put: providers unchanged, #6562).
     mockSend.mockResolvedValueOnce({});
     mockSend.mockResolvedValueOnce({
       clusters: [{ clusterArn: CLUSTER_ARN, clusterName: CLUSTER_NAME }],
@@ -186,7 +182,6 @@ describe('ECSProvider read-update round-trip', () => {
       },
     };
 
-    mockSend.mockResolvedValueOnce({}); // PutClusterCapacityProviders (truthy-gated, fires on empty arrays)
     mockSend.mockResolvedValueOnce({}); // UpdateClusterCommand
     mockSend.mockResolvedValueOnce({
       clusters: [{ clusterArn: CLUSTER_ARN, clusterName: CLUSTER_NAME }],
@@ -222,7 +217,6 @@ describe('ECSProvider read-update round-trip', () => {
       },
     };
 
-    mockSend.mockResolvedValueOnce({}); // PutClusterCapacityProviders
     mockSend.mockResolvedValueOnce({}); // UpdateClusterCommand
     mockSend.mockResolvedValueOnce({
       clusters: [{ clusterArn: CLUSTER_ARN, clusterName: CLUSTER_NAME }],
@@ -244,12 +238,7 @@ describe('ECSProvider read-update round-trip', () => {
     expect(input.configuration).toBeUndefined();
   });
 
-  it('Cluster: ServiceConnectDefaults removal sends namespace="" sentinel to clear', async () => {
-    // AWS UpdateCluster docs: passing `serviceConnectDefaults: { namespace: '' }`
-    // is the sentinel that clears the cluster's default Service Connect
-    // namespace. When the user removes the property from their template,
-    // the diff must trigger that clear (otherwise "absent" is silently
-    // treated as no-op and the cluster keeps the old default).
+  it('Cluster: ServiceConnectDefaults removed by the template is kept, as CloudFormation does (#7505)', async () => {
     const prev = {
       ClusterName: CLUSTER_NAME,
       CapacityProviders: [],
@@ -268,13 +257,47 @@ describe('ECSProvider read-update round-trip', () => {
       Tags: [],
     };
 
-    mockSend.mockResolvedValueOnce({}); // PutClusterCapacityProviders
-    mockSend.mockResolvedValueOnce({}); // UpdateClusterCommand
     mockSend.mockResolvedValueOnce({
       clusters: [{ clusterArn: CLUSTER_ARN, clusterName: CLUSTER_NAME }],
     });
 
     await provider.update('L', CLUSTER_NAME, 'AWS::ECS::Cluster', next, prev);
+
+    const updates = mockSend.mock.calls.filter((c) => c[0] instanceof UpdateClusterCommand);
+    expect(updates).toHaveLength(0);
+  });
+
+  it('Cluster: a rollback revert sends the namespace="" sentinel to clear a ServiceConnectDefaults the failed deploy added', async () => {
+    // AWS UpdateCluster docs: `serviceConnectDefaults: { namespace: '' }` is
+    // the sentinel that clears the cluster's default Service Connect namespace.
+    const prev = {
+      ClusterName: CLUSTER_NAME,
+      CapacityProviders: [],
+      DefaultCapacityProviderStrategy: [],
+      ClusterSettings: [],
+      ServiceConnectDefaults: {
+        Namespace: 'arn:aws:servicediscovery:us-east-1:0:namespace/ns-foo',
+      },
+      Tags: [],
+    };
+    const next = {
+      ClusterName: CLUSTER_NAME,
+      CapacityProviders: [],
+      DefaultCapacityProviderStrategy: [],
+      ClusterSettings: [],
+      Tags: [],
+    };
+
+    mockSend.mockResolvedValueOnce({}); // UpdateClusterCommand
+    mockSend.mockResolvedValueOnce({
+      clusters: [{ clusterArn: CLUSTER_ARN, clusterName: CLUSTER_NAME }],
+    });
+
+    await provider.update('L', CLUSTER_NAME, 'AWS::ECS::Cluster', next, prev, {
+      replayingState: true,
+      // The restored record's snapshot shows no default namespace (#7507).
+      restoredObservedProperties: { ClusterName: CLUSTER_NAME, ClusterSettings: [] },
+    });
 
     const updates = mockSend.mock.calls.filter((c) => c[0] instanceof UpdateClusterCommand);
     expect(updates).toHaveLength(1);
@@ -298,7 +321,6 @@ describe('ECSProvider read-update round-trip', () => {
       ClusterSettings: [{ Name: 'containerInsights', Value: 'enhanced' }],
     };
 
-    mockSend.mockResolvedValueOnce({}); // PutClusterCapacityProviders
     mockSend.mockResolvedValueOnce({}); // UpdateClusterCommand
     mockSend.mockResolvedValueOnce({
       clusters: [{ clusterArn: CLUSTER_ARN, clusterName: CLUSTER_NAME }],
@@ -320,8 +342,7 @@ describe('ECSProvider read-update round-trip', () => {
   it('Cluster: no Settings/Configuration diff → no UpdateClusterCommand', async () => {
     // No-diff no-op guard for the new code path. State == AWS for
     // ClusterSettings + Configuration must NOT issue UpdateClusterCommand
-    // even when CapacityProviders is truthy-gated (which still does fire
-    // PutClusterCapacityProviders — separate concern).
+    // and, since go-to-k/cdkd#6562, no PutClusterCapacityProviders either.
     const observed = {
       ClusterName: CLUSTER_NAME,
       CapacityProviders: ['FARGATE'],
@@ -335,7 +356,6 @@ describe('ECSProvider read-update round-trip', () => {
       Tags: [],
     };
 
-    mockSend.mockResolvedValueOnce({}); // Put
     mockSend.mockResolvedValueOnce({
       clusters: [{ clusterArn: CLUSTER_ARN, clusterName: CLUSTER_NAME }],
     });
@@ -563,13 +583,198 @@ describe('ECSProvider read-update round-trip', () => {
     expect(mutatingSends()).toHaveLength(0);
   });
 
+  // go-to-k/cdkd#6301: TrustedExecutionConfiguration on the SDK route.
+  const TEC_TEMPLATE = {
+    Family: 'my-td',
+    Memory: '512',
+    NetworkMode: 'awsvpc',
+    RequiresCompatibilities: ['MANAGED_INSTANCES'],
+    ContainerDefinitions: [{ Name: 'app', Image: 'nginx:latest' }],
+    TrustedExecutionConfiguration: {
+      IsolationMode: 'CONFIDENTIAL_SANDBOX',
+      AttestationPolicy: 'eyJwb2xpY3kiOiJ4In0=',
+    },
+  };
+
+  it('TaskDefinition.create sends TrustedExecutionConfiguration in the SDK camelCase shape', async () => {
+    mockSend.mockResolvedValueOnce({ taskDefinition: { taskDefinitionArn: TD_ARN } });
+
+    await provider.create('L', 'AWS::ECS::TaskDefinition', TEC_TEMPLATE);
+
+    const register = mockSend.mock.calls
+      .map((c) => c[0])
+      .filter((cmd) => cmd instanceof RegisterTaskDefinitionCommand);
+    expect(register).toHaveLength(1);
+    expect(register[0].input.trustedExecutionConfiguration).toEqual({
+      isolationMode: 'CONFIDENTIAL_SANDBOX',
+      attestationPolicy: 'eyJwb2xpY3kiOiJ4In0=',
+    });
+  });
+
+  it('TaskDefinition.create omits trustedExecutionConfiguration when the template does not declare it', async () => {
+    mockSend.mockResolvedValueOnce({ taskDefinition: { taskDefinitionArn: TD_ARN } });
+    const { TrustedExecutionConfiguration: _omitted, ...withoutTec } = TEC_TEMPLATE;
+
+    await provider.create('L', 'AWS::ECS::TaskDefinition', withoutTec);
+
+    const register = mockSend.mock.calls
+      .map((c) => c[0])
+      .filter((cmd) => cmd instanceof RegisterTaskDefinitionCommand);
+    expect(register).toHaveLength(1);
+    expect(register[0].input.trustedExecutionConfiguration).toBeUndefined();
+  });
+
+  it.each([
+    ['a string', 'ISOLATED_SANDBOX', 'string'],
+    ['an array', [{ IsolationMode: 'SHARED' }], 'an array'],
+  ])(
+    'TaskDefinition.create refuses %s TrustedExecutionConfiguration before any AWS call',
+    async (_label, value, named) => {
+      await expect(
+        provider.create('L', 'AWS::ECS::TaskDefinition', {
+          ...TEC_TEMPLATE,
+          TrustedExecutionConfiguration: value,
+        })
+      ).rejects.toThrow(`TrustedExecutionConfiguration must be an object, got ${named}`);
+      expect(mockSend).not.toHaveBeenCalled();
+    }
+  );
+
+  it('TaskDefinition.update refuses a plain IsolationMode change; no mutating call', async () => {
+    const recorded = { ...TEC_TEMPLATE, Tags: [{ Key: 'k', Value: 'v1' }] };
+    await expect(
+      provider.update(
+        'L',
+        TD_ARN,
+        'AWS::ECS::TaskDefinition',
+        {
+          ...recorded,
+          TrustedExecutionConfiguration: {
+            ...TEC_TEMPLATE.TrustedExecutionConfiguration,
+            IsolationMode: 'ISOLATED_SANDBOX',
+          },
+        },
+        recorded
+      )
+    ).rejects.toBeInstanceOf(ResourceUpdateNotSupportedError);
+    expect(mutatingSends()).toHaveLength(0);
+  });
+
+  it('TaskDefinition.update with an unchanged TrustedExecutionConfiguration tags in place only', async () => {
+    const recorded = {
+      ...TEC_TEMPLATE,
+      Tags: [
+        { Key: 'k', Value: 'v1' },
+        { Key: 'gone', Value: 'x' },
+      ],
+    };
+    await expect(
+      provider.update(
+        'L',
+        TD_ARN,
+        'AWS::ECS::TaskDefinition',
+        { ...TEC_TEMPLATE, Tags: [{ Key: 'k', Value: 'v2' }] },
+        recorded
+      )
+    ).resolves.toMatchObject({ physicalId: TD_ARN, wasReplaced: false });
+    const sent = mutatingSends();
+    expect(sent.length).toBeGreaterThan(0);
+    expect(
+      sent.every((cmd) => cmd instanceof TagResourceCommand || cmd instanceof UntagResourceCommand)
+    ).toBe(true);
+    expect(sent.some((cmd) => cmd instanceof TagResourceCommand)).toBe(true);
+    expect(sent.some((cmd) => cmd instanceof UntagResourceCommand)).toBe(true);
+  });
+
+  describe('TaskDefinition.update with a secret-derived AttestationPolicy', () => {
+    // The desired side arrives RESOLVED, so a masker comparison cannot tell an
+    // unchanged reference from a move to another one: both are refused.
+    const PLAIN_A = 'eyJwb2xpY3kiOiJhIn0=';
+    const PLAIN_B = 'eyJwb2xpY3kiOiJiIn0=';
+    const recorded = {
+      ...TEC_TEMPLATE,
+      TrustedExecutionConfiguration: {
+        IsolationMode: 'CONFIDENTIAL_SANDBOX',
+        AttestationPolicy: '{{resolve:secretsmanager:policy-a}}',
+      },
+      Tags: [{ Key: 'k', Value: 'v1' }],
+    };
+    const desired = (plain: string) => ({
+      ...TEC_TEMPLATE,
+      TrustedExecutionConfiguration: { IsolationMode: 'CONFIDENTIAL_SANDBOX', AttestationPolicy: plain },
+      Tags: [{ Key: 'k', Value: 'v2' }],
+    });
+    const maskSecrets = (t: string) => t.replaceAll(PLAIN_A, '***').replaceAll(PLAIN_B, '***');
+
+    it.each([
+      ['the same reference (a Tags-only change)', PLAIN_A],
+      ['a move to another reference', PLAIN_B],
+    ])('%s is refused with no mutating call', async (_label, plain) => {
+      await expect(
+        provider.update('L', TD_ARN, 'AWS::ECS::TaskDefinition', desired(plain), recorded, {
+          maskSecrets,
+        })
+      ).rejects.toBeInstanceOf(ResourceUpdateNotSupportedError);
+      expect(mutatingSends()).toHaveLength(0);
+    });
+  });
+
+  it('TaskDefinition readCurrentState: a TrustedExecutionConfiguration AWS returns reads back in the template shape', async () => {
+    mockSend.mockResolvedValueOnce({
+      taskDefinition: {
+        family: 'my-td',
+        status: 'ACTIVE',
+        memory: '512',
+        networkMode: 'awsvpc',
+        requiresCompatibilities: ['MANAGED_INSTANCES'],
+        containerDefinitions: [{ name: 'app', image: 'nginx:latest' }],
+        trustedExecutionConfiguration: {
+          isolationMode: 'CONFIDENTIAL_SANDBOX',
+          attestationPolicy: 'eyJwb2xpY3kiOiJ4In0=',
+        },
+      },
+      tags: [],
+    });
+
+    const result = (await provider.readCurrentState(
+      TD_ARN,
+      'L',
+      'AWS::ECS::TaskDefinition'
+    )) as Record<string, unknown>;
+
+    expect(result['TrustedExecutionConfiguration']).toEqual(
+      TEC_TEMPLATE.TrustedExecutionConfiguration
+    );
+  });
+
+  it('TaskDefinition readCurrentState: no TrustedExecutionConfiguration key when AWS returns none', async () => {
+    // Measured: a registration that omits the block reads back without it.
+    mockSend.mockResolvedValueOnce({
+      taskDefinition: {
+        family: 'my-td',
+        status: 'ACTIVE',
+        requiresCompatibilities: ['MANAGED_INSTANCES'],
+        containerDefinitions: [{ name: 'app', image: 'nginx:latest' }],
+      },
+      tags: [],
+    });
+
+    const result = (await provider.readCurrentState(
+      TD_ARN,
+      'L',
+      'AWS::ECS::TaskDefinition'
+    )) as Record<string, unknown>;
+
+    expect(result).toBeDefined();
+    expect(Object.keys(result)).not.toContain('TrustedExecutionConfiguration');
+  });
+
   // ─── State == AWS produces zero mutating calls ─────────────────
 
   it('Cluster no-drift round-trip: zero mutating SDK calls', async () => {
     // Stronger structural guard: on a no-drift round-trip, the only
-    // SDK calls allowed are reads. Tag* must be silent; the truthy-
-    // gated PutClusterCapacityProviders is allowed (it's a no-op on
-    // AWS when values match) but Tag mutations are not.
+    // SDK calls allowed are reads. Since go-to-k/cdkd#6562 that includes
+    // PutClusterCapacityProviders: unchanged providers send none.
     const observed = {
       ClusterName: CLUSTER_NAME,
       CapacityProviders: [],
@@ -578,9 +783,6 @@ describe('ECSProvider read-update round-trip', () => {
       Tags: [{ Key: 'env', Value: 'prod' }],
     };
 
-    // Mock: PutClusterCapacityProviders (truthy-gate guard does fire
-    // because both arrays are truthy even when empty) → Describe.
-    mockSend.mockResolvedValueOnce({}); // Put
     mockSend.mockResolvedValueOnce({
       clusters: [{ clusterArn: CLUSTER_ARN }],
     });
@@ -593,10 +795,9 @@ describe('ECSProvider read-update round-trip', () => {
     );
     expect(tagMutations).toHaveLength(0);
 
-    // Sanity: only Put + Describe were issued.
-    expect(mockSend.mock.calls.length).toBe(2);
-    expect(mockSend.mock.calls[0]![0]).toBeInstanceOf(PutClusterCapacityProvidersCommand);
-    expect(mockSend.mock.calls[1]![0]).toBeInstanceOf(DescribeClustersCommand);
+    // Sanity: only the ARN Describe was issued.
+    expect(mockSend.mock.calls.length).toBe(1);
+    expect(mockSend.mock.calls[0]![0]).toBeInstanceOf(DescribeClustersCommand);
   });
 
   it('Service no-drift round-trip: no Tag* mutation, single UpdateService + Describe', async () => {

@@ -50,7 +50,7 @@ const AMBIENT_ID = (): string => credentialFingerprint(ambientCredentialConfig()
  * it left unaddressed (and a retry report it again).
  */
 const childDeployCounts = vi.hoisted(() => ({
-  queue: [] as Array<{ deleteSkipped?: number; updatePartial?: number }>,
+  queue: [] as Array<{ deleteSkipped?: number; updatePartial?: number; queuedRemovals?: number }>,
 }));
 const deployCalls: Array<{
   ctor: unknown[];
@@ -62,7 +62,7 @@ const deployCalls: Array<{
   };
 }> = [];
 vi.mock('../../../src/deployment/deploy-engine.js', () => ({
-  DeployEngine: vi.fn().mockImplementation((...ctor: unknown[]) => ({
+  DeployEngine: vi.fn((...ctor: unknown[]) => ({
     deploy: vi.fn(async (stackName: string, template: { Resources?: Record<string, unknown> }) => {
       // Dynamic import inside the mock factory body: top-level imports
       // are hoisted before vi.mock() and would create a TDZ / circular
@@ -317,7 +317,7 @@ describe('NestedStackProvider', () => {
         (e: unknown) => (e as Error).message
       );
       expect(create).toContain(
-        `AWS::CloudFormation::Stack ${SHOWN} under parent ${SHOWN}. Verify the synth output`
+        `AWS::CloudFormation::Stack ${SHOWN} under parent ${SHOWN}: the resource has no Metadata`
       );
       expect(outside(create)).not.toContain('found and deployed');
 
@@ -1594,7 +1594,7 @@ describe('NestedStackProvider', () => {
 
       // MARKED ARM — the child destroy was INTERRUPTED. A retry would not heal
       // the failure; it would re-enter a destroy the user just aborted
-      // (destroy-runner.ts reads `lock.interrupted` from a stack-lock guard it
+      // (destroy-runner/delete-resource.ts reads `lock.interrupted` from a stack-lock guard it
       // acquires per invocation, so the second attempt starts with the
       // interrupt forgotten).
       it('an INTERRUPTED child failure is NOT retryable, despite the substring', async () => {
@@ -2156,8 +2156,24 @@ describe('NestedStackProvider', () => {
       expect(updated.effectiveProperties).toEqual({ ...PROPS, [PENDING_CHILD_DELETES_KEY]: 1 });
     });
 
+    it("counts the child's removals queued for the root's cleanup as pending, and hands them up (go-to-k/cdkd#7209)", async () => {
+      const provider = new NestedStackProvider();
+      const slot: { last?: { deleteSkipped: number; updatePartial: number; queuedRemovals?: number } } = {};
+      const ctx = { ...makeContext({ nestedTemplates: { Child: childTemplate() } }), childUnaddressed: slot };
+
+      childDeployCounts.queue = [{ deleteSkipped: 1, queuedRemovals: 2 }];
+      const updated = await withNestedStackContext(ctx, () =>
+        provider.update('Child', ARN, 'AWS::CloudFormation::Stack', { ...PROPS }, {})
+      );
+
+      // A removal the root's cleanup keeps is retried by the next deploy.
+      expect(updated.effectiveProperties).toEqual({ ...PROPS, [PENDING_CHILD_DELETES_KEY]: 3 });
+      // Pending, not unaddressed: the exit code counts only the skipped DELETE.
+      expect(slot.last).toEqual({ deleteSkipped: 1, updatePartial: 0, queuedRemovals: 2 });
+    });
+
     it("drops the SDK route's unwired properties BEFORE marking, so the engine's own narrowing keeps the mark", async () => {
-      // `Tags` is SDK-unwired on this type. The engine narrows every
+      // `NotificationARNs` is SDK-unwired on this type. The engine narrows every
       // `effectiveProperties` bag again; a narrowing that drops a key returns
       // a NEW, unmarked object, which would persist a short secret in the
       // row's `Parameters` as plaintext.
@@ -2168,7 +2184,7 @@ describe('NestedStackProvider', () => {
       const created = await withNestedStackContext(ctx, () =>
         provider.create('Child', 'AWS::CloudFormation::Stack', {
           ...PROPS,
-          Tags: [{ Key: 'team', Value: 'a' }],
+          NotificationARNs: ['arn:aws:sns:us-east-1:123456789012:topic'],
         })
       );
 
@@ -2222,12 +2238,14 @@ describe('NestedStackProvider', () => {
       expect(provider.disableCcApiFallback).toBe(true);
     });
 
-    it('only TemplateURL + Parameters wire through; everything else is unhandled-by-design with a rationale', () => {
+    it('only TemplateURL + Parameters + Tags wire through; everything else is unhandled-by-design with a rationale', () => {
       const provider = new NestedStackProvider();
       const handled = provider.handledProperties!.get('AWS::CloudFormation::Stack');
-      expect(handled).toEqual(new Set(['TemplateURL', 'Parameters']));
+      // `Tags` since go-to-k/cdkd#6893: the child's stack tags (#6871).
+      expect(handled).toEqual(new Set(['TemplateURL', 'Parameters', 'Tags']));
 
       const unhandled = provider.unhandledByDesign!.get('AWS::CloudFormation::Stack');
+      expect(unhandled?.has('Tags')).toBe(false);
       // Every property in unhandled set must have a non-empty rationale string.
       expect(unhandled).toBeDefined();
       for (const [name, rationale] of unhandled!) {
@@ -2473,5 +2491,55 @@ describe('NestedStackProvider - outputs holding a secret-derived child name (go-
       provider.create('Child', 'AWS::CloudFormation::Stack', {})
     );
     expect(without.secretNamedAttributeNames).toEqual([]);
+  });
+
+  // go-to-k/cdkd#7409: an output carrying one of the child's CREDENTIALS
+  // (an access key's `SecretAccessKey`) is marked too, so the parent's diff,
+  // `cdkd state` and `cdkd local` treat `Outputs.<Key>` as the child's attribute.
+  it("marks an output carrying a child's credential attribute (go-to-k/cdkd#7409)", async () => {
+    const KEY_SECRET = 'test-only-secret-access-key-value-007409';
+    const provider = new NestedStackProvider();
+    const ctx = childContext(
+      {
+        K: {
+          physicalId: 'key-id-example-7409',
+          resourceType: 'AWS::IAM::AccessKey',
+          properties: { UserName: 'demo-u' },
+          attributes: { Id: 'key-id-example-7409', SecretAccessKey: KEY_SECRET },
+          dependencies: [],
+        },
+      },
+      {
+        Key: KEY_SECRET,
+        Embedded: `aws_secret_access_key=${KEY_SECRET}`,
+        KeyId: 'key-id-example-7409',
+        Plain: 'plain-output',
+      }
+    );
+    const result = await withNestedStackContext(ctx, () =>
+      provider.create('Child', 'AWS::CloudFormation::Stack', {})
+    );
+    expect(result.secretNamedAttributeNames).toEqual(['Outputs.Embedded', 'Outputs.Key']);
+  });
+
+  it('judges a short credential only as the whole output (the 16-character embedded floor, go-to-k/cdkd#7409)', async () => {
+    const SHORT = 'da2-short7409';
+    const provider = new NestedStackProvider();
+    const ctx = childContext(
+      {
+        Key: {
+          physicalId: 'not-an-appsync-id',
+          resourceType: 'AWS::AppSync::ApiKey',
+          properties: {},
+          attributes: { ApiKey: SHORT },
+          dependencies: [],
+        },
+      },
+      { Whole: SHORT, Embedded: `x-${SHORT}`, Plain: 'plain-output' }
+    );
+    const result = await withNestedStackContext(ctx, () =>
+      provider.create('Child', 'AWS::CloudFormation::Stack', {})
+    );
+    expect(result.secretNamedAttributeNames).toEqual(['Outputs.Whole']);
   });
 });

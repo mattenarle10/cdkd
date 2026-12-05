@@ -43,7 +43,9 @@ import * as iam from 'aws-cdk-lib/aws-iam';
  * name between an `AWS::IAM::Policy` and an `AWS::IAM::RolePolicy` on a second
  * role, and asserts that role keeps both, that the rollback restores both, and
  * that the RolePolicy's name is no `Policies` drift on its role
- * (go-to-k/cdkd#4821).
+ * (go-to-k/cdkd#4821). A SHARED-POLICY phase edits one policy's copy on its
+ * SECOND role out of band and asserts drift reports it and `--revert` restores
+ * it (go-to-k/cdkd#6616).
  */
 export class IamRolePoliciesDriftCleanStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props?: cdk.StackProps) {
@@ -83,11 +85,17 @@ export class IamRolePoliciesDriftCleanStack extends cdk.Stack {
       new iam.PolicyDocument({
         statements: [new iam.PolicyStatement({ actions: [action], resources: [queue.queueArn] })],
       });
+    // go-to-k/cdkd#6874: the CASE-RENAME phase (CDKD_TEST_CASE_RENAME=true)
+    // respells DeclaredInline only in case, with another action, so verify.sh
+    // can tell the new document is the one held under the new spelling.
+    const caseRenamed = process.env.CDKD_TEST_CASE_RENAME === 'true';
     const role = new iam.Role(this, 'WorkerRole', {
       roleName: 'cdkd-iam-drift-clean-test-role',
       assumedBy: new iam.ServicePrincipal('lambda.amazonaws.com'),
       inlinePolicies: {
-        DeclaredInline: doc('sqs:GetQueueAttributes'),
+        [caseRenamed ? 'declaredinline' : 'DeclaredInline']: doc(
+          caseRenamed ? 'sqs:ChangeMessageVisibility' : 'sqs:GetQueueAttributes'
+        ),
         // Hand-off 3: the role's own Policies takes the name ToRolePolicy
         // renames away from. ToRolePolicy names the role by Ref, so the role
         // updates (puts the name) BEFORE the policy's rename would remove it.
@@ -107,13 +115,23 @@ export class IamRolePoliciesDriftCleanStack extends cdk.Stack {
     // listed across the rename, which is the principal that used to keep the
     // OLD-named policy. Fixed names, so verify.sh reads each back exactly.
     const renamed = process.env.CDKD_TEST_RENAME === 'true';
+    // go-to-k/cdkd#6874: the CASE-RENAME phase also respells this policy's
+    // name only in case, with another action.
     new iam.CfnPolicy(this, 'RenamedPolicy', {
       policyName: renamed
-        ? 'cdkd-iam-drift-clean-renamed-new'
+        ? caseRenamed
+          ? 'cdkd-iam-drift-clean-RENAMED-new'
+          : 'cdkd-iam-drift-clean-renamed-new'
         : 'cdkd-iam-drift-clean-renamed-old',
       policyDocument: {
         Version: '2012-10-17',
-        Statement: [{ Effect: 'Allow', Action: 'sqs:GetQueueUrl', Resource: queue.queueArn }],
+        Statement: [
+          {
+            Effect: 'Allow',
+            Action: caseRenamed ? 'sqs:ListQueueTags' : 'sqs:GetQueueUrl',
+            Resource: queue.queueArn,
+          },
+        ],
       },
       roles: [role.roleName],
     });
@@ -198,6 +216,24 @@ export class IamRolePoliciesDriftCleanStack extends cdk.Stack {
       policyName: mixedSwap ? 'cdkd-iam-drift-clean-mixed-x' : 'cdkd-iam-drift-clean-mixed-y',
       policyDocument: doc('sqs:CancelMessageMoveTask'),
       roleName: mixedRole.roleName,
+    });
+
+    // go-to-k/cdkd#6616: ONE inline policy on TWO roles, so each role holds
+    // its own copy of the document. verify.sh edits the SECOND role's copy out
+    // of band and asserts `cdkd drift` reports it and `--revert` puts it back.
+    new iam.CfnPolicy(this, 'SharedPolicy', {
+      policyName: 'cdkd-iam-drift-clean-shared',
+      policyDocument: doc('sqs:ListQueues'),
+      roles: [role.roleName, mixedRole.roleName],
+    });
+
+    // go-to-k/cdkd#6734: a managed policy attached to the second role by its
+    // own `Roles`, so verify.sh's Phase 2p (the role re-created out of band)
+    // proves `--revert` re-attaches it to no stranger either. Fixed name.
+    new iam.CfnManagedPolicy(this, 'SharedManaged', {
+      managedPolicyName: 'cdkd-iam-drift-clean-shared-managed',
+      policyDocument: doc('sqs:GetQueueAttributes'),
+      roles: [mixedRole.roleName],
     });
 
     // go-to-k/cdkd#4225: AWS rejects this queue (MessageRetentionPeriod is

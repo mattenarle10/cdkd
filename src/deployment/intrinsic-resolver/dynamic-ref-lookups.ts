@@ -1,5 +1,5 @@
 import type { IntrinsicFunctionResolver } from '../intrinsic-function-resolver.js';
-import { displayMasked } from './masking-display.js';
+import { displayMasked, logOperand } from './masking-display.js';
 import { injectiveKey } from '../../state/record-keys.js';
 import { stringifyValue } from '../../utils/stringify.js';
 import {
@@ -122,17 +122,19 @@ export async function resolveSecretsManagerReference(
   // string — so an `Fn::Sub` that builds either out of a value this same
   // pass decrypted puts that plaintext in every line and every throw below.
   // The raw-value form is what buys `maskSecretsInText`'s WHOLE-VALUE arm,
-  // which has no {@link MIN_NEEDLE_LENGTH} floor; masking the finished
+  // which has no `MIN_NEEDLE_LENGTH` floor; masking the finished
   // message reaches only the substring arm, where a sub-floor plaintext
   // prints in full. Same rule `masked-retry-logger.ts` states for a
   // provider's wrapped `error.message`.
-  const loggedSecretId = displayMasked(resolver, nameLogText(secretId), context);
-  const loggedJsonKey = displayMasked(resolver, nameLogText(jsonKey), context);
+  // go-to-k/cdkd#7105: through `logOperand`, so an id or key assembled from a
+  // sub-floor secret's piece prints `***` on the debug line and every throw.
+  const loggedSecretId = logOperand(resolver, nameLogText(secretId), context, { render: 'plain' });
+  const loggedJsonKey = logOperand(resolver, nameLogText(jsonKey), context, { render: 'plain' });
 
   resolver.logger.debug(
     `Resolving dynamic reference: secretsmanager:${loggedSecretId}:SecretString:${loggedJsonKey}:` +
-      `${displayMasked(resolver, nameLogText(versionStage), context)}:` +
-      `${displayMasked(resolver, nameLogText(versionId), context)}`
+      `${logOperand(resolver, nameLogText(versionStage), context, { render: 'plain' })}:` +
+      `${logOperand(resolver, nameLogText(versionId), context, { render: 'plain' })}`
   );
 
   // Region-sensitive, and the reason issue #1957 is a security defect rather
@@ -156,8 +158,11 @@ export async function resolveSecretsManagerReference(
       resolver,
       [
         [secretId, loggedSecretId],
-        [versionStage, displayMasked(resolver, nameLogText(versionStage), context)],
-        [versionId, displayMasked(resolver, nameLogText(versionId), context)],
+        [
+          versionStage,
+          logOperand(resolver, nameLogText(versionStage), context, { render: 'plain' }),
+        ],
+        [versionId, logOperand(resolver, nameLogText(versionId), context, { render: 'plain' })],
       ],
       context
     )
@@ -325,11 +330,13 @@ export async function resolveSSMReference(
   // The name as the TOKEN spells it, also for a pinned read: version ids
   // reach debug lines only (go-to-k/cdkd#4847), and the request's own name
   // is masked to this spelling in any error.
-  const loggedParameterName = displayMasked(resolver, nameLogText(namedParameter), context);
+  const loggedParameterName = logOperand(resolver, nameLogText(namedParameter), context, {
+    render: 'plain',
+  });
 
   // not-in-class(service): the typed `service: 'ssm' | 'ssm-secure'` PARAMETER of resolveSSMReference, not the text parsed off an assembled reference.
   resolver.logger.debug(
-    `Resolving dynamic reference: ${service}:${loggedParameterName}${pinVersion === undefined ? '' : ` (version ${pinVersion})`}`
+    `Resolving dynamic reference: ${service}:${loggedParameterName}${pinVersion === undefined ? '' : ` (version ${logOperand(resolver, String(pinVersion), context, { render: 'plain' })})`}`
   );
 
   // Region-sensitive in BOTH of its outputs: the value, and the `Type` this

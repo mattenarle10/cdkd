@@ -13,7 +13,7 @@ import { SAFE_MSG_ALTERED_CHAR, safeMsg } from '../../utils/display-safe.js';
  * (the no-source arm below matches a whole value at ANY length, which is right
  * for a POSITION-SCOPED bag). `cdkd scrub`'s cross-resource union has no
  * position source at all, so it filters itself here before scanning — see
- * `allRecordedSecrets` in `src/cli/commands/scrub.ts`. Read-only: no behavior
+ * `allRecordedSecrets` in `src/cli/commands/scrub/outputs.ts`. Read-only: no behavior
  * in this module changes with the export.
  */
 export const MIN_NEEDLE_LENGTH = 4;
@@ -313,7 +313,7 @@ export function buildNeedleRegex(values: Iterable<string>): RegExp | undefined {
  * - `redactRollbackRecord` is always `**` (`redactRollbackRecord` early-returns
  *   on an empty map, so it cannot reach the derivation with one).
  * - the deploy JOURNAL's `previousState` no longer consults the derivation at
- *   all: `redactOperationsForJournal` (`deploy-engine/rollback.ts`) passes
+ *   all: `redactOperationsForJournal` (`deploy-engine/rollback/adopt-orphans.ts`) passes
  *   `STATE_SOURCED_READBACK_RULES` explicitly (issue
  *   [#2886](https://github.com/go-to-k/cdkd/issues/2886)). An op whose
  *   resource resolved nothing this deploy — a DELETE, an UPDATE with no
@@ -361,7 +361,7 @@ export function buildNeedleRegex(values: Iterable<string>): RegExp | undefined {
  *
  * The two rows reach this through
  * `scrubResourceRecord` with NO `sourceProperties`:
- * `redactOperationsForJournal` (`deploy-engine/rollback.ts`) scrubs a
+ * `redactOperationsForJournal` (`deploy-engine/rollback/adopt-orphans.ts`) scrubs a
  * `previousState` snapshot against its own untouched `properties` (passing
  * the readback constant as `observedRules`, per the bullet above), and
  * `redactRollbackRecord` finishes by scrubbing the record it just positioned.
@@ -413,6 +413,24 @@ export interface PathSourceRules {
    * its bag lands must not get the refusal by default.
    */
   failClosedOnUncertifiedPositions?: boolean;
+  /**
+   * Is the source the TEMPLATE (go-to-k/cdkd#6303)? Only then is a plain
+   * source literal known to be public text, so a bag leaf equal to it is kept
+   * out of the value scan. A STATE source cannot tell a template literal from
+   * a plaintext an older cdkd persisted, which the scan still repairs.
+   * ABSENT means "no".
+   */
+  sourceIsTemplate?: boolean;
+  /**
+   * Is the bag known to be an OLDER generation than the source
+   * (go-to-k/cdkd#7441)? A record a failure or the automatic rollback left at
+   * the previous generation: a whole-token source leaf is then never written
+   * over a plain bag leaf (that is how a reference this deploy did not apply
+   * gets reported as applied); the leaf takes the value scan instead. Every
+   * other arm, the template-literal keep included, is unchanged.
+   * ABSENT means "no".
+   */
+  bagIsPreviousGeneration?: boolean;
 }
 
 /**
@@ -428,6 +446,16 @@ export const TEMPLATE_DERIVED_RULES: PathSourceRules = {
   descendArrays: true,
   trustAnyExpression: false,
   sourceIsSameGeneration: false,
+  sourceIsTemplate: true,
+};
+
+/**
+ * {@link TEMPLATE_DERIVED_RULES} for a bag known to be the PREVIOUS generation
+ * of the template it is walked against (go-to-k/cdkd#7441).
+ */
+export const TEMPLATE_PREVIOUS_GENERATION_RULES: PathSourceRules = {
+  ...TEMPLATE_DERIVED_RULES,
+  bagIsPreviousGeneration: true,
 };
 
 /**
@@ -448,6 +476,7 @@ export const TEMPLATE_SOURCED_RULES: PathSourceRules = {
   descendArrays: false,
   trustAnyExpression: false,
   sourceIsSameGeneration: false,
+  sourceIsTemplate: true,
 };
 
 /**
@@ -456,7 +485,7 @@ export const TEMPLATE_SOURCED_RULES: PathSourceRules = {
  * Does NOT fail closed. This is the constant a caller reaches for when it knows
  * the SHAPE of its two bags and nothing about where the result lands —
  * `cdkd drift`'s two writers pass it, and so does
- * `redactOperationsForJournal` (`deploy-engine/rollback.ts`) for the journal's `previousState`
+ * `redactOperationsForJournal` (`deploy-engine/rollback/adopt-orphans.ts`) for the journal's `previousState`
  * (issue [#2886](https://github.com/go-to-k/cdkd/issues/2886): a REPLAYED
  * baseline must not gain masks a rollback restore then persists). See
  * {@link STATE_SOURCED_BASELINE_RULES} for the one that does, and

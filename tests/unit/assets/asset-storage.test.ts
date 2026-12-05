@@ -20,38 +20,26 @@ vi.mock('@aws-sdk/client-s3', () => ({
   // from it rather than from the `region` OPTION, because `cdkd bootstrap`
   // passes a shared client whose region can differ from that option — see the
   // comment at the `PutBucketPolicyCommand` call site (issue #1794 review).
-  S3Client: vi.fn().mockImplementation((cfg?: { region?: string }) => ({
+  S3Client: vi.fn((cfg?: { region?: string }) => ({
     send: mockS3Send,
     destroy: vi.fn(),
     config: { region: async () => cfg?.region ?? 'us-east-1' },
   })),
-  HeadBucketCommand: vi.fn().mockImplementation((input) => ({ ...input, _type: 'HeadBucket' })),
-  CreateBucketCommand: vi.fn().mockImplementation((input) => ({ ...input, _type: 'CreateBucket' })),
-  GetBucketLocationCommand: vi
-    .fn()
-    .mockImplementation((input) => ({ ...input, _type: 'GetBucketLocation' })),
-  PutBucketEncryptionCommand: vi
-    .fn()
-    .mockImplementation((input) => ({ ...input, _type: 'PutBucketEncryption' })),
-  PutPublicAccessBlockCommand: vi
-    .fn()
-    .mockImplementation((input) => ({ ...input, _type: 'PutPublicAccessBlock' })),
-  PutBucketPolicyCommand: vi
-    .fn()
-    .mockImplementation((input) => ({ ...input, _type: 'PutBucketPolicy' })),
+  HeadBucketCommand: vi.fn((input) => ({ ...input, _type: 'HeadBucket' })),
+  CreateBucketCommand: vi.fn((input) => ({ ...input, _type: 'CreateBucket' })),
+  GetBucketLocationCommand: vi.fn((input) => ({ ...input, _type: 'GetBucketLocation' })),
+  PutBucketEncryptionCommand: vi.fn((input) => ({ ...input, _type: 'PutBucketEncryption' })),
+  PutPublicAccessBlockCommand: vi.fn((input) => ({ ...input, _type: 'PutPublicAccessBlock' })),
+  PutBucketPolicyCommand: vi.fn((input) => ({ ...input, _type: 'PutBucketPolicy' })),
+  GetBucketLifecycleConfigurationCommand: vi.fn((input) => ({ ...input, _type: 'GetBucketLifecycleConfiguration' })),
+  PutBucketLifecycleConfigurationCommand: vi.fn((input) => ({ ...input, _type: 'PutBucketLifecycleConfiguration' })),
 }));
 
 vi.mock('@aws-sdk/client-ecr', () => ({
-  ECRClient: vi.fn().mockImplementation(() => ({ send: mockEcrSend, destroy: vi.fn() })),
-  DescribeRepositoriesCommand: vi
-    .fn()
-    .mockImplementation((input) => ({ ...input, _type: 'DescribeRepositories' })),
-  CreateRepositoryCommand: vi
-    .fn()
-    .mockImplementation((input) => ({ ...input, _type: 'CreateRepository' })),
-  PutImageTagMutabilityCommand: vi
-    .fn()
-    .mockImplementation((input) => ({ ...input, _type: 'PutImageTagMutability' })),
+  ECRClient: vi.fn(() => ({ send: mockEcrSend, destroy: vi.fn() })),
+  DescribeRepositoriesCommand: vi.fn((input) => ({ ...input, _type: 'DescribeRepositories' })),
+  CreateRepositoryCommand: vi.fn((input) => ({ ...input, _type: 'CreateRepository' })),
+  PutImageTagMutabilityCommand: vi.fn((input) => ({ ...input, _type: 'PutImageTagMutability' })),
 }));
 
 vi.mock('../../../src/utils/logger.js', () => ({
@@ -217,6 +205,39 @@ describe('parseBootstrapMarker', () => {
   });
 });
 
+describe('parseBootstrapMarker: noEchoMacKeyChecked (go-to-k/cdkd#7270)', () => {
+  it('keeps true, drops anything else, and leaves a marker without it alone', () => {
+    const parse = (extra: Record<string, unknown>) =>
+      parseBootstrapMarker(JSON.stringify({ ...validMarker(), ...extra }), 'k');
+    expect(parse({ noEchoMacKeyChecked: true }).noEchoMacKeyChecked).toBe(true);
+    for (const value of ['true', 1, false, null]) {
+      expect(parse({ noEchoMacKeyChecked: value })).not.toHaveProperty('noEchoMacKeyChecked');
+    }
+    expect(parse({})).toEqual(validMarker());
+  });
+});
+
+describe('AssetModeResolver.resolved (go-to-k/cdkd#7270)', () => {
+  it('answers only what this run resolved: no read before, the same promise after, under any spelling', async () => {
+    const getRawObject = vi.fn().mockResolvedValue(null);
+    const resolver = new AssetModeResolver({ getRawObject } as unknown as S3StateBackend, ACCOUNT);
+    expect(resolver.resolved('us-east-1')).toBeUndefined();
+    expect(getRawObject).not.toHaveBeenCalled();
+    const resolving = resolver.resolve('us-east-1');
+    expect(resolver.resolved('US-EAST-1')).toBe(resolving);
+    expect(getRawObject).toHaveBeenCalledTimes(1);
+  });
+
+  it('a legacy pin answers nothing', async () => {
+    const getRawObject = vi.fn();
+    const resolver = new AssetModeResolver({ getRawObject } as unknown as S3StateBackend, ACCOUNT, {
+      useCdkBootstrapAssets: true,
+    });
+    await resolver.resolve('us-east-1');
+    expect(resolver.resolved('us-east-1')).toBeUndefined();
+  });
+});
+
 describe('verifyAssetStorageExists', () => {
   it('resolves when both bucket and repo exist', async () => {
     await expect(verifyAssetStorageExists(validMarker(), ACCOUNT, REGION)).resolves.toBeUndefined();
@@ -320,6 +341,8 @@ describe('AssetModeResolver', () => {
     expect(mode.mode).toBe('cdkd-assets');
     if (mode.mode === 'cdkd-assets') {
       expect(mode.marker.assetBucket).toBe('cdkd-assets-123456789012-us-east-1');
+      // go-to-k/cdkd#7270: the key it was read from travels with it.
+      expect(mode.markerKey).toBe(`cdkd-bootstrap/${REGION}.json`);
     }
     // Verification ran.
     expect(mockS3Send).toHaveBeenCalled();
@@ -449,6 +472,8 @@ describe('ensureAssetStorage', () => {
       'PutBucketEncryption',
       'PutPublicAccessBlock',
       'PutBucketPolicy',
+      'GetBucketLifecycleConfiguration',
+      'PutBucketLifecycleConfiguration',
     ]);
     const createCall = mockS3Send.mock.calls[1]![0];
     expect(createCall.CreateBucketConfiguration).toBeUndefined();
@@ -550,7 +575,7 @@ describe('ensureAssetStorage', () => {
   // The row above pins `ap-northeast-1`, which IS a member of the SDK's
   // `BucketLocationConstraint` enum -- so it stays GREEN under the one
   // regression this cast invites, and the site LOOKS covered while being
-  // inert. `src/assets/asset-storage.ts:778` casts with
+  // inert. `src/assets/asset-storage/ensure.ts:224` casts with
   // `as BucketLocationConstraint` exactly as the S3 provider does; a future
   // "soundness fix" filtering the region to enum members would omit
   // `CreateBucketConfiguration` here, and on a REGIONAL endpoint an omitted
@@ -587,7 +612,13 @@ describe('ensureAssetStorage', () => {
     // HeadBucket 200 + DescribeRepositories 200 (defaults).
     const { putRawObject, options } = makeOptions();
     await ensureAssetStorage(options);
-    expect(s3CallTypes()).toEqual(['HeadBucket']);
+    // An existing bucket without --force: only the lifecycle read-merge-write
+    // (issue #6185) follows the ownership probe.
+    expect(s3CallTypes()).toEqual([
+      'HeadBucket',
+      'GetBucketLifecycleConfiguration',
+      'PutBucketLifecycleConfiguration',
+    ]);
     expect(ecrCallTypes()).toEqual(['DescribeRepositories']);
     expect(putRawObject).toHaveBeenCalledTimes(1);
   });
@@ -600,12 +631,50 @@ describe('ensureAssetStorage', () => {
       'PutBucketEncryption',
       'PutPublicAccessBlock',
       'PutBucketPolicy',
+      'GetBucketLifecycleConfiguration',
+      'PutBucketLifecycleConfiguration',
     ]);
     expect(ecrCallTypes()).toEqual(['DescribeRepositories', 'PutImageTagMutability']);
     // Every configuration PUT is owner-pinned.
     for (const call of mockS3Send.mock.calls.slice(1)) {
       expect(call[0].ExpectedBucketOwner).toBe(ACCOUNT);
     }
+  });
+
+  // Issue #6185: the lifecycle step keeps existing rules, and a refusal to read or
+  // write the configuration warns instead of failing the bootstrap.
+  it('keeps an existing bucket rule when adding the abort-incomplete-multipart rule', async () => {
+    const userRule = { ID: 'user', Status: 'Enabled', Filter: { Prefix: 'x/' }, Expiration: { Days: 9 } };
+    mockS3Send.mockImplementation((cmd: { _type: string }) =>
+      cmd._type === 'GetBucketLifecycleConfiguration'
+        ? Promise.resolve({ Rules: [userRule] })
+        : Promise.resolve({})
+    );
+    const { putRawObject, options } = makeOptions();
+    await ensureAssetStorage(options);
+    const put = mockS3Send.mock.calls.map((c) => c[0]).find(
+      (c) => c._type === 'PutBucketLifecycleConfiguration'
+    );
+    expect(put.ExpectedBucketOwner).toBe(ACCOUNT);
+    expect(put.LifecycleConfiguration.Rules).toHaveLength(2);
+    expect(put.LifecycleConfiguration.Rules[0]).toEqual(userRule);
+    expect(put.LifecycleConfiguration.Rules[1].AbortIncompleteMultipartUpload).toEqual({
+      DaysAfterInitiation: 1,
+    });
+    expect(putRawObject).toHaveBeenCalledTimes(1);
+  });
+
+  it('warns, and still writes the marker, when the lifecycle configuration is not accessible', async () => {
+    mockS3Send.mockImplementation((cmd: { _type: string }) =>
+      cmd._type === 'GetBucketLifecycleConfiguration'
+        ? Promise.reject(awsError('AccessDenied', 403))
+        : Promise.resolve({})
+    );
+    const { putRawObject, options } = makeOptions();
+    await ensureAssetStorage(options);
+    expect(s3CallTypes()).not.toContain('PutBucketLifecycleConfiguration');
+    expect(mockLoggerWarn.mock.calls.some((c) => String(c[0]).includes('lifecycle rule'))).toBe(true);
+    expect(putRawObject).toHaveBeenCalledTimes(1);
   });
 
   it('refuses a foreign-owned bucket on the HeadBucket probe (403) and writes no marker', async () => {
@@ -765,6 +834,8 @@ describe('cross-region asset-bucket adoption (issue #2240)', () => {
       'PutBucketEncryption',
       'PutPublicAccessBlock',
       'PutBucketPolicy',
+      'GetBucketLifecycleConfiguration',
+      'PutBucketLifecycleConfiguration',
     ]);
     expect(putRawObject).toHaveBeenCalledTimes(1);
   });
@@ -922,6 +993,8 @@ describe('cross-region asset-bucket adoption (issue #2240)', () => {
       'PutBucketEncryption',
       'PutPublicAccessBlock',
       'PutBucketPolicy',
+      'GetBucketLifecycleConfiguration',
+      'PutBucketLifecycleConfiguration',
     ]);
   });
 
@@ -1211,7 +1284,11 @@ describe('ensureAssetStorage — custom names (issue #1011)', () => {
     // HeadBucket 200 + DescribeRepositories 200 (defaults) — nothing created.
     const result = await ensureAssetStorage(options);
     expect(result).toEqual({ assetBucket: CUSTOM_BUCKET, containerRepo: CUSTOM_REPO });
-    expect(mockS3Send.mock.calls.map((c) => c[0]._type)).toEqual(['HeadBucket']);
+    expect(mockS3Send.mock.calls.map((c) => c[0]._type)).toEqual([
+      'HeadBucket',
+      'GetBucketLifecycleConfiguration',
+      'PutBucketLifecycleConfiguration',
+    ]);
     expect(mockEcrSend.mock.calls.map((c) => c[0]._type)).toEqual(['DescribeRepositories']);
     expect(putRawObject).toHaveBeenCalledTimes(1);
   });

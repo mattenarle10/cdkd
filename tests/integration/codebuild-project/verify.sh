@@ -27,8 +27,9 @@
 #
 # Then destroys and confirms a clean teardown.
 #
-# Phase 1b asserts `--recreate-via-cc-api` on the deployed project is refused
-# and leaves it intact (issue #3887).
+# Phase 1b moves the deployed project onto Cloud Control with
+# `--recreate-via-cc-api` (refused while the type had no Cloud Control
+# handlers, issue #3887) and back with `--recreate-via-sdk-provider`.
 #
 # Required env vars:
 #   STATE_BUCKET - cdkd state bucket (e.g. cdkd-state-{accountId})
@@ -180,6 +181,63 @@ case "${CDKD_INTEG_CB_KEY_ARN}" in
 esac
 export CDKD_INTEG_CB_KEY_ARN
 
+# go-to-k/cdkd#6609: the baseline captured right after a member write (a
+# policy or setting a separate call puts on the resource) matches the settled
+# resource, so drift compares that member and finds nothing. Drift elsewhere
+# (exit 1) or an incomplete comparison of another type (exit 2) is not this
+# check's subject; only the member's path on the named type is read off the
+# report. The phase's env goes after the label, as `env` arguments.
+check_member_baseline() { # usage: check_member_baseline <type> <key> <phase label> [env args...]
+  local type="$1" key="$2" label="$3" report rc=0
+  shift 3
+  report=$(env "$@" node "${LOCAL_DIST}" drift "${STACK}" --state-bucket "${STATE_BUCKET}" --region "${REGION}" --json) || rc=$?
+  if [ "${rc}" -gt 2 ] || ! jq -e . >/dev/null 2>&1 <<<"${report}"; then
+    echo "FAIL: cdkd drift exited ${rc} without a JSON report after ${label}" >&2
+    printf '%s\n' "${report}" >&2
+    exit 1
+  fi
+  if ! jq -e --arg stack "${STACK}" --arg type "${type}" --arg key "${key}" '
+    def member: .path == $key or (.path | startswith($key + ".")) or (.path | startswith($key + "["));
+    [.[] | select(.stack == $stack)] as $reports |
+    ($reports | length) == 1 and
+    ([$reports[0].clean[], ($reports[0].drifted // [])[] | select(.type == $type)] | length) >= 1 and
+    ([($reports[0].drifted // [])[] | select(.type == $type) | .changes[] | select(member)] | length) == 0 and
+    ([($reports[0].notCompared // [])[] | select(.type == $type)] | length) == 0
+  ' <<<"${report}" >/dev/null; then
+    echo "FAIL: ${type} ${key} is drifted, or a ${type} is not compared, after ${label} (#6609)" >&2
+    printf '%s\n' "${report}" >&2
+    exit 1
+  fi
+  echo "    OK: every ${type} ${key} is drift-clean after ${label} (#6609)"
+}
+
+# go-to-k/cdkd#6609: drift alone cannot see a stale baseline while the live
+# member is the declared one (the drift heal rule skips the key then), so this
+# reads the baseline itself. The state record's observed member must be
+# exactly what AWS holds now, key order aside ('<absent>' when neither holds
+# one); a baseline captured before the write showed fails here.
+state_json() { aws s3 cp "s3://${STATE_BUCKET}/${STATE_KEY}" -; }
+state_lids() { # usage: state_lids <resourceType> -- every logical id of that type
+  state_json | jq -r --arg t "$1" '.resources | to_entries[] | select(.value.resourceType == $t) | .key'
+}
+state_field() { # usage: state_field <logical-id> <jq path into the record>
+  state_json | jq -r --arg l "$1" ".resources[\$l] | $2"
+}
+assert_observed_member() { # usage: assert_observed_member <logical-id> <jq path into observedProperties> <live JSON, '' for none> <label>
+  local recorded live
+  recorded=$(state_json | jq -cS --arg l "$1" \
+    ".resources[\$l].observedProperties as \$o | if \$o == null then \"<no baseline>\" else ((\$o | $2) // \"<absent>\") end") \
+    || { echo "FAIL: cannot read the state record of $1 after $4" >&2; exit 1; }
+  if [ -z "$3" ]; then live='"<absent>"'; else live=$(jq -cS . <<<"$3"); fi
+  if [ "${recorded}" != "${live}" ]; then
+    echo "FAIL: $1's recorded baseline $2 is not what AWS holds after $4 (#6609)" >&2
+    echo "  recorded: ${recorded}" >&2
+    echo "  live:     ${live}" >&2
+    exit 1
+  fi
+  echo "    OK: $1's baseline $2 is the live value after $4 (#6609)"
+}
+
 # --- Phase 1: deploy --------------------------------------------------
 echo "==> Phase 1: deploy with the local binary"
 node "${LOCAL_DIST}" deploy "${STACK}" \
@@ -190,6 +248,10 @@ node "${LOCAL_DIST}" deploy "${STACK}" \
 echo "==> Phase 1: assert every optional field landed"
 assert_field "buildBatchConfig.timeoutInMins"  '.buildBatchConfig.timeoutInMins' '120'
 assert_field "buildBatchConfig.combineArtifacts" '.buildBatchConfig.combineArtifacts' 'true'
+# go-to-k/cdkd#7729: the template declares BatchReportMode on a source that
+# does not report build status. CloudFormation drops it, so the create above
+# succeeded only if cdkd dropped it too, and AWS must not hold it.
+assert_field "buildBatchConfig.batchReportMode dropped" '.buildBatchConfig.batchReportMode' 'null'
 assert_field "description"                     '.description'            'cdkd-integ-description'
 assert_field "timeoutInMinutes"                '.timeoutInMinutes'       '25'
 assert_field "queuedTimeoutInMinutes"          '.queuedTimeoutInMinutes' '100'
@@ -220,8 +282,8 @@ assert_field "projectVisibility"               '.projectVisibility'      'PUBLIC
 ROLE_ARN_P1="$(project_field '.serviceRole')"
 assert_field "resourceAccessRole (the service role)" '.resourceAccessRole' "${ROLE_ARN_P1}"
 # Routing guard: the reads above prove the pair reached AWS, not which layer
-# sent it. Declaring either used to be refused pre-flight (no Cloud Control
-# route), so the SDK provider is the only layer that can have.
+# sent it. The type now has a Cloud Control route too, so the recorded
+# provisionedBy is what says the SDK provider sent them.
 PROVISIONED_BY_P1="$(aws s3 cp "s3://${STATE_BUCKET}/${STATE_KEY}" - | jq -r \
   '[.resources[] | select(.resourceType == "AWS::CodeBuild::Project") | .provisionedBy // "sdk"] | join(" ")')"
 if [ "${PROVISIONED_BY_P1}" != "sdk" ]; then
@@ -254,54 +316,69 @@ fi
 # The project's live VPC config must point at the recorded scaffolding.
 assert_field "vpcConfig.vpcId is the recorded VPC" '.vpcConfig.vpcId' "${VPC_ID}"
 echo "    ok: scaffolding ids ${VPC_ID} ${SUBNET_ID} ${SG_ID} ${ARTIFACT_BUCKET}"
+check_member_baseline AWS::CodeBuild::Project Visibility "Phase 1 (the PUBLIC_READ write)"
+CB_LIDS=$(state_lids AWS::CodeBuild::Project)
+[ -n "${CB_LIDS}" ] || { echo "FAIL: no AWS::CodeBuild::Project in state after Phase 1" >&2; exit 1; }
+for _lid in ${CB_LIDS}; do
+  assert_observed_member "${_lid}" .Visibility "$(aws codebuild batch-get-projects --region "${REGION}" \
+    --names "$(state_field "${_lid}" .physicalId)" --query 'projects[0].projectVisibility' --output json)" \
+    "Phase 1 (the PUBLIC_READ write)"
+done
 
-# --- Phase 1b: issue #3887 recreate refusal ----------------------------
-# AWS::CodeBuild::Project has no Cloud Control handlers. `--recreate-via-cc-api`
-# deletes the resource through its SDK provider BEFORE asking Cloud Control to
-# create the replacement, so the refusal must come before any delete. This
-# redeploys the Phase 1 template unchanged, and a recreate target whose diff was
-# NO_CHANGE was ignored until #2651 was fixed, so the pre-#3887 binary exited 0
-# here: the exit code and the refusal wording discriminate. The project is also
-# asserted untouched -- same ARN and same creation time, since the ARN alone is
-# derived from the fixed name and survives a same-name re-create.
-echo "==> Phase 1b: --recreate-via-cc-api on the project is refused, project intact (issue #3887)"
+# --- Phase 1b: the Cloud Control route, both ways ----------------------
+# AWS::CodeBuild::Project had no Cloud Control handlers when its SDK provider
+# landed, so `--recreate-via-cc-api` was refused (#3887). AWS has since made it
+# FULLY_MUTABLE, so the recreate now moves the project onto Cloud Control: the
+# project is deleted through its SDK provider and re-created by Cloud Control
+# under the same name (a new creation time proves the re-create; the ARN is
+# derived from the name and survives it). `--recreate-via-sdk-provider` then
+# moves it back, so the later phases still exercise the SDK provider.
+echo "==> Phase 1b: --recreate-via-cc-api moves the project onto Cloud Control, and back"
 PROJECT_LID="$(aws s3 cp "s3://${STATE_BUCKET}/${STATE_KEY}" - | jq -r \
   '[.resources | to_entries[] | select(.value.resourceType == "AWS::CodeBuild::Project") | .key] | first // ""')"
 if [ -z "${PROJECT_LID}" ]; then
   echo "FAIL: could not read the project's logical id from ${STATE_KEY}" >&2
   exit 1
 fi
-if RECREATE_OUT="$(node "${LOCAL_DIST}" deploy "${STACK}" \
+node "${LOCAL_DIST}" deploy "${STACK}" \
   --state-bucket "${STATE_BUCKET}" \
   --region "${REGION}" \
   --recreate-via-cc-api "${PROJECT_LID}" \
-  --yes 2>&1)"; then
-  printf '%s\n' "${RECREATE_OUT}" >&2
-  echo "FAIL: Phase 1b deploy exited 0; --recreate-via-cc-api on AWS::CodeBuild::Project must be refused" >&2
+  --yes
+ROUTE_P1B="$(state_field "${PROJECT_LID}" .provisionedBy)"
+if [ "${ROUTE_P1B}" != "cc-api" ]; then
+  echo "FAIL: after --recreate-via-cc-api the project is recorded provisionedBy '${ROUTE_P1B}', expected 'cc-api'" >&2
   exit 1
 fi
-RECREATE_PLAIN="$(printf '%s\n' "${RECREATE_OUT}" | sed 's/\x1b\[[0-9;]*m//g')"
-printf '%s\n' "${RECREATE_PLAIN}" >&2
-for needle in \
-  'resource(s) of types Cloud Control API cannot create:' \
-  "  - ${PROJECT_LID} (AWS::CodeBuild::Project) — ProvisioningType: NON_PROVISIONABLE" \
-  'None of these resources was touched.'; do
-  if ! grep -qF -- "${needle}" <<<"${RECREATE_PLAIN}"; then
-    echo "FAIL: Phase 1b output lacks the recreate refusal wording: '${needle}'" >&2
-    exit 1
-  fi
-done
 PROJECT_ARN_P1B="$(project_field '.arn')"
 if [ "${PROJECT_ARN_P1B}" != "${PROJECT_ARN_P1}" ]; then
-  echo "FAIL: the refused recreate touched the project (ARN ${PROJECT_ARN_P1} -> ${PROJECT_ARN_P1B}); it must be left intact" >&2
+  echo "FAIL: the Cloud Control re-create changed the project ARN (${PROJECT_ARN_P1} -> ${PROJECT_ARN_P1B})" >&2
   exit 1
 fi
 PROJECT_CREATED_P1B="$(project_field '.created')"
-if [ "${PROJECT_CREATED_P1B}" != "${PROJECT_CREATED_P1}" ]; then
-  echo "FAIL: the refused recreate re-created the project (created ${PROJECT_CREATED_P1} -> ${PROJECT_CREATED_P1B}); it must be left intact" >&2
+if [ "${PROJECT_CREATED_P1B}" = "${PROJECT_CREATED_P1}" ]; then
+  echo "FAIL: --recreate-via-cc-api did not re-create the project (created ${PROJECT_CREATED_P1} unchanged)" >&2
   exit 1
 fi
-echo "    ok: recreate refused, project intact (${PROJECT_ARN_P1B}, created ${PROJECT_CREATED_P1B})"
+assert_field "vpcConfig.vpcId survives the Cloud Control re-create" '.vpcConfig.vpcId' "${VPC_ID}"
+echo "    ok: project re-created by Cloud Control (created ${PROJECT_CREATED_P1B})"
+
+node "${LOCAL_DIST}" deploy "${STACK}" \
+  --state-bucket "${STATE_BUCKET}" \
+  --region "${REGION}" \
+  --recreate-via-sdk-provider "${PROJECT_LID}" \
+  --yes
+ROUTE_P1C="$(state_field "${PROJECT_LID}" .provisionedBy)"
+if [ "${ROUTE_P1C}" != "sdk" ]; then
+  echo "FAIL: after --recreate-via-sdk-provider the project is recorded provisionedBy '${ROUTE_P1C}', expected 'sdk'" >&2
+  exit 1
+fi
+PROJECT_CREATED_P1C="$(project_field '.created')"
+if [ "${PROJECT_CREATED_P1C}" = "${PROJECT_CREATED_P1B}" ]; then
+  echo "FAIL: --recreate-via-sdk-provider did not re-create the project (created ${PROJECT_CREATED_P1B} unchanged)" >&2
+  exit 1
+fi
+echo "    ok: project back on its SDK provider (created ${PROJECT_CREATED_P1C})"
 
 # --- Phase 2: removal redeploy ---------------------------------------
 echo "==> Phase 2: redeploy with CDKD_TEST_REMOVAL=true (drops the optional fields)"

@@ -17,23 +17,23 @@ vi.mock('@aws-sdk/client-pipes', async () => {
     await vi.importActual<typeof import('@aws-sdk/client-pipes')>('@aws-sdk/client-pipes');
   return {
     ...actual,
-    PipesClient: vi.fn().mockImplementation(() => ({
+    PipesClient: vi.fn(() => ({
       send: mockSend,
       config: { region: () => Promise.resolve(clientRegion.value) },
     })),
   };
 });
 
-const { childLogger } = vi.hoisted(() => ({
-  childLogger: {
+const { childLogger } = vi.hoisted(() => {
+  const childLogger = {
     debug: vi.fn(),
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn(),
-  },
-}));
-childLogger.child.mockReturnValue(childLogger);
+    child: vi.fn((): unknown => childLogger),
+  };
+  return { childLogger };
+});
 
 vi.mock('../../../../src/utils/logger.js', () => ({
   getLogger: () => ({
@@ -261,7 +261,7 @@ describe('PipesPipeProvider.update', () => {
     expect(result.attributes?.['LastModifiedTime']).toBe(accepted.toISOString());
   });
 
-  it('clears a removed Description, Enrichment and key, and turns a removed LogConfiguration OFF', async () => {
+  it('clears a removed Description and Enrichment, and keeps a removed key and LogConfiguration (#7538)', async () => {
     route({ UpdatePipeCommand: () => ({ LastModifiedTime: MODIFIED }), DescribePipeCommand: () => described() });
     const provider = new PipesPipeProvider({ sleep: noSleep });
     const previous = {
@@ -277,8 +277,8 @@ describe('PipesPipeProvider.update', () => {
     const input = sent(UpdatePipeCommand)[0]!.input;
     expect(input.Description).toBe('');
     expect(input.Enrichment).toBe('');
-    expect(input.KmsKeyIdentifier).toBe('');
-    expect(input.LogConfiguration).toEqual({ Level: 'OFF' });
+    expect(input).not.toHaveProperty('KmsKeyIdentifier');
+    expect(input).not.toHaveProperty('LogConfiguration');
   });
 
   it('a Tags-only change tags through the pipe ARN and sends no UpdatePipe', async () => {
@@ -810,10 +810,14 @@ describe('PipesPipeProvider review-round cases', () => {
     }
   });
 
-  it('declares SourceParameters and Tags removals as handled in update()', () => {
+  it('declares SourceParameters, Tags, both parameter blocks (#6233) and the kept key and logging (#7538) as handled in update()', () => {
     expect([...new PipesPipeProvider().removalHandledInUpdate.get(TYPE)!].sort()).toEqual([
+      'EnrichmentParameters',
+      'KmsKeyIdentifier',
+      'LogConfiguration',
       'SourceParameters',
       'Tags',
+      'TargetParameters',
     ]);
   });
 

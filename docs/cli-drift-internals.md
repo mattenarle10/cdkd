@@ -68,11 +68,26 @@ resource is unsupported prints:
 ```
 
 The glyph follows the question "was everything actually compared", so a stack
-in which nothing was compared does not get a reassuring `✓`. The **exit code
-is still `0`** — only the claim about coverage changes. The same applies to a
-stack whose resources are all Custom Resources, which are reported as
-`skipped`. A parent whose only rows are nested stacks is the exception: each is
-checked in its own block, so it gets a `✓` (see [Nested stacks](cli-drift-nested-stacks.md)).
+in which nothing was compared does not get a reassuring `✓`. That stack exits
+`2`, because an unsupported resource makes the comparison incomplete. A stack
+whose resources are all Custom Resources, which are reported as `skipped`, gets
+the same `⚠` line and exits `0`. A parent whose only rows are nested stacks is
+the exception: each is checked in its own block, so it gets a `✓` (see
+[Nested stacks](cli-drift-nested-stacks.md)).
+
+A stack where something was compared and something is unsupported gets a `⚠`
+too, never the `✓`:
+
+```text
+⚠ MyStack (us-east-1): no drift detected in 2 resources checked, but 1 resource could not be compared (1 unsupported, drift unknown)
+```
+
+Custom Resources get no line of their own. The `✓` line, the drift unknown `⚠`
+line and the partially compared `⚠` line end by counting the ones they left out
+(` — excludes 1 custom resource, which cdkd does not drift-check`), after the
+counts, so the `(N resources checked, M unsupported)` part reads the same with
+or without them. The `NOTHING was compared` line counts them as `skipped`
+instead, and the report of a stack that drifted does not count them.
 
 Both the `N checked` and the `N of M fully checked` spellings count only
 resources a comparison was attempted for. In the `N of M` spelling the
@@ -172,8 +187,12 @@ leaves something uncompared exits `1`, not `2`. Both the drift case and the
 crash case go through the same error handler; drift detection emits the full
 human report before throwing, so that report is the only output for it.
 
-**Exit `2` on detection is narrower than `notCompared`, deliberately.** Seven of
-the causes in the [table above](cli-drift-not-compared.md#why-a-resource-was-not-compared) produce it: a
+**Exit `2` on detection means the comparison was incomplete.** It covers every
+`drift unknown` (unsupported) resource: a type no provider reads back, a type
+Cloud Control has no READ handler for (whether the fallback signals that by
+returning nothing or by throwing `UnsupportedActionException`), and a
+deny-listed type. It also covers seven of the causes in the
+[table above](cli-drift-not-compared.md#why-a-resource-was-not-compared): a
 resource cdkd `refused` to compare, one whose read or comparison `readFailed`,
 one cdkd stopped reading after repeated read failures (`readAborted`),
 one whose baseline an import refused (`baselineRefused`), one whose baseline
@@ -187,10 +206,9 @@ not-fully-compared block, but does not produce this exit code — cdkd resolves
 that spelling for nobody, the condition is permanent, and exiting non-zero for
 it would fail such a stack's CI forever over something unrelated. The same
 holds for `noEchoParameter`: state never holds a `NoEcho` parameter's value, so
-no re-run can compare it. A type
-Cloud Control has no READ handler for is excluded on the same grounds and
-reports `drift unknown` instead, whether the fallback signals that by
-returning nothing or by throwing `UnsupportedActionException`.
+no re-run can compare it. A skipped Custom Resource, and a nested stack's row
+that its own block compares, exit `0` too. All of these are still named in the
+report; none of them gets a `✓` line that hides it.
 
 **A remediation run keeps exit `0` even when the comparison was incomplete.**
 `--accept` and `--revert` keep their own exit codes, so a run whose reads were
@@ -198,9 +216,9 @@ refused or failed still exits `0`. It says so in words instead: such a run
 prints `Comparison INCOMPLETE — nothing to accept/revert, and that is NOT a
 clean bill of health`, names how many of the stack's resources were not
 compared and why, splits them into the ones cdkd is genuinely uncertain about
-(a failed read, a refused or unresolvable dynamic reference) and the ones it
-never drift-checks by design (`Custom::*`, and types no provider reads back
-yet, reported without any uncertainty claim), and points at the detection-only
+(a failed read, a refused or unresolvable dynamic reference, a type no
+provider reads back yet) and the ones it never drift-checks by design
+(`Custom::*`, reported without any uncertainty claim), and points at the detection-only
 run, which DOES report exit `2`. Nothing is written on the strength of a
 comparison that did not happen: `--accept` and `--revert` act on drifted
 resources only. `--accept` likewise exits `0` when it deliberately refused a
@@ -209,9 +227,9 @@ refusal is warned about by name, and the drift is still reported next run.
 
 **To gate CI on "everything was actually compared"**, run `cdkd drift`
 WITHOUT `--accept` / `--revert` and read its exit code, or read `--json`'s
-`notCompared[].cause`.
+`notCompared[].cause` and `notSupported`.
 
-**Exit `2` on `--revert`** (`PartialFailureError`) covers four shapes: a
+**Exit `2` on `--revert`** (`PartialFailureError`) covers five shapes: a
 resource refused because it was deleted outside cdkd (see
 [Deleted resources](cli-drift-accept-revert.md#deleted-resources)), a
 `provider.update` call that failed, one that threw
@@ -224,7 +242,21 @@ recorded baseline holds only the redaction mask and AWS reports nothing to
 preserve there, and one refused because its baseline holds a raw
 CloudFormation intrinsic **object** (`Fn::Join` / `Ref`) cdkd cannot resolve
 outside a deploy — for both, no AWS call is made and the message names the
-remedy.
+remedy. The fifth is a revert AWS accepted without applying
+(go-to-k/cdkd#7025): after the updates, each stack with a reverted resource is
+re-detected through the same `runDriftForStack`, after its lock is released,
+and a resource whose re-read still differs on a path its revert sent (the
+same path, or one under or above it) is counted `not applied by AWS` when AWS
+also does not hold what the revert SENT there, compared through drift's
+comparator (tag and unordered lists sorted, the provider's canonicalizer on
+both sides). The second test is what keeps a template-only baseline passing:
+its revert keeps an AWS-authored value the template never declared (an
+untemplated tag), so state still differs from what AWS applied as sent. A
+differing path is re-read twice more, 5 s and 8 s apart, before it counts. A
+re-read that cannot compare the resource (not compared, no reader, deleted,
+or a thrown stack read) is a `not verified` warning, not a failure. A key the
+provider reported narrowing (#1644) is not verified, since its answer is the
+value AWS applied. The re-read writes nothing.
 
 A resource whose baseline a
 [`cdkd import`](import-after.md#the-drift-baseline-an-import-records) run refused is
@@ -235,9 +267,9 @@ exits `2` for.
 
 **The import refusal is the one that also stops `--accept`**, and it is
 per-resource rather than per-property. Such a resource has no baseline, so
-`--accept` would write the AWS readback into its recorded *properties*,
-positioned against properties the import already found untrustworthy — which
-can persist a resolved secret in plaintext. `--revert` has the mirror problem:
+`--accept` would capture one from the AWS readback and position the secret
+redaction against its recorded *properties* — properties the import already
+found untrustworthy, which can persist a resolved secret in plaintext. `--revert` has the mirror problem:
 it would push those properties to AWS, overwriting whatever the resource really
 holds. Both decline, name the resource, and point at the remedy
 [below](cli-drift-not-compared.md#clearing-a-baseline-refusal). Such a resource is **not reported as drifted either**: detection declines to
@@ -247,8 +279,10 @@ including a decrypted secret — as one side of a drift row that nothing could
 mask, because a refused record spells no `{{resolve:...}}` for the redaction to
 key on. Successful resources are in sync; re-run `cdkd drift '<stacks...>'`
 to see what is left, then either `cdkd drift '<stacks...>' --revert` for the
-recoverable failures or `cdkd deploy '<stack>' --replace` for the
-update-not-supported ones. (That is the partial-failure message's own spelling:
+recoverable failures; an update-not-supported one is re-created by deploying
+the stack without it and then with it again, or by destroying and re-deploying
+the stack, since after a drift a deploy (`--replace` or not) plans no change for
+it. (The quoted `'<stacks...>'` is the partial-failure message's own spelling:
 a QUOTED placeholder, because the `[stacks...]` that `cdkd drift --help` prints
 is a bracket expression when pasted — it matches one character from
 `s t a c k .`, so in a directory holding a file named `s` the line expands and
@@ -352,26 +386,30 @@ it (state schema `version: 11`), so the report lists it under
 and `--accept` / `--revert` leave it alone as above. The baseline either one
 rebuilds holds `***` at every such position, whatever it accepted or
 re-recorded around it, so neither writes the live value there. `--revert` keeps AWS's value
-there and never sends `***`. What follows applies to a custom-resource value.
+there and never sends `***`. A position filled by a custom-resource
+attribute its handler declared `NoEcho` is named the same way: a property that
+IS the `Fn::GetAtt`, and one that embeds it in a longer string (`Fn::Join`,
+`Fn::Sub`) where cdkd stored that string as `***` whole. CloudFormation keeps
+the resolved value and compares it; cdkd keeps only the mask, so it lists the
+position as not compared. What follows applies to a custom-resource value in a
+record an older cdkd wrote, until a `cdkd deploy` that changes something in
+the stack saves the record again.
 
 **Such a position drifts on every run, and that is expected.** cdkd's side is
 the mask and AWS's side is the real value, so the two never converge: the
 resource is reported as drifted, the report renders `***` on both sides, and
-detection-only mode exits `1` indefinitely. cdkd does NOT drop the comparison
+detection-only mode exits `1` until then. cdkd does NOT drop the comparison
 the way it drops an absent write-only credential — there the read is
 impossible and the comparison meaningless, whereas here the live value is
 genuinely readable and cdkd simply cannot say what belongs there. Silently
 hiding it would claim a clean bill of health it has no basis for.
 
-No deploy clears it: a fresh `NoEcho` value is masked again on its way into
-state. Where `--revert` refused because AWS reports nothing at the position,
-force the custom resource to update — change one of its properties, a nonce
+Such a deploy names the position, after which it is listed as not compared.
+Where `--revert` refused because AWS reports nothing at the position, force
+the custom resource to update — change one of its properties, a nonce
 being the usual way — and re-deploy, so its handler runs again and supplies
 the value, which gives the next `--revert` a live value to keep. An ordinary
-re-deploy leaves the resource unchanged, so the handler does not run. If a
-stack in this state must gate CI on drift, either stop marking that response
-`NoEcho`, so the value round-trips normally, or gate on `--json` and filter
-the known position out.
+re-deploy leaves the resource unchanged, so the handler does not run.
 
 The same mask stands for the **`Fn::Base64` encoding of a secret value**, such
 as a `UserData` script built around a `{{resolve:...}}` reference: the
@@ -477,12 +515,11 @@ property would even make it a schema-valid string AWS accepts silently. The
 remedy is the same `cdkd deploy`, which resolves the template and records a
 resolvable baseline.
 
-`cdkd drift --accept` does not write this mask itself — it records what AWS
-reported. For a resource that has no baseline yet, that write lands in
-`properties` — the fallback described under [`--accept`](cli-drift-accept-revert.md#accept-state-aws) — where a mask
-would block [`cdkd export`](cli-export.md) and the rollback replay rather than
-protect anything. For a resource that already has a baseline, `--accept` writes
-the baseline.
+`cdkd drift --accept` writes this mask too, because it always writes the
+baseline. A resource that has no baseline yet gets one, captured from the AWS
+readback (see [`--accept`](cli-drift-accept-revert.md#accept-state-aws)).
+The template properties are never rewritten, so no mask lands where it would
+block [`cdkd export`](cli-export.md) or the rollback replay.
 
 `cdkd import`'s own baseline capture **does** write it, for the same reason a
 deploy's does: its one destination is `observedProperties`. So a stack freshly
@@ -557,20 +594,13 @@ the fallback:
 
 1. **Deny-list.** Types with verified structural divergence, or a physical id
    Cloud Control cannot address, short-circuit to `drift unknown` before the
-   Cloud Control call fires. Current entries are
-   `AWS::ApiGateway::RestApi` (its `Body` / `BodyS3Location` are write-only
-   inputs the response omits, while cdkd state preserves them),
+   Cloud Control call fires. The current entry is
    `AWS::CloudFormation::Stack` (cdkd deploys a nested stack itself, so no
    CloudFormation stack exists and the row's id is a cdkd-local placeholder;
    a nested row is decided before this point, as described under
-   [Nested stacks](cli-drift-nested-stacks.md)),
-   `AWS::CloudWatch::AnomalyDetector` (its physical id is a cdkd-derived
-   descriptor, not the type's identifier),
-   `AWS::EC2::LaunchTemplate` (the response carries version-bumped
-   `LaunchTemplateData` plus a synthetic `LatestVersionNumber`), and
-   `AWS::EMR::InstanceFleetConfig` and `AWS::EMR::InstanceGroupConfig` (the
-   physical id is the bare fleet / group id, and Cloud Control needs the
-   cluster id with it).
+   [Nested stacks](cli-drift-nested-stacks.md)), the only entry. The list gates only the
+   fallback for an SDK provider with no read-back: a type routed to Cloud
+   Control (no SDK provider at all) is read there whatever the list says.
 2. **Strip pass.** Known AWS-managed timestamp, owner and generated-id fields
    (`CreationDate`, `LastModifiedTime`, `OwnerId`, `RevisionId`, and
    similar) are removed from Cloud Control responses before the comparator
@@ -578,9 +608,81 @@ the fallback:
    CloudFormation types use as legitimate inputs (`Status`, `State`,
    `VersionId`, `Arn`) are NOT stripped, so a real `Status` change on
    `AWS::ECS::CapacityProvider.ManagedScaling` still surfaces as drift.
+   Nothing inside a user-keyed map (`Tags`, `Parameters`, `Variables`,
+   `DockerLabels`, and similar) is stripped, since a key there is the user's
+   own name, not an AWS field.
 
 A deny-listed type is fixed by giving it a first-class SDK read-back, which
 makes the deny-list entry unreachable.
+
+Every Cloud Control read, the fallback and a resource Cloud Control
+provisioned alike, also skips the type's schema read-only fields that the
+template does not set. The snapshot recorded at deploy time holds the whole
+Cloud Control model, so without this a field such as `UpdateTime` changed on
+every out-of-band edit, and `--revert` would send the old value in a patch
+Cloud Control refuses. The schema comes from `cloudformation:DescribeType`,
+read once per type; when it cannot be read, every field is compared.
+
+A Cloud Control read never returns a write-only property. On a record with no
+deploy-time snapshot, whose template is the baseline, the type's schema
+write-only fields are therefore not compared, as CloudFormation drift does
+not compare them; a write-only field inside a list stays compared.
+
+A read can also echo one member beside the member it is derived from, where a
+write accepts only one (`stripDerivedEchoMembers`, go-to-k/cdkd#6497): a
+rotation schedule's `RotationRules.AutomaticallyAfterDays` beside its
+`ScheduleExpression`. The echo is dropped from both comparison sides and from
+the revert's desired bag, so the patch removes the live echo and sends the
+expression alone. A scheduled action's `StartTime` is the same kind of echo
+when the template omits it (go-to-k/cdkd#7212): AWS computes it from
+`Recurrence` and advances it after every run, so beside a `Recurrence` an
+undeclared `StartTime` is dropped from both sides and from the revert's send
+bag (the snapshot the revert overlays included); a declared one stays
+compared.
+
+`--revert` on a Cloud Control routed record sends the template's value at
+every write-only position (`revertWriteOnlyResendNames` /
+`withDeclaredWriteOnlyValues` in `drift/revert-write-only.ts`,
+go-to-k/cdkd#6498, #6499). The send bag is built from the readback, which never
+holds a write-only value, and `CloudControlProvider.update` re-adds each
+write-only-bearing top-level key from that bag (#809). So a wholly write-only
+key was absent, and Cloud Control's read-modify-write took its default. A
+readable container (`AWS::Events::Connection` `AuthParameters`) was re-added
+without its nested member (`ApiKeyValue`), and Cloud Control refused the model.
+
+- **Graft, not replace.** A key the bag lacks takes the template value whole.
+  In a key the bag holds, only the schema's write-only paths take the
+  template's value, so an `--accept`ed readable member survives. A `*` path
+  matches list items one to one: a template item partners a bag item when its
+  leaves outside the write-only paths equal the bag's (keys only the bag holds,
+  such as an AWS-added `Order`, are ignored), and an ambiguous or missing match
+  is no match. Lists that do not match send the template's whole value, as a
+  deploy does, with a warning.
+- **Values.** The template side is the record's `properties` as the revert
+  resolved them into its `secrets` map. A dynamic reference is therefore sent
+  resolved, and masked on everything the update prints. A grafted value still
+  carrying a `{{resolve:...}}` (unresolvable) or a mask is not sent, and the
+  revert warns; an intrinsic is never named.
+- **Exclusion.** A key holding a create-only path the read cannot return is
+  left out (#4416). Cloud Control refuses any patch adding one, and the
+  update's unchanged-key skip cannot fire when the previous side is the
+  readback. So is a key the type's handler keeps when a patch omits it
+  (`getWriteOnlyKeysKeptWhenOmittedOnRevert`, the deploy's rule, #6709 /
+  #6822), unless the revert writes that key or a sibling it travels with: a
+  Fargate Batch compute environment refused every revert carrying
+  `ReplaceComputeEnvironment` (#7239).
+- **Lookup.** The names come from one `DescribeType` lookup per region and
+  type in `runRevert`, before the plan, and the paths come from that lookup's
+  settled schema. The plan names every key sent this way ahead of the
+  confirmation prompt. A failed lookup is asked once more; when that fails
+  too, the names and paths come from the committed registry snapshot
+  (`write-only-snapshot.generated.ts`, #7253), as the update's own lookup does.
+  Only a type the snapshot does not carry is refused before any update
+  (`writeOnlyUnknown` in `runRevert`, counted with the refused-or-unresolvable
+  resources), and the plan says so (#7240). Sending none is never safe: Cloud Control validates
+  the read model it patches, so a BASIC connection's `Description`-only patch
+  is refused for the missing `Password` (measured), and a wholly write-only
+  key would take its default.
 
 ## Malformed records under `--accept` and `--revert`
 
@@ -647,13 +749,19 @@ recorded properties are normally NOT modified — once `provider.update`
 succeeds, AWS matches state by definition, so a subsequent `cdkd drift` reports
 clean. The one exception is a provider-reported narrowing, below.
 
-The record does take the physical id and attributes the update returned. A
-provider may re-create the resource to revert it — an
-`AWS::EC2::SecurityGroupIngress` rule is revoked and re-authorized under a new
-`sgr-` id — and the record then names the new resource, which a later
-`Fn::GetAtt` and `cdkd export` read. Attributes are replaced wholesale when the update
-replaced the resource and merged key by key when it updated in place. A
-`NoEcho` attribute is stored as `***`.
+The record does take the attributes the update returned, merged key by key. A
+revert never replaces a resource: `UpdateContext.desiredFromAwsReadback` makes
+each provider whose `update()` would re-create the resource refuse before any
+call (`src/provisioning/revert-no-replace.ts`), counted update-not-supported.
+So is a Cloud Control type that ships no UPDATE handler at all (every
+property create-only, e.g. `AWS::Lambda::LayerVersionPermission`; #7357),
+classified by the same structured signal as the deploy engine's
+update-failure fallback (`isUpdateUnsupportedError`).
+`applyRevertUpdate` backstops that: an answer with `wasReplaced` or another
+physical id counts as failed, with both ids named, and the record still takes
+the replacement's identity (attributes replaced wholesale), so a later
+`Fn::GetAtt` and `cdkd export` read what AWS holds. A `NoEcho` attribute is
+stored as `***`.
 
 ### Tags a revert preserves
 
@@ -712,6 +820,35 @@ values untouched` line naming each path, before the confirmation prompt and
 under `--dry-run`. A Glue Iceberg table's `table_type` / `metadata_location`,
 and the roughly eighteen untemplated attributes an ELBv2 load balancer
 reports, survive the revert instead of being reset.
+
+One class is exempt: a property whose readback echoes the template verbatim
+(`verbatimEchoDriftKeys` in `src/analyzer/drift-verbatim-paths.ts`). Today that
+means the policy documents of `AWS::IAM::Policy`, `ManagedPolicy`,
+`RolePolicy`, `UserPolicy` and `GroupPolicy`, the role trust policy, and the
+resource policies of `AWS::S3::BucketPolicy`, `AWS::SQS::QueuePolicy`,
+`AWS::SNS::TopicPolicy`, `AWS::KMS::Key` and
+`AWS::SecretsManager::ResourcePolicy`, each measured on a real readback. The
+service adds no key of its own there (beyond the default of an omitted
+`Version`), so a key only AWS holds was added out of band. Detection walks the
+union of keys under it on this baseline too, and the revert sends the
+template's document whole and does not list it as preserved. S3, SQS, SNS, KMS,
+Secrets Manager and the IAM trust policy return a single-object `Statement` as
+a one-element list, so detection reads the two forms at `<key>.Statement` as
+one value. That list is then compared whole, so a key added inside it is still
+drift. Inside a statement, `canonicalPolicyFoldForm` folds the other measured
+respellings (#6852): a one-element `Action` / `Resource` / principal list and
+its scalar, a bare account id and its root ARN under `Principal.AWS` only,
+`Effect` case, and a `Condition` number or boolean and its exact `String()`.
+The fold decides equality only; a remaining difference is reported with the
+original values. Order, `Sid` and a `Condition` scalar against a one-element
+list (#6842) stay strict; the boundaries are in
+`docs/design/6852-drift-normalization-rules.md`. The same services (and the IAM
+trust policy) write `Version: 2008-10-17`
+into a document that omits it, which is what an omitted `Version` means. On
+this baseline that live value is not compared against a template without one. A
+live `2012-10-17` there (policy variables on) and any change to a declared
+`Version` still are. `AWS::ECR::Repository` is not exempt, because its readback
+carries no `RepositoryPolicyText`.
 
 Run **`cdkd state refresh-observed '<stack>'`**, or redeploy, if you want them
 reverted too. Either populates `observedProperties`, after which the baseline

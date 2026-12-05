@@ -6,6 +6,7 @@ import {
 } from '../../../src/deployment/intrinsic-function-resolver.js';
 import { isMarkedNonRetryable } from '../../../src/deployment/retryable-errors.js';
 import type { StaleAttributeHealOutcome } from '../../../src/deployment/stale-attribute-heal.js';
+import { attributesAfterUpdate } from '../../../src/deployment/recorded-identity-attributes.js';
 
 vi.mock('../../../src/utils/logger.js', () => {
   const fns = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn(), child: () => fns };
@@ -59,6 +60,36 @@ const CASES: ReadonlyArray<{
     physicalId: 'app-role',
     attribute: 'RoleId',
     healed: 'AROAEXAMPLE',
+    fallback: REFUSED,
+  },
+  // go-to-k/cdkd#6232: these fell back to the policy ARN with a warning.
+  {
+    type: 'AWS::IAM::ManagedPolicy',
+    physicalId: 'arn:aws:iam::123456789012:policy/app-policy',
+    attribute: 'PolicyId',
+    healed: 'ANPAEXAMPLE',
+    fallback: REFUSED,
+  },
+  {
+    type: 'AWS::IAM::ManagedPolicy',
+    physicalId: 'arn:aws:iam::123456789012:policy/app-policy',
+    attribute: 'DefaultVersionId',
+    healed: 'v2',
+    fallback: REFUSED,
+  },
+  // go-to-k/cdkd#6242: these fell back to the DB instance identifier.
+  {
+    type: 'AWS::RDS::DBInstance',
+    physicalId: 'mydb',
+    attribute: 'DbiResourceId',
+    healed: 'db-ABCDEFGHIJKLMNOPQRSTUVWXYZ',
+    fallback: REFUSED,
+  },
+  {
+    type: 'AWS::RDS::DBInstance',
+    physicalId: 'mydb',
+    attribute: 'CertificateDetails.ValidTill',
+    healed: '2027-11-14T12:34:56Z',
     fallback: REFUSED,
   },
   {
@@ -142,7 +173,9 @@ describe('IntrinsicFunctionResolver - heal before constructing (issue #3627)', (
       expect((error as Error).message).toMatch(
         c.attribute === 'StreamArn'
           ? /the state record holds no value for it .*add a StreamSpecification to the table/
-          : /the state record holds no value for it .*nothing to heal the record with/
+          : c.type === 'AWS::RDS::DBInstance'
+            ? /the state record holds no value for it .*RDS does not report it for the instance yet/
+            : /the state record holds no value for it .*nothing to heal the record with/
       );
       // Terminal: the heal's outcome is memoized per deploy (#1874 hazard).
       expect(isMarkedNonRetryable(error)).toBe(true);
@@ -173,6 +206,35 @@ describe('IntrinsicFunctionResolver - heal before constructing (issue #3627)', (
     expect(healer).not.toHaveBeenCalled();
   });
 
+  // go-to-k/cdkd#6655: a legacy record (no DbiResourceId) updated in place in
+  // this deploy acquires the id its update returned, so a GetAtt later in the
+  // same deploy reads it from the record. A record the update rewrote is not
+  // the one the deploy loaded, so the heal would not run for it.
+  it('a legacy DBInstance record updated in place resolves DbiResourceId from the update result', async () => {
+    const TYPE = 'AWS::RDS::DBInstance';
+    const healer = vi.fn(async (): Promise<StaleAttributeHealOutcome> => ({ kind: 'not-attempted' }));
+    const attributes = attributesAfterUpdate(TYPE, { 'Endpoint.Address': 'db.example' }, {
+      attributes: { 'Endpoint.Address': 'db.example', DbiResourceId: 'db-ABCDEFG' },
+    });
+    const context: ResolverContext = {
+      template: { Resources: { Db: { Type: TYPE, Properties: {} } } },
+      resources: {
+        Db: {
+          physicalId: 'mydb',
+          resourceType: TYPE,
+          properties: {},
+          attributes: attributes!,
+          dependencies: [],
+        },
+      },
+      attributeHealer: healer,
+    };
+    await expect(
+      new IntrinsicFunctionResolver('us-east-1').resolve({ 'Fn::GetAtt': ['Db', 'DbiResourceId'] }, context)
+    ).resolves.toBe('db-ABCDEFG');
+    expect(healer).not.toHaveBeenCalled();
+  });
+
   it.each(CASES.filter((c) => c.attribute === 'StreamArn'))(
     '$type StreamArn on a record this deploy wrote (heal not attempted) names the StreamSpecification',
     async (c) => {
@@ -193,5 +255,38 @@ describe('IntrinsicFunctionResolver - heal before constructing (issue #3627)', (
       return;
     }
     await expect(resolveWith(c)).resolves.toBe(c.fallback);
+  });
+});
+
+describe('RDS DBInstance listener endpoint with none (go-to-k/cdkd#6242)', () => {
+  beforeEach(() => resetAccountInfoCache());
+
+  it('says the instance has no listener endpoint when the completed heal reports none', async () => {
+    const healer = vi.fn(
+      async (): Promise<StaleAttributeHealOutcome> => ({ kind: 'read', attributes: {} })
+    );
+    const error = await resolveWith(
+      {
+        type: 'AWS::RDS::DBInstance',
+        physicalId: 'mydb',
+        attribute: 'ListenerEndpoint.Address',
+        healed: undefined,
+        fallback: REFUSED,
+      },
+      healer
+    ).then(
+      () => undefined,
+      (e: unknown) => e
+    );
+    expect((error as Error).message).toMatch(/This DB instance has no listener endpoint/);
+    expect(isMarkedNonRetryable(error)).toBe(true);
+  });
+
+  it('leaves a DocDB / Neptune instance on the physical-id fallback (their schemas lack these)', async () => {
+    for (const type of ['AWS::DocDB::DBInstance', 'AWS::Neptune::DBInstance']) {
+      await expect(
+        resolveWith({ type, physicalId: 'mydb', attribute: 'DbiResourceId', healed: undefined, fallback: 'mydb' })
+      ).resolves.toBe('mydb');
+    }
   });
 });

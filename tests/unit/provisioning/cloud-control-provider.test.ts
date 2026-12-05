@@ -134,7 +134,15 @@ import {
   handlerAuthFailureHint,
   s3RedirectRegion,
 } from '../../../src/provisioning/cloud-control-provider.js';
-import { clearWriteOnlyPropertiesCache } from '../../../src/provisioning/write-only-properties.js';
+import {
+  clearWriteOnlyPropertiesCache,
+  tryGetTopLevelWriteOnlyProperties,
+  getSettledWriteOnlyPropertyPaths,
+} from '../../../src/provisioning/write-only-properties.js';
+import {
+  revertWriteOnlyResendNames,
+  withDeclaredWriteOnlyValues,
+} from '../../../src/cli/commands/drift/revert-write-only.js';
 import { clearReadOnlyPropertiesCache } from '../../../src/provisioning/read-only-properties.js';
 import { clearCreateOnlyPropertiesCache } from '../../../src/provisioning/create-only-properties.js';
 import {
@@ -648,7 +656,7 @@ describe('CloudControlProvider update: write-only property re-inclusion (issue #
     );
 
     const patch = sentPatch();
-    expect(patch).toContainEqual({ op: 'replace', path: '/TaskDefinition', value: 'arn:task:2' });
+    expect(patch).toContainEqual({ op: 'add', path: '/TaskDefinition', value: 'arn:task:2' });
     // The unchanged write-only property rides along as an add op — without it
     // Cloud Control's read-modify-write update would drop it from the desired
     // state (the read handler cannot return write-only properties).
@@ -703,7 +711,7 @@ describe('CloudControlProvider update: write-only property re-inclusion (issue #
     );
 
     const patch = sentPatch();
-    expect(patch).toContainEqual({ op: 'replace', path: '/Name', value: 'new' });
+    expect(patch).toContainEqual({ op: 'add', path: '/Name', value: 'new' });
     // The whole containing top-level property is re-added.
     expect(patch).toContainEqual({ op: 'add', path: '/Configuration', value: configuration });
     expect(patch).toHaveLength(2);
@@ -731,7 +739,7 @@ describe('CloudControlProvider update: write-only property re-inclusion (issue #
     );
 
     const patch = sentPatch();
-    expect(patch).toContainEqual({ op: 'replace', path: '/Settings', value: '{"a":2}' });
+    expect(patch).toContainEqual({ op: 'add', path: '/Settings', value: '{"a":2}' });
     // The other write-only key is still re-added (#809).
     expect(patch).toContainEqual({ op: 'add', path: '/ReturnMergedResources', value: true });
     expect(patch).toHaveLength(2);
@@ -776,8 +784,53 @@ describe('CloudControlProvider update: write-only property re-inclusion (issue #
     );
 
     const patch = sentPatch();
-    expect(patch).toContainEqual({ op: 'replace', path: '/Description', value: 'new' });
+    expect(patch).toContainEqual({ op: 'add', path: '/Description', value: 'new' });
     expect(patch).toContainEqual({ op: 'add', path: '/TargetParameters', value: targetParameters });
+    expect(patch).toHaveLength(2);
+  });
+
+  it('a drift --revert bag carries a declared write-only key into the patch, never an unreadable create-only one (go-to-k/cdkd#6498)', async () => {
+    // The revert's previous side is the READBACK, which holds no write-only
+    // key, so #4416's unchanged-key skip above cannot fire for `ClientId`.
+    wireUpdateSuccess();
+    mockCloudFormationSend.mockResolvedValue({
+      Schema: JSON.stringify({
+        createOnlyProperties: ['/properties/UserPoolId', '/properties/ClientId'],
+        writeOnlyProperties: ['/properties/ClientId', '/properties/ReturnMergedResources'],
+      }),
+    });
+    const type = 'AWS::Cognito::ManagedLoginBranding';
+    const declared = {
+      UserPoolId: 'us-east-1_abc',
+      ClientId: 'client-1',
+      ReturnMergedResources: true,
+      Settings: '{"a":1}',
+    };
+    const readback = { UserPoolId: 'us-east-1_abc', Settings: '{"a":2}' };
+
+    const names = revertWriteOnlyResendNames(
+      type,
+      declared,
+      await tryGetTopLevelWriteOnlyProperties(type),
+      { awsProperties: readback, changes: [{ path: 'Settings', stateValue: '{"a":1}', awsValue: '{"a":2}' }] }
+    );
+    expect(names).toEqual(['ReturnMergedResources']);
+    await provider.update(
+      'WebClientBranding',
+      'us-east-1_abc|mlb-1',
+      type,
+      withDeclaredWriteOnlyValues(
+        { ...readback, Settings: '{"a":1}' },
+        declared,
+        names,
+        getSettledWriteOnlyPropertyPaths(type)
+      ).properties,
+      readback
+    );
+
+    const patch = sentPatch();
+    expect(patch).toContainEqual({ op: 'add', path: '/Settings', value: '{"a":1}' });
+    expect(patch).toContainEqual({ op: 'add', path: '/ReturnMergedResources', value: true });
     expect(patch).toHaveLength(2);
   });
 
@@ -841,7 +894,7 @@ describe('CloudControlProvider update: write-only property re-inclusion (issue #
       { ...base, Tags: [{ Key: 'k', Value: 'v1' }] }
     );
 
-    expect(sentPatch()).toEqual([{ op: 'replace', path: '/Tags', value: [{ Key: 'k', Value: 'v2' }] }]);
+    expect(sentPatch()).toEqual([{ op: 'add', path: '/Tags', value: [{ Key: 'k', Value: 'v2' }] }]);
   });
 
   it('matches an escaped pointer segment on both sides', async () => {
@@ -862,7 +915,7 @@ describe('CloudControlProvider update: write-only property re-inclusion (issue #
       { Mode: 'a', Config: config }
     );
 
-    expect(sentPatch()).toEqual([{ op: 'replace', path: '/Mode', value: 'b' }]);
+    expect(sentPatch()).toEqual([{ op: 'add', path: '/Mode', value: 'b' }]);
   });
 
   it('still re-adds a write-only container whose value holds no create-only path', async () => {
@@ -920,12 +973,12 @@ describe('CloudControlProvider update: write-only property re-inclusion (issue #
   });
 
   it.each([
-    ['holds it', [{ Port: 80 }], [{ op: 'replace', path: '/Mode', value: 'b' }]],
+    ['holds it', [{ Port: 80 }], [{ op: 'add', path: '/Mode', value: 'b' }]],
     [
       'lacks it',
       [{ Name: 'l' }],
       [
-        { op: 'replace', path: '/Mode', value: 'b' },
+        { op: 'add', path: '/Mode', value: 'b' },
         { op: 'add', path: '/Listeners', value: [{ Name: 'l' }] },
       ],
     ],
@@ -966,10 +1019,10 @@ describe('CloudControlProvider update: write-only property re-inclusion (issue #
       { Name: 'old', Description: 'same' }
     );
 
-    expect(sentPatch()).toEqual([{ op: 'replace', path: '/Name', value: 'new' }]);
+    expect(sentPatch()).toEqual([{ op: 'add', path: '/Name', value: 'new' }]);
   });
 
-  it('falls back to the minimal patch with a warning when DescribeType fails', async () => {
+  it('answers from the committed snapshot with a warning when DescribeType is denied (#7253)', async () => {
     wireUpdateSuccess();
     mockCloudFormationSend.mockRejectedValue(
       Object.assign(new Error('User is not authorized to perform cloudformation:DescribeType'), {
@@ -985,11 +1038,16 @@ describe('CloudControlProvider update: write-only property re-inclusion (issue #
       { TaskDefinition: 'arn:task:1', VolumeConfigurations: VOLUME_CONFIGURATIONS }
     );
 
-    // No regression for callers without the new IAM permission: the update
-    // still goes out with the pre-#809 minimal patch.
-    expect(sentPatch()).toEqual([
-      { op: 'replace', path: '/TaskDefinition', value: 'arn:task:2' },
-    ]);
+    // A caller without the IAM permission keeps updating, and the failed
+    // lookup no longer reads as "none" (go-to-k/cdkd#7253): the snapshot names
+    // VolumeConfigurations, so it rides along.
+    const patch = sentPatch();
+    expect(patch).toContainEqual({ op: 'add', path: '/TaskDefinition', value: 'arn:task:2' });
+    expect(patch).toContainEqual({
+      op: 'add',
+      path: '/VolumeConfigurations',
+      value: VOLUME_CONFIGURATIONS,
+    });
     expect(mockLoggerWarn).toHaveBeenCalledWith(
       expect.stringContaining('cloudformation:DescribeType')
     );
@@ -1040,7 +1098,7 @@ describe('CloudControlProvider update: write-only property re-inclusion (issue #
       { TaskDefinition: 'arn:task:8' }
     );
 
-    // Both updates went out (graceful fallback), and each one re-attempted
+    // Both updates went out (the snapshot answered), and each one re-attempted
     // DescribeType + re-warned because the failed lookup was not cached.
     expect(updateResourceCallCount()).toBe(2);
     expect(mockCloudFormationSend).toHaveBeenCalledTimes(2);
@@ -1054,7 +1112,8 @@ describe('CloudControlProvider update: write-only property re-inclusion (issue #
       .mockRejectedValueOnce(new Error('Rate exceeded'))
       .mockResolvedValue({ Schema: ECS_SERVICE_SCHEMA });
 
-    // First update: DescribeType fails -> minimal patch, no write-only re-add.
+    // First update: DescribeType fails -> the committed snapshot answers
+    // (go-to-k/cdkd#7253), so VolumeConfigurations is re-added already.
     await provider.update(
       'ServiceA',
       'svc-a',
@@ -1062,7 +1121,11 @@ describe('CloudControlProvider update: write-only property re-inclusion (issue #
       { TaskDefinition: 'arn:task:2', VolumeConfigurations: VOLUME_CONFIGURATIONS },
       { TaskDefinition: 'arn:task:1', VolumeConfigurations: VOLUME_CONFIGURATIONS }
     );
-    expect(sentPatch()).toEqual([{ op: 'replace', path: '/TaskDefinition', value: 'arn:task:2' }]);
+    expect(sentPatch()).toContainEqual({
+      op: 'add',
+      path: '/VolumeConfigurations',
+      value: VOLUME_CONFIGURATIONS,
+    });
 
     // Second update of the same type: a REAL second DescribeType call runs
     // (the failure was not cached) and the now-populated write-only set is
@@ -1079,7 +1142,7 @@ describe('CloudControlProvider update: write-only property re-inclusion (issue #
 
     expect(mockCloudFormationSend).toHaveBeenCalledTimes(1);
     const patch = sentPatch();
-    expect(patch).toContainEqual({ op: 'replace', path: '/TaskDefinition', value: 'arn:task:9' });
+    expect(patch).toContainEqual({ op: 'add', path: '/TaskDefinition', value: 'arn:task:9' });
     expect(patch).toContainEqual({
       op: 'add',
       path: '/VolumeConfigurations',
@@ -1104,7 +1167,7 @@ describe('CloudControlProvider update: write-only property re-inclusion (issue #
     // No Schema -> no write-only set -> minimal patch (VolumeConfigurations
     // is NOT re-added), and this is a successful lookup, not a failure: no
     // warning, and it is cached as "none".
-    expect(sentPatch()).toEqual([{ op: 'replace', path: '/TaskDefinition', value: 'arn:task:2' }]);
+    expect(sentPatch()).toEqual([{ op: 'add', path: '/TaskDefinition', value: 'arn:task:2' }]);
     expect(mockLoggerWarn).not.toHaveBeenCalled();
     expect(mockCloudFormationSend).toHaveBeenCalledTimes(1);
   });
@@ -1207,6 +1270,65 @@ describe('CloudControlProvider RDS DBInstance attribute enrichment (CC-API routi
     expect(enriched).toEqual({ ExistingAttr: 'keep-me' });
     expect(enriched['Endpoint.Address']).toBeUndefined();
     expect(enriched['Endpoint.Port']).toBeUndefined();
+  });
+});
+
+// go-to-k/cdkd#6242: both RDS branches record the SDK provider's map, so the
+// Cloud Control route serves the same keys (StorageEncryptionType, the status).
+describe('CloudControlProvider RDS enrichment shares the SDK provider maps (#6242)', () => {
+  let provider: CloudControlProvider;
+  const enrich = (type: string, physicalId: string) =>
+    (
+      provider as unknown as {
+        enrichResourceAttributes: (
+          resourceType: string,
+          physicalId: string,
+          attributes: Record<string, unknown>
+        ) => Promise<Record<string, unknown>>;
+      }
+    ).enrichResourceAttributes(type, physicalId, {});
+
+  beforeEach(() => {
+    mockRdsSend.mockReset();
+    provider = new CloudControlProvider();
+  });
+
+  it('DBCluster records StorageEncryptionType beside the endpoints', async () => {
+    mockRdsSend.mockResolvedValueOnce({
+      DBClusters: [
+        {
+          Endpoint: 'db.cluster-x.us-east-1.rds.amazonaws.com',
+          ReaderEndpoint: 'db.cluster-ro-x.us-east-1.rds.amazonaws.com',
+          Port: 5432,
+          DBClusterArn: 'arn:aws:rds:us-east-1:123456789012:cluster:db',
+          DbClusterResourceId: 'cluster-ABC',
+          StorageEncryptionType: 'sse-kms',
+        },
+      ],
+    });
+    expect(await enrich('AWS::RDS::DBCluster', 'db')).toStrictEqual({
+      'Endpoint.Address': 'db.cluster-x.us-east-1.rds.amazonaws.com',
+      'Endpoint.Port': '5432',
+      'ReadEndpoint.Address': 'db.cluster-ro-x.us-east-1.rds.amazonaws.com',
+      Arn: 'arn:aws:rds:us-east-1:123456789012:cluster:db',
+      DBClusterResourceId: 'cluster-ABC',
+      StorageEncryptionType: 'sse-kms',
+    });
+  });
+
+  it('DBInstance records the status of an available instance, and not of one still modifying', async () => {
+    const instance = {
+      DBInstanceStatus: 'available',
+      DBInstanceArn: 'arn:aws:rds:us-east-1:123456789012:db:mydb',
+    };
+    mockRdsSend.mockResolvedValueOnce({ DBInstances: [instance] });
+    expect((await enrich('AWS::RDS::DBInstance', 'mydb'))['DBInstanceStatus']).toBe('available');
+    mockRdsSend.mockResolvedValueOnce({
+      DBInstances: [{ ...instance, DBInstanceStatus: 'modifying' }],
+    });
+    expect(
+      Object.hasOwn(await enrich('AWS::RDS::DBInstance', 'mydb'), 'DBInstanceStatus')
+    ).toBe(false);
   });
 });
 
@@ -2332,7 +2454,7 @@ describe('CloudControlProvider update: a recorded secret reference on a create-o
       maskSecrets: masker,
     });
 
-    expect(updateCalls()).toEqual([[{ op: 'replace', path: '/FilterPattern', value: 'b' }]]);
+    expect(updateCalls()).toEqual([[{ op: 'add', path: '/FilterPattern', value: 'b' }]]);
     // The substitution works on a copy: the caller's recorded bag is untouched.
     expect(previous.FilterName).toBe(REF);
   });
@@ -2352,7 +2474,7 @@ describe('CloudControlProvider update: a recorded secret reference on a create-o
       maskSecrets: masker,
     });
 
-    expect(updateCalls()).toEqual([[{ op: 'replace', path: '/FilterPattern', value: 'b' }]]);
+    expect(updateCalls()).toEqual([[{ op: 'add', path: '/FilterPattern', value: 'b' }]]);
   });
 
   it('sends nothing when the secret-derived create-only name is the only difference', async () => {
@@ -2385,7 +2507,7 @@ describe('CloudControlProvider update: a recorded secret reference on a create-o
     // A patch that is sent never claims it sent nothing (go-to-k/cdkd#4443).
     expect(result.sentNothing).toBeUndefined();
     expect(updateCalls()[0]).toContainEqual({
-      op: 'replace',
+      op: 'add',
       path: '/FilterName',
       value: 'literal-name',
     });
@@ -2394,7 +2516,7 @@ describe('CloudControlProvider update: a recorded secret reference on a create-o
   it('keeps the op when the caller supplied no masker', async () => {
     await provider.update('Filter', 'mf', TYPE, recorded(NAME, 'b'), recorded(REF, 'a'));
 
-    expect(updateCalls()[0]).toContainEqual({ op: 'replace', path: '/FilterName', value: NAME });
+    expect(updateCalls()[0]).toContainEqual({ op: 'add', path: '/FilterName', value: NAME });
   });
 
   it('still sends a secret-derived value on a path that is not create-only', async () => {
@@ -2403,7 +2525,7 @@ describe('CloudControlProvider update: a recorded secret reference on a create-o
       maskSecrets: masker,
     });
 
-    expect(updateCalls()).toEqual([[{ op: 'replace', path: '/FilterPattern', value: NAME }]]);
+    expect(updateCalls()).toEqual([[{ op: 'add', path: '/FilterPattern', value: NAME }]]);
   });
 });
 
@@ -2482,7 +2604,7 @@ describe('CloudControlProvider update: GuardDuty detector read-back keys (go-to-
 
     expect(updateCalls()).toEqual([
       [
-        { op: 'replace', path: '/Features', value: next },
+        { op: 'add', path: '/Features', value: next },
         { op: 'remove', path: '/DataSources' },
       ],
     ]);
@@ -2493,7 +2615,7 @@ describe('CloudControlProvider update: GuardDuty detector read-back keys (go-to-
 
     expect(updateCalls()).toEqual([
       [
-        { op: 'replace', path: '/Enable', value: false },
+        { op: 'add', path: '/Enable', value: false },
         { op: 'remove', path: '/Features' },
         { op: 'remove', path: '/DataSources' },
       ],
@@ -2539,7 +2661,7 @@ describe('CloudControlProvider update: GuardDuty detector read-back keys (go-to-
 
     expect(updateCalls()).toEqual([
       [
-        { op: 'replace', path: '/Features', value: [{ Name: 'RDS_LOGIN_EVENTS', Status: 'ENABLED' }] },
+        { op: 'add', path: '/Features', value: [{ Name: 'RDS_LOGIN_EVENTS', Status: 'ENABLED' }] },
         { op: 'remove', path: '/DataSources' },
       ],
     ]);
@@ -2563,7 +2685,7 @@ describe('CloudControlProvider update: GuardDuty detector read-back keys (go-to-
 
     expect(updateCalls()).toEqual([
       [
-        { op: 'replace', path: '/FindingPublishingFrequency', value: 'SIX_HOURS' },
+        { op: 'add', path: '/FindingPublishingFrequency', value: 'SIX_HOURS' },
         { op: 'remove', path: '/Features' },
         { op: 'remove', path: '/DataSources' },
       ],
@@ -2581,6 +2703,65 @@ describe('CloudControlProvider update: GuardDuty detector read-back keys (go-to-
 
     expect(result.sentNothing).toBe(true);
     expect(updateCalls()).toEqual([]);
+  });
+});
+
+describe('CloudControlProvider update: listener rule conditions (go-to-k/cdkd#6663)', () => {
+  // The read model spells a path condition twice (Values + PathPatternConfig),
+  // which ModifyRule refuses, so an Actions-only change must send the
+  // template's conditions too.
+  const TYPE = 'AWS::ElasticLoadBalancingV2::ListenerRule';
+  const CONDITIONS = [{ Field: 'path-pattern', PathPatternConfig: { Values: ['/a*'] } }];
+  const action = (body: string): unknown[] => [
+    { Type: 'fixed-response', FixedResponseConfig: { StatusCode: '200', MessageBody: body } },
+  ];
+
+  function updateCalls(): Array<Array<{ op: string; path: string; value?: unknown }>> {
+    return mockCloudControlSend.mock.calls
+      .filter((c) => c[0]?.constructor?.name === 'UpdateResourceCommand')
+      .map(
+        (c) =>
+          JSON.parse((c[0] as { input: { PatchDocument: string } }).input.PatchDocument) as Array<{
+            op: string;
+            path: string;
+            value?: unknown;
+          }>
+      );
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    clearWriteOnlyPropertiesCache();
+    clearCreateOnlyPropertiesCache();
+    mockCloudControlConfigRegion.mockResolvedValue('us-east-1');
+    mockCloudFormationSend.mockResolvedValue({ Schema: JSON.stringify({}) });
+    mockCloudControlSend.mockImplementation((cmd: { constructor: { name: string } }) => {
+      const name = cmd.constructor.name;
+      if (name === 'UpdateResourceCommand') {
+        return Promise.resolve({ ProgressEvent: { RequestToken: 'tok-update' } });
+      }
+      if (name === 'GetResourceRequestStatusCommand') {
+        return Promise.resolve({ ProgressEvent: { OperationStatus: 'SUCCESS', Identifier: 'rule' } });
+      }
+      return Promise.resolve({});
+    });
+  });
+
+  it('sends the template conditions beside an Actions-only change', async () => {
+    await new CloudControlProvider().update(
+      'Rule',
+      'rule',
+      TYPE,
+      { Priority: 10, Conditions: CONDITIONS, Actions: action('A3') },
+      { Priority: 10, Conditions: CONDITIONS, Actions: action('A') }
+    );
+
+    expect(updateCalls()).toEqual([
+      [
+        { op: 'add', path: '/Actions', value: action('A3') },
+        { op: 'add', path: '/Conditions', value: CONDITIONS },
+      ],
+    ]);
   });
 });
 
@@ -2730,7 +2911,7 @@ describe('CloudControlProvider update: an ApiGatewayV2 Api imported from Body (g
     );
 
     expect(reimports()).toHaveLength(1);
-    expect(sentPatches()).toEqual([[{ op: 'replace', path: '/Description', value: 'd2' }]]);
+    expect(sentPatches()).toEqual([[{ op: 'add', path: '/Description', value: 'd2' }]]);
   });
 
   it('a Tags-only change leaves the unchanged Body alone and drops its write-only re-add', async () => {
@@ -2743,7 +2924,7 @@ describe('CloudControlProvider update: an ApiGatewayV2 Api imported from Body (g
     );
 
     expect(reimports()).toEqual([]);
-    expect(sentPatches()).toEqual([[{ op: 'replace', path: '/Tags', value: { team: 'b' } }]]);
+    expect(sentPatches()).toEqual([[{ op: 'add', path: '/Tags', value: { team: 'b' } }]]);
   });
 
   it('sends nothing for an unchanged Body (regression guard)', async () => {
@@ -2913,7 +3094,7 @@ describe('CloudControlProvider update: an ApiGatewayV2 Api imported from Body (g
     );
 
     expect(reimports()).toEqual([{ ApiId: 'api123', Body: 'openapi: 3.0.1 # from s3' }]);
-    expect(sentPatches()).toEqual([[{ op: 'replace', path: '/Tags', value: { team: 'b' } }]]);
+    expect(sentPatches()).toEqual([[{ op: 'add', path: '/Tags', value: { team: 'b' } }]]);
   });
 
   it('an unresolvable Cloud Control region is refused before any S3 read', async () => {
@@ -3290,5 +3471,318 @@ describe('s3RedirectRegion (go-to-k/cdkd#5264)', () => {
     ['null', null],
   ])('returns undefined for %s', (_label, error) => {
     expect(s3RedirectRegion(error)).toBeUndefined();
+  });
+});
+
+describe('CloudControlProvider update: an AWS-defaulted nested create-only member (go-to-k/cdkd#6294)', () => {
+  // Cloud Control applies the patch to the model it reads, where AWS filled
+  // in `MeasureLatency: false`; a `replace /HealthCheckConfig` with the
+  // template's object drops it, which Cloud Control reads as a create-only
+  // change and refuses. The live value must ride along in the op.
+  let provider: CloudControlProvider;
+
+  const TYPE = 'AWS::Route53::HealthCheck';
+  const SCHEMA = JSON.stringify({
+    createOnlyProperties: [
+      '/properties/HealthCheckConfig/Type',
+      '/properties/HealthCheckConfig/MeasureLatency',
+      '/properties/HealthCheckConfig/RequestInterval',
+    ],
+  });
+  const config = (extra: Record<string, unknown>): Record<string, unknown> => ({
+    Type: 'HTTPS',
+    FullyQualifiedDomainName: 'example.com',
+    RequestInterval: 30,
+    ...extra,
+  });
+  let liveModel: Record<string, unknown> | undefined;
+
+  function updatePatches(): Array<Array<{ op: string; path: string; value?: unknown }>> {
+    return mockCloudControlSend.mock.calls
+      .filter((c) => c[0]?.constructor?.name === 'UpdateResourceCommand')
+      .map(
+        (c) =>
+          JSON.parse((c[0] as { input: { PatchDocument: string } }).input.PatchDocument) as Array<{
+            op: string;
+            path: string;
+            value?: unknown;
+          }>
+      );
+  }
+  // Reads sent BEFORE the update (the post-update sparse read-back is separate).
+  const readsBeforeUpdate = (): number => {
+    const names = mockCloudControlSend.mock.calls.map((c) => c[0]?.constructor?.name as string);
+    return names.slice(0, names.indexOf('UpdateResourceCommand')).filter((n) => n === 'GetResourceCommand')
+      .length;
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    clearWriteOnlyPropertiesCache();
+    clearCreateOnlyPropertiesCache();
+    clearReadOnlyPropertiesCache();
+    mockCloudControlConfigRegion.mockResolvedValue('us-east-1');
+    mockCloudFormationSend.mockResolvedValue({ Schema: SCHEMA });
+    liveModel = {
+      HealthCheckId: 'hc-1',
+      HealthCheckConfig: config({ Port: 8443, MeasureLatency: false, EnableSNI: true }),
+    };
+    mockCloudControlSend.mockImplementation((cmd: { constructor: { name: string } }) => {
+      const name = cmd.constructor.name;
+      if (name === 'UpdateResourceCommand') {
+        return Promise.resolve({ ProgressEvent: { RequestToken: 'tok-update' } });
+      }
+      if (name === 'GetResourceRequestStatusCommand') {
+        return Promise.resolve({ ProgressEvent: { OperationStatus: 'SUCCESS', Identifier: 'hc-1' } });
+      }
+      if (name === 'GetResourceCommand') {
+        return Promise.resolve(
+          liveModel === undefined
+            ? {}
+            : { ResourceDescription: { Identifier: 'hc-1', Properties: JSON.stringify(liveModel) } }
+        );
+      }
+      return Promise.resolve({});
+    });
+    provider = new CloudControlProvider();
+  });
+
+  it('carries the live MeasureLatency into the whole-object replace', async () => {
+    await provider.update(
+      'Hc',
+      'hc-1',
+      TYPE,
+      { HealthCheckConfig: config({ Port: 443 }) },
+      { HealthCheckConfig: config({ Port: 8443, ResourcePath: '/health' }) }
+    );
+
+    expect(updatePatches()).toEqual([
+      [
+        {
+          op: 'add',
+          path: '/HealthCheckConfig',
+          value: config({ Port: 443, MeasureLatency: false }),
+        },
+      ],
+    ]);
+    expect(readsBeforeUpdate()).toBe(1);
+  });
+
+  it('keeps a declared create-only member as the template wrote it, and reads nothing', async () => {
+    await provider.update(
+      'Hc',
+      'hc-1',
+      TYPE,
+      { HealthCheckConfig: config({ Port: 443, MeasureLatency: false }) },
+      { HealthCheckConfig: config({ Port: 8443, MeasureLatency: false }) }
+    );
+
+    expect(updatePatches()).toEqual([
+      [
+        {
+          op: 'add',
+          path: '/HealthCheckConfig',
+          value: config({ Port: 443, MeasureLatency: false }),
+        },
+      ],
+    ]);
+    expect(readsBeforeUpdate()).toBe(0);
+  });
+
+  it('sends the template object unchanged when the live read is refused', async () => {
+    const base = mockCloudControlSend.getMockImplementation()!;
+    mockCloudControlSend.mockImplementation((cmd: { constructor: { name: string } }) =>
+      cmd.constructor.name === 'GetResourceCommand'
+        ? Promise.reject(new Error('AccessDeniedException: not authorized'))
+        : base(cmd)
+    );
+
+    await provider.update(
+      'Hc',
+      'hc-1',
+      TYPE,
+      { HealthCheckConfig: config({ Port: 443 }) },
+      { HealthCheckConfig: config({ Port: 8443 }) }
+    );
+
+    expect(updatePatches()).toEqual([
+      [{ op: 'add', path: '/HealthCheckConfig', value: config({ Port: 443 }) }],
+    ]);
+  });
+
+  it('sends the template object unchanged when the live model cannot be read', async () => {
+    liveModel = undefined;
+
+    await provider.update(
+      'Hc',
+      'hc-1',
+      TYPE,
+      { HealthCheckConfig: config({ Port: 443 }) },
+      { HealthCheckConfig: config({ Port: 8443 }) }
+    );
+
+    expect(updatePatches()).toEqual([
+      [{ op: 'add', path: '/HealthCheckConfig', value: config({ Port: 443 }) }],
+    ]);
+  });
+});
+
+describe('CloudControlProvider update: a nested read-only member (go-to-k/cdkd#6553)', () => {
+  // A canary script change is sent as a whole-object op on `Code`; Cloud
+  // Control applies it to the model it reads, where `Code` also carries the
+  // read-only `SourceLocationArn`. Dropping it reads as a read-only change
+  // (`readOnlyProperties [/properties/Code/SourceLocationArn] cannot be
+  // updated`), so the live value must ride along in the op.
+  let provider: CloudControlProvider;
+
+  const TYPE = 'AWS::Synthetics::Canary';
+  const LAYER = 'arn:aws:lambda:us-east-1:123456789012:layer:cwsyn-can-1:1';
+  // The live schema's shape: `Script` is write-only, `SourceLocationArn` read-only.
+  const SCHEMA = JSON.stringify({
+    readOnlyProperties: ['/properties/Id', '/properties/State', '/properties/Code/SourceLocationArn'],
+    writeOnlyProperties: ['/properties/Code/Script'],
+  });
+  let liveModel: Record<string, unknown> | undefined;
+
+  function updatePatches(): Array<Array<{ op: string; path: string; value?: unknown }>> {
+    return mockCloudControlSend.mock.calls
+      .filter((c) => c[0]?.constructor?.name === 'UpdateResourceCommand')
+      .map(
+        (c) =>
+          JSON.parse((c[0] as { input: { PatchDocument: string } }).input.PatchDocument) as Array<{
+            op: string;
+            path: string;
+            value?: unknown;
+          }>
+      );
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    clearWriteOnlyPropertiesCache();
+    clearCreateOnlyPropertiesCache();
+    clearReadOnlyPropertiesCache();
+    mockCloudControlConfigRegion.mockResolvedValue('us-east-1');
+    mockCloudFormationSend.mockResolvedValue({ Schema: SCHEMA });
+    liveModel = {
+      Name: 'can',
+      Id: 'id-1',
+      State: 'RUNNING',
+      Code: { Handler: 'index.handler', SourceLocationArn: LAYER },
+    };
+    mockCloudControlSend.mockImplementation((cmd: { constructor: { name: string } }) => {
+      const name = cmd.constructor.name;
+      if (name === 'UpdateResourceCommand') {
+        return Promise.resolve({ ProgressEvent: { RequestToken: 'tok-update' } });
+      }
+      if (name === 'GetResourceRequestStatusCommand') {
+        return Promise.resolve({ ProgressEvent: { OperationStatus: 'SUCCESS', Identifier: 'can' } });
+      }
+      if (name === 'GetResourceCommand') {
+        return Promise.resolve(
+          liveModel === undefined
+            ? {}
+            : { ResourceDescription: { Identifier: 'can', Properties: JSON.stringify(liveModel) } }
+        );
+      }
+      return Promise.resolve({});
+    });
+    provider = new CloudControlProvider();
+  });
+
+  it('carries the live Code.SourceLocationArn into the op writing Code', async () => {
+    await provider.update(
+      'Can',
+      'can',
+      TYPE,
+      { Name: 'can', Code: { Handler: 'index.handler', Script: 'two' } },
+      { Name: 'can', Code: { Handler: 'index.handler', Script: 'one' } }
+    );
+
+    const patches = updatePatches();
+    expect(patches).toHaveLength(1);
+    const codeOps = patches[0]!.filter((op) => op.path === '/Code');
+    expect(codeOps).toHaveLength(1);
+    expect(codeOps[0]!.value).toEqual({
+      Handler: 'index.handler',
+      Script: 'two',
+      SourceLocationArn: LAYER,
+    });
+    // A top-level read-only key is never written by the patch.
+    expect(patches[0]!.some((op) => op.path === '/Id' || op.path === '/State')).toBe(false);
+  });
+
+  it('sends the template object unchanged when the live model has no such member', async () => {
+    liveModel = { Name: 'can', Code: { Handler: 'index.handler' } };
+
+    await provider.update(
+      'Can',
+      'can',
+      TYPE,
+      { Name: 'can', Code: { Handler: 'index.handler', Script: 'two' } },
+      { Name: 'can', Code: { Handler: 'index.handler', Script: 'one' } }
+    );
+
+    const codeOps = updatePatches()[0]!.filter((op) => op.path === '/Code');
+    expect(codeOps.map((op) => op.value)).toEqual([{ Handler: 'index.handler', Script: 'two' }]);
+  });
+
+  it('never re-creates an object the template removed to carry a read-only leaf under it', async () => {
+    // AWS::MWAA::Environment: `LoggingConfiguration.TaskLogs.CloudWatchLogGroupArn`
+    // is read-only. Removing `TaskLogs` must not send it back holding only that
+    // leaf: the path is not in the measured `REMOVED_BLOCK_LEAF_CARRY` list.
+    mockCloudFormationSend.mockResolvedValue({
+      Schema: JSON.stringify({
+        readOnlyProperties: ['/properties/LoggingConfiguration/TaskLogs/CloudWatchLogGroupArn'],
+      }),
+    });
+    liveModel = {
+      Name: 'env',
+      LoggingConfiguration: {
+        TaskLogs: { Enabled: true, LogLevel: 'INFO', CloudWatchLogGroupArn: 'arn:aws:logs:task' },
+        WorkerLogs: { Enabled: true, LogLevel: 'INFO' },
+      },
+    };
+
+    await provider.update(
+      'Env',
+      'env',
+      'AWS::MWAA::Environment',
+      { Name: 'env', LoggingConfiguration: { WorkerLogs: { Enabled: true, LogLevel: 'WARNING' } } },
+      {
+        Name: 'env',
+        LoggingConfiguration: {
+          TaskLogs: { Enabled: true, LogLevel: 'INFO' },
+          WorkerLogs: { Enabled: true, LogLevel: 'INFO' },
+        },
+      }
+    );
+
+    expect(updatePatches()).toEqual([
+      [
+        {
+          op: 'add',
+          path: '/LoggingConfiguration',
+          value: { WorkerLogs: { Enabled: true, LogLevel: 'WARNING' } },
+        },
+      ],
+    ]);
+  });
+
+  it('carries nothing when the read-only schema cannot be resolved', async () => {
+    mockCloudFormationSend.mockRejectedValue(
+      Object.assign(new Error('AccessDenied'), { $metadata: { httpStatusCode: 403 } })
+    );
+
+    await provider.update(
+      'Can',
+      'can',
+      TYPE,
+      { Name: 'can', Code: { Handler: 'index.handler', Script: 'two' } },
+      { Name: 'can', Code: { Handler: 'index.handler', Script: 'one' } }
+    );
+
+    const codeOps = updatePatches()[0]!.filter((op) => op.path === '/Code');
+    expect(codeOps.map((op) => op.value)).toEqual([{ Handler: 'index.handler', Script: 'two' }]);
   });
 });

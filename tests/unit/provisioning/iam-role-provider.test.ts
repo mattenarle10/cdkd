@@ -22,7 +22,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -39,9 +39,39 @@ import { IAMRoleProvider } from '../../../src/provisioning/providers/iam-role-pr
 import { getLogger } from '../../../src/utils/logger.js';
 import { withStackScope } from '../../../src/provisioning/resource-name.js';
 import {
+  destroyStackRecordsView,
+  withStackRecords,
+} from '../../../src/deployment/stack-records-scope.js';
+import {
   ProvisioningError,
   ResourceUpdateNotSupportedError,
 } from '../../../src/utils/error-handler.js';
+
+// The delete cases below drive the full cleanup sequence, instance-profile
+// removal included, which only a same-name re-create's delete-first runs
+// (go-to-k/cdkd#6770); every other delete's refusal is
+// iam-role-refuse-out-of-stack-profile-6750.test.ts's.
+const DELETE_FIRST = { stackHoldersStillAttached: true } as const;
+// go-to-k/cdkd#6808: and from the stack's own profiles only, which its
+// records name: every profile these cases list is one.
+const OWN_PROFILES = destroyStackRecordsView(
+  Object.fromEntries(
+    ['profile-1', 'profile-2', 'my-instance-profile', 'already-removed'].map((name) => [
+      name,
+      {
+        resourceType: 'AWS::IAM::InstanceProfile',
+        physicalId: name,
+        properties: { Roles: ['my-role'] },
+        attributes: {},
+        dependencies: [],
+      },
+    ])
+  )
+);
+const deleteFirst = (provider: IAMRoleProvider) =>
+  withStackRecords(OWN_PROFILES, () =>
+    provider.delete('MyRole', 'my-role', 'AWS::IAM::Role', undefined, DELETE_FIRST)
+  );
 
 describe('IAMRoleProvider', () => {
   let provider: IAMRoleProvider;
@@ -57,7 +87,7 @@ describe('IAMRoleProvider', () => {
         new NoSuchEntityException({ $metadata: {}, message: 'not found' })
       );
 
-      await provider.delete('MyRole', 'my-role', 'AWS::IAM::Role');
+      await deleteFirst(provider);
 
       expect(mockSend).toHaveBeenCalledTimes(1);
     });
@@ -65,6 +95,8 @@ describe('IAMRoleProvider', () => {
     it('should detach managed policies before deleting role', async () => {
       // GetRole - exists
       mockSend.mockResolvedValueOnce({ Role: { RoleName: 'my-role' } });
+      // ListInstanceProfilesForRole
+      mockSend.mockResolvedValueOnce({ InstanceProfiles: [] });
       // ListAttachedRolePolicies
       mockSend.mockResolvedValueOnce({
         AttachedPolicies: [
@@ -77,12 +109,10 @@ describe('IAMRoleProvider', () => {
       mockSend.mockResolvedValueOnce({});
       // ListRolePolicies
       mockSend.mockResolvedValueOnce({ PolicyNames: [] });
-      // ListInstanceProfilesForRole
-      mockSend.mockResolvedValueOnce({ InstanceProfiles: [] });
       // DeleteRole
       mockSend.mockResolvedValueOnce({});
 
-      await provider.delete('MyRole', 'my-role', 'AWS::IAM::Role');
+      await deleteFirst(provider);
 
       expect(mockSend).toHaveBeenCalledTimes(7);
 
@@ -96,6 +126,8 @@ describe('IAMRoleProvider', () => {
     it('should delete inline policies before deleting role', async () => {
       // GetRole
       mockSend.mockResolvedValueOnce({ Role: { RoleName: 'my-role' } });
+      // ListInstanceProfilesForRole
+      mockSend.mockResolvedValueOnce({ InstanceProfiles: [] });
       // ListAttachedRolePolicies
       mockSend.mockResolvedValueOnce({ AttachedPolicies: [] });
       // ListRolePolicies
@@ -105,12 +137,10 @@ describe('IAMRoleProvider', () => {
       // DeleteRolePolicy x2
       mockSend.mockResolvedValueOnce({});
       mockSend.mockResolvedValueOnce({});
-      // ListInstanceProfilesForRole
-      mockSend.mockResolvedValueOnce({ InstanceProfiles: [] });
       // DeleteRole
       mockSend.mockResolvedValueOnce({});
 
-      await provider.delete('MyRole', 'my-role', 'AWS::IAM::Role');
+      await deleteFirst(provider);
 
       expect(mockSend).toHaveBeenCalledTimes(7);
 
@@ -123,10 +153,6 @@ describe('IAMRoleProvider', () => {
     it('should remove role from instance profiles before deleting role', async () => {
       // GetRole
       mockSend.mockResolvedValueOnce({ Role: { RoleName: 'my-role' } });
-      // ListAttachedRolePolicies
-      mockSend.mockResolvedValueOnce({ AttachedPolicies: [] });
-      // ListRolePolicies
-      mockSend.mockResolvedValueOnce({ PolicyNames: [] });
       // ListInstanceProfilesForRole
       mockSend.mockResolvedValueOnce({
         InstanceProfiles: [
@@ -134,13 +160,17 @@ describe('IAMRoleProvider', () => {
           { InstanceProfileName: 'profile-2' },
         ],
       });
+      // ListAttachedRolePolicies
+      mockSend.mockResolvedValueOnce({ AttachedPolicies: [] });
+      // ListRolePolicies
+      mockSend.mockResolvedValueOnce({ PolicyNames: [] });
       // RemoveRoleFromInstanceProfile x2
       mockSend.mockResolvedValueOnce({});
       mockSend.mockResolvedValueOnce({});
       // DeleteRole
       mockSend.mockResolvedValueOnce({});
 
-      await provider.delete('MyRole', 'my-role', 'AWS::IAM::Role');
+      await deleteFirst(provider);
 
       expect(mockSend).toHaveBeenCalledTimes(7);
 
@@ -154,6 +184,10 @@ describe('IAMRoleProvider', () => {
     it('should perform full cleanup: managed policies, inline policies, instance profiles, then delete', async () => {
       // GetRole
       mockSend.mockResolvedValueOnce({ Role: { RoleName: 'my-role' } });
+      // ListInstanceProfilesForRole
+      mockSend.mockResolvedValueOnce({
+        InstanceProfiles: [{ InstanceProfileName: 'my-instance-profile' }],
+      });
       // ListAttachedRolePolicies
       mockSend.mockResolvedValueOnce({
         AttachedPolicies: [
@@ -166,16 +200,12 @@ describe('IAMRoleProvider', () => {
       mockSend.mockResolvedValueOnce({ PolicyNames: ['InlinePolicy'] });
       // DeleteRolePolicy
       mockSend.mockResolvedValueOnce({});
-      // ListInstanceProfilesForRole
-      mockSend.mockResolvedValueOnce({
-        InstanceProfiles: [{ InstanceProfileName: 'my-instance-profile' }],
-      });
       // RemoveRoleFromInstanceProfile
       mockSend.mockResolvedValueOnce({});
       // DeleteRole
       mockSend.mockResolvedValueOnce({});
 
-      await provider.delete('MyRole', 'my-role', 'AWS::IAM::Role');
+      await deleteFirst(provider);
 
       // Total: GetRole + ListAttached + Detach + ListInline + DeleteInline + ListProfiles + RemoveFromProfile + DeleteRole = 8
       expect(mockSend).toHaveBeenCalledTimes(8);
@@ -188,6 +218,8 @@ describe('IAMRoleProvider', () => {
     it('should handle NoSuchEntityException gracefully when detaching already-detached policy', async () => {
       // GetRole
       mockSend.mockResolvedValueOnce({ Role: { RoleName: 'my-role' } });
+      // ListInstanceProfilesForRole
+      mockSend.mockResolvedValueOnce({ InstanceProfiles: [] });
       // ListAttachedRolePolicies
       mockSend.mockResolvedValueOnce({
         AttachedPolicies: [
@@ -200,13 +232,11 @@ describe('IAMRoleProvider', () => {
       );
       // ListRolePolicies
       mockSend.mockResolvedValueOnce({ PolicyNames: [] });
-      // ListInstanceProfilesForRole
-      mockSend.mockResolvedValueOnce({ InstanceProfiles: [] });
       // DeleteRole
       mockSend.mockResolvedValueOnce({});
 
       // Should not throw
-      await provider.delete('MyRole', 'my-role', 'AWS::IAM::Role');
+      await deleteFirst(provider);
 
       expect(mockSend).toHaveBeenCalledTimes(6);
     });
@@ -214,6 +244,8 @@ describe('IAMRoleProvider', () => {
     it('should handle NoSuchEntityException gracefully when deleting already-deleted inline policy', async () => {
       // GetRole
       mockSend.mockResolvedValueOnce({ Role: { RoleName: 'my-role' } });
+      // ListInstanceProfilesForRole
+      mockSend.mockResolvedValueOnce({ InstanceProfiles: [] });
       // ListAttachedRolePolicies
       mockSend.mockResolvedValueOnce({ AttachedPolicies: [] });
       // ListRolePolicies
@@ -222,12 +254,10 @@ describe('IAMRoleProvider', () => {
       mockSend.mockRejectedValueOnce(
         new NoSuchEntityException({ $metadata: {}, message: 'not found' })
       );
-      // ListInstanceProfilesForRole
-      mockSend.mockResolvedValueOnce({ InstanceProfiles: [] });
       // DeleteRole
       mockSend.mockResolvedValueOnce({});
 
-      await provider.delete('MyRole', 'my-role', 'AWS::IAM::Role');
+      await deleteFirst(provider);
 
       expect(mockSend).toHaveBeenCalledTimes(6);
     });
@@ -235,14 +265,14 @@ describe('IAMRoleProvider', () => {
     it('should handle NoSuchEntityException gracefully when removing role from already-removed instance profile', async () => {
       // GetRole
       mockSend.mockResolvedValueOnce({ Role: { RoleName: 'my-role' } });
-      // ListAttachedRolePolicies
-      mockSend.mockResolvedValueOnce({ AttachedPolicies: [] });
-      // ListRolePolicies
-      mockSend.mockResolvedValueOnce({ PolicyNames: [] });
       // ListInstanceProfilesForRole
       mockSend.mockResolvedValueOnce({
         InstanceProfiles: [{ InstanceProfileName: 'already-removed' }],
       });
+      // ListAttachedRolePolicies
+      mockSend.mockResolvedValueOnce({ AttachedPolicies: [] });
+      // ListRolePolicies
+      mockSend.mockResolvedValueOnce({ PolicyNames: [] });
       // RemoveRoleFromInstanceProfile - already removed
       mockSend.mockRejectedValueOnce(
         new NoSuchEntityException({ $metadata: {}, message: 'not found' })
@@ -250,7 +280,7 @@ describe('IAMRoleProvider', () => {
       // DeleteRole
       mockSend.mockResolvedValueOnce({});
 
-      await provider.delete('MyRole', 'my-role', 'AWS::IAM::Role');
+      await deleteFirst(provider);
 
       expect(mockSend).toHaveBeenCalledTimes(6);
     });
@@ -268,40 +298,40 @@ describe('IAMRoleProvider', () => {
       mockSend.mockRejectedValueOnce(new Error('Access Denied'));
 
       await expect(
-        provider.delete('MyRole', 'my-role', 'AWS::IAM::Role')
+        deleteFirst(provider)
       ).rejects.toThrow('Failed to delete IAM role MyRole');
     });
 
     it('should throw ProvisioningError when DeleteRole fails', async () => {
       // GetRole
       mockSend.mockResolvedValueOnce({ Role: { RoleName: 'my-role' } });
+      // ListInstanceProfilesForRole
+      mockSend.mockResolvedValueOnce({ InstanceProfiles: [] });
       // ListAttachedRolePolicies
       mockSend.mockResolvedValueOnce({ AttachedPolicies: [] });
       // ListRolePolicies
       mockSend.mockResolvedValueOnce({ PolicyNames: [] });
-      // ListInstanceProfilesForRole
-      mockSend.mockResolvedValueOnce({ InstanceProfiles: [] });
       // DeleteRole - fails
       mockSend.mockRejectedValueOnce(new Error('DeleteConflict'));
 
       await expect(
-        provider.delete('MyRole', 'my-role', 'AWS::IAM::Role')
+        deleteFirst(provider)
       ).rejects.toThrow('Failed to delete IAM role MyRole');
     });
 
     it('should handle role with no attached policies, no inline policies, and no instance profiles', async () => {
       // GetRole
       mockSend.mockResolvedValueOnce({ Role: { RoleName: 'my-role' } });
+      // ListInstanceProfilesForRole - empty
+      mockSend.mockResolvedValueOnce({ InstanceProfiles: [] });
       // ListAttachedRolePolicies - empty
       mockSend.mockResolvedValueOnce({ AttachedPolicies: [] });
       // ListRolePolicies - empty
       mockSend.mockResolvedValueOnce({ PolicyNames: [] });
-      // ListInstanceProfilesForRole - empty
-      mockSend.mockResolvedValueOnce({ InstanceProfiles: [] });
       // DeleteRole
       mockSend.mockResolvedValueOnce({});
 
-      await provider.delete('MyRole', 'my-role', 'AWS::IAM::Role');
+      await deleteFirst(provider);
 
       // GetRole + 3 list calls + DeleteRole = 5
       expect(mockSend).toHaveBeenCalledTimes(5);
@@ -310,18 +340,18 @@ describe('IAMRoleProvider', () => {
     it('should handle NoSuchEntityException during ListInstanceProfilesForRole (role deleted between steps)', async () => {
       // GetRole
       mockSend.mockResolvedValueOnce({ Role: { RoleName: 'my-role' } });
-      // ListAttachedRolePolicies
-      mockSend.mockResolvedValueOnce({ AttachedPolicies: [] });
-      // ListRolePolicies
-      mockSend.mockResolvedValueOnce({ PolicyNames: [] });
       // ListInstanceProfilesForRole - role was deleted between steps
       mockSend.mockRejectedValueOnce(
         new NoSuchEntityException({ $metadata: {}, message: 'not found' })
       );
+      // ListAttachedRolePolicies
+      mockSend.mockResolvedValueOnce({ AttachedPolicies: [] });
+      // ListRolePolicies
+      mockSend.mockResolvedValueOnce({ PolicyNames: [] });
       // DeleteRole
       mockSend.mockResolvedValueOnce({});
 
-      await provider.delete('MyRole', 'my-role', 'AWS::IAM::Role');
+      await deleteFirst(provider);
 
       expect(mockSend).toHaveBeenCalledTimes(5);
     });
@@ -530,6 +560,46 @@ describe('IAMRoleProvider', () => {
       expect(result.reason).toContain('DeleteConflict');
       // go-to-k/cdkd#4911: never kept, since `delete()` strips the role first.
       expect(result.outcome === 'partial' && result.oldResourceSurvivor).toBeUndefined();
+    });
+
+    it("deletes the old role as one the stack's profile still holds (go-to-k/cdkd#6770)", async () => {
+      // The profile's own update, which points it at the new role, runs only
+      // after this row: the old role's delete must still remove it from it.
+      mockSend.mockResolvedValueOnce({
+        Role: { RoleName: 'new-role', Arn: 'arn:aws:iam::0:role/new-role', RoleId: 'r2' },
+      });
+      const del = vi.spyOn(provider, 'delete').mockResolvedValue(undefined);
+
+      await provider.update(
+        'L',
+        'old-role',
+        'AWS::IAM::Role',
+        { RoleName: 'new-role', AssumeRolePolicyDocument: { Version: '2012-10-17', Statement: [] } },
+        { RoleName: 'old-role', AssumeRolePolicyDocument: { Version: '2012-10-17', Statement: [] } }
+      );
+
+      expect(del).toHaveBeenCalledTimes(1);
+      expect(del.mock.calls[0]![1]).toBe('old-role');
+      expect(del.mock.calls[0]![4]).toHaveProperty('stackHoldersStillAttached', true);
+    });
+
+    it("forwards the deploy's stack-wide printing masker to the old role's delete (go-to-k/cdkd#6772)", async () => {
+      mockSend.mockResolvedValueOnce({
+        Role: { RoleName: 'new-role', Arn: 'arn:aws:iam::0:role/new-role', RoleId: 'r2' },
+      });
+      const del = vi.spyOn(provider, 'delete').mockResolvedValue(undefined);
+      const maskStackSecretNames = (text: string) => text.split('SECRET').join('***');
+
+      await provider.update(
+        'L',
+        'old-role',
+        'AWS::IAM::Role',
+        { RoleName: 'new-role', AssumeRolePolicyDocument: { Version: '2012-10-17', Statement: [] } },
+        { RoleName: 'old-role', AssumeRolePolicyDocument: { Version: '2012-10-17', Statement: [] } },
+        { maskStackSecretNames }
+      );
+
+      expect(del.mock.calls[0]![4]).toHaveProperty('maskStackSecretNames', maskStackSecretNames);
     });
 
     // `reason` here is PERSISTED as the row's `outcome: 'partial'` text, so the
@@ -774,7 +844,11 @@ describe('IAMRoleProvider', () => {
             { RoleName: 'MyStack-my-role', Path: '/', AssumeRolePolicyDocument: DOC },
             { desiredFromAwsReadback: true }
           )
-        ).rejects.toThrow(/Path cannot be reverted to \/other\/ .*never replaces the role MyStack-my-role/);
+        ).rejects.toThrow(
+          // go-to-k/cdkd#7360: a deploy leaves the role NO_CHANGE, so the
+          // remedy re-creates it.
+          /Path cannot be reverted to \/other\/ .*never replaces the role MyStack-my-role\. Nothing was changed; re-create it by deploying the stack without it and then with it again \(anything that references it has to come out with it\), or by destroying and re-deploying the stack \(which deletes every resource in the stack, with its data\)\.$/
+        );
         expect(mockSend).not.toHaveBeenCalled();
       });
 
@@ -917,7 +991,7 @@ describe('IAMRoleProvider', () => {
       };
       const findUpdateInput = () => {
         // Pins that mockUpdateFlow() primed exactly what the flow consumes
-        // — an over-priming leaks into the next test (issue #1655).
+        // — an over-priming means the test misreads the path (issue #1655).
         expect(mockSend).toHaveBeenCalledTimes(2);
         const updateCall = mockSend.mock.calls.find((c) => c[0] instanceof UpdateRoleCommand);
         expect(updateCall).toBeDefined();
@@ -1030,11 +1104,9 @@ describe('IAMRoleProvider', () => {
   });
 
   describe('import', () => {
-    // Deliberately NO `mockSend.mockReset()` drain here. It used to guard
-    // against responses leaked by the update tests above, which no longer
-    // leak (issue #1655) — and a drain would make any FUTURE leak crossing
-    // into this block invisible to the detector, re-grandfathering the tail
-    // of a file this issue just un-grandfathered.
+    // No `mockSend.mockReset()` drain of its own: `mockReset: true` in
+    // `vite.config.ts` resets every mock before each test (issue #6928), so
+    // nothing the update tests above primed can reach this block.
 
     const importInput = (overrides: Record<string, unknown> = {}) => ({
       logicalId: 'MyRole',

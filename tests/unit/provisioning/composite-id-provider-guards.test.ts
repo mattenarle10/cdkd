@@ -25,7 +25,7 @@ vi.mock('@aws-sdk/client-glue', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@aws-sdk/client-glue')>();
   return {
     ...actual,
-    GlueClient: vi.fn().mockImplementation(() => ({
+    GlueClient: vi.fn(() => ({
       send: mockGlueSend,
       config: { region: () => Promise.resolve('us-east-1') },
     })),
@@ -36,7 +36,7 @@ vi.mock('@aws-sdk/client-s3tables', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@aws-sdk/client-s3tables')>();
   return {
     ...actual,
-    S3TablesClient: vi.fn().mockImplementation(() => ({
+    S3TablesClient: vi.fn(() => ({
       send: mockS3TablesSend,
       config: { region: () => Promise.resolve('us-east-1') },
     })),
@@ -47,7 +47,7 @@ vi.mock('@aws-sdk/client-appsync', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@aws-sdk/client-appsync')>();
   return {
     ...actual,
-    AppSyncClient: vi.fn().mockImplementation(() => ({
+    AppSyncClient: vi.fn(() => ({
       send: mockAppSyncSend,
       config: { region: () => Promise.resolve('us-east-1') },
     })),
@@ -58,7 +58,7 @@ vi.mock('@aws-sdk/client-route-53', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@aws-sdk/client-route-53')>();
   return {
     ...actual,
-    Route53Client: vi.fn().mockImplementation(() => ({
+    Route53Client: vi.fn(() => ({
       send: mockRoute53Send,
       config: { region: () => Promise.resolve('us-east-1') },
     })),
@@ -69,7 +69,7 @@ vi.mock('@aws-sdk/client-sts', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@aws-sdk/client-sts')>();
   return {
     ...actual,
-    STSClient: vi.fn().mockImplementation(() => ({ send: mockStsSend })),
+    STSClient: vi.fn(() => ({ send: mockStsSend })),
   };
 });
 
@@ -90,7 +90,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: mockLoggerWarn,
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -600,11 +600,13 @@ describe('AWS::AppSync::* composite id guard', () => {
   it('guards createApiKey, whose apiKeyId only exists after CreateApiKey', async () => {
     // The post-call site. Both segments are AWS-generated, so the refusal is
     // driven by an AWS response carrying a separator rather than by a template.
+    // The key IS the credential, so the refusal quotes only its last four
+    // characters (go-to-k/cdkd#5860).
     mockAppSyncSend.mockResolvedValueOnce({ apiKey: { id: 'da2|xyz' } });
     const provider = new AppSyncProvider();
     await expect(
       provider.create('Key', 'AWS::AppSync::ApiKey', { ApiId: 'api1' })
-    ).rejects.toThrow(/apiKeyId 'da2\|xyz'/);
+    ).rejects.toThrow(/apiKeyId '\*\*\*\*\|xyz'/);
   });
 
   it('reports the createApiKey refusal AS a refusal, not as a creation failure', async () => {
@@ -1071,8 +1073,11 @@ describe('AWS::Route53::RecordSet composite id', () => {
 
   it('a read whose bag does not anchor the candidate resolves the record from the bag', async () => {
     // The recorded Type disagrees with the id's last segment, so the read
-    // takes the zone, Name and Type from the recorded properties.
-    mockRoute53Send.mockResolvedValueOnce({ ResourceRecordSets: [] });
+    // takes the zone, Name and Type from the recorded properties. The miss
+    // is then confirmed by a scan of the same run (go-to-k/cdkd#6660).
+    mockRoute53Send
+      .mockResolvedValueOnce({ ResourceRecordSets: [] })
+      .mockResolvedValueOnce({ ResourceRecordSets: [], IsTruncated: false });
     const provider = new Route53Provider();
     await provider.readCurrentState(PIPE_ID, 'MyRecord', RECORD_TYPE, {
       HostedZoneId: 'ZFROMPROPERTIES',

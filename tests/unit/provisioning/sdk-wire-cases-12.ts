@@ -52,7 +52,6 @@ const fresh = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
  * the Api / Stage `Tags` (`UntagResource`, go-to-k/cdkd#5390).
  */
 
-const APIGWV2_SRC = 'apigatewayv2-provider.ts';
 const APIGWV2_REQUIRED = (why: string, says: RegExp): Throw => ({ why, says });
 const APIGWV2_TAG_MAP = { k1: 'v1', k2: 'v2' };
 const APIGWV2_API_ID = 'api-1';
@@ -60,11 +59,11 @@ const APIGWV2_API_ID = 'api-1';
 
 /** A property CloudFormation KEEPS on removal: `update()` sends nothing for it. */
 const apigwv2Kept = (at: string, ab: string): string =>
-  `left in place on removal: CloudFormation keeps the live value (real CloudFormation A/B, ${ab}), and an omitted Update member is "unchanged" (${APIGWV2_SRC}:${at})`;
+  `left in place on removal: CloudFormation keeps the live value (real CloudFormation A/B, ${ab}), and an omitted Update member is "unchanged" (${at})`;
 
 /** A CloudFormation-required property: no deployable template removes it. */
 const apigwv2Required = (prop: string, at: string): string =>
-  `${prop} is CloudFormation-required, so no deployable template removes it; create() refuses a resource without it (${APIGWV2_SRC}:${at})`;
+  `${prop} is CloudFormation-required, so no deployable template removes it; create() refuses a resource without it (${at})`;
 
 /**
  * A member of a keyed map: carried under its key (`RequestParameters.<key>.Required`),
@@ -123,21 +122,21 @@ const API_CASE: TypeCase = {
       },
       variants: { IpAddressType: 'dualstack' },
       expectedSilent: {
-        'update-remove:Name': apigwv2Required('Name', '694-703'),
-        'update-remove:Description': apigwv2Kept('2135-2144', '#5004'),
-        'update-remove:DisableExecuteApiEndpoint': apigwv2Kept('2161-2170', '#5004'),
-        'update-remove:Version': apigwv2Kept('2171-2180', '#5004'),
-        'update-remove:RouteSelectionExpression': apigwv2Kept('2181-2190', '#1160'),
-        'update-remove:ApiKeySelectionExpression': apigwv2Kept('2191-2200', '#5004'),
-        'update-remove:IpAddressType': apigwv2Kept('2201-2210', '#5004'),
+        'update-remove:Name': apigwv2Required('Name', 'apigatewayv2/api.ts'),
+        'update-remove:Description': apigwv2Kept('apigatewayv2/api.ts', '#5004'),
+        'update-remove:DisableExecuteApiEndpoint': apigwv2Kept('apigatewayv2/api.ts', '#5004'),
+        'update-remove:Version': apigwv2Kept('apigatewayv2/api.ts', '#5004'),
+        'update-remove:RouteSelectionExpression': apigwv2Kept('apigatewayv2/api.ts', '#1160'),
+        'update-remove:ApiKeySelectionExpression': apigwv2Kept('apigatewayv2/api.ts', '#5004'),
+        'update-remove:IpAddressType': apigwv2Kept('apigatewayv2/api.ts', '#5004'),
       },
       expectedRemovalThrows: {
         'create:Name': APIGWV2_REQUIRED(
-          'Name is required: create() refuses an API without it before any call (apigatewayv2-provider.ts:694-703)',
+          'Name is required: create() refuses an API without it before any call (apigatewayv2/api.ts)',
           /Name and ProtocolType are required/
         ),
         'create:ProtocolType': APIGWV2_REQUIRED(
-          'ProtocolType is required: create() refuses an API without it before any call (apigatewayv2-provider.ts:694-703)',
+          'ProtocolType is required: create() refuses an API without it before any call (apigatewayv2/api.ts)',
           /Name and ProtocolType are required/
         ),
       },
@@ -205,28 +204,28 @@ const STAGE_CASE: TypeCase = {
       },
       variants: { 'DefaultRouteSettings.LoggingLevel': 'ERROR' },
       expectedSilent: {
-        'update-remove:Description': apigwv2Kept('2387-2396', '#1160'),
+        'update-remove:Description': apigwv2Kept('apigatewayv2/stage.ts', '#1160'),
         ...Object.fromEntries(
           ['StageVariables', 'StageVariables.a', 'StageVariables.b'].map((label) => [
             `update-remove:${label}`,
             apigwv2Kept(
-              '2397-2420',
+              'apigatewayv2/stage.ts',
               '#5004; StageVariables merges per key, and a dropped key stays live'
             ),
           ])
         ),
-        'update-remove:DefaultRouteSettings': apigwv2Kept('2421-2433', '#1160'),
-        'update-remove:ClientCertificateId': apigwv2Kept('2464-2473', '#5004'),
+        'update-remove:DefaultRouteSettings': apigwv2Kept('apigatewayv2/stage.ts', '#1160'),
+        'update-remove:ClientCertificateId': apigwv2Kept('apigatewayv2/stage.ts', '#5004'),
         'update-remove:DeploymentId':
-          'DeploymentId has no "no deployment" sentinel, so a removed one is passed through and the live deployment stays (apigatewayv2-provider.ts:2474-2483); an API constraint, not a CloudFormation A/B measurement',
+          'DeploymentId has no "no deployment" sentinel, so a removed one is passed through and the live deployment stays (apigatewayv2/stage.ts); an API constraint, not a CloudFormation A/B measurement',
       },
       expectedRemovalThrows: {
         'create:ApiId': APIGWV2_REQUIRED(
-          'ApiId is required: create() refuses a stage without it before any call (apigatewayv2-provider.ts:963-972)',
+          'ApiId is required: create() refuses a stage without it before any call (apigatewayv2/stage.ts)',
           /ApiId and StageName are required/
         ),
         'create:StageName': APIGWV2_REQUIRED(
-          'StageName is required: create() refuses a stage without it before any call (apigatewayv2-provider.ts:963-972)',
+          'StageName is required: create() refuses a stage without it before any call (apigatewayv2/stage.ts)',
           /ApiId and StageName are required/
         ),
       },
@@ -238,16 +237,16 @@ const STAGE_CASE: TypeCase = {
 
 const INTEGRATION_REQUIRED: Record<string, Throw> = {
   'create:ApiId': APIGWV2_REQUIRED(
-    'ApiId is required: create() refuses an integration without it before any call (apigatewayv2-provider.ts:1089-1098)',
+    'ApiId is required: create() refuses an integration without it before any call (apigatewayv2/integration.ts)',
     /ApiId and IntegrationType are required/
   ),
   'create:IntegrationType': APIGWV2_REQUIRED(
-    'IntegrationType is required: create() refuses an integration without it before any call (apigatewayv2-provider.ts:1089-1098)',
+    'IntegrationType is required: create() refuses an integration without it before any call (apigatewayv2/integration.ts)',
     /ApiId and IntegrationType are required/
   ),
 };
 
-const INTEGRATION_TYPE_SILENT = apigwv2Required('IntegrationType', '1089-1098');
+const INTEGRATION_TYPE_SILENT = apigwv2Required('IntegrationType', 'apigatewayv2/integration.ts');
 
 const INTEGRATION_CASE: TypeCase = {
   resourceType: 'AWS::ApiGatewayV2::Integration',
@@ -297,7 +296,7 @@ const INTEGRATION_CASE: TypeCase = {
         'update-remove:IntegrationType': INTEGRATION_TYPE_SILENT,
         ...Object.fromEntries(
           ['IntegrationUri', 'IntegrationMethod', 'PayloadFormatVersion', 'TimeoutInMillis'].map(
-            (key) => [`update-remove:${key}`, apigwv2Kept('2622-2626', '#1160')]
+            (key) => [`update-remove:${key}`, apigwv2Kept('apigatewayv2/integration.ts', '#1160')]
           )
         ),
         ...Object.fromEntries(
@@ -308,12 +307,12 @@ const INTEGRATION_CASE: TypeCase = {
           ].map((label) => [
             `update-remove:${label}`,
             apigwv2Kept(
-              '2627-2649',
+              'apigatewayv2/integration.ts',
               '#5004; RequestParameters merges per key, and a dropped key stays live'
             ),
           ])
         ),
-        'update-remove:Description': apigwv2Kept('2650-2659', '#5004'),
+        'update-remove:Description': apigwv2Kept('apigatewayv2/integration.ts', '#5004'),
         ...Object.fromEntries(
           [
             'ConnectionId',
@@ -325,7 +324,7 @@ const INTEGRATION_CASE: TypeCase = {
             'ResponseParameters',
             'TemplateSelectionExpression',
             'TlsConfig',
-          ].map((key) => [`update-remove:${key}`, apigwv2Kept('2665-2670', '#1160')])
+          ].map((key) => [`update-remove:${key}`, apigwv2Kept('apigatewayv2/integration.ts', '#1160')])
         ),
       },
       expectedRemovalThrows: INTEGRATION_REQUIRED,
@@ -346,8 +345,8 @@ const INTEGRATION_CASE: TypeCase = {
       },
       expectedSilent: {
         'update-remove:IntegrationType': INTEGRATION_TYPE_SILENT,
-        'update-remove:PayloadFormatVersion': apigwv2Kept('2622-2626', '#1160'),
-        'update-remove:CredentialsArn': apigwv2Kept('2665-2670', '#1160'),
+        'update-remove:PayloadFormatVersion': apigwv2Kept('apigatewayv2/integration.ts', '#1160'),
+        'update-remove:CredentialsArn': apigwv2Kept('apigatewayv2/integration.ts', '#1160'),
         ...Object.fromEntries(
           [
             'RequestParameters',
@@ -357,7 +356,7 @@ const INTEGRATION_CASE: TypeCase = {
           ].map((label) => [
             `update-remove:${label}`,
             apigwv2Kept(
-              '2627-2649',
+              'apigatewayv2/integration.ts',
               '#5004; a dropped key alone is no change, and CloudFormation fails an update that drops a required one beside another change (3284-3287)'
             ),
           ])
@@ -366,7 +365,7 @@ const INTEGRATION_CASE: TypeCase = {
       expectedRemovalThrows: {
         ...INTEGRATION_REQUIRED,
         'update-remove:IntegrationSubtype': APIGWV2_REQUIRED(
-          'a removed IntegrationSubtype without a declared IntegrationUri is refused before any call, as CloudFormation fails that update (real CloudFormation A/B, #1160; apigatewayv2-provider.ts:2726-2761)',
+          'a removed IntegrationSubtype without a declared IntegrationUri is refused before any call, as CloudFormation fails that update (real CloudFormation A/B, #1160; apigatewayv2/integration.ts)',
           /previous deploy recorded IntegrationSubtype/
         ),
       },
@@ -405,18 +404,18 @@ const ROUTE_CASE: TypeCase = {
         RouteResponseSelectionExpression: '$default',
       },
       expectedSilent: {
-        'update-remove:RouteKey': apigwv2Required('RouteKey', '1291-1300'),
-        'update-remove:Target': apigwv2Kept('2935-2952', '#1160'),
-        'update-remove:AuthorizationType': apigwv2Kept('2953-2962', '#5004'),
-        'update-remove:AuthorizerId': apigwv2Kept('2963-2972', '#5004'),
-        'update-remove:OperationName': apigwv2Kept('2986-2995', '#5004'),
-        'update-remove:ApiKeyRequired': apigwv2Kept('2996-3018', '#5548'),
+        'update-remove:RouteKey': apigwv2Required('RouteKey', 'apigatewayv2/route.ts'),
+        'update-remove:Target': apigwv2Kept('apigatewayv2/route.ts', '#1160'),
+        'update-remove:AuthorizationType': apigwv2Kept('apigatewayv2/route.ts', '#5004'),
+        'update-remove:AuthorizerId': apigwv2Kept('apigatewayv2/route.ts', '#5004'),
+        'update-remove:OperationName': apigwv2Kept('apigatewayv2/route.ts', '#5004'),
+        'update-remove:ApiKeyRequired': apigwv2Kept('apigatewayv2/route.ts', '#5548'),
         ...Object.fromEntries(
           ['RequestModels', 'RequestModels.application/json', 'RequestModels.text/plain'].map(
             (label) => [
               `update-remove:${label}`,
               apigwv2Kept(
-                '3019-3037',
+                'apigatewayv2/route.ts',
                 '#5004; RequestModels merges per key, and a dropped key stays live'
               ),
             ]
@@ -430,21 +429,21 @@ const ROUTE_CASE: TypeCase = {
           ].map((label) => [
             `update-remove:${label}`,
             apigwv2Kept(
-              '3038-3059',
+              'apigatewayv2/route.ts',
               '#5004; RequestParameters merges per key, and a dropped key stays live'
             ),
           ])
         ),
-        'update-remove:ModelSelectionExpression': apigwv2Kept('3060-3070', '#1160'),
-        'update-remove:RouteResponseSelectionExpression': apigwv2Kept('3071-3080', '#1160'),
+        'update-remove:ModelSelectionExpression': apigwv2Kept('apigatewayv2/route.ts', '#1160'),
+        'update-remove:RouteResponseSelectionExpression': apigwv2Kept('apigatewayv2/route.ts', '#1160'),
       },
       expectedRemovalThrows: {
         'create:ApiId': APIGWV2_REQUIRED(
-          'ApiId is required: create() refuses a route without it before any call (apigatewayv2-provider.ts:1291-1300)',
+          'ApiId is required: create() refuses a route without it before any call (apigatewayv2/route.ts)',
           /ApiId and RouteKey are required/
         ),
         'create:RouteKey': APIGWV2_REQUIRED(
-          'RouteKey is required: create() refuses a route without it before any call (apigatewayv2-provider.ts:1291-1300)',
+          'RouteKey is required: create() refuses a route without it before any call (apigatewayv2/route.ts)',
           /ApiId and RouteKey are required/
         ),
       },
@@ -455,18 +454,18 @@ const ROUTE_CASE: TypeCase = {
 // --- AWS::ApiGatewayV2::Authorizer -----------------------------------------------
 
 const AUTHORIZER_SILENT_REQUIRED = {
-  'update-remove:AuthorizerType': apigwv2Required('AuthorizerType', '1423-1432'),
+  'update-remove:AuthorizerType': apigwv2Required('AuthorizerType', 'apigatewayv2/authorizer.ts'),
   'update-remove:Name':
-    'Name is CloudFormation-required, so no deployable template removes it; create() falls back to the logical id for a missing one (apigatewayv2-provider.ts:1396)',
+    'Name is CloudFormation-required, so no deployable template removes it; create() falls back to the logical id for a missing one (apigatewayv2/authorizer.ts)',
 };
 
 const AUTHORIZER_REQUIRED: Record<string, Throw> = {
   'create:ApiId': APIGWV2_REQUIRED(
-    'ApiId is required: create() refuses an authorizer without it before any call (apigatewayv2-provider.ts:1423-1432)',
+    'ApiId is required: create() refuses an authorizer without it before any call (apigatewayv2/authorizer.ts)',
     /ApiId and AuthorizerType are required/
   ),
   'create:AuthorizerType': APIGWV2_REQUIRED(
-    'AuthorizerType is required: create() refuses an authorizer without it before any call (apigatewayv2-provider.ts:1423-1432)',
+    'AuthorizerType is required: create() refuses an authorizer without it before any call (apigatewayv2/authorizer.ts)',
     /ApiId and AuthorizerType are required/
   ),
 };
@@ -493,7 +492,7 @@ const AUTHORIZER_CASE: TypeCase = {
       },
       expectedSilent: {
         ...AUTHORIZER_SILENT_REQUIRED,
-        'update-remove:JwtConfiguration': apigwv2Kept('3211-3222', '#1160'),
+        'update-remove:JwtConfiguration': apigwv2Kept('apigatewayv2/authorizer.ts', '#1160'),
       },
       expectedRemovalThrows: AUTHORIZER_REQUIRED,
     },
@@ -513,12 +512,12 @@ const AUTHORIZER_CASE: TypeCase = {
       },
       expectedSilent: {
         ...AUTHORIZER_SILENT_REQUIRED,
-        'update-remove:AuthorizerUri': apigwv2Kept('3223-3232', '#1160'),
-        'update-remove:AuthorizerCredentialsArn': apigwv2Kept('3233-3242', '#5004'),
-        'update-remove:AuthorizerPayloadFormatVersion': apigwv2Kept('3243-3253', '#5004'),
-        'update-remove:AuthorizerResultTtlInSeconds': apigwv2Kept('3254-3264', '#5004'),
-        'update-remove:EnableSimpleResponses': apigwv2Kept('3265-3274', '#1160'),
-        'update-remove:IdentityValidationExpression': apigwv2Kept('3275-3285', '#5004'),
+        'update-remove:AuthorizerUri': apigwv2Kept('apigatewayv2/authorizer.ts', '#1160'),
+        'update-remove:AuthorizerCredentialsArn': apigwv2Kept('apigatewayv2/authorizer.ts', '#5004'),
+        'update-remove:AuthorizerPayloadFormatVersion': apigwv2Kept('apigatewayv2/authorizer.ts', '#5004'),
+        'update-remove:AuthorizerResultTtlInSeconds': apigwv2Kept('apigatewayv2/authorizer.ts', '#5004'),
+        'update-remove:EnableSimpleResponses': apigwv2Kept('apigatewayv2/authorizer.ts', '#1160'),
+        'update-remove:IdentityValidationExpression': apigwv2Kept('apigatewayv2/authorizer.ts', '#5004'),
       },
       expectedRemovalThrows: AUTHORIZER_REQUIRED,
     },
@@ -569,12 +568,32 @@ const CLUSTER_ARN = `arn:aws:ecs:us-east-1:${ACCOUNT}:cluster/${CLUSTER_NAME}`;
 /**
  * `DescribeClusters` answers the cluster: `updateCluster` applies the tag diff
  * to the ARN it reads there and skips it on an empty answer
- * (ecs-provider.ts:1099-1115).
+ * (`updateCluster` in ecs/cluster-task-definition.ts). It answers it ACTIVE
+ * with its attachments UPDATE_COMPLETE, as ECS does once a Service Connect
+ * write settles, and `UpdateCluster` answers a Service Connect change with
+ * its attachments UPDATE_IN_PROGRESS, as ECS does, so `waitForClusterSettled`
+ * (go-to-k/cdkd#7132) counts the first settled read and ends at once.
  */
 const armCluster = (): void =>
   setOutputOverrides({
     DescribeClustersCommand: () => ({
-      clusters: [{ clusterArn: CLUSTER_ARN, clusterName: CLUSTER_NAME }],
+      clusters: [
+        {
+          clusterArn: CLUSTER_ARN,
+          clusterName: CLUSTER_NAME,
+          status: 'ACTIVE',
+          attachmentsStatus: 'UPDATE_COMPLETE',
+        },
+      ],
+    }),
+    UpdateClusterCommand: (input) => ({
+      cluster: {
+        clusterArn: CLUSTER_ARN,
+        clusterName: CLUSTER_NAME,
+        status: 'ACTIVE',
+        attachmentsStatus:
+          input['serviceConnectDefaults'] === undefined ? 'UPDATE_COMPLETE' : 'UPDATE_IN_PROGRESS',
+      },
     }),
   });
 
@@ -584,11 +603,6 @@ const CLUSTER_CASE: TypeCase = {
   physicalId: CLUSTER_NAME,
   createOnly: createOnlyOf('AWS::ECS::Cluster'),
   arm: armCluster,
-  wholeFromNext: {
-    keys: (key) => key === 'CapacityProviders' || key === 'DefaultCapacityProviderStrategy',
-    reason:
-      'PutClusterCapacityProviders replaces BOTH lists from the desired bag whenever either is declared, a removed one as `[]` (ecs-provider.ts:1026-1040): the previous side is never read',
-  },
   exempt: {},
   targets: ECS_TAG_TARGETS,
   bags: [
@@ -623,6 +637,18 @@ const CLUSTER_CASE: TypeCase = {
           Namespace: `arn:aws:servicediscovery:us-east-1:${ACCOUNT}:namespace/ns-1`,
         },
         Tags: fresh(ECS_TAG_LIST),
+      },
+      expectedSilent: {
+        'update-remove:ClusterSettings':
+          'kept on removal, as CloudFormation keeps it (ecs/cluster-task-definition.ts, #7505)',
+        // Removing the only setting leaves a declared [], which CloudFormation
+        // keeps live too.
+        'update-remove:ClusterSettings.0':
+          'a declared empty list is kept, as CloudFormation keeps it (ecs/cluster-task-definition.ts, #7506)',
+        'update-remove:ServiceConnectDefaults':
+          'kept on removal, as CloudFormation keeps it (ecs/cluster-task-definition.ts, #7505)',
+        'update-remove:Configuration':
+          'kept on removal, as CloudFormation keeps it; no empty UpdateCluster is sent (ecs/cluster-task-definition.ts, #7507)',
       },
       expectedRemovalThrows: TAG_THROWS(ECS_ALL_DIRECTIONS, 2),
     },
@@ -764,6 +790,11 @@ const ECS_VOLUMES = [
   },
 ];
 
+const TEC_UPDATE_REFUSED: Throw = {
+  why: 'a TaskDefinition revision is immutable, so a TrustedExecutionConfiguration change is refused with the --replace hint (go-to-k/cdkd#6301)',
+  says: /ECS TaskDefinition revisions are immutable/,
+};
+
 const TASK_DEFINITION_CASE: TypeCase = {
   resourceType: 'AWS::ECS::TaskDefinition',
   provider: () => new ECSProvider(),
@@ -773,7 +804,7 @@ const TASK_DEFINITION_CASE: TypeCase = {
   // probes are what read them.
   createOnly: createOnlyOf('AWS::ECS::TaskDefinition'),
   exempt: {},
-  // InferenceAccelerators is unhandled by design (ecs-provider.ts:561-571), so
+  // InferenceAccelerators is unhandled by design (ecs-provider.ts's `unhandledByDesign`), so
   // no bag carries it; the nested-path check reads carried top-levels only.
   targets: ECS_TAG_TARGETS,
   bags: [
@@ -808,9 +839,30 @@ const TASK_DEFINITION_CASE: TypeCase = {
         IpcMode: 'task',
         EphemeralStorage: { SizeInGiB: 30 },
         EnableFaultInjection: true,
+        TrustedExecutionConfiguration: {
+          IsolationMode: 'CONFIDENTIAL_SANDBOX',
+          AttestationPolicy: 'eyJwb2xpY3kiOiJ4In0=',
+        },
         Tags: fresh(ECS_TAG_LIST),
       },
-      expectedRemovalThrows: TAG_THROWS(ECS_ALL_DIRECTIONS, 2),
+      // TrustedExecutionConfiguration is the one schema-MUTABLE key besides
+      // Tags, but a revision is immutable on AWS, so `update()` refuses any
+      // change to it (go-to-k/cdkd#6301): its update probes are refusals.
+      expectedSilent: {
+        'update-vary:TrustedExecutionConfiguration.AttestationPolicy': TEC_UPDATE_REFUSED.why,
+        'update-vary:TrustedExecutionConfiguration.IsolationMode': TEC_UPDATE_REFUSED.why,
+      },
+      expectedRemovalThrows: {
+        ...TAG_THROWS(ECS_ALL_DIRECTIONS, 2),
+        ...Object.fromEntries(
+          ['update-add', 'update-remove'].flatMap((d) =>
+            ['', '.AttestationPolicy', '.IsolationMode'].map((p) => [
+              `${d}:TrustedExecutionConfiguration${p}`,
+              TEC_UPDATE_REFUSED,
+            ])
+          )
+        ),
+      },
     },
   ],
 };
@@ -821,13 +873,14 @@ const SERVICE_ARN = `arn:aws:ecs:us-east-1:${ACCOUNT}:service/${CLUSTER_NAME}/sv
 
 /**
  * Keys `updateService` sends from the desired bag on EVERY update, never
- * reading the previous side, so a removal sends nothing (ecs-provider.ts:
- * 2256-2273, 2394-2416). CloudFormation keeps the live value on the removal
- * of the eight measured in a real A/B (#5004, ecs-provider.ts:476-489,
- * 2251-2255); DesiredCount follows CloudFormation's documented rule that an
+ * reading the previous side, so a removal sends nothing (`updateService` in
+ * ecs/service-update.ts). CloudFormation keeps the live value on the removal
+ * of the eight measured in a real A/B (#5004, ecs-provider.ts's
+ * `removalDefaults` note and the removal-semantics comments in
+ * `updateService`); DesiredCount follows CloudFormation's documented rule that an
  * existing service's absent desired count is omitted from the operation;
  * TaskDefinition / NetworkConfiguration are the provider's "always-carried"
- * pass-throughs (ecs-provider.ts:2247-2250): UpdateService keeps an absent one.
+ * pass-throughs (the "always-carried" note in `updateService`): UpdateService keeps an absent one.
  */
 const SERVICE_FROM_NEXT = new Set([
   'TaskDefinition',
@@ -872,28 +925,32 @@ const SERVICE_DEPLOYMENT_CONFIGURATION = {
 
 /**
  * `update-remove` under DeploymentConfiguration: the block is sent whole from
- * the desired bag (ecs-provider.ts:2387-2409), and only the circuit breaker's
- * two optional members reset on removal (ecs-provider.ts:3504-3573).
+ * the desired bag (`updateService` in ecs/service-update.ts), and only the
+ * circuit breaker's two optional members reset on removal
+ * (`resolveDeploymentConfiguration` in ecs/convert-service.ts), plus a dropped
+ * `Alarms`, sent detached as CloudFormation leaves it (go-to-k/cdkd#7685,
+ * `resetRemovedDeploymentAlarms` in ecs/convert-service.ts).
  */
 const DEPLOYMENT_CONFIGURATION_SILENT: Record<string, string> = Object.fromEntries([
   [
     'update-remove:DeploymentConfiguration',
-    'a whole-block removal resets nothing: CloudFormation kept the live configuration too (CFn A/B us-east-1 2026-08-13, ecs-provider.ts:2092-2095)',
+    'a whole-block removal resets nothing: CloudFormation kept the live configuration too (CFn A/B us-east-1 2026-08-13, `resolveDeploymentConfiguration` in ecs/convert-service.ts)',
   ],
   ...paths(SERVICE_DEPLOYMENT_CONFIGURATION)
     .map((p) => p.join('.'))
     .filter(
       (p) =>
+        p !== 'Alarms' &&
         p !== 'DeploymentCircuitBreaker.ResetOnHealthyTask' &&
         p !== 'DeploymentCircuitBreaker.ThresholdConfiguration'
     )
     .map((p) => [
       `update-remove:DeploymentConfiguration.${p}`,
-      'a member dropped from a still-declared DeploymentConfiguration is sent as the desired block; UpdateService merges the top level and replaces / default-fills the nested blocks, the end state CloudFormation reached for the same template (CFn A/B us-east-1 2026-08-13, ecs-provider.ts:2083-2154, 2233-2235); a required member it drops is refused by CloudFormation and by the nested-required pre-flight (ecs-provider.ts:2096-2117, 2163-2183)',
+      'a member dropped from a still-declared DeploymentConfiguration is sent as the desired block; UpdateService merges the top level and replaces / default-fills the nested blocks, the end state CloudFormation reached for the same template (CFn A/B us-east-1 2026-08-13, the removal-semantics comments in `updateService`, ecs/service-update.ts); a required member it drops is refused by CloudFormation and by the nested-required pre-flight (`updateService` in ecs/service-update.ts, `nested-required.ts`)',
     ]),
   [
     'update-remove:DeploymentConfiguration.DeploymentCircuitBreaker',
-    'the whole circuit breaker dropped from a still-declared DeploymentConfiguration resets nothing: the provider passes it through by design, and CloudFormation is unmeasured for this removal (ecs-provider.ts:3456-3460)',
+    'the whole circuit breaker dropped from a still-declared DeploymentConfiguration resets nothing: the provider passes it through by design, and CloudFormation is unmeasured for this removal (`resolveDeploymentConfiguration` in ecs/convert-service.ts)',
   ],
 ]);
 
@@ -1028,15 +1085,16 @@ const SERVICE_TOP = {
         Matcher: { HttpCode: '200-299', GrpcCode: '0' },
       },
       Filters: { AccessTypes: ['PUBLIC'] },
+      DeregistrationDelay: { TimeoutSeconds: 120 },
     },
   ],
 };
 
 /** ForceNewDeployment: a one-shot trigger CreateService has no member for. */
 const FORCE_NEW_DEPLOYMENT_CREATE =
-  'ForceNewDeployment is an UpdateService-only trigger: CreateService has no such member, and the initial deployment is a fresh rollout (ecs-provider.ts:1532-1536, 3711-3712)';
+  'ForceNewDeployment is an UpdateService-only trigger: CreateService has no such member, and the initial deployment is a fresh rollout (`createService` in ecs/service-create.ts, `resolveForceNewDeployment` in ecs/convert-service.ts)';
 const FORCE_NEW_DEPLOYMENT_REMOVED =
-  'an absent ForceNewDeployment (or member) forces nothing: the SDK member is a one-shot boolean, never persisted state, so a removal has nothing to reset (ecs-provider.ts:3723-3745)';
+  'an absent ForceNewDeployment (or member) forces nothing: the SDK member is a one-shot boolean, never persisted state, so a removal has nothing to reset (`resolveForceNewDeployment` in ecs/convert-service.ts)';
 
 const forceNewDeploymentSilent = (members: string[]): Record<string, string> => ({
   'create:ForceNewDeployment': FORCE_NEW_DEPLOYMENT_CREATE,
@@ -1052,9 +1110,9 @@ const forceNewDeploymentSilent = (members: string[]): Record<string, string> => 
 
 const LAUNCH_TYPE_SILENT: Record<string, string> = {
   'update-add:LaunchType':
-    'an added LaunchType replaces the service (replacement-rules.ts:221-242, 1045-1048, measured against CloudFormation), so a deploy never brings one to update(); the rollback revert that can passes and sends nothing, as UpdateService has no launchType member (ecs-provider.ts:1914-1941); `describeEcsExtras` pins the refusals',
+    'an added LaunchType replaces the service (replacement-rules.ts:221-242, 1045-1048, measured against CloudFormation), so a deploy never brings one to update(); the rollback revert that can passes and sends nothing, as UpdateService has no launchType member (`updateService` in ecs/service-update.ts); `describeEcsExtras` pins the refusals',
   'update-remove:LaunchType':
-    'a removed LaunchType updates in place and CloudFormation KEEPS the live launch type (replacement-rules.ts:221-239), so sending nothing is parity (ecs-provider.ts:1914-1917)',
+    'a removed LaunchType updates in place and CloudFormation KEEPS the live launch type (replacement-rules.ts:221-239), so sending nothing is parity (`updateService` in ecs/service-update.ts)',
   'update-vary:LaunchType':
     'a changed LaunchType replaces the service (replacement-rules.ts:221-242); the vary base lacks it, so this is the add above. `describeEcsExtras` pins that update() refuses a change and sends nothing',
 };
@@ -1067,7 +1125,7 @@ const SERVICE_CASE: TypeCase = {
   wholeFromNext: {
     keys: (key) => SERVICE_FROM_NEXT.has(key),
     reason:
-      'sent from the desired bag on every UpdateService, so a removal sends nothing and the live value stays: for the eight keys a CloudFormation A/B measured, as CloudFormation keeps it (#5004, ecs-provider.ts:476-489); DesiredCount by CloudFormation\'s documented omit-on-update rule; TaskDefinition / NetworkConfiguration as the provider\'s always-carried pass-throughs, unmeasured against CloudFormation (ecs-provider.ts:2247-2250; see SERVICE_FROM_NEXT)',
+      'sent from the desired bag on every UpdateService, so a removal sends nothing and the live value stays: for the eight keys a CloudFormation A/B measured, as CloudFormation keeps it (#5004, the `removalDefaults` note in ecs-provider.ts); DesiredCount by CloudFormation\'s documented omit-on-update rule; TaskDefinition / NetworkConfiguration as the provider\'s always-carried pass-throughs, unmeasured against CloudFormation (`updateService` in ecs/service-update.ts; see SERVICE_FROM_NEXT)',
   },
   exempt: {},
   targets: ECS_TAG_TARGETS,
@@ -1084,13 +1142,17 @@ const SERVICE_CASE: TypeCase = {
         ...DEPLOYMENT_CONFIGURATION_SILENT,
         ...forceNewDeploymentSilent(['ForceNewDeploymentNonce']),
         'update-vary:ForceNewDeployment.ForceNewDeploymentNonce':
-          'the nonce is read only as changed-or-not against the previous one; any changed value sends the same `forceNewDeployment: true` (ecs-provider.ts:3739-3745)',
+          'the nonce is read only as changed-or-not against the previous one; any changed value sends the same `forceNewDeployment: true` (`resolveForceNewDeployment` in ecs/convert-service.ts)',
         'update-remove:AvailabilityZoneRebalancing':
-          'left in place on removal: CloudFormation KEEPS the live value (DISABLED stayed DISABLED, CFn A/B #5004/#1160), and UpdateService keeps an absent member (ecs-provider.ts:2288-2290)',
+          'left in place on removal: CloudFormation KEEPS the live value (DISABLED stayed DISABLED, CFn A/B #5004/#1160), and UpdateService keeps an absent member (`updateService` in ecs/service-update.ts)',
         'update-remove:GatewayConnectors':
           'left in place on removal: a CloudFormation A/B (#5634) showed dropping it, alone or beside another change, starts no deployment and the live connector stays, and UpdateService keeps an absent member; a DECLARED `[]` is the clearing form, sent as a change',
+        'update-remove:LoadBalancers':
+          'kept attached on removal: a CloudFormation A/B (#7538) showed the target group stays on the service, and UpdateService keeps an absent member; only a referent this deploy deletes from the stack, a rollback revert or a declared `[]` sends a list (ecs/service-removal-keep.ts)',
+        'update-remove:ServiceRegistries':
+          'kept attached on removal: a CloudFormation A/B (#7538) showed the Cloud Map registry stays on the service, and UpdateService keeps an absent member; only a referent this deploy deletes from the stack, a rollback revert or a declared `[]` sends a list (ecs/service-removal-keep.ts)',
         'update-remove:DeploymentController':
-          'absent means the default ECS controller, and sending nothing keeps the live one; a controller change is sent only when declared and changed (ecs-provider.ts:2294-2298, 2310-2318). The provider does not reset by design; CloudFormation is unmeasured for this removal',
+          'absent means the default ECS controller, and sending nothing keeps the live one; a controller change is sent only when declared and changed (`updateService` in ecs/service-update.ts). The provider does not reset by design; CloudFormation is unmeasured for this removal',
       },
       expectedRemovalThrows: TAG_THROWS(ECS_ALL_DIRECTIONS, 2),
     },
@@ -1185,10 +1247,10 @@ const ELBV2_LISTENER_ARN = `${ELBV2_PREFIX}:listener/app/lb/0123456789abcdef/fed
 /**
  * A removed attribute key is never sent: it keeps its live value, as
  * CloudFormation leaves it (CFn A/B us-east-1 2026-10-17,
- * elbv2-provider.ts:385-397).
+ * elbv2/shared.ts).
  */
 const ELBV2_ATTRIBUTE_RETAINED =
-  'a removed attribute key keeps its live value, as CloudFormation leaves it (CFn A/B 2026-10-17, RETAIN_REMOVED_ATTRIBUTE, elbv2-provider.ts:385-397)';
+  'a removed attribute key keeps its live value, as CloudFormation leaves it (CFn A/B 2026-10-17, RETAIN_REMOVED_ATTRIBUTE, elbv2/shared.ts)';
 
 /** `update-remove` labels of a two-entry attribute list whose removal sends nothing. */
 const elbv2AttributeRemovals = (bag: string): Record<string, string> =>
@@ -1217,7 +1279,7 @@ function armElbv2LoadBalancer(): void {
 }
 
 const ELBV2_LB_FLAG_RETAINED = (key: string): string =>
-  `${key} rides on a Set* call and a removed flag is left in place, as CloudFormation leaves it (CFn A/B 2026-10-17; AWS retains it when the Set* call omits it, A/B 2026-08-12; elbv2-provider.ts:1707-1723, 1753-1764, 763-766)`;
+  `${key} rides on a Set* call and a removed flag is left in place, as CloudFormation leaves it (CFn A/B 2026-10-17; AWS retains it when the Set* call omits it, A/B 2026-08-12; elbv2/load-balancer-update.ts and removalHandledInUpdate in elbv2-provider.ts)`;
 
 const LOAD_BALANCER_CASE: TypeCase = {
   resourceType: 'AWS::ElasticLoadBalancingV2::LoadBalancer',
@@ -1227,7 +1289,7 @@ const LOAD_BALANCER_CASE: TypeCase = {
   arm: () => armElbv2LoadBalancer(),
   exempt: {
     EnableCapacityReservationProvisionStabilize:
-      'a CloudFormation-only wait flag with no SDK member: it only gates a DescribeCapacityReservation poll (a read, which the wire capture leaves out) after ModifyCapacityReservation (elbv2-provider.ts:1422-1451, 1881-1887)',
+      'a CloudFormation-only wait flag with no SDK member: it only gates a DescribeCapacityReservation poll (a read, which the wire capture leaves out) after ModifyCapacityReservation (elbv2/load-balancer.ts and elbv2/load-balancer-update.ts)',
   },
   targets: ELBV2_TAG_TARGETS,
   bags: [
@@ -1272,7 +1334,7 @@ const LOAD_BALANCER_CASE: TypeCase = {
     },
     {
       // The SetSubnets arm that sends `Subnets` (SubnetMappings wins when both
-      // are declared, elbv2-provider.ts:1724-1735).
+      // are declared, elbv2/load-balancer-update.ts).
       name: 'application load balancer, subnets',
       bag: { Subnets: ['subnet-1', 'subnet-2'] },
     },
@@ -1292,18 +1354,18 @@ function armElbv2TargetGroup(): void {
 /**
  * ModifyTargetGroup is built from the desired bag, and a removed health-check
  * member is passed through: CloudFormation keeps every one but HealthCheckPort
- * (CFn A/B 2026-08-10, re-run 2026-10-17, elbv2-provider.ts:2388-2399).
+ * (CFn A/B 2026-08-10, re-run 2026-10-17, elbv2/target-group.ts).
  */
 const ELBV2_HEALTH_CHECK_RETAINED =
-  'a removed health-check member is left in place, as CloudFormation leaves it (CFn A/B 2026-08-10 and 2026-10-17; only HealthCheckPort is reset, elbv2-provider.ts:2388-2404)';
+  'a removed health-check member is left in place, as CloudFormation leaves it (CFn A/B 2026-08-10 and 2026-10-17; only HealthCheckPort is reset, elbv2/target-group.ts)';
 
 const ELBV2_TARGETS_REFUSED = ELBV2_REQUIRED(
-  'a Targets entry without its Id is refused before any call (go-to-k/cdkd#3989, elbv2-provider.ts:2116-2128, 3259-3270)',
+  'a Targets entry without its Id is refused before any call (go-to-k/cdkd#3989, elbv2/target-group.ts and elbv2/attributes.ts)',
   /is not a list of targets/
 );
 
 const ELBV2_TARGET_CONTROL_PORT_REFUSED = ELBV2_REQUIRED(
-  'TargetControlPort has no modify API: a change is refused with ResourceUpdateNotSupportedError, which the engine turns into a replacement (elbv2-provider.ts:2330-2359)',
+  'TargetControlPort has no modify API: a change is refused with ResourceUpdateNotSupportedError, which the engine turns into a replacement (elbv2/target-group.ts)',
   /TargetControlPort is immutable/
 );
 
@@ -1346,9 +1408,9 @@ const TARGET_GROUP_CASE: TypeCase = {
           { Key: 'stickiness.enabled', Value: 'false' },
         ],
         // A Port other than the group's, so a removed one (defaulted to the
-        // group port, elbv2-provider.ts:339-372) is another tuple. The first
+        // group port, elbv2/shared.ts) is another tuple. The first
         // entry's QuicServerId alone changing takes the deregister-first arm
-        // (go-to-k/cdkd#5398, elbv2-provider.ts:2479-2500).
+        // (go-to-k/cdkd#5398, elbv2/target-group.ts).
         Targets: [
           {
             Id: 'i-1',
@@ -1377,7 +1439,7 @@ const TARGET_GROUP_CASE: TypeCase = {
         ),
         ...elbv2AttributeRemovals('TargetGroupAttributes'),
         'update-vary:TargetControlPort':
-          'TargetControlPort has no modify API: every in-place change is refused before any call and replaced by the engine (elbv2-provider.ts:2330-2359); create-vary reads its value',
+          'TargetControlPort has no modify API: every in-place change is refused before any call and replaced by the engine (elbv2/target-group.ts); create-vary reads its value',
       },
       expectedRemovalThrows: {
         ...TAG_THROWS(ELBV2_ALL_DIRECTIONS, 2),
@@ -1407,13 +1469,13 @@ function armElbv2Listener(): void {
  * the whole DefaultActions / Certificates / MutualAuthentication, and a removed
  * top-level is left in place, as CloudFormation leaves each of them (CFn A/B
  * us-east-1 2026-10-20, LISTENER_LEFT_IN_PLACE_ON_REMOVAL,
- * elbv2-provider.ts:559-576, 2885-2937); DefaultActions is required.
+ * elbv2/shared.ts and elbv2/listener.ts); DefaultActions is required.
  * ListenerAttributes and Tags are diffed against the previous side.
  */
 const LISTENER_FROM_NEXT = {
   keys: (key: string) => key !== 'ListenerAttributes' && key !== 'Tags',
   reason:
-    'ModifyListener is a full send from the desired bag; a removed property is left in place as CloudFormation leaves it (CFn A/B 2026-10-20, elbv2-provider.ts:559-576, 2920-2937)',
+    'ModifyListener is a full send from the desired bag; a removed property is left in place as CloudFormation leaves it (CFn A/B 2026-10-20, elbv2/shared.ts and elbv2/listener.ts)',
 };
 
 const ELBV2_TG_ARN_2 = `${ELBV2_PREFIX}:targetgroup/tg2/0123456789abcdef`;
@@ -1674,7 +1736,7 @@ const firehoseS3Kms = (bucket: string) => ({
 });
 
 const FIREHOSE_TAG_KEY_REFUSED: Throw = {
-  why: 'a Tags entry without its Key is refused before any call (firehose-provider.ts:406-415, 1007-1031; go-to-k/cdkd#3948)',
+  why: 'a Tags entry without its Key is refused before any call (firehose/shared.ts isReadableTagList, read by firehose/create.ts and firehose/update.ts; go-to-k/cdkd#3948)',
   says: /is not a list of tags with a Key/,
 };
 
@@ -1685,7 +1747,7 @@ const FIREHOSE_TAG_KEY_REFUSED: Throw = {
  * as the create probes observe) and is warned instead.
  */
 const FIREHOSE_FIXED_BACKUP_MODE =
-  'S3BackupMode of this destination cannot change on an existing stream: the Update shape has no member for it, so a change is warned and not sent, as CloudFormation keeps the mode (CFn A/B measured 2026-10-27, firehose-provider.ts:214-245, 1166-1189, 2126-2131)';
+  'S3BackupMode of this destination cannot change on an existing stream: the Update shape has no member for it, so a change is warned and not sent, as CloudFormation keeps the mode (CFn A/B measured 2026-10-27, firehose/shared.ts and warnUnappliedS3BackupMode in firehose/update.ts)';
 
 // --- AWS::KinesisFirehose::DeliveryStream -----------------------------------------
 
@@ -1800,6 +1862,46 @@ function firehoseSearchBags(
   ];
 }
 
+/**
+ * go-to-k/cdkd#7538: removing a stream's only destination block fails on
+ * CloudFormation ("At least one destination or source configuration update
+ * must be provided"), so a template-path update refuses it before any call
+ * (firehose/update.ts). Every bag declares exactly one destination block.
+ */
+function withDestinationRemovalRefused<B extends { bag: Bag; expectedRemovalThrows?: Record<string, Throw> }>(
+  bags: B[]
+): B[] {
+  return bags.map((b) => {
+    // A block declaring a create-only member (a search destination's
+    // VpcConfiguration, Iceberg's CatalogConfiguration) replaces the stream
+    // when removed, so update() is never reached.
+    const createOnly = createOnlyOf('AWS::KinesisFirehose::DeliveryStream');
+    const destinations = Object.keys(b.bag).filter((k) => {
+      const block = b.bag[k];
+      return (
+        k.endsWith('DestinationConfiguration') &&
+        !(typeof block === 'object' && block !== null &&
+          Object.keys(block).some((member) => createOnly.has(`${k}.${member}`)))
+      );
+    });
+    return {
+      ...b,
+      expectedRemovalThrows: {
+        ...b.expectedRemovalThrows,
+        ...Object.fromEntries(
+          destinations.map((key) => [
+            `update-remove:${key}`,
+            {
+              why: 'the only destination block removed is refused, as CloudFormation fails it (#7538, firehose/update.ts)',
+              says: new RegExp(`removes ${key} and declares no other destination`),
+            },
+          ])
+        ),
+      },
+    };
+  });
+}
+
 const FIREHOSE_CASE: TypeCase = {
   resourceType: 'AWS::KinesisFirehose::DeliveryStream',
   provider: () => new FirehoseProvider(),
@@ -1812,7 +1914,7 @@ const FIREHOSE_CASE: TypeCase = {
     { path: ['Tags', 0], command: 'UntagDeliveryStreamCommand', names: 'k1', notNames: 'k2' },
     { path: ['Tags', 1], command: 'UntagDeliveryStreamCommand', names: 'k2', notNames: 'k1' },
   ],
-  bags: [
+  bags: withDestinationRemovalRefused([
     {
       name: 'extended S3, every member, encryption and tags',
       bag: {
@@ -1833,7 +1935,7 @@ const FIREHOSE_CASE: TypeCase = {
           ])
         ),
         [`update-remove:${FIREHOSE_ENCRYPTION}.KeyType`]: {
-          why: 'KeyType is required by the CloudFormation schema: a block without it is refused before any call (firehose-provider.ts:949-964)',
+          why: 'KeyType is required by the CloudFormation schema: a block without it is refused before any call (applyUpdate in firehose/update.ts)',
           says: /is not an object with a string KeyType/,
         },
       },
@@ -2069,7 +2171,7 @@ const FIREHOSE_CASE: TypeCase = {
     ...firehoseSearchBags('ElasticsearchDestinationConfiguration'),
     ...firehoseSearchBags('AmazonopensearchserviceDestinationConfiguration'),
     ...firehoseSearchBags('AmazonOpenSearchServerlessDestinationConfiguration'),
-  ],
+  ]),
 };
 
 const CASES_12_FIREHOSE: TypeCase[] = [FIREHOSE_CASE];
@@ -2096,8 +2198,9 @@ const ASG_ROLE = (name: string): string => `arn:aws:iam::${ACCOUNT}:role/${name}
 /**
  * The live target groups: the previous bag's, as the last deploy attached
  * them, with every Attach / Detach this run already sent applied. Update's
- * convergence poll (asg-provider.ts:2714-2794) reads them back until they
- * match the desired set, so a fixed answer would spin it for 30s.
+ * convergence poll (waitForTargetGroupArnsConvergence in asg-provider.ts)
+ * reads them back until they match the desired set, so a fixed answer would
+ * spin it for 30s.
  */
 function asgLiveTargetGroups(bag: Bag): string[] {
   const live = new Set(
@@ -2137,33 +2240,33 @@ function armAsg(physicalId: string, bag: Bag): void {
 /**
  * Removed from the template, CloudFormation sends nothing and KEEPS the live
  * value (real CloudFormation A/Bs, go-to-k/cdkd#5004 and #1160), so cdkd sends
- * nothing either (asg-provider.ts:611-628, 1365-1405).
+ * nothing either (removalDefaults in asg-provider.ts, and asg/update.ts).
  */
 const ASG_KEPT: Record<string, string> = {
   MinSize:
-    'MinSize is CloudFormation-required (definitionRequired #top), so no deployable template removes it (asg-provider.ts:1372-1373)',
+    'MinSize is CloudFormation-required (definitionRequired #top), so no deployable template removes it (asg/update.ts)',
   MaxSize:
-    'MaxSize is CloudFormation-required (definitionRequired #top), so no deployable template removes it (asg-provider.ts:1372-1373)',
+    'MaxSize is CloudFormation-required (definitionRequired #top), so no deployable template removes it (asg/update.ts)',
   DesiredCapacity:
-    'KEPT by CloudFormation on removal: it sends nothing and the live value stays (#1160 A/B, asg-provider.ts:1371-1373)',
+    'KEPT by CloudFormation on removal: it sends nothing and the live value stays (#1160 A/B, asg/update.ts)',
   ServiceLinkedRoleARN:
-    'KEPT by CloudFormation on removal: it sends nothing and the live value stays (#1160 A/B, asg-provider.ts:1371-1373)',
+    'KEPT by CloudFormation on removal: it sends nothing and the live value stays (#1160 A/B, asg/update.ts)',
   LaunchTemplate:
-    'CloudFormation sends only the launch member the template now declares, as cdkd does (#1160 A/B, asg-provider.ts:1374-1378)',
+    'CloudFormation sends only the launch member the template now declares, as cdkd does (#1160 A/B, asg/update.ts)',
   MixedInstancesPolicy:
-    'CloudFormation sends only the launch member the template now declares, as cdkd does (#1160 A/B, asg-provider.ts:1374-1378)',
+    'CloudFormation sends only the launch member the template now declares, as cdkd does (#1160 A/B, asg/update.ts)',
   VPCZoneIdentifier:
-    'CloudFormation sends only the member the template now declares and AWS keeps the subnets, parity (#1160 A/B, asg-provider.ts:1374-1378)',
+    'CloudFormation sends only the member the template now declares and AWS keeps the subnets, parity (#1160 A/B, asg/update.ts)',
   AvailabilityZones:
-    'CloudFormation sends only the member the template now declares, as cdkd does (#1160 A/B, asg-provider.ts:1374-1378)',
+    'CloudFormation sends only the member the template now declares, as cdkd does (#1160 A/B, asg/update.ts)',
   AvailabilityZoneIds:
-    'CloudFormation sends only the zone member the template now declares, as cdkd does (#2762 A/B, asg-provider.ts UpdateAutoScalingGroup removal notes)',
+    'CloudFormation sends only the zone member the template now declares, as cdkd does (#2762 A/B, asg/update.ts UpdateAutoScalingGroup removal notes)',
   InstanceLifecyclePolicy:
-    'KEPT by CloudFormation on removal: it sends nothing and the live retention trigger stays (#2762 A/B, asg-provider.ts UpdateAutoScalingGroup removal notes)',
+    'KEPT by CloudFormation on removal: it sends nothing and the live retention trigger stays (#2762 A/B, asg/update.ts UpdateAutoScalingGroup removal notes)',
   SkipZonalShiftValidation:
-    'write-only per-request flag in the CloudFormation schema, never read back: nothing to reset (asg-provider.ts:1379-1380)',
+    'write-only per-request flag in the CloudFormation schema, never read back: nothing to reset (asg/update.ts)',
   Context:
-    '"Reserved": AWS refuses any value an account sets, so no deployable template removes one (asg-provider.ts:1381-1383)',
+    '"Reserved": AWS refuses any value an account sets, so no deployable template removes one (asg/update.ts)',
   ...Object.fromEntries(
     [
       'HealthCheckType',
@@ -2178,39 +2281,39 @@ const ASG_KEPT: Record<string, string> = {
       'DeletionProtection',
     ].map((key) => [
       key,
-      'KEPT by CloudFormation on removal: it sends nothing and the live value stays (#5004 A/B, asg-provider.ts:619-628, 1400-1405; DefaultCooldown is the Cooldown alias)',
+      'KEPT by CloudFormation on removal: it sends nothing and the live value stays (#5004 A/B, removalDefaults in asg-provider.ts, and asg/update.ts; DefaultCooldown is the Cooldown alias)',
     ])
   ),
 };
 
 /**
  * A member inside a value `UpdateAutoScalingGroup` re-sends WHOLE from the
- * desired bag (asg-provider.ts:1469-1536): removing it leaves `next` equal on
+ * desired bag (asg/update.ts): removing it leaves `next` equal on
  * both sides, and its `update-add` probe observes the delivery.
  */
 const ASG_NESTED: Record<string, string> = {
   LaunchTemplate:
-    'the launch template specification is re-sent whole from the desired bag (asg-provider.ts:1352, 1477, 2157-2200); Version is CloudFormation-required (nestedRequired LaunchTemplate)',
+    'the launch template specification is re-sent whole from the desired bag (asg/update.ts, and buildLaunchTemplate in asg/core.ts); Version is CloudFormation-required (nestedRequired LaunchTemplate)',
   MixedInstancesPolicy:
-    'the policy is re-sent whole from the desired bag (asg-provider.ts:1478-1480); its update-add probe observes delivery',
+    'the policy is re-sent whole from the desired bag (asg/update.ts); its update-add probe observes delivery',
   VPCZoneIdentifier:
-    'the subnet list is re-sent whole, comma-joined, from the desired bag (asg-provider.ts:1353, 1481, 2228-2237)',
+    'the subnet list is re-sent whole, comma-joined, from the desired bag (asg/update.ts, and joinVpcZoneIdentifier in asg/core.ts)',
   AvailabilityZones:
-    'the zone list is re-sent whole from the desired bag (asg-provider.ts:1482-1484)',
+    'the zone list is re-sent whole from the desired bag (asg/update.ts)',
   AvailabilityZoneIds:
     'the zone-id list is re-sent whole from the desired bag, as AvailabilityZones is',
   InstanceLifecyclePolicy:
     'the policy is re-sent whole from the desired bag, never read from the previous side; its update-add probe observes delivery',
   TerminationPolicies:
-    'the policy list is re-sent whole from the desired bag (asg-provider.ts:1494-1496)',
+    'the policy list is re-sent whole from the desired bag (asg/update.ts)',
   InstanceMaintenancePolicy:
-    'a kept-but-partial policy is passed through: AWS refuses one percentage alone, and CloudFormation submits the same partial object (asg-provider.ts:1385-1393)',
+    'a kept-but-partial policy is passed through: AWS refuses one percentage alone, and CloudFormation submits the same partial object (asg/update.ts)',
   CapacityReservationSpecification:
-    'a kept-but-partial specification is passed through verbatim; whether AWS keeps a previous CapacityReservationTarget is unprobed (asg-provider.ts:1385-1387, 1394-1397), and CapacityReservationPreference is CloudFormation-required',
+    'a kept-but-partial specification is passed through verbatim; whether AWS keeps a previous CapacityReservationTarget is unprobed (asg/update.ts), and CapacityReservationPreference is CloudFormation-required',
   AvailabilityZoneDistribution:
-    'its single member is passed through inside the kept object (asg-provider.ts:1385-1387, 1398)',
+    'its single member is passed through inside the kept object (asg/update.ts)',
   AvailabilityZoneImpairmentPolicy:
-    'both members are CloudFormation-required (nestedRequired AvailabilityZoneImpairmentPolicy), so only a whole-policy removal is deployable, which resets (asg-provider.ts:1446-1467)',
+    'both members are CloudFormation-required (nestedRequired AvailabilityZoneImpairmentPolicy), so only a whole-policy removal is deployable, which resets (asg/update.ts)',
 };
 
 /** The `update-remove` silences of `bag`: each kept top-level, and every path under a re-sent value. */
@@ -2232,7 +2335,7 @@ function asgEntryThrows(key: string, member: string, count: number, says: RegExp
       Array.from({ length: count }, (_, i) => [
         `${d}:${key}.${i}.${member}`,
         ASG_REQUIRED(
-          `an entry without its ${member} is refused on either side before any call (asg-provider.ts:133-150, 182-238, 857-880, 2486-2500); CloudFormation requires it too`,
+          `an entry without its ${member} is refused on either side before any call (asg/shared.ts, and readUpdateLists in asg/update-lists.ts); CloudFormation requires it too`,
           says
         ),
       ])
@@ -2254,7 +2357,7 @@ const ASG_EVERY: Bag = {
   HealthCheckGracePeriod: 300,
   Cooldown: '120',
   // Both `true`: an absent PropagateAtLaunch is sent as `false` on create
-  // (asg-provider.ts:2220), so only `true` differs from its removal.
+  // (buildTags in asg/core.ts), so only `true` differs from its removal.
   Tags: [
     { Key: 'k1', Value: 'v1', PropagateAtLaunch: true },
     { Key: 'k2', Value: 'v2', PropagateAtLaunch: true },
@@ -2320,7 +2423,7 @@ const ASG_EVERY: Bag = {
 };
 
 const ASG_TRAFFIC_TYPE =
-  'Type is CloudFormation-required (nestedRequired TrafficSources) and an Identifier names exactly one source kind, so no deployable template drops or changes it on a kept Identifier; the diff attaches and detaches by Identifier (asg-provider.ts:2952-2977)';
+  'Type is CloudFormation-required (nestedRequired TrafficSources) and an Identifier names exactly one source kind, so no deployable template drops or changes it on a kept Identifier; the diff attaches and detaches by Identifier (asg/update-lists.ts)';
 
 const ASG_MIXED: Bag = {
   AutoScalingGroupName: ASG_NAME,

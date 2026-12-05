@@ -256,7 +256,8 @@ resource, keyed by its logical ID from the template.
 
 | Field | Meaning |
 | --- | --- |
-| `version` | The [schema version](state-management-schema-versions.md); currently `13` |
+| `version` | The [schema version](state-management-schema-versions.md): `17` for a record holding a `NoEcho` value MAC, else `16` |
+| `minReaderVersion` | The oldest schema version that can [read the record read-only](state-management-schema-versions.md#reading-a-newer-record-read-only); absent means `version` |
 | `stackName`, `region` | The stack, and the region its resources are in |
 | `resources` | One entry per resource, keyed by logical ID |
 | `outputs` | Each stack output's name and resolved value |
@@ -265,10 +266,12 @@ resource, keyed by its logical ID from the template.
 | `outputReads` | The outputs of other stacks that this stack read with `Fn::GetStackOutput` |
 | `skippedOutputs` | Outputs the last deploy [could not resolve](state-management-schema-versions.md#an-output-the-deploy-could-not-resolve) |
 | `orphans` | Resources a rollback left in AWS and stopped listing under `resources` |
-| `supersededResources` | The old copy of a replaced resource whose delete has not succeeded yet |
+| `supersededResources` | The old copy of a replaced resource whose delete has not succeeded yet, or has not been sent |
 | `parentStack`, `parentLogicalId`, `parentRegion` | Present only on a nested stack's record |
 | `stackInstanceId` | The id of the stack's [current lifetime](state-management-schema-versions.md#stackinstanceid-the-lifetime-of-a-stack); absent on a stack created before the field existed |
 | `retiredNameGenerations` | For each logical ID whose resource left the stack, the [name generation](state-management-schema-versions.md#name-generations-a-new-name-for-each-replacement) it left at; only on a stack with a `stackInstanceId` |
+| `nestedSsmNamesChecked` | `true` once a deploy has checked the stack's nested stacks for an SSM parameter name an older cdkd recorded with a leading `/`, and fixed each one; after that, deploys skip the check |
+| `nestedStackTags` | For each nested stack, the [stack tags](cli-deploy.md#stack-tags) its resources were last deployed with; absent when no nested stack has any |
 | `lastModified` | Time of the last write, in Unix milliseconds |
 
 Four of these fields change what a command does:
@@ -282,12 +285,35 @@ Four of these fields change what a command does:
   it to. On a stack without a `stackInstanceId`, a later deploy adopts them
   again; on a stack with one, a later deploy only warns about them and creates
   new resources under new names, and `cdkd import` adopts one.
-- `supersededResources` lists the old copy of a replaced resource that was
-  still in use when the deploy tried to delete it, such as a target group a
-  listener still pointed at. Every later `cdkd deploy` retries the delete once
-  its own changes are done and drops the entry when it succeeds, and
-  `cdkd destroy` deletes the resource after the stack's own resources. While
-  the delete keeps failing, the entry stays and each attempt warns.
+- `supersededResources` lists the old copy of every create-first replacement
+  from its replacement until the deploy's cleanup pass deletes it. A deploy
+  that fails first never sends that delete, and its rollback adopts the old
+  resource again from this list. It also keeps the old copy of a replaced
+  resource that was still in use when the deploy tried to delete it, such as a target group a
+  listener still pointed at, and the old physical id of a custom resource whose
+  update answered a new one, from the update until the deploy's `Delete` of it. Every later `cdkd deploy` retries the delete once
+  its own changes are done, before deleting a resource its template removed
+  that the old copy uses (such as its VPC), and drops the entry when it
+  succeeds, and
+  `cdkd destroy` deletes the resource in dependency order with the stack's own
+  resources: before the resources its record depends on, such as an old
+  security group before its VPC, and after the stack's own resources when it
+  depends on none of them (a custom resource's old id goes first). While
+  the delete keeps failing, the entry stays and each attempt warns. For an S3
+  bucket, the entry also records the old bucket's creation time
+  (`identity`). Before deleting by name, the deploy or destroy checks who
+  holds that name now. A bucket of another account or region, or one created
+  at another time in us-east-1, is left alone and the entry is dropped. A name
+  nothing holds is dropped without a delete. If the holder cannot be read,
+  the entry is kept and no delete is sent.
+
+`nestedSsmNamesChecked` changes no command's outcome: it only tells a deploy
+it can skip reading the nested stacks' records for that one-time check.
+`nestedStackTags` only decides when a deploy updates a nested stack whose
+template did not change: one whose stack tags differ from the recorded ones
+is updated, so its resources get the new tags. A record without the field
+updates each tagged nested stack once. `cdkd import --migrate-from-cloudformation`
+writes the field from the tags each nested stack was migrated with.
 
 An `outputs` value is not always a string. Where CloudFormation defines an
 attribute as a list, such as a Route 53 hosted zone's `NameServers`, the
@@ -329,8 +355,9 @@ record it. [`cdkd export`](cli-export.md) rebuilds a template from
 `properties`, so the property is missing from the exported template too.
 
 A record can also carry bookkeeping fields that no command asks you to read or
-edit: `noEchoLeaves`, `noEchoAttributeNames`, `noEchoExactEchoLeaves`,
+edit: `noEchoLeaves`, `noEchoAttributeNames`, `noEchoExactEchoLeaves`, `observedMaskedLeaves`,
 `maskedPropertyFingerprints`, `maskedPropertyInputFingerprints`,
+`maskedPropertyReferenceFingerprints`,
 `acceptedCreateOnlyDrops`, `observedBaselineRefusalReason`,
 `referenceProvenance`, `secretNamedAttributes`, and the stack's `conditionVerdicts` and
 `outputReferenceProvenance`. The contributor page

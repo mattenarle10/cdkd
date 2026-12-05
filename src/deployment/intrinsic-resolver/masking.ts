@@ -1,6 +1,7 @@
 import { describeAwsFailure } from '../../utils/aws-failure-text.js';
+import { displayOnlyBagOf } from './display-taint.js';
 import type { IntrinsicFunctionResolver } from '../intrinsic-function-resolver.js';
-import { displayMasked } from './masking-display.js';
+import { displayMasked, logOperand } from './masking-display.js';
 import { canonicalizeRegion } from '../../utils/aws-partition.js';
 import { IntrinsicResolutionRefusalError } from '../../utils/error-handler.js';
 import {
@@ -43,7 +44,7 @@ import {
  * hazard visible at the BINDING rather than at the render: `const x =
  * maskSecretsRaw(resolver, ...)` states that more work is owed.
  *
- * Reachable from ONE place, {@link maskThenStripThenMask}, which is itself
+ * Reachable from ONE place, `maskThenStripThenMask`, which is itself
  * reachable only from {@link displayMasked}. That containment is the whole
  * mechanism. It used to be enforced by an AST walk that resolved an
  * interpolated identifier to its declaration; go-to-k/cdkd#3435 deleted that
@@ -58,7 +59,7 @@ import {
  *
  * A value with a registered LOG TWIN prints as its twin first (issue
  * [#3150](https://github.com/go-to-k/cdkd/issues/3150)). The needle mask
- * matches a secret under {@link MIN_NEEDLE_LENGTH} only as the whole text,
+ * matches a secret under `MIN_NEEDLE_LENGTH` only as the whole text,
  * so a name an `Fn::Sub` assembled around a 1-3 character secret (a map key,
  * a stack or output name, an attribute name, the secret id of a dynamic
  * reference) printed in the clear at every site that handed its RAW value
@@ -103,7 +104,9 @@ export function maskSecretsRaw(
   if (
     hasLogOnlyNeedles(resolver, context) ||
     hasMaskableValues(context?.printingSecrets) ||
-    hasMaskableValues(context?.secretNameSink)
+    hasMaskableValues(context?.secretNameSink) ||
+    hasMaskableValues(context?.producerCredentialSink) ||
+    hasMaskableValues(displayOnlyBagOf(context))
   ) {
     const printed = maskRenderedNeedlesForLog(resolver, text, context);
     if (printed !== needled) return registered === undefined ? printed : SECRET_MASK;
@@ -230,8 +233,9 @@ export function maskPrintedNeedlesForLog(
 }
 
 /**
- * {@link maskPrintedNeedlesForLog} plus {@link ResolverContext.printingSecrets}
- * and {@link ResolverContext.secretNameSink}: the RENDER mask only
+ * {@link maskPrintedNeedlesForLog} plus {@link ResolverContext.printingSecrets},
+ * {@link ResolverContext.secretNameSink} and
+ * {@link ResolverContext.producerCredentialSink}: the RENDER mask only
  * (go-to-k/cdkd#4043, go-to-k/cdkd#3869), never a detector. A print carry
  * deciding whether a derived value (an `Fn::Base64` encoding, an `Fn::Split`
  * piece) belongs to one of those bags compares the masks with and without
@@ -249,7 +253,10 @@ export function maskRenderedNeedlesForLog(
     text,
     context,
     context?.printingSecrets,
-    context?.secretNameSink
+    context?.secretNameSink,
+    // go-to-k/cdkd#7409: another stack's credential a cross-stack read served.
+    context?.producerCredentialSink,
+    displayOnlyBagOf(context)
   );
 }
 
@@ -532,7 +539,7 @@ export function refuseSecretAssembledReference(
   if (!tokenAssembledForRecording(resolver, fullMatch, tokenLogText, context)) return;
   throw markNonRetryable(
     new IntrinsicResolutionRefusalError(
-      `Refusing to resolve ${displayMasked(resolver, tokenLogText, context)}: the reference was ` +
+      `Refusing to resolve ${logOperand(resolver, tokenLogText, context, { render: 'plain' })}: the reference was ` +
         `assembled from a secret value and resolves to a secret, so recording it would write ` +
         `that value into state inside the reference. Build the reference name from non-secret values.`
     )
@@ -653,10 +660,12 @@ export function logTwinBag(
  * registers a twin in that bag, so the grandchild prints the value whether or
  * not the bag holds pairs. Where the middle RE-WRAPS it (an `Fn::Join` around
  * the `Ref`) the middle registers its own twin, and the hand-off still drops
- * a bag holding no pairs (it passes `inheritedSecrets` only when `size` is
- * nonzero). What reaches a grandchild instead is the parent's WHOLE-VALUE
- * entry: the middle's `{ Ref }` copies it into the middle's bag, which is then
- * non-empty and handed down. Issue #3156 made the carry record that entry for
+ * a bag holding no pairs (it passes `inheritedSecrets` only when the bag has
+ * a maskable value or carries sub-floor marks, `carriesInheritedRedaction`).
+ * What reaches a grandchild instead is the parent's WHOLE-VALUE entry (the
+ * middle's `{ Ref }` copies it into the middle's bag, which is then non-empty
+ * and handed down) and, with no such entry, the sub-floor marks and short
+ * secrets the middle's bag carries (go-to-k/cdkd#7284). Issue #3156 made the carry record that entry for
  * the intrinsic frames it used to refuse; a frame it still refuses (listed on
  * `recordNestedStackParameterExpressions`) keeps both gaps.
  *

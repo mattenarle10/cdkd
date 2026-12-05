@@ -1,6 +1,6 @@
 import { describeAwsFailure } from '../../utils/aws-failure-text.js';
 import type { IntrinsicFunctionResolver } from '../intrinsic-function-resolver.js';
-import { displayMasked, logRender } from './masking-display.js';
+import { displayMasked, logOperand } from './masking-display.js';
 import { resolveDynamicReferencesWithLogTwin } from './dynamic-refs.js';
 import {
   logTwinText,
@@ -242,7 +242,7 @@ export function subListRefusal(
   const count = `${value.length} item${value.length === 1 ? '' : 's'}`;
   return markNonRetryable(
     new IntrinsicResolutionRefusalError(
-      `Fn::Sub: ${displayMasked(resolver, subject, context)} resolves to a list (an array of ${count}), ` +
+      `Fn::Sub: ${logOperand(resolver, subject, context, { render: 'plain' })} resolves to a list (an array of ${count}), ` +
         `not a string. CloudFormation rejects this template too, because every Fn::Sub ` +
         `variable must resolve to a string. Render the list with Fn::Join in the variable ` +
         `map instead, for example ["ids=\${Ids}", {"Ids": {"Fn::Join": [",", {"Ref": "SubnetIds"}]}}].`
@@ -276,7 +276,7 @@ export async function resolveSub(
   // description, not a cache: a later resolution of the same object with a
   // fresh recording map would then return the plaintext without recording
   // it (no token left for `resolveDynamicReferences` to see), and the
-  // positioning source `resolveOutputs` (`deploy-engine/outputs.ts`) retains would carry
+  // positioning source `resolveOutputs` (`deploy-engine/outputs/resolve.ts`) retains would carry
   // the secret. The plain-string form and `Fn::Join` never mutated theirs.
   //
   // `Object.create(null)`, not `{}`: the variable NAMES come from the
@@ -700,7 +700,7 @@ export async function resolveSub(
   });
   rememberLogTwin(resolver, context, result, twin);
   resolver.logger.debug(
-    `Resolved Fn::Sub: ${logRender(resolver, logTwinText(resolver, result, twin, context), context)}`
+    `Resolved Fn::Sub: ${logOperand(resolver, logTwinText(resolver, result, twin, context), context)}`
   );
   return result;
 }

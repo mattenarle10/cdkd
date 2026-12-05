@@ -1,17 +1,50 @@
 import { Command, InvalidArgumentError, Option } from 'commander';
-import {
-  DEFAULT_RESOURCE_WARN_AFTER_MS,
-  DEFAULT_RESOURCE_TIMEOUT_MS,
-} from '../deployment/deploy-engine.js';
-import { getLogger } from '../utils/logger.js';
-import { describeAwsFailure } from '../utils/aws-failure-text.js';
-import { displayIdent, ROLE_ARN_MAX_CODE_POINTS } from '../utils/display-safe.js';
-import { isIamRoleArn } from '../utils/role-arn.js';
-import { TIMEOUT_FLAG_RESOURCE_TYPE } from '../utils/resource-type-shape.js';
-import { commandHole, shellBoundedDisplay } from '../utils/pasteable-command.js';
 import { DEFAULT_STATE_PREFIX } from './commands/state-file-keys.js';
 import { nullPrototypeRecord } from '../utils/own-keys.js';
 import { removeProtectionTypeList } from '../provisioning/remove-protection-types.js';
+import { resourceTimeoutOptions } from './options/resource-timeout.js';
+import { parsePositiveIntegerOption } from './arg-parser.js';
+import {
+  allowUnsupportedTypesOption,
+  preferSdkRouteOption,
+  allowUnsupportedPropertiesOption,
+  recreateViaCcApiOption,
+  pinCcApiOption,
+  recreateViaSdkProviderOption,
+  replaceResourceOption,
+} from './options/provisioning-route.js';
+
+export {
+  parseDuration,
+  resourceTimeoutOptions,
+  validateResourceTimeouts,
+  effectiveResourceTimeoutMs,
+} from './options/resource-timeout.js';
+export type { ResourceTimeoutOption } from './options/resource-timeout.js';
+export {
+  parseAllowUnsupportedTypesToken,
+  allowUnsupportedTypesOption,
+  parsePreferSdkRouteToken,
+  resetDeprecatedAliasWarning,
+  parseAllowUnsupportedPropertiesToken,
+  preferSdkRouteOption,
+  allowUnsupportedPropertiesOption,
+  parseRecreateViaCcApiToken,
+  recreateViaCcApiOption,
+  parseRecreateViaSdkProviderToken,
+  parsePinCcApiToken,
+  pinCcApiOption,
+  recreateViaSdkProviderOption,
+  parseReplaceResourceToken,
+  replaceResourceOption,
+  diffReplaceResourceOption,
+} from './options/provisioning-route.js';
+export {
+  parseAssumeRoleToken,
+  normalizeStartApiAssumeRole,
+  effectiveAssumeRoleArn,
+} from './options/assume-role.js';
+export type { AssumeRoleOption } from './options/assume-role.js';
 
 /**
  * Parse context key=value pairs from CLI arguments into a Record
@@ -35,13 +68,10 @@ export function parseContextOptions(contextArgs?: string[]): Record<string, stri
 /**
  * Common CLI options.
  *
- * Note: `--region` is intentionally NOT in `commonOptions`. Since PR 3
- * (dynamic region resolution) and PR 4 (region-free default state bucket
- * name), `--region` no longer has a useful role on most commands. It is
- * still required by `cdkd bootstrap` (which needs to know where to create
- * a new bucket) and is added directly there. Other commands accept it for
- * backward compatibility via `deprecatedRegionOption` and emit a
- * deprecation warning when it is passed; the value is otherwise ignored.
+ * Note: `--region` is intentionally NOT in `commonOptions`: it is declared per
+ * command. The commands that act on one named region (`cdkd bootstrap`,
+ * `cdkd gc`, `cdkd state migrate`) declare their own with their own
+ * description; the rest add `regionOption`.
  */
 export const commonOptions = [
   new Option('--verbose', 'Enable verbose logging').default(false),
@@ -57,46 +87,24 @@ export const commonOptions = [
 ];
 
 /**
- * Deprecated `--region` option attached to non-bootstrap commands.
+ * The shared `--region` option (see `commonOptions` for the commands that
+ * declare their own instead).
  *
- * Kept (rather than fully removed) so that scripts or muscle memory passing
- * `--region` do not break. The value IS still honored — every non-bootstrap
- * command consumes `options.region` as the highest-precedence region source
- * (`--region` -> `AWS_REGION` -> `AWS_DEFAULT_REGION` -> the profile's region
- * -> `us-east-1`, `resolveEffectiveRegion`, issues #2029 / #2100; the value is
- * folded to its canonical spelling at each handler's entry, issue #2065): it
- * sets the region of the
- * provisioning / state-bucket SDK clients, the `applyRoleArnIfSet` STS hop,
- * and (for `deploy` / `destroy` / `import` / `export` / `orphan`) the
- * `AWS_REGION` env var inherited by the CDK synth subprocess. The flag is
- * *deprecated* — the recommended way to choose the region is `AWS_REGION` or
- * your AWS profile — but passing it is NOT a no-op. See
- * `warnIfDeprecatedRegion` for the runtime warning. Final removal is
- * tracked in PR 99 (see `docs/plans/05-region-flag-cleanup.md`).
+ * It is the highest-precedence region source: `--region` -> `AWS_REGION` ->
+ * `AWS_DEFAULT_REGION` -> the profile's region -> `us-east-1`
+ * (`resolveEffectiveRegion`, issues #2029 / #2100; the value is folded to its
+ * canonical spelling at each handler's entry, issue #2065). It sets the region
+ * of the provisioning / state-bucket SDK clients, the `applyRoleArnIfSet` STS
+ * hop, and (for `deploy` / `destroy` / `import` / `export` / `orphan`) the
+ * `AWS_REGION` env var inherited by the CDK synth subprocess. A stack whose
+ * `env.region` is set keeps that region, as with the AWS CDK CLI's global
+ * `--region` ("Use the indicated AWS region as the default region"), which
+ * this follows (issue #6504).
  */
-export const deprecatedRegionOption = new Option(
+export const regionOption = new Option(
   '--region <region>',
-  '[deprecated] Prefer AWS_REGION or your AWS profile; --region is still honored but will be removed in a future release'
-).hideHelp();
-
-/**
- * Emit a one-shot stderr warning when a non-bootstrap command receives
- * `--region`. The flag is deprecated in favor of `AWS_REGION` / profile, but
- * — contrary to an earlier message that claimed "no effect" — it is NOT a
- * no-op: every non-bootstrap command consumes `options.region` as the
- * highest-precedence region source (see `deprecatedRegionOption`). So the
- * warning steers users toward the recommended mechanism WITHOUT falsely
- * telling them their flag had no effect (issue #818).
- */
-export function warnIfDeprecatedRegion(options: { region?: string }): void {
-  if (options.region !== undefined) {
-    process.stderr.write(
-      'Warning: --region is deprecated and will be removed in a future release. ' +
-        'It is still honored for now (it overrides AWS_REGION / your AWS profile), ' +
-        'but prefer the AWS_REGION environment variable or your AWS profile to choose the region.\n'
-    );
-  }
-}
+  'Use the indicated AWS region as the default region (overrides AWS_REGION, AWS_DEFAULT_REGION and your AWS profile)'
+);
 
 /**
  * App options
@@ -157,64 +165,6 @@ export function parseStatePrefix(value: string): string {
 export const stackOptions = [new Option('--stack <name>', 'Stack name to operate on')];
 
 /**
- * Parse a duration string with a unit suffix into milliseconds.
- *
- * Accepted forms:
- *   - `<number>s` — seconds (e.g. `30s`)
- *   - `<number>m` — minutes (e.g. `5m`)
- *   - `<number>h` — hours   (e.g. `1h`)
- *
- * The numeric portion may be a positive integer or decimal (`1.5h`). Zero,
- * negative, NaN, missing-unit, and unknown-unit values are all rejected so
- * that `--resource-timeout 0`, `--resource-timeout -5m`, and
- * `--resource-timeout 30` (no unit) fail at parse time rather than turning
- * into a useless / zero-budget deadline at runtime.
- */
-export function parseDuration(value: string): number {
-  if (typeof value !== 'string' || value.length === 0) {
-    throw new Error(
-      `Invalid duration "${value}": expected <number>s, <number>m, or <number>h (e.g. 30s, 5m, 1h)`
-    );
-  }
-  const match = /^(\d+(?:\.\d+)?)([smh])$/.exec(value.trim());
-  if (!match) {
-    throw new Error(
-      `Invalid duration "${value}": expected <number>s, <number>m, or <number>h (e.g. 30s, 5m, 1h)`
-    );
-  }
-  const num = Number(match[1]);
-  if (!Number.isFinite(num) || num <= 0) {
-    throw new Error(`Invalid duration "${value}": must be greater than zero`);
-  }
-  const unit = match[2];
-  const multiplier = unit === 's' ? 1_000 : unit === 'm' ? 60_000 : 3_600_000;
-  return Math.round(num * multiplier);
-}
-
-/**
- * Resolved per-resource timeout / warn-after value, separated into a
- * single global default and a `resourceType -> ms` override map.
- *
- * Both flags are repeatable. Each invocation may take one of two forms:
- *   - **Bare duration** (e.g. `30m`) — sets the global default. The last
- *     bare value wins (standard Commander semantics for non-repeatable
- *     forms applied to a flag we made repeatable).
- *   - **TYPE=DURATION** (e.g. `AWS::CloudFront::Distribution=1h`) — adds
- *     a per-resource-type override that supersedes the global default at
- *     the call site for resources of that type only.
- *
- * The global default is `undefined` when the user supplied per-type
- * entries only (no bare value); the call site falls back to the v1
- * compile-time defaults (`DEFAULT_RESOURCE_*_MS`).
- */
-export interface ResourceTimeoutOption {
-  /** Global default in milliseconds (last bare-duration token wins). */
-  globalMs?: number;
-  /** Per-resource-type override map (`AWS::Service::Resource` -> ms). */
-  perTypeMs: Record<string, number>;
-}
-
-/**
  * Commander `argParser` for `--stack-region` (issue #2556).
  *
  * Refuses a value carrying no region name at all, at PARSE time rather than
@@ -270,324 +220,40 @@ export function guardStackRegionOptions(cmd: Command): void {
 }
 
 /**
- * Validate that a token's left-hand side looks like a CloudFormation
- * resource type (e.g. `AWS::S3::Bucket`), so users see the error at parse
- * time rather than silently storing `s3:bucket=30m` and never matching. The
- * pattern is shared with `ResourceTimeoutError`'s remedy, which may only
- * suggest a type this accepts.
- */
-const RESOURCE_TYPE_REGEX = TIMEOUT_FLAG_RESOURCE_TYPE;
-
-/**
- * Custom commander `argParser` for the repeatable timeout flags.
- *
- * Accepts either form on each invocation:
- *   - `30m` -> sets / overwrites `globalMs`
- *   - `AWS::X::Y=30m` -> adds an entry to `perTypeMs`
- *
- * `previous` carries the accumulator across repeated invocations. The
- * first time commander calls us it passes whatever `default(...)` was
- * set — see `resourceTimeoutOptions` below for why the default is
- * `undefined` (we pre-seed the default global value at the call site
- * instead).
- */
-function parseResourceTimeoutToken(flagName: string) {
-  return (raw: string, previous: ResourceTimeoutOption | undefined): ResourceTimeoutOption => {
-    const acc: ResourceTimeoutOption = previous ?? { perTypeMs: {} };
-    if (!acc.perTypeMs) acc.perTypeMs = {};
-
-    const eqIndex = raw.indexOf('=');
-    if (eqIndex === -1) {
-      // Bare duration: global default. parseDuration validates the unit /
-      // numeric portion and throws on malformed input.
-      acc.globalMs = parseDuration(raw);
-      return acc;
-    }
-
-    const typePart = raw.substring(0, eqIndex).trim();
-    const durationPart = raw.substring(eqIndex + 1).trim();
-
-    if (!RESOURCE_TYPE_REGEX.test(typePart)) {
-      throw new Error(
-        `Invalid ${flagName} value "${raw}": ` +
-          `left-hand side must be a CloudFormation resource type like AWS::Service::Resource ` +
-          `(got "${typePart}")`
-      );
-    }
-    if (durationPart.length === 0) {
-      throw new Error(
-        `Invalid ${flagName} value "${raw}": missing duration after '=' (e.g. ${typePart}=1h)`
-      );
-    }
-
-    // parseDuration throws on malformed durations. Wrap with extra context
-    // so the user knows which TYPE entry triggered the failure.
-    let ms: number;
-    try {
-      ms = parseDuration(durationPart);
-    } catch (err) {
-      const inner = describeAwsFailure(err).detail;
-      throw new Error(`Invalid ${flagName} value "${raw}": ${inner}`);
-    }
-
-    acc.perTypeMs[typePart] = ms;
-    return acc;
-  };
-}
-
-/**
- * Per-resource timeout options shared by `deploy` and `destroy`.
- *
- * - `--resource-warn-after` (default `5m`): when an individual resource has
- *   been in flight this long, the live renderer's task label is suffixed
- *   with `[taking longer than expected, Nm+]` and a `logger.warn` line is
- *   emitted (via `printAbove` so it does not collide with the in-flight
- *   task display).
- * - `--resource-timeout` (default `30m`): when an individual resource
- *   exceeds this, throw `ResourceTimeoutError` (caught and wrapped in
- *   `ProvisioningError` at the same site as any other provider failure)
- *   and trigger the existing rollback path.
- *
- * Both flags are **repeatable** and accept either a bare `<duration>`
- * (sets the global default) or `<TYPE>=<duration>` (adds a per-type
- * override). At the call site, the per-type override wins for matching
- * resources; everything else falls back to the global default. See
- * {@link ResourceTimeoutOption}.
- *
- * The default 30m timeout is below the Custom Resource provider's 1-hour
- * polling cap on purpose — Custom-Resource-heavy stacks should pass
- * `--resource-timeout 1h` (or higher) explicitly when they expect handlers
- * to run for longer. Per-type overrides like
- * `--resource-timeout AWS::CloudFront::Distribution=1h` keep the global
- * cap tight while raising it only where it's needed.
- */
-export const resourceTimeoutOptions = [
-  // Default is `undefined` (NOT a pre-seeded ResourceTimeoutOption) — the
-  // command handler resolves missing globalMs to DEFAULT_RESOURCE_*_MS
-  // at the call site. Pre-seeding here would force every accumulator
-  // call to carry a snapshot, and would also surprise unit tests that
-  // expect `opts.resourceTimeout` to be `undefined` when the flag is not
-  // passed.
-  new Option(
-    '--resource-warn-after <duration_or_type=duration>',
-    'Warn when a single resource operation exceeds this wall-clock duration. ' +
-      'Repeatable: pass a bare duration (e.g. 5m) to set the global default, or ' +
-      'TYPE=DURATION (e.g. AWS::CloudFront::Distribution=10m) for a per-type override.'
-  )
-    .default(undefined, '5m')
-    .argParser(parseResourceTimeoutToken('--resource-warn-after')),
-  new Option(
-    '--resource-timeout <duration_or_type=duration>',
-    'Abort a single resource operation that exceeds this wall-clock duration. ' +
-      'Repeatable: pass a bare duration (e.g. 30m) to set the global default, or ' +
-      'TYPE=DURATION (e.g. AWS::CloudFront::Distribution=1h) for a per-type override. ' +
-      'Custom-Resource-heavy stacks may need to raise this above the default 30m ' +
-      "(the Custom Resource provider's polling cap is 1h). " +
-      'When this is shorter than the 5m --resource-warn-after default, ' +
-      '--resource-warn-after is auto-lowered to min(5m, 0.5*timeout) and a ' +
-      'warning is logged so the user can override explicitly.'
-  )
-    .default(undefined, '30m')
-    .argParser(parseResourceTimeoutToken('--resource-timeout')),
-];
-
-/**
- * Format a millisecond duration as a human-readable string for log output
- * (`120000` -> `120s`). Mirrors the input grammar of `parseDuration` so the
- * suggestion in the warning matches what a user would type.
- */
-function formatMs(ms: number): string {
-  if (ms % 3_600_000 === 0) return `${ms / 3_600_000}h`;
-  if (ms % 60_000 === 0) return `${ms / 60_000}m`;
-  return `${Math.round(ms / 1_000)}s`;
-}
-
-/**
- * Pick a safe auto-lowered warn value for a given timeout: half the
- * timeout, but never above the compile-time default warn. This keeps the
- * "still running" warning fire well before the deadline without quietly
- * raising it past what the user would normally see.
- *
- * `Math.max(1, ...)` guarantees the result is positive (so the runtime
- * `withResourceDeadline` validator still accepts it) even for absurdly
- * short timeouts. The runtime check enforces `warn < timeout` strictly,
- * so a 1ms warn against a 1ms timeout would still fail — that case is
- * physically meaningless and rejected one layer below.
- */
-function autoLoweredWarnMs(timeoutMs: number): number {
-  return Math.max(1, Math.min(DEFAULT_RESOURCE_WARN_AFTER_MS, Math.floor(timeoutMs / 2)));
-}
-
-/**
- * Validate `--resource-warn-after` / `--resource-timeout` pairs and
- * auto-lower the inherited warn-after when the user shortened only the
- * timeout side.
- *
- * Resolution rules at every check site (global and per-type):
- *
- *   - **Both sides explicit** (user set warn AND timeout, either at the
- *     global or per-type level): require `warn < timeout`. A reversed
- *     pair is a hard user error and rejected at parse time — cdkd does
- *     not silently rewrite a value the user typed.
- *   - **Only timeout explicit, warn inherited** (the `--resource-timeout 2m`
- *     UX gap this helper closes): if the inherited warn would violate
- *     `warn < timeout`, auto-lower the warn to
- *     `min(DEFAULT_RESOURCE_WARN_AFTER_MS, 0.5 * timeout)` and emit a
- *     `logger.warn(...)` line so the user understands what cdkd did.
- *     Per-type timeout overrides write a per-type warn entry; the global
- *     timeout writes the global warn.
- *   - **Only warn explicit, timeout inherited**: rare but possible
- *     (`--resource-warn-after 45m` with no `--resource-timeout`). This is
- *     a hard user error — auto-raising the timeout would silently grant
- *     the user more budget than they asked for, which is the wrong
- *     direction (see `feedback_no_remove_features.md`-style reasoning).
- *
- * Mutates `opts.resourceWarnAfter` in place when auto-lowering: callers
- * are expected to pass the live `options.resourceWarnAfter` reference so
- * the downstream `DeployEngine` constructor sees the lowered value.
- *
- * Receives values that have already been parsed (milliseconds). Throws
- * an `Error` on hard rejection (commander surfaces this without a stack
- * trace).
- */
-export function validateResourceTimeouts(opts: {
-  resourceWarnAfter?: ResourceTimeoutOption;
-  resourceTimeout?: ResourceTimeoutOption;
-}): void {
-  const timeout = opts.resourceTimeout;
-
-  // Global-level check.
-  const globalWarn = opts.resourceWarnAfter?.globalMs;
-  const globalTimeout = timeout?.globalMs;
-
-  if (typeof globalWarn === 'number' && typeof globalTimeout === 'number') {
-    // Both sides explicit: hard-reject reversed pair.
-    if (globalWarn >= globalTimeout) {
-      throw new Error(
-        `--resource-warn-after (${globalWarn}ms) must be less than --resource-timeout (${globalTimeout}ms)`
-      );
-    }
-  } else if (typeof globalTimeout === 'number') {
-    // Only timeout explicit: check the inherited warn (default 5m) and
-    // auto-lower if it would violate.
-    if (DEFAULT_RESOURCE_WARN_AFTER_MS >= globalTimeout) {
-      const lowered = autoLoweredWarnMs(globalTimeout);
-      ensureWarnAfter(opts).globalMs = lowered;
-      getLogger().warn(
-        `--resource-warn-after defaulted to ${formatMs(lowered)} because --resource-timeout ` +
-          `${formatMs(globalTimeout)} is shorter than the ${formatMs(DEFAULT_RESOURCE_WARN_AFTER_MS)} default. ` +
-          `Pass --resource-warn-after ${commandHole('duration')} explicitly to override.`
-      );
-    }
-  } else if (typeof globalWarn === 'number' && globalWarn >= DEFAULT_RESOURCE_TIMEOUT_MS) {
-    // Only warn explicit, set above the default timeout. Hard-reject —
-    // we will not silently raise the timeout side.
-    throw new Error(
-      `--resource-warn-after (${formatMs(globalWarn)}) must be less than --resource-timeout ` +
-        `(default ${formatMs(DEFAULT_RESOURCE_TIMEOUT_MS)}). ` +
-        `Pass --resource-timeout ${commandHole('duration')} alongside it to raise the deadline.`
-    );
-  }
-
-  // Per-type check: union of every type mentioned by either flag.
-  const warnPerType = opts.resourceWarnAfter?.perTypeMs ?? {};
-  const timeoutPerType = timeout?.perTypeMs ?? {};
-  const types = new Set<string>([...Object.keys(warnPerType), ...Object.keys(timeoutPerType)]);
-
-  for (const t of types) {
-    const explicitPerTypeWarn = warnPerType[t]; // undefined => not user-set
-    const explicitPerTypeTimeout = timeoutPerType[t];
-
-    // Re-read the (possibly auto-lowered) global warn so per-type
-    // resolution uses the post-mutation value.
-    const effectiveGlobalWarn = opts.resourceWarnAfter?.globalMs;
-
-    const effectiveWarn =
-      explicitPerTypeWarn ?? effectiveGlobalWarn ?? DEFAULT_RESOURCE_WARN_AFTER_MS;
-    const effectiveTimeout = explicitPerTypeTimeout ?? globalTimeout ?? DEFAULT_RESOURCE_TIMEOUT_MS;
-
-    if (effectiveWarn < effectiveTimeout) continue;
-
-    if (explicitPerTypeWarn !== undefined && explicitPerTypeTimeout !== undefined) {
-      // Both per-type sides explicit and reversed — hard-reject.
-      throw new Error(
-        `--resource-warn-after for ${t} (${formatMs(explicitPerTypeWarn)}) must be less than ` +
-          `--resource-timeout for ${t} (${formatMs(explicitPerTypeTimeout)})`
-      );
-    }
-    if (explicitPerTypeWarn !== undefined) {
-      // Per-type warn explicit, but the resolved timeout (global or default)
-      // is too low. Hard-reject — same direction as the global rule.
-      throw new Error(
-        `--resource-warn-after for ${t} (${formatMs(explicitPerTypeWarn)}) must be less than ` +
-          `--resource-timeout for ${t} (${formatMs(effectiveTimeout)}). ` +
-          `Pass --resource-timeout ${t}=${commandHole('duration')} alongside it to raise the deadline.`
-      );
-    }
-    // Per-type timeout explicit (or both implicit but the inherited warn
-    // exceeds the inherited timeout — only possible if the global pair
-    // somehow passed the earlier check, which it cannot). Auto-lower the
-    // per-type warn to a safe value so this type's deadline is usable.
-    const lowered = autoLoweredWarnMs(effectiveTimeout);
-    ensureWarnAfter(opts).perTypeMs[t] = lowered;
-    getLogger().warn(
-      `--resource-warn-after for ${t} defaulted to ${formatMs(lowered)} because ` +
-        `--resource-timeout for ${t} (${formatMs(effectiveTimeout)}) is shorter than ` +
-        `the inherited ${formatMs(effectiveWarn)} warn. ` +
-        `Pass --resource-warn-after ${t}=${commandHole('duration')} explicitly to override.`
-    );
-  }
-}
-
-/**
- * Lazily initialize `opts.resourceWarnAfter` so the auto-lowering branch
- * can write into it even when the user did not pass the flag at all.
- * Mutates the caller's options object so the downstream call site (which
- * reads `options.resourceWarnAfter.globalMs` / `.perTypeMs`) sees the
- * lowered value.
- */
-function ensureWarnAfter(opts: {
-  resourceWarnAfter?: ResourceTimeoutOption;
-}): ResourceTimeoutOption {
-  if (!opts.resourceWarnAfter) {
-    opts.resourceWarnAfter = { perTypeMs: {} };
-  }
-  if (!opts.resourceWarnAfter.perTypeMs) {
-    opts.resourceWarnAfter.perTypeMs = {};
-  }
-  return opts.resourceWarnAfter;
-}
-
-/**
- * Resolve the effective wall-clock budget for a single resource operation.
- *
- * Resolution order:
- *   1. Per-resource-type override (`opt.perTypeMs[resourceType]`).
- *   2. Caller-supplied global (`opt.globalMs`).
- *   3. Caller-supplied fallback (`fallbackMs`) — typically
- *      `DEFAULT_RESOURCE_*_MS` from `deploy-engine.ts`.
- */
-export function effectiveResourceTimeoutMs(
-  resourceType: string,
-  opt: ResourceTimeoutOption | undefined,
-  fallbackMs: number
-): number {
-  if (opt) {
-    const perType = opt.perTypeMs?.[resourceType];
-    if (typeof perType === 'number') return perType;
-    if (typeof opt.globalMs === 'number') return opt.globalMs;
-  }
-  return fallbackMs;
-}
-
-/**
  * Skip waiting for async-stabilization resources (RDS, ElastiCache,
  * NAT Gateway, EC2 Instance, ELBv2 LoadBalancer, Lambda MicroVM Image,
- * ECS Service steady state) on deploy. Setting the flag mutates
+ * Bedrock AgentCore Runtime `READY` (go-to-k/cdkd#6490; a runtime endpoint created or updated on it still waits, go-to-k/cdkd#6962), EventBridge Archive leaving `CREATING` / `UPDATING`, Connect Instance `ACTIVE` after it accepts dependent calls (go-to-k/cdkd#6912; a `Fn::GetAtt` of its `ServiceRole` still waits), VPC Endpoint `available` (go-to-k/cdkd#6939; a `Fn::GetAtt` of its `DnsEntries` / `NetworkInterfaceIds` after a modify still waits), GameLift GameServerGroup `ACTIVE` (go-to-k/cdkd#7549; a `Fn::GetAtt` of its `AutoScalingGroupArn` still waits), ECS Service steady state, the Auto Scaling instance refresh an
+ * `--update-policy` rolling update starts, go-to-k/cdkd#6437; a Lambda event
+ * source mapping leaving `Creating` / `Updating`, a DynamoDB Table /
+ * GlobalTable Kinesis streaming destination or Contributor Insights toggle
+ * settling, an ECS cluster's Service Connect attachments settling, an EFS
+ * access point reading `available` and a FileSystem backup policy its
+ * requested status, an EMR automatic scaling policy reading `ATTACHED`, RDS
+ * DB proxy targets reading `AVAILABLE`, and an EC2 instance's monitoring,
+ * metadata options and IAM instance profile association settling,
+ * go-to-k/cdkd#7132) on deploy.
+ * NOT the wait of an `AutoScalingReplacingUpdate` for its new group's
+ * instances, which runs whatever the flag says: deleting the old group
+ * before the new one serves would drop the group's capacity. Nor the wait of
+ * a `CodeDeployLambdaAliasUpdate` deployment: the alias serves the previous
+ * Lambda version until the shift ends, and the deploy can delete that version. Setting the flag mutates
  * `process.env.CDKD_NO_WAIT='true'`; provider code checks that env
  * var, not the parsed CLI option (this lets nested call paths — e.g.
  * asset publish, lifecycle hooks — see the same setting without
  * threading the flag through every function signature).
+ *
+ * A skipped wait still runs when the deploy itself needs the resource
+ * (go-to-k/cdkd#6940): a `Fn::GetAtt` of a value that exists only once the
+ * resource is ready (an RDS / ElastiCache endpoint, an EC2 instance's IP)
+ * waits for it, and so does a custom resource, before its handler is invoked,
+ * for each such resource upstream of it through `DependsOn`, `Ref` or
+ * `Fn::GetAtt`. So does a `Fn::GetAtt` of what an in-place update changed
+ * and RDS applies only afterwards (go-to-k/cdkd#7006): an RDS DB instance's
+ * `Endpoint.Port` / `ListenerEndpoint.Port`, `CertificateDetails.*` or
+ * `SecondaryAvailabilityZone` after a Port, CACertificateIdentifier or
+ * MultiAZ change; the update records them absent rather than stale. A provider opts in with
+ * `deferReadiness()` (`src/provisioning/deferred-readiness.ts`). A plain
+ * dependent never waits.
  *
  * CloudFront Distribution left this list with issue #1282: its
  * `Deployed` wait is skipped by DEFAULT now, so under `--no-wait` it
@@ -595,16 +261,17 @@ export function effectiveResourceTimeoutMs(
  * ECS Service joined it with go-to-k/cdkd#5571: its steady-state wait is
  * the default now, because a failing rollout surfaces only there.
  *
- * Deploy-only. NAT Gateway destroy always waits regardless (a
- * still-`deleting` gateway blocks downstream Subnet / IGW / VPC
- * delete with DependencyViolation), RDS / ElastiCache destroy paths
- * don't wait to begin with, and CloudFront's destroy-side
- * disable-then-wait is an API requirement no flag may skip — so
- * `destroy --no-wait` would be a no-op flag.
+ * Deploy-only. Every destroy wait runs regardless: NAT Gateway and VPC
+ * Endpoint (a still-`deleting` gateway or endpoint blocks downstream Subnet /
+ * IGW / VPC delete with DependencyViolation), RDS / DocDB / Neptune /
+ * ElastiCache (each delete waits until the resource is gone), and
+ * CloudFront's destroy-side disable-then-wait, an API requirement no flag may
+ * skip — so `destroy --no-wait` would be a no-op flag
+ * (docs/cli-deploy-waits.md, "Destroy always waits").
  */
 export const noWaitOption = new Option(
   '--no-wait',
-  'Skip waiting for async resources to stabilize (RDS, ElastiCache, NAT Gateway, EC2 Instance, ELBv2 LoadBalancer, Lambda MicroVM Image, ECS Service steady state)'
+  'Skip waiting for async resources to stabilize (RDS, ElastiCache, NAT Gateway, EC2 Instance, ELBv2 LoadBalancer, Lambda MicroVM Image, Bedrock AgentCore Runtime, EventBridge Archive, Connect Instance, VPC Endpoint, GameLift game server group, ECS Service steady state, Auto Scaling instance refresh under --update-policy, Lambda event source mapping, DynamoDB Kinesis streaming destination and Contributor Insights, ECS cluster Service Connect attachments, EFS access point and backup policy, EMR automatic scaling policy, RDS DB proxy target registration, EC2 instance monitoring, metadata options and IAM instance profile changes; an AutoScalingReplacingUpdate still waits for its new instances, and a Lambda alias CodeDeploy deployment for its traffic shift; a Fn::GetAtt of a value that exists only once a resource is ready, or that an RDS instance update changed and has not applied yet (a port, a CA certificate, a Multi-AZ standby zone), or a custom resource invoked after one, still waits for it)'
 );
 
 /**
@@ -613,7 +280,17 @@ export const noWaitOption = new Option(
  * both engines wait, but once the call is accepted the outcome is
  * settled — configuration errors are refused by the call itself — and the
  * wait changes only WHEN the edges serve it, never WHETHER: the fast-side
- * clause, issue #1282). ECS Service steady state is NOT in this list: its
+ * clause, issue #1282), and a Multi-AZ RDS DB cluster leaving
+ * `storage-optimization` after an instance class or storage change (the
+ * cluster already serves on the new class and storage; go-to-k/cdkd#5639;
+ * a long optimization needs `--resource-timeout AWS::RDS::DBCluster=<n>h`),
+ * an RDS DB instance's parameter group settle and post-reboot waits
+ * accepting `storage-optimization` (go-to-k/cdkd#7399),
+ * and a Route 53 change (hosted zone create / delete, record set and record
+ * set group changes, VPC association) reaching `INSYNC`: the change is
+ * readable at once and `PENDING` has no failure state, so only DNS
+ * propagation waits (go-to-k/cdkd#7132; a cap or deadline warns).
+ * ECS Service steady state is NOT in this list: its
  * outcome is still open when `CreateService` / `UpdateService` returns, so
  * the default waits for it (go-to-k/cdkd#5571).
  *
@@ -644,7 +321,7 @@ export const noWaitOption = new Option(
  */
 export const fullWaitOption = new Option(
   '--full-wait',
-  'Also wait for stabilizations cdkd skips by default, matching CloudFormation (CloudFront Distribution Deployed)'
+  'Also wait for stabilizations cdkd skips by default, matching CloudFormation (CloudFront Distribution Deployed, Route 53 hosted zone, record and VPC association changes reaching INSYNC, RDS Multi-AZ DB cluster and DB instance parameter group waits through storage optimization; raise --resource-timeout for the RDS type on a long one)'
 );
 
 /**
@@ -708,9 +385,12 @@ export function applyWaitFlagEnv(opts: { wait?: boolean; fullWait?: boolean }): 
  * `/run-integ bench-cdk-sample --deploy-args "--aggressive-vpc-parallel"`
  * already validated the AWS-side behavior end-to-end. Pass
  * `--no-aggressive-vpc-parallel` to opt out (escape hatch for stacks where
- * the user wants the strict CDK-defensive ordering — e.g. a Custom Resource
- * that synchronously invokes a VPC Lambda outside of cdkd's
- * Lambda-ServiceToken Active wait).
+ * the user wants the strict CDK-defensive ordering — e.g. a VPC Lambda that
+ * SNS or a Step Functions task invokes during the deploy). A custom resource
+ * needs no opt-out (go-to-k/cdkd#6940): an edge whose dependent is upstream of
+ * a custom resource or a nested stack is not relaxed (`dag-builder.ts`), so
+ * the handler's function is created after the route in every mode, and under
+ * `--no-wait` the invoke also waits for the NAT gateway behind it.
  *
  * Deploy-only. The relaxation has no effect on destroy ordering (CDK route
  * DependsOn doesn't constrain delete-time correctness — Lambda hyperplane
@@ -723,312 +403,6 @@ export const aggressiveVpcParallelOption = new Option(
   '--no-aggressive-vpc-parallel',
   'Disable the default relaxation of CDK-injected VPC route DependsOn (on by default; opt out to keep the strict CDK ordering)'
 );
-
-/**
- * Escape hatch for the pre-flight unsupported-type rejection. Comma-separated
- * (and repeatable) resource types that cdkd will attempt via Cloud Control
- * even though it reports them unsupported (AWS NON_PROVISIONABLE). Shared by
- * `cdkd deploy` and `cdkd destroy` so a stack deployed with the flag can also
- * be destroyed. Per-type (not blanket) so the user explicitly names each type.
- *
- * Format-checks each token against the CFn resource-type shape
- * (`Namespace::Service::Type` / `Custom::Foo`) so a typo like
- * `--allow-unsupported-types AWS::AppMash::Mesh` aborts at parse time
- * instead of silently being added to the allowlist with no effect.
- */
-const RESOURCE_TYPE_FORMAT = /^[A-Z][A-Za-z0-9]+(::[A-Z][A-Za-z0-9]+)+$/;
-
-export function parseAllowUnsupportedTypesToken(
-  value: string,
-  previous: string[] | undefined
-): string[] {
-  const parsed = value
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
-  for (const token of parsed) {
-    if (!RESOURCE_TYPE_FORMAT.test(token)) {
-      throw new Error(
-        `Invalid --allow-unsupported-types value "${token}": expected a CloudFormation resource type like AWS::Service::Type or Custom::Foo.`
-      );
-    }
-  }
-  return [...(previous ?? []), ...parsed];
-}
-
-export const allowUnsupportedTypesOption = new Option(
-  '--allow-unsupported-types <types>',
-  'Comma-separated resource types to attempt via Cloud Control even though cdkd reports ' +
-    'them unsupported (AWS NON_PROVISIONABLE). Escape hatch — Cloud Control will likely ' +
-    'still fail. Example: --allow-unsupported-types AWS::Foo::Bar,AWS::Baz::Qux'
-).argParser(parseAllowUnsupportedTypesToken);
-
-/**
- * Escape hatch for the property-level SDK-unwired pre-flight reject.
- * Comma-separated (and repeatable) `<ResourceType>:<PropertyName>` tokens
- * the user explicitly accepts as left unwritten at deploy time. Per
- * type+property pair (not blanket) so each SDK-unwired property is acknowledged
- * by name.
- *
- * Format-checks each token against `<Namespace>::<Service>::<Type>:<Prop>`
- * with both halves PascalCase, so a typo aborts at parse time instead of
- * being silently added to the allowlist with no effect.
- *
- * The check is Tier-1-only by design (Cloud Control forwards every property
- * to AWS, so there is nothing left unwritten for Tier 2 / Custom). A
- * `Custom::Foo:Bar` token is therefore always a user mistake — it would be
- * added to the allowlist but never consulted at runtime. Reject it at parse
- * time so the user sees the error immediately.
- */
-const RESOURCE_PROPERTY_FORMAT = /^[A-Z][A-Za-z0-9]+(::[A-Z][A-Za-z0-9]+)+:[A-Z][A-Za-z0-9]*$/;
-
-/**
- * The flag the errors below name themselves after.
- *
- * Both spellings share one parser, so the message has to say which one the user
- * typed — quoting the canonical name at someone who typed the deprecated alias
- * sends them looking for a flag they did not use.
- */
-function parseRouteEntries(value: string, previous: string[] | undefined, flag: string): string[] {
-  const parsed = value
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
-  for (const token of parsed) {
-    if (!RESOURCE_PROPERTY_FORMAT.test(token)) {
-      throw new Error(
-        `Invalid ${flag} value "${token}": expected ` +
-          `<ResourceType>:<PropertyName> with PascalCase on both halves ` +
-          `(e.g. AWS::ApiGatewayV2::Api:Body).`
-      );
-    }
-    if (token.startsWith('Custom::')) {
-      throw new Error(
-        `Invalid ${flag} value "${token}": Custom:: ` +
-          `resources are routed through cfn-response and have no SDK-unwired ` +
-          `properties at cdkd, so the flag would have no effect. Use ` +
-          `--allow-unsupported-types for type-level escape hatches instead.`
-      );
-    }
-  }
-  return [...(previous ?? []), ...parsed];
-}
-
-export function parsePreferSdkRouteToken(value: string, previous: string[] | undefined): string[] {
-  return parseRouteEntries(value, previous, '--prefer-sdk-route');
-}
-
-/**
- * Whether the deprecated alias has already warned this process.
- *
- * Commander calls the parser ONCE PER OCCURRENCE, and this flag is repeatable —
- * so without this a user passing it three times gets the deprecation notice
- * three times, which reads as three separate problems.
- */
-let deprecatedAliasWarned = false;
-
-/** Reset between tests; the warning is per-process, not per-parse. */
-export function resetDeprecatedAliasWarning(): void {
-  deprecatedAliasWarned = false;
-}
-
-export function parseAllowUnsupportedPropertiesToken(
-  value: string,
-  previous: string[] | undefined
-): string[] {
-  if (!deprecatedAliasWarned) {
-    deprecatedAliasWarned = true;
-    // STDERR, not the logger: option parsing runs before the logger's verbosity
-    // is resolved, and a deprecation the user cannot see is not a deprecation.
-    process.stderr.write(
-      '--allow-unsupported-properties is deprecated and will be removed in the ' +
-        'first minor release after 2026-12-01; use --prefer-sdk-route, which takes the same ' +
-        '<ResourceType>:<PropertyName> tokens and does the same thing. The old ' +
-        'name reads as the opposite of its behaviour: it does not make the ' +
-        'property reach AWS, it keeps the resource on the SDK provider and ' +
-        'accepts that the value is NOT written.\n'
-    );
-  }
-  return parseRouteEntries(value, previous, '--allow-unsupported-properties');
-}
-
-/**
- * `--prefer-sdk-route` — keep a resource on its SDK provider instead of letting
- * an unwired property auto-route it to Cloud Control (issue
- * [#3000](https://github.com/go-to-k/cdkd/issues/3000)).
- *
- * RENAMED from `--allow-unsupported-properties`, which read as the opposite of
- * what it does and rhymed with `--allow-unsupported-types`, a flag that runs the
- * OTHER way: that one ENABLES a Cloud Control attempt, this one DISABLES the
- * Cloud Control auto-route. Two independent readers took the old name backwards
- * in one session, one of them while writing 44 issue bodies describing it.
- *
- * `prefer`, not a negative or a guarantee, and the reason is mechanical rather
- * than stylistic. The allow set is per `<Type>:<Prop>` while ROUTING is per
- * RESOURCE, so one un-allowed sibling drop on the same resource sends the whole
- * resource to Cloud Control anyway — and Cloud Control then forwards the full
- * map, so the named property reaches AWS after all. A name promising "do not
- * route" would be a promise this flag cannot keep; `prefer` is the one modality
- * that is true in both cases.
- *
- * The help text therefore carries what the name deliberately does not: that the
- * values go UNWRITTEN when the preference is honoured, and that it is ignored
- * when the resource routes to Cloud Control for another reason.
- */
-export const preferSdkRouteOption = new Option(
-  '--prefer-sdk-route <entries>',
-  'Comma-separated <ResourceType>:<PropertyName> tokens to keep on the SDK provider ' +
-    'instead of auto-routing the resource to Cloud Control. The named values are then ' +
-    'NOT written to AWS — the deployed resource is missing the field. Ignored for a ' +
-    'resource that routes to Cloud Control for another reason (a sibling unwired ' +
-    'property, or a sticky cc-api state record), where the values are written after all. ' +
-    'Example: --prefer-sdk-route AWS::ApiGatewayV2::Api:Body'
-).argParser(parsePreferSdkRouteToken);
-
-/**
- * The deprecated spelling. HIDDEN from `--help` so new users meet only the
- * successor, but still parsed so existing scripts keep working; it warns once
- * per process and feeds the SAME option name, so nothing downstream can tell
- * which spelling was used.
- */
-export const allowUnsupportedPropertiesOption = new Option(
-  '--allow-unsupported-properties <entries>',
-  'Deprecated alias for --prefer-sdk-route.'
-)
-  .argParser(parseAllowUnsupportedPropertiesToken)
-  .hideHelp();
-
-/**
- * Issue [#615] — `--recreate-via-cc-api <LogicalId>` (repeatable). Each
- * named resource is destroyed + recreated this deploy via Cloud Control
- * API regardless of whether the existing state stamps it `sdk` or has
- * no `provisionedBy` field (legacy). The new physical id stamps
- * `provisionedBy: 'cc-api'` so all subsequent ops route via CC (sticky).
- *
- * Mirrors `--allow-unsupported-properties` per-resource explicit naming
- * (one flag-instance per logical id), but the argument is a single
- * logical id (no comma split — `MyLambda,Other` would be ambiguous
- * since logical ids do not embed commas anyway).
- *
- * Format-checks each logical id against CFn's `Logical IDs are
- * alphanumeric (A-Z, a-z, 0-9)` rule. A typo aborts at parse time so
- * an unmatched id is surfaced immediately rather than silently
- * skipped at deploy time.
- */
-const LOGICAL_ID_FORMAT = /^[A-Za-z][A-Za-z0-9]{0,254}$/;
-
-export function parseRecreateViaCcApiToken(
-  value: string,
-  previous: string[] | undefined
-): string[] {
-  const token = value.trim();
-  if (!LOGICAL_ID_FORMAT.test(token)) {
-    throw new Error(
-      `Invalid --recreate-via-cc-api value "${value}": expected a CloudFormation ` +
-        `logical id (alphanumeric, starts with a letter, max 255 chars). One ` +
-        `--recreate-via-cc-api flag per resource — repeat the flag for additional ` +
-        `targets.`
-    );
-  }
-  return [...(previous ?? []), token];
-}
-
-export const recreateViaCcApiOption = new Option(
-  '--recreate-via-cc-api <logicalId>',
-  'Destroy + recreate the named resource (by CloudFormation logical id) via ' +
-    'Cloud Control API in this deploy, so a top-level CFn property the SDK ' +
-    'provider does not write reaches AWS via CC. Repeatable — pass the flag once ' +
-    'per resource. Per-resource opt-in (no bulk / no per-stack shortcut) so the ' +
-    'destroy-and-recreate cost is acknowledged for each target. Stateful resource ' +
-    'types (RDS, DynamoDB, S3, EFS, ...) refuse unless --force-stateful-recreation ' +
-    'is ALSO passed (two-flag protection). Cannot be combined with ' +
-    '--prefer-sdk-route on the same resource type and property. Refused, with ' +
-    'no bypass, for a type Cloud Control cannot create (NON_PROVISIONABLE).'
-).argParser(parseRecreateViaCcApiToken);
-
-/**
- * Issue [#651] — `--recreate-via-sdk-provider <LogicalId>` is the reverse
- * direction of `--recreate-via-cc-api`. Once a resource is sticky on
- * `provisionedBy: 'cc-api'` (e.g. after a #615 SDK→CC migration, or
- * because cdkd auto-routed it via the #614 default-on Cloud Control
- * fallback on a fresh deploy), subsequent SDK Provider backfills
- * (issue #609) do NOT auto-migrate it back — sticky semantics avoid
- * SDK↔CC ping-pong on every backfill release. This flag is the
- * user-initiated CC → SDK migration: destroy + recreate the named
- * resource so the new copy is `provisionedBy: 'sdk'`.
- *
- * Symmetric to `--recreate-via-cc-api`: same per-resource explicit
- * opt-in, same destroy-then-create ordering, same stateful guard,
- * same multi-region refusal, same `Continue? (y/N)` interactive prompt.
- */
-export function parseRecreateViaSdkProviderToken(
-  value: string,
-  previous: string[] | undefined
-): string[] {
-  const token = value.trim();
-  if (!LOGICAL_ID_FORMAT.test(token)) {
-    throw new Error(
-      `Invalid --recreate-via-sdk-provider value "${value}": expected a CloudFormation ` +
-        `logical id (alphanumeric, starts with a letter, max 255 chars). One ` +
-        `--recreate-via-sdk-provider flag per resource — repeat the flag for additional ` +
-        `targets.`
-    );
-  }
-  return [...(previous ?? []), token];
-}
-
-/**
- * Issue [#2719] — `--pin-cc-api <logicalId>` keeps a named resource on the
- * Cloud Control route for this deploy, suppressing the `'sdk-coverage'`
- * sticky-exemption that would otherwise return it to its SDK provider.
- *
- * The lightweight counterpart to `--recreate-via-cc-api`: that one forces the
- * CC layer by DESTROYING and recreating the resource, which is not something a
- * user can do to a stateful resource just to decline a routing change. This
- * one changes only which provider runs the update.
- *
- * Deliberately per-deploy rather than a state field. A persisted pin would be
- * a v10 schema bump plus its migration integ, and nothing has yet shown a user
- * needing the pin to survive a deploy they did not pass it on -- the flip is
- * conditioned on the resource's own coverage, so the case it guards against is
- * "I disagree with this specific deploy's routing", not a standing preference.
- *
- * It does NOT override a `'cc-broken'` exemption: honoring it there would pin
- * the resource to a handler that cannot manage it, which is the bug those
- * entries exist to escape.
- */
-export function parsePinCcApiToken(value: string, previous: string[] | undefined): string[] {
-  const token = value.trim();
-  if (!LOGICAL_ID_FORMAT.test(token)) {
-    throw new Error(
-      `Invalid --pin-cc-api value "${value}": expected a CloudFormation logical id ` +
-        `(alphanumeric, starts with a letter, max 255 chars). One --pin-cc-api flag per ` +
-        `resource — repeat the flag for additional targets.`
-    );
-  }
-  return [...(previous ?? []), token];
-}
-
-export const pinCcApiOption = new Option(
-  '--pin-cc-api <logicalId>',
-  'Keep the named resource (by CloudFormation logical id) on the Cloud Control ' +
-    'route in this deploy, declining the automatic return to the SDK Provider ' +
-    'that a type-level sdk-coverage exemption would otherwise apply to a resource ' +
-    'recorded as provisionedBy: cc-api. Repeatable — pass the flag once per ' +
-    'resource. Has no effect on a resource already on the SDK path, and does not ' +
-    'override an exemption admitted because Cloud Control cannot manage the type.'
-).argParser(parsePinCcApiToken);
-
-export const recreateViaSdkProviderOption = new Option(
-  '--recreate-via-sdk-provider <logicalId>',
-  'Destroy + recreate the named resource (by CloudFormation logical id) via ' +
-    "cdkd's SDK Provider in this deploy, so a resource currently sticky on " +
-    'provisionedBy: cc-api flips back to provisionedBy: sdk. Used after a ' +
-    'release adds SDK coverage for a type the user originally needed CC ' +
-    'for (e.g. Lambda LoggingConfig). Repeatable — pass the flag once per resource. ' +
-    'Per-resource opt-in. Stateful resource types refuse unless ' +
-    '--force-stateful-recreation is ALSO passed.'
-).argParser(parseRecreateViaSdkProviderToken);
 
 /**
  * Issue [#615] — `--force-stateful-recreation` (boolean) confirms a
@@ -1204,25 +578,41 @@ export const annotationMessageOptions = [
   ).default(false),
 ];
 
+/**
+ * `-e, --exclusively`, shared by `cdkd deploy` and `cdkd destroy` (CDK CLI
+ * parity). Selection is widened along the cloud assembly's stack dependencies
+ * by default: deploy adds the stacks a selected stack DEPENDS ON (upstream),
+ * destroy adds the stacks that depend ON a selected stack (downstream,
+ * go-to-k/cdkd#6115). The flag keeps the selection to the named stacks.
+ */
+export function exclusivelyOption(command: 'deploy' | 'destroy'): Option {
+  return new Option(
+    '-e, --exclusively',
+    command === 'deploy'
+      ? 'Only deploy requested stacks, do not include dependencies'
+      : 'Only destroy requested stacks, do not include the stacks that depend on them'
+  ).default(false);
+}
+
 export const deployOptions = [
   // go-to-k/cdkd#5242: measured on 48 independent resources, Cloud Control
   // route: the resource DAG took 103s at 10, 68s at 20, and 72s at 30, where
   // Cloud Control began answering with retryable failures.
   new Option('--concurrency <number>', 'Maximum concurrent resource operations')
     .default(20)
-    .argParser((value) => parseInt(value, 10)),
+    .argParser(parsePositiveIntegerOption),
   new Option('--stack-concurrency <number>', 'Maximum concurrent stack deployments')
     .default(4)
-    .argParser((value) => parseInt(value, 10)),
+    .argParser(parsePositiveIntegerOption),
   new Option(
     '--asset-publish-concurrency <number>',
     'Maximum concurrent asset publish operations (S3 uploads + ECR push)'
   )
     .default(8)
-    .argParser((value) => parseInt(value, 10)),
+    .argParser(parsePositiveIntegerOption),
   new Option('--image-build-concurrency <number>', 'Maximum concurrent Docker image builds')
     .default(4)
-    .argParser((value) => parseInt(value, 10)),
+    .argParser(parsePositiveIntegerOption),
   new Option('--dry-run', 'Show changes without applying').default(false),
   new Option('--skip-assets', 'Skip asset publishing').default(false),
   new Option('--no-rollback', 'Skip rollback on deployment failure'),
@@ -1245,6 +635,23 @@ export const deployOptions = [
       'rich drift detection — falls back to comparing against template ' +
       'properties (the pre-v3 behavior).'
   ),
+  // go-to-k/cdkd#6437: a flag PAIR with NO default, so Commander leaves
+  // `updatePolicy` undefined when neither is passed and
+  // `resolveUpdatePolicy` can fall through to cdk.json. Neither = skip today;
+  // the v1 release (go-to-k/cdkd#6443) flips that default to honor and keeps
+  // both flags, so no script passing either one breaks.
+  new Option(
+    '--update-policy',
+    "Honor the template's UpdatePolicy attributes cdkd supports " +
+      '(the Auto Scaling group policies: AutoScalingScheduledAction, AutoScalingRollingUpdate, ' +
+      'AutoScalingInstanceRefresh, AutoScalingReplacingUpdate). ' +
+      'Skipped by default. Per-app: cdk.json context.cdkd.updatePolicy: true.'
+  ),
+  new Option(
+    '--no-update-policy',
+    'Skip UpdatePolicy attributes (the default). Overrules ' +
+      'cdk.json context.cdkd.updatePolicy: true.'
+  ),
   new Option(
     '--prefix-user-supplied-names',
     'Opt in to LEGACY behavior: prepend the stack name to physical names the ' +
@@ -1255,8 +662,8 @@ export const deployOptions = [
       'Pattern B providers (IAM Role / User / Group / InstanceProfile / ManagedPolicy / ELBv2 ' +
       'LoadBalancer / TargetGroup). Enable via this flag, ' +
       'CDKD_PREFIX_USER_SUPPLIED_NAMES=true, or ' +
-      'cdk.json context.cdkd.prefixUserSuppliedNames=true. Applies to ' +
-      '`cdkd deploy` only.'
+      'cdk.json context.cdkd.prefixUserSuppliedNames=true. `cdkd diff` takes ' +
+      'the same flag to preview it.'
   ).default(false),
   // Note: the deprecated `--no-prefix-user-supplied-names` flag is NOT
   // declared as a separate Option. Commander's automatic `--no-X`
@@ -1272,10 +679,7 @@ export const deployOptions = [
   noWaitOption,
   fullWaitOption,
   aggressiveVpcParallelOption,
-  new Option(
-    '-e, --exclusively',
-    'Only deploy requested stacks, do not include dependencies'
-  ).default(false),
+  exclusivelyOption('deploy'),
   allowUnsupportedTypesOption,
   preferSdkRouteOption,
   allowUnsupportedPropertiesOption,
@@ -1284,6 +688,7 @@ export const deployOptions = [
   pinCcApiOption,
   forceStatefulRecreationOption,
   replaceOption,
+  replaceResourceOption,
   useCdkBootstrapAssetsOption,
   strictGetattOption,
   noCfnFallbackOption,
@@ -1292,198 +697,35 @@ export const deployOptions = [
 ];
 
 /**
+ * Commander `argParser` for a REPEATABLE single-value option: each flag takes
+ * ONE value, appended to the earlier ones. A variadic `<value...>` would
+ * swallow the stack name that follows it (`-c k=v MyStack`), where the AWS
+ * CDK CLI declares these options `nargs: 1` (go-to-k/cdkd#6905).
+ */
+export function collectRepeated(value: string, previous: string[] | undefined): string[] {
+  return [...(previous ?? []), value];
+}
+
+/**
  * Context options
  *
- * -c / --context can be specified multiple times to pass context key=value pairs
+ * -c / --context can be specified multiple times to pass context key=value pairs,
+ * one per flag (go-to-k/cdkd#6905).
+ * `--lookups` / `--no-lookups` ride along because every command that takes
+ * `-c` synthesizes the app (go-to-k/cdkd#6883). Unset leaves `lookups`
+ * undefined, which the synthesizer reads as on.
  */
 export const contextOptions = [
   new Option(
-    '-c, --context <key=value...>',
+    '-c, --context <key=value>',
     'Set context values (can be specified multiple times)'
+  ).argParser(collectRepeated),
+  new Option('--lookups', 'Perform context lookups (the default)'),
+  new Option(
+    '--no-lookups',
+    'Do not perform context lookups: synthesis fails if context lookups need to be performed'
   ),
 ];
-
-/**
- * Per-Lambda + global `--assume-role` parser used by `cdkd local
- * start-api` (D8.2). Mirrors the `--resource-timeout` parser shape:
- * each invocation is either a bare ARN (sets / overwrites the global
- * default) or `<LogicalId>=<arn>` (per-Lambda override). Per-Lambda
- * always wins over global; global is the fallback when no per-Lambda
- * entry exists.
- */
-export interface AssumeRoleOption {
-  /** Global ARN — last bare-arn token wins. */
-  globalArn?: string;
-  /** Per-Lambda override map (`LogicalId` -> ARN). */
-  perLambda: Record<string, string>;
-  /**
-   * Issue #256 Option 1 - `--assume-role-auto` means auto-resolve EACH
-   * routed Lambda's own execution role per-Lambda. Mutually exclusive
-   * with `globalArn`; the per-Lambda map still wins for the named
-   * Lambda. Set by normalizeStartApiAssumeRole from the separate
-   * `--assume-role-auto` boolean flag - never set directly by
-   * parseAssumeRoleToken.
-   */
-  bareAutoResolve?: boolean;
-}
-
-/**
- * Argparse for the repeatable `--assume-role` flag.
- *
- * Validates that:
- *   - bare values look like an IAM role ARN;
- *   - `<LogicalId>=<arn>` left-hand sides look like a CFn logical ID
- *     (alphanumeric, no separators);
- *   - the right-hand side ARN is well-shaped.
- *
- * Both ARN forms are checked by `isIamRoleArn` (`src/utils/role-arn.ts`), the
- * one predicate every `AssumeRoleCommand` send site also enforces (issue
- * [#2348](https://github.com/go-to-k/cdkd/issues/2348)). This file used to own a
- * START-anchored `/^arn:[^:]+:iam::\d+:role\//`, which passed anything after
- * `role/` — an ESC, a newline, or megabytes. Both forms are `.trim()`med before
- * the check: the `LogicalId=<arn>` form always was, and the bare form now is
- * too, because the anchored pattern would otherwise start refusing a
- * copy-pasted ARN with trailing whitespace.
- */
-export function parseAssumeRoleToken(
-  raw: string,
-  previous: AssumeRoleOption | undefined
-): AssumeRoleOption {
-  // Null-prototype map (issue #2348 security review): `constructor` /
-  // `toString` are legal CloudFormation logical ids, and a plain `{}` answered
-  // them with an inherited FUNCTION in `effectiveAssumeRoleArn`.
-  const acc: AssumeRoleOption = previous ?? { perLambda: nullPrototypeRecord<string>() };
-  if (!acc.perLambda) acc.perLambda = nullPrototypeRecord<string>();
-
-  // Every render below is ARGV — the most untrusted text cdkd handles — and all
-  // three are REFUSALS, so the value reaching them is by construction one no
-  // shape test accepted (issue go-to-k/cdkd#3397, the same argument issue
-  // [#3377](https://github.com/go-to-k/cdkd/issues/3377) made about
-  // `writeProfileCredentialsFile` interpolating the name it was refusing).
-  // `shownRaw` is bound once so the three cannot drift.
-  //
-  // ALL THREE, not just the ARN-shaped one: `raw` and `logicalId` are the same
-  // argv with different substrings taken, so sanitizing the operand that
-  // happens to be called `arn` and leaving its neighbours raw would be the
-  // "guard defeated by its own neighbour" shape on one line.
-  //
-  // Each goes through `quotedArgv`, never inside a hand-written `"..."`
-  // (go-to-k/cdkd#3950): `displayIdent`'s JSON boundary does not survive a
-  // quote around it, so a `"` in the argv closed cdkd's, and `$( )` or a
-  // backtick runs inside double quotes regardless when the sentence is pasted.
-  const shownRaw = quotedArgv(raw, ROLE_ARN_MAX_CODE_POINTS);
-  // A value that STARTS as an ARN is the bare form even when it contains `=`:
-  // IAM role names allow `=` (`role/a=b`), and a logical id can never start
-  // with `arn:` (no `:` in one), so the two forms cannot be confused.
-  const eqIndex = raw.trim().startsWith('arn:') ? -1 : raw.indexOf('=');
-  if (eqIndex === -1) {
-    const bare = raw.trim();
-    if (!isIamRoleArn(bare)) {
-      throw new Error(
-        `Invalid --assume-role value ${shownRaw}: expected an IAM role ARN like arn:aws:iam::123456789012:role/MyRole, or LogicalId='<arn>'.`
-      );
-    }
-    acc.globalArn = bare;
-    return acc;
-  }
-
-  const logicalId = raw.substring(0, eqIndex).trim();
-  const arn = raw.substring(eqIndex + 1).trim();
-  if (!/^[A-Za-z][A-Za-z0-9]*$/.test(logicalId)) {
-    throw new Error(
-      `Invalid --assume-role value ${shownRaw}: left-hand side ${quotedArgv(logicalId)} must be a CloudFormation logical ID (alphanumeric, leading letter).`
-    );
-  }
-  if (!isIamRoleArn(arn)) {
-    throw new Error(
-      `Invalid --assume-role value ${shownRaw}: right-hand side ${quotedArgv(arn, ROLE_ARN_MAX_CODE_POINTS)} must be an IAM role ARN like arn:aws:iam::123456789012:role/MyRole.`
-    );
-  }
-  acc.perLambda[logicalId] = arn;
-  return acc;
-}
-
-/**
- * An `--assume-role` operand for its refusal: `"value"` when it has no
- * whitespace and `displayIdent` renders it unchanged, which prints the parse
- * refusals' operands exactly as before (the auto-resolve refusal's global ARN,
- * bare before, is now quoted), and otherwise
- * `shellBoundedDisplay` over that render (go-to-k/cdkd#3950). The operator
- * needs the value to correct it, so it is shown shell-quoted rather than
- * described, the way the resolver shows a refused `Fn::GetStackOutput`
- * `RoleArn`. `shellBoundedDisplay` itself describes a render holding a clause
- * break (a tab or a cut marker included), and quotes `'<unrenderable>'`.
- */
-function quotedArgv(value: string, maxCodePoints?: number): string {
-  const shown = displayIdent(value, maxCodePoints === undefined ? undefined : { maxCodePoints });
-  // Whitespace FIRST: a value that IS `displayIdent`'s own cut output is then
-  // refused without resting on the marker's tail digest, the only thing
-  // keeping the round-trip from admitting it (go-to-k/cdkd#4002).
-  return !/\s/.test(value) && shown === value ? `"${value}"` : shellBoundedDisplay(shown);
-}
-
-/**
- * Compose `--assume-role` (value-form accumulator) and the separate
- * `--assume-role-auto` boolean flag into the in-process
- * representation `cdkd local start-api` consumes downstream.
- *
- *   - both unset -> `undefined` (pass dev creds through)
- *   - only `--assume-role-auto` -> `{ perLambda: {}, bareAutoResolve: true }`
- *     (per-Lambda auto-resolve for every routed Lambda)
- *   - only `--assume-role` -> the value-form accumulator (global ARN
- *     and/or per-Lambda map) as-is
- *   - both -> accumulator with `bareAutoResolve = true` overlaid;
- *     the per-Lambda map still wins for named Lambdas, auto-resolve
- *     fills in for every Lambda the map does NOT name
- *
- * Enforces the mutual-exclusion guard: `--assume-role-auto` and a
- * global ARN (`--assume-role <arn>`) both occupy the "default for
- * every other Lambda" slot, so the combination is ambiguous and
- * rejected at boot with a clear error. The per-Lambda map IS
- * compatible with either side.
- */
-export function normalizeStartApiAssumeRole(
-  raw: AssumeRoleOption | undefined,
-  autoResolve: boolean
-): AssumeRoleOption | undefined {
-  if (raw === undefined) {
-    return autoResolve
-      ? { perLambda: nullPrototypeRecord<string>(), bareAutoResolve: true }
-      : undefined;
-  }
-  if (autoResolve && raw.globalArn) {
-    throw new Error(
-      // `globalArn` CLEARED `isIamRoleArn` (issue #2348), which bounds it to
-      // printable ASCII of at most 2048 characters, yet `role/[!-~]+` still
-      // admits `$`, `(`, a backtick and `"`. So it goes through `quotedArgv`,
-      // like the refusals above (go-to-k/cdkd#3950): a JSON render beside
-      // `--assume-role` would let a pasted `$( )` run.
-      `--assume-role-auto auto-resolves EACH routed Lambda's own execution role, ` +
-        `but --assume-role ${quotedArgv(raw.globalArn, ROLE_ARN_MAX_CODE_POINTS)} also names a single global default. ` +
-        `These are mutually exclusive on the global slot. Either drop the global ARN ` +
-        `to keep --assume-role-auto for every Lambda, or drop --assume-role-auto to keep the global default. ` +
-        `Per-Lambda overrides (--assume-role '<LogicalId>'='<arn>') are compatible with either side.`
-    );
-  }
-  if (autoResolve) raw.bareAutoResolve = true;
-  return raw;
-}
-
-/**
- * Resolve the effective IAM role ARN for a given Lambda. Per-Lambda
- * override wins; otherwise the global default; otherwise `undefined`
- * (no role to assume — pass developer creds through).
- */
-export function effectiveAssumeRoleArn(
-  logicalId: string,
-  opt: AssumeRoleOption | undefined
-): string | undefined {
-  if (!opt) return undefined;
-  // OWN keys only, whatever prototype the map was built with.
-  const perLambda = opt.perLambda;
-  if (perLambda && Object.hasOwn(perLambda, logicalId)) return perLambda[logicalId];
-  return opt.globalArn;
-}
 
 /**
  * Destroy options
@@ -1539,3 +781,53 @@ export const skipFinalSnapshotOption = new Option(
     'DeletionPolicy; a reverse-replacement delete of the NEW resource keeps its own ' +
     'bounded UpdateReplacePolicy behavior and is unaffected.'
 ).default(false);
+
+/**
+ * `--no-local-custom-resources` (go-to-k/cdkd#6206). Under `--aws-emulator`, a
+ * custom resource's `ServiceToken` function runs in the official Lambda
+ * runtime image on this machine by default (`src/local/custom-resource-runtime.ts`);
+ * this flag sends the event to the emulator's own runtime instead. A no-op
+ * without `--aws-emulator`. Attached to every command that can invoke a custom
+ * resource: `cdkd deploy`, `cdkd destroy`, `cdkd state destroy`, `cdkd rollback`.
+ */
+export const noLocalCustomResourcesOption = new Option(
+  '--no-local-custom-resources',
+  "Under --aws-emulator, invoke custom resource functions in AWS Emulator's own Lambda runtime " +
+    'instead of running them locally in the official Lambda runtime image (Docker). A no-op ' +
+    'without --aws-emulator.'
+);
+
+/**
+ * go-to-k/cdkd#6437: `cdkd diff`'s twin of deploy's pair, so the preview
+ * shows the replacement an `AutoScalingReplacingUpdate` makes under
+ * `cdkd deploy --update-policy`. No default, as on deploy, so passing
+ * neither leaves `updatePolicy` undefined and `resolveUpdatePolicy` falls
+ * through to `cdk.json context.cdkd.updatePolicy`.
+ */
+/**
+ * go-to-k/cdkd#7316: `cdkd diff` previews the naming `cdkd deploy` applies,
+ * resolved the same way (`resolveSkipPrefix`), so a stack last deployed with
+ * the legacy prefix shows the renames the default deploy makes.
+ */
+export const diffPrefixUserSuppliedNamesOption = new Option(
+  '--prefix-user-supplied-names',
+  'Preview deploy --prefix-user-supplied-names: keep the legacy stack-name prefix on ' +
+    'user-supplied physical names. Without it, a resource an earlier deploy named with ' +
+    'the prefix shows as the replacement the default deploy makes when it updates it. ' +
+    'Enable via this flag, CDKD_PREFIX_USER_SUPPLIED_NAMES=true, or ' +
+    'cdk.json context.cdkd.prefixUserSuppliedNames=true.'
+).default(false);
+
+export const diffUpdatePolicyOptions: readonly Option[] = [
+  new Option(
+    '--update-policy',
+    "Preview the template's UpdatePolicy attributes as deploy --update-policy honors them " +
+      '(an AutoScalingReplacingUpdate shows as a replacement). ' +
+      'Per-app: cdk.json context.cdkd.updatePolicy: true.'
+  ),
+  new Option(
+    '--no-update-policy',
+    'Preview without UpdatePolicy attributes (the default). Overrules ' +
+      'cdk.json context.cdkd.updatePolicy: true.'
+  ),
+];

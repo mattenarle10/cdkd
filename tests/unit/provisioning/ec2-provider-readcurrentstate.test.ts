@@ -27,7 +27,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -443,7 +443,7 @@ describe('EC2Provider.readCurrentState', () => {
       ]);
     });
 
-    it('filters AWS auto-default egress when state did not template SecurityGroupEgress', async () => {
+    it('reads back AWS auto-default egress when state did not template SecurityGroupEgress (#6761)', async () => {
       mockSend.mockResolvedValueOnce({
         SecurityGroups: [
           {
@@ -466,9 +466,10 @@ describe('EC2Provider.readCurrentState', () => {
         'AWS::EC2::SecurityGroup'
       ));
 
-      // Default egress filtered out — emit empty array placeholder so
-      // observedProperties still has the key for future drift detection.
-      expect(result?.['SecurityGroupEgress']).toEqual([]);
+      // go-to-k/cdkd#6761: the default rule is the group's configuration
+      // (CloudFormation's group carries it too), so the baseline records it and
+      // an out-of-band revoke of it reads as drift.
+      expect(result?.['SecurityGroupEgress']).toEqual([{ IpProtocol: '-1', CidrIp: '0.0.0.0/0' }]);
     });
 
     it('keeps AWS auto-default egress when state DID template egress (state owns the list)', async () => {
@@ -494,10 +495,8 @@ describe('EC2Provider.readCurrentState', () => {
         { SecurityGroupEgress: [{ IpProtocol: '-1', CidrIp: '0.0.0.0/0' }] }
       ));
 
-      // State templated egress — even if the rule shape matches the
-      // AWS-default tuple, surface it as-is. The filter only fires on
-      // state-undefined to avoid stripping a user-defined rule that
-      // happens to match the default.
+      // State templated egress — a rule matching the AWS-default tuple is
+      // surfaced as-is, as it is on an undeclared list (#6761).
       expect(result?.['SecurityGroupEgress']).toEqual([{ IpProtocol: '-1', CidrIp: '0.0.0.0/0' }]);
     });
 
@@ -614,6 +613,12 @@ describe('EC2Provider.readCurrentState', () => {
   });
 
   describe('AWS::EC2::Instance', () => {
+    // The per-property reads a case does not shape answer `{}` (#6759: a
+    // failed one now rejects the read).
+    beforeEach(() => {
+      mockSend.mockResolvedValue({});
+    });
+
     it('returns top-level fields with always-emit placeholders for running instance with no EBS volumes', async () => {
       mockSend.mockResolvedValueOnce({
         Reservations: [
@@ -816,7 +821,7 @@ describe('EC2Provider.readCurrentState', () => {
       ]);
     });
 
-    it('falls back to DeleteOnTermination-only on DescribeVolumes failure (best-effort)', async () => {
+    it('rejects on a DescribeVolumes failure other than its not-found (#6759)', async () => {
       mockSend
         .mockResolvedValueOnce({
           Reservations: [
@@ -838,11 +843,39 @@ describe('EC2Provider.readCurrentState', () => {
         })
         .mockRejectedValueOnce(new Error('UnauthorizedOperation: ec2:DescribeVolumes'));
 
+      await expect(
+        provider.readCurrentState('i-1', 'Logical', 'AWS::EC2::Instance')
+      ).rejects.toThrow('UnauthorizedOperation');
+    });
+
+    it('falls back to DeleteOnTermination-only when a volume is gone (InvalidVolume.NotFound)', async () => {
+      mockSend
+        .mockResolvedValueOnce({
+          Reservations: [
+            {
+              Instances: [
+                {
+                  InstanceId: 'i-1',
+                  State: { Name: 'running' },
+                  BlockDeviceMappings: [
+                    {
+                      DeviceName: '/dev/sda1',
+                      Ebs: { VolumeId: 'vol-aaa', DeleteOnTermination: true },
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        })
+        .mockRejectedValueOnce(
+          Object.assign(new Error('vol-aaa does not exist'), { name: 'InvalidVolume.NotFound' })
+        );
+
       const result = bagOf(await provider.readCurrentState('i-1', 'Logical', 'AWS::EC2::Instance'));
 
       // Volume-side fields absent — the partial shape (DeleteOnTermination
-      // only) is still surfaced. Better than nothing for users without
-      // ec2:DescribeVolumes permission.
+      // only) is still surfaced.
       expect(result?.['BlockDeviceMappings']).toEqual([
         {
           DeviceName: '/dev/sda1',
@@ -895,7 +928,7 @@ describe('EC2Provider.readCurrentState', () => {
       expect(result?.['DisableApiTermination']).toBe(true);
     });
 
-    it('omits DisableApiTermination when DescribeInstanceAttribute fails (best-effort)', async () => {
+    it('rejects when DescribeInstanceAttribute fails with anything but the instance not-found (#6759)', async () => {
       mockSend
         .mockResolvedValueOnce({
           Reservations: [
@@ -911,8 +944,9 @@ describe('EC2Provider.readCurrentState', () => {
         })
         .mockRejectedValueOnce(new Error('UnauthorizedOperation: ec2:DescribeInstanceAttribute'));
 
-      const result = bagOf(await provider.readCurrentState('i-1', 'Logical', 'AWS::EC2::Instance'));
-      expect(result?.['DisableApiTermination']).toBeUndefined();
+      await expect(
+        provider.readCurrentState('i-1', 'Logical', 'AWS::EC2::Instance')
+      ).rejects.toThrow('UnauthorizedOperation');
     });
 
     it('surfaces EbsOptimized when DescribeInstances reports it (#609)', async () => {
@@ -962,12 +996,12 @@ describe('EC2Provider.readCurrentState', () => {
 
     it('surfaces CreditSpecification as { CPUCredits } via DescribeInstanceCreditSpecifications (#609)', async () => {
       // 1: DescribeInstances. 2: DescribeInstanceAttribute (disableApiTermination,
-      // rejected -> omitted). 3: DescribeInstanceCreditSpecifications.
+      // no value -> omitted). 3: DescribeInstanceCreditSpecifications.
       mockSend
         .mockResolvedValueOnce({
           Reservations: [{ Instances: [{ InstanceId: 'i-1', State: { Name: 'running' } }] }],
         })
-        .mockRejectedValueOnce(new Error('skip disableApiTermination'))
+        .mockResolvedValueOnce({})
         .mockResolvedValueOnce({
           InstanceCreditSpecifications: [{ InstanceId: 'i-1', CpuCredits: 'unlimited' }],
         });
@@ -976,13 +1010,17 @@ describe('EC2Provider.readCurrentState', () => {
       expect(result?.['CreditSpecification']).toEqual({ CPUCredits: 'unlimited' });
     });
 
-    it('omits CreditSpecification when the API fails (non-burstable family, best-effort) (#609)', async () => {
+    it('omits CreditSpecification when EC2 answers UnsupportedOperation (#609, #6759)', async () => {
       mockSend
         .mockResolvedValueOnce({
           Reservations: [{ Instances: [{ InstanceId: 'i-1', State: { Name: 'running' } }] }],
         })
-        .mockRejectedValueOnce(new Error('skip disableApiTermination'))
-        .mockRejectedValueOnce(new Error('not a burstable instance'));
+        .mockResolvedValueOnce({})
+        .mockRejectedValueOnce(
+          Object.assign(new Error('not available for this instance'), {
+            name: 'UnsupportedOperation',
+          })
+        );
 
       const result = bagOf(await provider.readCurrentState('i-1', 'Logical', 'AWS::EC2::Instance'));
       expect(result?.['CreditSpecification']).toBeUndefined();
@@ -1118,6 +1156,42 @@ describe('EC2Provider.readCurrentState', () => {
       );
       expect(result).toBe(RESOURCE_NOT_FOUND);
     });
+
+    // go-to-k/cdkd#6854: a propagated or local route at the destination is
+    // not this route.
+    it.each([
+      ['a VGW-propagated route', 'EnableVgwRoutePropagation', { GatewayId: 'vgw-1' }],
+      ["the table's local route", 'CreateRouteTable', { GatewayId: 'local' }],
+    ])('reads %s at the destination as the route gone', async (_label, origin, target) => {
+      mockSend.mockResolvedValueOnce({
+        RouteTables: [
+          {
+            RouteTableId: 'rtb-1',
+            Routes: [{ DestinationCidrBlock: '10.1.0.0/16', Origin: origin, State: 'active', ...target }],
+          },
+        ],
+      });
+      expect(
+        await provider.readCurrentState('rtb-1|10.1.0.0/16', 'Logical', 'AWS::EC2::Route')
+      ).toBe(RESOURCE_NOT_FOUND);
+    });
+
+    it('reads the CreateRoute route when a propagated one shares its destination', async () => {
+      mockSend.mockResolvedValueOnce({
+        RouteTables: [
+          {
+            RouteTableId: 'rtb-1',
+            Routes: [
+              { DestinationCidrBlock: '10.1.0.0/16', GatewayId: 'vgw-2', Origin: 'EnableVgwRoutePropagation' },
+              { DestinationCidrBlock: '10.1.0.0/16', GatewayId: 'vgw-1', Origin: 'CreateRoute' },
+            ],
+          },
+        ],
+      });
+      expect(
+        bagOf(await provider.readCurrentState('rtb-1|10.1.0.0/16', 'Logical', 'AWS::EC2::Route'))
+      ).toEqual({ RouteTableId: 'rtb-1', DestinationCidrBlock: '10.1.0.0/16', GatewayId: 'vgw-1' });
+    });
   });
 
   describe('AWS::EC2::SubnetRouteTableAssociation', () => {
@@ -1158,6 +1232,39 @@ describe('EC2Provider.readCurrentState', () => {
   });
 
   describe('AWS::EC2::SecurityGroupIngress (standalone)', () => {
+    // go-to-k/cdkd#6854: EC2 stores 192.168.5.5/16 as 192.168.0.0/16, so the
+    // record's host-bit spelling pairs with that rule and reads back as written;
+    // a rule on another network does not.
+    it('pairs a host-bit CIDR record with the network AWS stores, in the record spelling', async () => {
+      const sg = {
+        SecurityGroups: [
+          {
+            GroupId: 'sg-1',
+            IpPermissions: [
+              {
+                IpProtocol: 'tcp',
+                FromPort: 80,
+                ToPort: 80,
+                IpRanges: [{ CidrIp: '10.0.0.0/8' }, { CidrIp: '192.168.0.0/16' }],
+              },
+            ],
+          },
+        ],
+      };
+      const state = { GroupId: 'sg-1', IpProtocol: 'tcp', FromPort: 80, ToPort: 80, CidrIp: '192.168.5.5/16' };
+      mockSend.mockResolvedValueOnce(sg);
+      expect(
+        bagOf(await provider.readCurrentState('sg-1|tcp|80|80', 'Logical', 'AWS::EC2::SecurityGroupIngress', state))
+      ).toEqual(state);
+      mockSend.mockResolvedValueOnce(sg);
+      expect(
+        await provider.readCurrentState('sg-1|tcp|80|80', 'Logical', 'AWS::EC2::SecurityGroupIngress', {
+          ...state,
+          CidrIp: '192.169.0.0/16',
+        })
+      ).toBeUndefined();
+    });
+
     it('finds the matching rule by full state signature when multiple AWS rules share the (group, protocol, ports) tuple', async () => {
       mockSend.mockResolvedValueOnce({
         SecurityGroups: [
@@ -1431,6 +1538,13 @@ describe('EC2Provider.readCurrentState', () => {
     });
 
     describe('the identity fallback (go-to-k/cdkd#4447)', () => {
+      // go-to-k/cdkd#6641 reads a record holding its id by that id first
+      // (`tests/unit/provisioning/ec2-sg-rule-by-id-6641.test.ts`); this
+      // fallback answers when the group's rule listing cannot be read whole
+      // (more pages than cdkd reads), the by-id call still answering.
+      beforeEach(() => {
+        vi.spyOn(provider, 'listGroupRules').mockResolvedValue(undefined);
+      });
       const ID = 'sgr-0a1b2c3d4e5f60718';
       const TYPE = 'AWS::EC2::SecurityGroupIngress';
       const PHYS = 'sg-1|tcp|443|443';
@@ -1496,6 +1610,29 @@ describe('EC2Provider.readCurrentState', () => {
         });
       });
 
+      // go-to-k/cdkd#6854: EC2 stores 10.0.5.5/16 as 10.0.0.0/16, so a host-bit
+      // record pairs by identity and reads back in its own spelling.
+      it('returns a host-bit record in its own CIDR spelling, the Description edit still drift', async () => {
+        mockSend.mockResolvedValueOnce(edited).mockResolvedValueOnce(byId());
+
+        const result = await provider.readCurrentState(
+          PHYS,
+          'Logical',
+          TYPE,
+          { ...declared, CidrIp: '10.0.5.5/16' },
+          own
+        );
+
+        expect(result).toEqual({
+          GroupId: 'sg-1',
+          IpProtocol: 'tcp',
+          FromPort: 443,
+          ToPort: 443,
+          CidrIp: '10.0.5.5/16',
+          Description: 'edited in the console',
+        });
+      });
+
       it('returns the live rule without a Description when it was removed', async () => {
         mockSend
           .mockResolvedValueOnce(liveGroup([{ CidrIp: '10.0.0.0/16' }]))
@@ -1528,13 +1665,26 @@ describe('EC2Provider.readCurrentState', () => {
       it.each([
         ['InvalidSecurityGroupRuleId.NotFound', `The security group rule ID '${ID}' does not exist`],
         ['InvalidSecurityGroupRuleId.Malformed', `Invalid id: "${ID}"`],
-        ['UnauthorizedOperation', 'You are not authorized to perform this operation.'],
       ])('keeps undefined, never gone, when the by-id read fails with %s (a stranger’s rule)', async (name, message) => {
         mockSend.mockResolvedValueOnce(edited).mockRejectedValueOnce(awsError(name, message));
 
         const result = await provider.readCurrentState(PHYS, 'Logical', TYPE, declared, own);
 
         expect(result).toBeUndefined();
+      });
+
+      // go-to-k/cdkd#6759: a failure that says nothing about the recorded id
+      // rejects (still never gone), so `cdkd drift` reports it read-failed.
+      it('rejects, never gone, when the by-id read fails with UnauthorizedOperation', async () => {
+        mockSend
+          .mockResolvedValueOnce(edited)
+          .mockRejectedValueOnce(
+            awsError('UnauthorizedOperation', 'You are not authorized to perform this operation.')
+          );
+
+        await expect(
+          provider.readCurrentState(PHYS, 'Logical', TYPE, declared, own)
+        ).rejects.toMatchObject({ name: 'UnauthorizedOperation' });
       });
 
       it('keeps undefined with no recorded Id (a legacy record), and makes no by-id call', async () => {
@@ -1616,8 +1766,12 @@ describe('EC2Provider.readCurrentState', () => {
         expect(mockSend).toHaveBeenCalledTimes(1);
       });
 
-      it('keeps undefined when a sibling SecurityGroupIngress declares the same rule (#4492)', async () => {
-        mockSend.mockResolvedValueOnce(edited);
+      // go-to-k/cdkd#7198: the twin's create met this rule and recorded its id
+      // (Aurora's `addIngressRule(sg, 3306)` beside a DatabaseProxy's
+      // `Endpoint.Port` rule). AWS keeps the first writer's description, the
+      // twin's here, so this record reads in sync in its own.
+      it('reads a rule a sibling shares under the same recorded id clean, in its own description (#7198)', async () => {
+        mockSend.mockResolvedValueOnce(edited).mockResolvedValueOnce(byId());
 
         const result = bagOf(
           await provider.readCurrentState(PHYS, 'Logical', TYPE, declared, {
@@ -1633,8 +1787,7 @@ describe('EC2Provider.readCurrentState', () => {
           })
         );
 
-        expect(result).toBeUndefined();
-        expect(mockSend).toHaveBeenCalledTimes(1);
+        expect(result).toEqual(declared);
       });
 
       it('keeps undefined when a sibling declares the same rule under ANOTHER recorded id (#4492)', async () => {
@@ -1660,8 +1813,8 @@ describe('EC2Provider.readCurrentState', () => {
         expect(mockSend).toHaveBeenCalledTimes(1);
       });
 
-      it('keeps undefined when a sibling records the same rule id under another spelling (#4492)', async () => {
-        mockSend.mockResolvedValueOnce(edited);
+      it('reads a rule a sibling records under the same id in another spelling (#7198)', async () => {
+        mockSend.mockResolvedValueOnce(edited).mockResolvedValueOnce(byId());
 
         const result = bagOf(
           await provider.readCurrentState(PHYS, 'Logical', TYPE, declared, {
@@ -1678,8 +1831,8 @@ describe('EC2Provider.readCurrentState', () => {
           })
         );
 
-        expect(result).toBeUndefined();
-        expect(mockSend).toHaveBeenCalledTimes(1);
+        // Neither record declares AWS's description: an out-of-band edit.
+        expect(result).toEqual({ ...declared, Description: 'edited in the console' });
       });
 
       it('keeps undefined when the group’s own SecurityGroup record declares the rule inline (#4492)', async () => {
@@ -1726,6 +1879,162 @@ describe('EC2Provider.readCurrentState', () => {
         );
 
         expect(result).toMatchObject({ Description: 'edited in the console' });
+      });
+
+      // go-to-k/cdkd#7198: the rds-aurora shape. Two records share one
+      // self-referencing rule under one id; each read used to answer nothing,
+      // so `cdkd drift` exited 2 on a freshly deployed stack.
+      describe('a rule two records share under one recorded id (#7198)', () => {
+        const peerGroup = (
+          protocol: string,
+          ports: { FromPort?: number; ToPort?: number },
+          description: string
+        ): Record<string, unknown> => ({
+          SecurityGroups: [
+            {
+              GroupId: 'sg-1',
+              IpPermissions: [
+                {
+                  IpProtocol: protocol,
+                  ...ports,
+                  UserIdGroupPairs: [{ GroupId: 'sg-1', UserId: '111122223333', Description: description }],
+                },
+              ],
+            },
+          ],
+        });
+        const peerRuleById = (
+          protocol: string,
+          port: number,
+          description: string
+        ): Record<string, unknown> => ({
+          SecurityGroupRules: [
+            {
+              SecurityGroupRuleId: ID,
+              GroupId: 'sg-1',
+              IsEgress: false,
+              IpProtocol: protocol,
+              FromPort: port,
+              ToPort: port,
+              ReferencedGroupInfo: { GroupId: 'sg-1', UserId: '111122223333' },
+              Description: description,
+            },
+          ],
+        });
+        const mysql = {
+          GroupId: 'sg-1',
+          IpProtocol: 'tcp',
+          FromPort: 3306,
+          ToPort: 3306,
+          SourceSecurityGroupId: 'sg-1',
+          Description: 'Allow MySQL access from within security group',
+        };
+        // The proxy's rule: `Fn::GetAtt Cluster.Endpoint.Port` resolves to a string.
+        const proxy = {
+          ...mysql,
+          FromPort: '3306',
+          ToPort: '3306',
+          Description: 'Allow connections to the database Cluster from the Proxy',
+        };
+        const sibling = (properties: Record<string, unknown>) => ({
+          resourceType: TYPE,
+          physicalId: 'sg-1|tcp|3306|3306',
+          properties,
+          attributes: { Id: ID },
+        });
+        const tcpGroup = (description: string) =>
+          peerGroup('tcp', { FromPort: 3306, ToPort: 3306 }, description);
+
+        it.each([
+          ['the first writer', mysql, proxy],
+          ['the record whose description AWS did not keep', proxy, mysql],
+        ])('reads %s clean (tcp, a source group)', async (_label, self, twin) => {
+          mockSend
+            .mockResolvedValueOnce(tcpGroup(mysql.Description))
+            .mockResolvedValueOnce(peerRuleById('tcp', 3306, mysql.Description));
+
+          const result = await provider.readCurrentState('sg-1|tcp|3306|3306', 'Self', TYPE, self, {
+            ...own,
+            siblings: { Twin: sibling(twin) },
+          });
+
+          // go-to-k/cdkd#7620: no owner the record does not declare, as the
+          // by-id read answers: a baseline holding it would read as drift.
+          expect(result).toEqual(self);
+        });
+
+        it('reads an all-protocols (-1) shared rule clean', async () => {
+          const all = {
+            GroupId: 'sg-1',
+            IpProtocol: '-1',
+            SourceSecurityGroupId: 'sg-1',
+            Description: 'self',
+          };
+          mockSend
+            .mockResolvedValueOnce(peerGroup('-1', {}, 'other'))
+            .mockResolvedValueOnce(peerRuleById('-1', -1, 'other'));
+
+          const result = await provider.readCurrentState('sg-1|-1|-1|-1', 'Self', TYPE, all, {
+            ...own,
+            siblings: { Twin: sibling({ ...all, Description: 'other' }) },
+          });
+
+          expect(result).toEqual(all);
+        });
+
+        it('reports a description neither record declares as drift', async () => {
+          mockSend
+            .mockResolvedValueOnce(tcpGroup('edited in the console'))
+            .mockResolvedValueOnce(peerRuleById('tcp', 3306, 'edited in the console'));
+
+          const result = await provider.readCurrentState('sg-1|tcp|3306|3306', 'Self', TYPE, proxy, {
+            ...own,
+            siblings: { Twin: sibling(mysql) },
+          });
+
+          expect(result).toEqual({
+            ...proxy,
+            Description: 'edited in the console',
+          });
+        });
+
+        it('reads the rule gone when the group no longer holds it', async () => {
+          mockSend.mockResolvedValueOnce({ SecurityGroups: [{ GroupId: 'sg-1', IpPermissions: [] }] });
+
+          const result = await provider.readCurrentState('sg-1|tcp|3306|3306', 'Self', TYPE, mysql, {
+            ...own,
+            siblings: { Twin: sibling(proxy) },
+          });
+
+          expect(result).toBe(RESOURCE_NOT_FOUND);
+        });
+
+        it('rejects when the read by the recorded id fails', async () => {
+          mockSend
+            .mockResolvedValueOnce(tcpGroup(mysql.Description))
+            .mockRejectedValueOnce(
+              awsError('UnauthorizedOperation', 'You are not authorized to perform this operation.')
+            );
+
+          await expect(
+            provider.readCurrentState('sg-1|tcp|3306|3306', 'Self', TYPE, proxy, {
+              ...own,
+              siblings: { Twin: sibling(mysql) },
+            })
+          ).rejects.toMatchObject({ name: 'UnauthorizedOperation' });
+        });
+
+        it('keeps undefined when a sharing record holds a redacted description', async () => {
+          mockSend.mockResolvedValueOnce(tcpGroup(mysql.Description));
+
+          const result = await provider.readCurrentState('sg-1|tcp|3306|3306', 'Self', TYPE, proxy, {
+            ...own,
+            siblings: { Twin: sibling({ ...mysql, Description: '***' }) },
+          });
+
+          expect(result).toBeUndefined();
+          expect(mockSend).toHaveBeenCalledTimes(1);
+        });
       });
 
       it('matches a token-resolved string port numerically (FromPort: "443")', async () => {
@@ -1803,7 +2112,6 @@ describe('EC2Provider.readCurrentState', () => {
           FromPort: 443,
           ToPort: 443,
           SourceSecurityGroupId: 'sg-peer',
-          SourceSecurityGroupOwnerId: '111122223333',
           Description: 'from peer',
         });
       });
@@ -2327,7 +2635,6 @@ describe('EC2Provider.readCurrentState', () => {
 
     it('returns [] for tag-bearing parent resource types (VPC / Subnet / SG / etc.)', () => {
       const TAG_BEARING_TYPES = [
-        'AWS::EC2::Subnet',
         'AWS::EC2::InternetGateway',
         'AWS::EC2::NatGateway',
         'AWS::EC2::RouteTable',
@@ -2339,17 +2646,39 @@ describe('EC2Provider.readCurrentState', () => {
       }
     });
 
+    it('Subnet declares only its two IPAM pool ids unreadable: DescribeSubnets names no pool (go-to-k/cdkd#5632)', () => {
+      expect(provider.getDriftUnknownPaths('AWS::EC2::Subnet')).toEqual([
+        'Ipv4IpamPoolId',
+        'Ipv6IpamPoolId',
+      ]);
+    });
+
     it('VPC declares only Ipv4IpamPoolId unreadable: DescribeVpcs names no pool (go-to-k/cdkd#5633)', () => {
       expect(provider.getDriftUnknownPaths('AWS::EC2::VPC')).toEqual(['Ipv4IpamPoolId']);
     });
 
-    it('Instance declares only NetworkInterfaces unreadable (issue #1281)', () => {
+    it('Instance declares only NetworkInterfaces (issue #1281), PropagateTagsToVolumeOnCreation, the write-only launch inputs, LaunchTemplate and LicenseSpecifications (#5630) unreadable', () => {
       // AssociatePublicIpAddress is launch-time-only input DescribeInstances
       // never returns, and the drift comparator compares arrays wholesale --
       // any reconstruction would phantom-drift every associatePublicIpAddress
-      // template. Everything else the Instance reverse-mapper emits IS
-      // faithful, so the list stays exactly this one entry.
-      expect(provider.getDriftUnknownPaths('AWS::EC2::Instance')).toEqual(['NetworkInterfaces']);
+      // template. PropagateTagsToVolumeOnCreation is a CloudFormation-side
+      // switch with no EC2 attribute; AdditionalInfo / Ipv6AddressCount /
+      // Ipv6Addresses are launch inputs the schema declares write-only;
+      // LaunchTemplate surfaces only as `aws:ec2launchtemplate:*` tags (an id
+      // and a resolved version, never a name or `$Latest`); DescribeInstances
+      // reports no `Licenses` for a licensed instance (measured), so
+      // LicenseSpecifications is readable only through License Manager.
+      // Everything else the Instance reverse-mapper emits IS faithful, so the
+      // list stays exactly these seven.
+      expect(provider.getDriftUnknownPaths('AWS::EC2::Instance')).toEqual([
+        'NetworkInterfaces',
+        'PropagateTagsToVolumeOnCreation',
+        'AdditionalInfo',
+        'Ipv6AddressCount',
+        'Ipv6Addresses',
+        'LaunchTemplate',
+        'LicenseSpecifications',
+      ]);
     });
   });
 });

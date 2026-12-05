@@ -28,7 +28,7 @@ vi.mock('../../../src/cli/config-loader.js', () => ({
 
 vi.mock('../../../src/utils/aws-clients.ts', () => {
   return {
-    AwsClients: vi.fn().mockImplementation(() => ({
+    AwsClients: vi.fn(() => ({
       get s3() {
         return {};
       },
@@ -46,7 +46,7 @@ const mockListStacks =
   vi.fn<() => Promise<Array<{ stackName: string; region?: string }>>>();
 const mockVerifyBucketExists = vi.fn<() => Promise<void>>();
 vi.mock('../../../src/state/s3-state-backend.js', () => ({
-  S3StateBackend: vi.fn().mockImplementation(() => ({
+  S3StateBackend: vi.fn(() => ({
     destroyClient: vi.fn(),
     getState: mockGetState,
     listStacks: mockListStacks,
@@ -56,7 +56,7 @@ vi.mock('../../../src/state/s3-state-backend.js', () => ({
 
 // LockManager is imported by state.ts but unused for `state resources`.
 vi.mock('../../../src/state/lock-manager.js', () => ({
-  LockManager: vi.fn().mockImplementation(() => ({
+  LockManager: vi.fn(() => ({
     isLocked: vi.fn(),
   })),
 }));
@@ -170,10 +170,9 @@ describe('cdkd state resources', () => {
     await expect(runStateResources(['resources', 'MyStack'])).rejects.toThrow();
     const message = String(errorSpy.mock.calls[0]?.[0] ?? '');
     expect(message).toMatch(/multiple regions: us-west-2, us-east-1/);
-    // The error must direct users to --stack-region, NOT the deprecated
-    // top-level --region (which is ignored on this command and would emit
-    // its own deprecation warning, causing the very confusion this regex
-    // guards against).
+    // The error must direct users to --stack-region, NOT the top-level
+    // --region: that one picks the region of AWS calls, not which state
+    // record to read, so naming it here would send the user the wrong way.
     expect(message).toMatch(/--stack-region/);
     expect(message).not.toMatch(/--region\b(?!-)/);
   });
@@ -185,7 +184,7 @@ describe('cdkd state resources', () => {
     ]);
     mockGetState.mockResolvedValue(makeState({}));
     await runStateResources(['resources', 'MyStack', '--stack-region', 'us-east-1']);
-    expect(mockGetState).toHaveBeenCalledWith('MyStack', 'us-east-1');
+    expect(mockGetState).toHaveBeenCalledWith('MyStack', 'us-east-1', { readOnly: true });
   });
 
   it('emits nothing when the stack has zero resources (default)', async () => {

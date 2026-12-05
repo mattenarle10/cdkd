@@ -12,7 +12,7 @@ vi.mock('@aws-sdk/client-ec2', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@aws-sdk/client-ec2')>();
   return {
     ...actual,
-    EC2Client: vi.fn().mockImplementation(() => ({
+    EC2Client: vi.fn(() => ({
       send: mockEc2Send,
     })),
   };
@@ -22,7 +22,7 @@ vi.mock('@aws-sdk/client-s3-control', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@aws-sdk/client-s3-control')>();
   return {
     ...actual,
-    S3ControlClient: vi.fn().mockImplementation(() => ({
+    S3ControlClient: vi.fn(() => ({
       send: mockControlSend,
       config: { region: () => Promise.resolve('us-east-1') },
     })),
@@ -35,7 +35,7 @@ vi.mock('@aws-sdk/client-s3', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@aws-sdk/client-s3')>();
   return {
     ...actual,
-    S3Client: vi.fn().mockImplementation(() => ({
+    S3Client: vi.fn(() => ({
       send: (...args: unknown[]) => mockS3Send(...args),
       config: { region: () => Promise.resolve('us-east-1') },
     })),
@@ -60,7 +60,7 @@ vi.mock('../../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -272,6 +272,13 @@ describe('S3DirectoryBucketProvider Tags (issue #609)', () => {
   });
 
   describe('readCurrentState', () => {
+    // After HeadBucket the read issues GetBucketEncryption, answered empty
+    // here. Set in this block, not inherited from an earlier test's
+    // `mockResolvedValue({})`, which `mockReset` wipes.
+    beforeEach(() => {
+      mockS3Send.mockResolvedValue({});
+    });
+
     it('fails loudly when the tag read errors (no silent placeholder)', async () => {
       // A silent `Tags: []` placeholder on a permission error would read as
       // "all tags removed" phantom drift; propagating is the honest failure.

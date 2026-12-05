@@ -22,6 +22,12 @@ import type { ResourceChange, StackState } from '../../../src/types/state.js';
 
 // No real AWS client: the create-only DescribeType prefetch reads the
 // process-global client factory (see _inert-cloudformation-client.ts).
+// go-to-k/cdkd#7400: a custom resource's create builds its request StackId
+// from the account, which this file's stubbed AWS cannot name; not the subject.
+vi.mock('../../../src/deployment/deploy-engine/custom-resource-stack-id.js', () => ({
+  customResourceStackIdFor: vi.fn(async () => undefined),
+}));
+
 vi.mock('../../../src/utils/aws-clients.js', async (importOriginal) =>
   (await import('./_inert-cloudformation-client.js')).withInertCloudFormationClient(importOriginal)
 );
@@ -42,7 +48,7 @@ vi.mock('../../../src/utils/logger.js', () => ({
 }));
 
 vi.mock('../../../src/deployment/intrinsic-function-resolver.js', () => ({
-  IntrinsicFunctionResolver: vi.fn().mockImplementation(() => ({
+  IntrinsicFunctionResolver: vi.fn(() => ({
     getPhysicalIdFallbackCount: vi.fn().mockReturnValue(0),
     resetPhysicalIdFallbackCount: vi.fn(),
     resolve: vi.fn().mockImplementation((props: unknown) => Promise.resolve(props)),
@@ -59,19 +65,17 @@ vi.mock('../../../src/provisioning/cloud-control-provider.js', () => ({
 
 const captured: Array<{ warnAfterMs: number; timeoutMs: number }> = [];
 vi.mock('../../../src/deployment/resource-deadline.js', () => ({
-  withResourceDeadline: vi
-    .fn()
-    .mockImplementation(
-      async (
-        operation: () => Promise<unknown>,
-        opts: { warnAfterMs: number; timeoutMs: number }
-      ) => {
-        // The engine resolves the (warn, timeout) pair before invoking
-        // withResourceDeadline; capture them in invocation order.
-        captured.push({ warnAfterMs: opts.warnAfterMs, timeoutMs: opts.timeoutMs });
-        return operation();
-      }
-    ),
+  withResourceDeadline: vi.fn(
+    async (
+      operation: () => Promise<unknown>,
+      opts: { warnAfterMs: number; timeoutMs: number }
+    ) => {
+      // The engine resolves the (warn, timeout) pair before invoking
+      // withResourceDeadline; capture them in invocation order.
+      captured.push({ warnAfterMs: opts.warnAfterMs, timeoutMs: opts.timeoutMs });
+      return operation();
+    }
+  ),
 }));
 
 describe('DeployEngine — provider.getMinResourceTimeoutMs() lifts the deadline', () => {

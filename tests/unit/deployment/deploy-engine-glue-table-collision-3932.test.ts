@@ -20,7 +20,7 @@ vi.mock('@aws-sdk/client-glue', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@aws-sdk/client-glue')>();
   return {
     ...actual,
-    GlueClient: vi.fn().mockImplementation(() => ({
+    GlueClient: vi.fn(() => ({
       send: mockGlueSend,
       config: { region: () => Promise.resolve('us-east-1') },
     })),
@@ -44,7 +44,7 @@ vi.mock('p-limit', () => ({
 }));
 
 vi.mock('../../../src/deployment/intrinsic-function-resolver.js', () => ({
-  IntrinsicFunctionResolver: vi.fn().mockImplementation(() => ({
+  IntrinsicFunctionResolver: vi.fn(() => ({
     getPhysicalIdFallbackCount: vi.fn().mockReturnValue(0),
     resetPhysicalIdFallbackCount: vi.fn(),
     resolve: vi.fn().mockImplementation((value: unknown) => Promise.resolve(value)),
@@ -225,7 +225,7 @@ describe('a Glue table replacement meeting an occupied address (issue #3932)', (
       // The provider's summary ends in a period and the refusal adds its own
       // sentence end: one period, not two (go-to-k/cdkd#2319).
       expect(error!.message).not.toContain('..');
-      expect(error!.message).toContain('re-run with `cdkd deploy --replace`');
+      expect(error!.message).toContain('re-run with cdkd deploy --replace');
       expect(sentCommands()).toEqual(['CreateTableCommand']);
     });
   });

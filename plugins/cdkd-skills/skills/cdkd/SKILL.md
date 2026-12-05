@@ -94,7 +94,9 @@ For a new cdkd-managed stack, bootstrap cdkd once per target AWS account after t
 AWS_PROFILE='<profile>' AWS_REGION='<region>' cdkd bootstrap
 ```
 
-This creates cdkd's S3 state storage and cdkd-owned asset storage. It does not replace or remove the normal CDK bootstrap resources. The current default state bucket is account-scoped; older region-suffixed buckets are handled as a legacy layout. Use a custom `--state-bucket` or `CDKD_STATE_BUCKET` only when the project has an intentional isolation or naming requirement. A different bucket or `--state-prefix` separates records, not deployments: a stack name is one deployment per account and region, as in CloudFormation, so never deploy the same stack name under two buckets or prefixes in one account and region (unsupported; within one bucket cdkd refuses it, and in any bucket it refuses a create that would take over the other deployment's resource). To run two copies of an app, give their stacks different names.
+Skip this when deploying into AWS Emulator: under `--aws-emulator`, `cdkd deploy` bootstraps the emulator itself (see [Against AWS Emulator](#against-aws-emulator-instead-of-a-real-account)).
+
+This creates cdkd's S3 state storage, cdkd-owned asset storage and a per-region HMAC KMS key (`alias/cdkd-noecho-mac`); with `kms:GenerateMac` on that key, a deploy re-sends a write-only property fed by a `NoEcho` parameter only when the value changed, for a property that reads nothing but `NoEcho` parameters and literals, or whose other inputs (a resource attribute, a plain parameter) resolve to what they were when it was last sent (an input cdkd cannot resolve, or no key, re-sends it every deploy, as before). Re-run `cdkd bootstrap` on an older account to add the key. A stack whose state then records such a MAC is written as state schema 17, which an older cdkd refuses, so upgrade every machine that deploys it together. It does not replace or remove the normal CDK bootstrap resources. The current default state bucket is account-scoped; older region-suffixed buckets are handled as a legacy layout. Use a custom `--state-bucket` or `CDKD_STATE_BUCKET` only when the project has an intentional isolation or naming requirement. A different bucket or `--state-prefix` separates records, not deployments: a stack name is one deployment per account and region, as in CloudFormation, so never deploy the same stack name under two buckets or prefixes in one account and region (unsupported; within one bucket cdkd refuses it, and in any bucket it refuses a create that would take over the other deployment's resource). To run two copies of an app, give their stacks different names.
 
 ## Preview before deployment
 
@@ -107,7 +109,7 @@ AWS_PROFILE='<profile>' AWS_REGION='<region>' cdkd deploy '<stack>' --dry-run
 
 Review the complete plan for replacements, deletions, IAM changes, unsupported properties, retained resources, and state-bucket selection. Do not hide confirmation prompts with `--yes` or force flags by default.
 
-To check mechanically whether the change would lose an existing resource, run the diff with `--fail-on=destructive`. It exits `1` when a change replaces, deletes, or orphans an existing resource (always walking nested stacks), and lists each one after the diff; additions and in-place updates exit `0`. Exit `3` means `cdkd deploy` would refuse the stack regardless, and takes precedence over the list. On exit `1` with listed resources, show them to the user and get explicit confirmation before deploying; exit `1` with no list means the command itself failed:
+To check mechanically whether the change would lose an existing resource, run the diff with `--fail-on=destructive`. It exits `1` when a change replaces, deletes, or orphans an existing resource (always walking nested stacks), and lists each one after the diff; additions and in-place updates exit `0`. Exit `3` means `cdkd deploy` would refuse the stack regardless, and takes precedence over the list. On exit `1` with listed resources, show them to the user and get explicit confirmation before deploying; exit `1` with no list means the command itself failed. A listed replacement whose line ends `so a failed deploy's rollback does not restore what AWS held for it beyond its recorded properties` deletes the old resource before the deploy succeeds; tell the user its contents (queued messages, subscriptions made outside the stack) cannot come back if the deploy fails:
 
 ```bash
 AWS_PROFILE='<profile>' AWS_REGION='<region>' cdkd diff '<stack>' --fail-on=destructive
@@ -138,7 +140,7 @@ AWS_PROFILE='<profile>' AWS_REGION='<region>' cdkd deploy '<stack>'
 Choose the wait mode from what happens after deployment:
 
 - Default: normal interactive development when no immediate consumer needs every asynchronous resource fully serving.
-- `--full-wait`: use before smoke tests, DNS cutovers, or follow-on jobs that require CloudFormation-like completion, including CloudFront `Deployed` and ECS service steady state.
+- `--full-wait`: use before smoke tests, DNS cutovers, or follow-on jobs that require CloudFormation-like completion: it adds the waits the default skips, a CloudFront distribution reaching `Deployed` and a Multi-AZ RDS DB cluster reaching `available` after an instance class or storage change (a storage optimization can take hours: pair it with `--resource-timeout AWS::RDS::DBCluster=<n>h`).
 - `--no-wait`: use only when the user accepts background stabilization and nothing immediately depends on completion. Never combine it with `--full-wait`.
 
 For example, a deploy followed by a website smoke test should use:
@@ -226,25 +228,25 @@ Scrubbing needs the CDK app (`--app` / `CDKD_APP` / `cdk.json`) because state re
 
 ## Reclaim asset storage
 
-Content-addressed assets are deliberately kept on `cdkd destroy` (another stack or a future rollback may reference the same hash), so cdkd-owned asset storage grows over time. `cdkd gc` deletes only assets no state file references, one region per invocation, and never touches CDK's own bootstrap storage:
+`cdkd destroy` keeps content-addressed assets (another stack or a rollback may use them), so asset storage grows. `cdkd gc` deletes only assets no state file references, one region per invocation, and never touches CDK's own bootstrap storage:
 
 ```bash
 AWS_PROFILE='<profile>' AWS_REGION='<region>' cdkd gc --dry-run  # print the reclaim plan first
 AWS_PROFILE='<profile>' AWS_REGION='<region>' cdkd gc            # delete after reviewing the plan
 ```
 
-Keep the default `--older-than 30d` age guard unless the user explicitly accepts a shorter window; it protects in-flight publishes and recent rollback targets.
+Keep the default `--older-than 30d` age guard unless the user accepts a shorter window; it protects in-flight publishes and rollback targets.
 
 ## Guard destructive and migration commands
 
 Before `destroy`, `state destroy`, `orphan`, `refactor`, `import`, `export`, `drift --accept`, `drift --revert`, or `gc`:
 
-1. Re-resolve the AWS identity, region, stack name, and current owner.
-2. Show the exact command and explain which resources or state records change.
+1. Re-resolve the AWS identity, region, stack, and owner.
+2. Show the exact command and explain which resources or state records change. `destroy` also takes the stacks depending on a named one (as `cdk destroy`); `-e` keeps to the named ones.
 3. Check retention, snapshots, backups, and downstream consumers.
 4. Obtain explicit user confirmation immediately before execution.
 
-`state destroy` also deletes the earlier S3 versions of each state record it removes, so that record can no longer be restored from the versioned state bucket unless it warns otherwise; `destroy` and `orphan` keep them.
+`state destroy` also deletes the earlier S3 versions of each state record it removes, so it cannot be restored from the versioned bucket unless it warns otherwise; `destroy` and `orphan` keep them.
 
 Do not use `--force`, `--yes`, `--purge-events`, or other confirmation-bypassing flags unless the user approved that exact destructive scope.
 
@@ -286,7 +288,34 @@ cdkd local invoke '<function>' --from-cfn-stack  # env vars <- the deployed reso
 
 `--from-state` and `--from-cfn-stack` are mutually exclusive — pick the one matching how the stack was deployed. Both make read-only AWS calls, so they need credentials; a plain local run without them does not.
 
-With the environment source resolved, a local run is a hybrid: the handler executes on the developer's machine (edit and re-invoke — no deploy round-trip), while talking to the real deployed dev resources. That removes the usual local-testing overhead — no hand-maintained `.env` files mirroring resource names, and no local emulators to install and seed with test data, because the code reads and writes the actual dev-environment tables, queues, and buckets.
+With the environment source resolved, a local run is a hybrid: the handler executes on the developer's machine (edit and re-invoke — no deploy round-trip), while talking to the real deployed dev resources. That removes the usual local-testing overhead — no hand-maintained `.env` files mirroring resource names, because the code reads and writes the actual dev-environment tables, queues, and buckets.
+
+### Against AWS Emulator instead of a real account
+
+When the developer runs [AWS Emulator](https://cdkd.dev/aws-emulator/) and wants nothing to reach a real account, add `--aws-emulator` to BOTH the deploy and the local run. cdkd wires the emulator's endpoint, keys, and certificate itself, and bootstraps the emulator on first use (no `cdkd bootstrap`):
+
+```bash
+cdkd deploy --aws-emulator
+cdkd local invoke '<function>' --from-state --aws-emulator
+cdkd local start-api --from-state --aws-emulator
+```
+
+- Switch real AWS and the emulator per service by combining `--from-state` with an `--env-vars` file: every service goes to the emulator except those set to `"real-aws"`, and `--from-state` resolves each reference from the matching side — a secret ARN from the real deploy, a table name from the emulator deploy. Deploy the stack to both sides first. Keys go under `Parameters` (all functions) or a function's name (that function only):
+
+  ```json
+  { "Parameters": { "AWS_ENDPOINT_URL_SECRETS_MANAGER": "real-aws", "AWS_ENDPOINT_URL_BEDROCK_RUNTIME": "real-aws" } }
+  ```
+
+  ```bash
+  cdkd deploy --aws-emulator && cdkd deploy
+  cdkd local invoke '<function>' --from-state --aws-emulator --env-vars routing.json
+  ```
+- Under `--aws-emulator`, custom-resource handlers (e.g. `autoDeleteObjects`, `BucketDeployment`, and a `cr.Provider`'s handlers and waiter) run in the official Lambda runtime image via Docker, because the emulator's own runtimes lack parts of the standard library. Without Docker they fall back to the emulator and may fail; `--no-local-custom-resources` opts out.
+- The stack outputs name real AWS hosts. To call an API Gateway API inside the emulator, send the request to the emulator endpoint with the API's host in the `Host` header (see the guide).
+
+### Running as the deployed role
+
+By default the container gets the developer's credentials, which usually allow more than the function's role. `--assume-role` (`--assume-task-role` on `run-task`) runs it as the deployed execution role so a missing IAM permission shows up locally. A role CDK creates trusts only its service (e.g. `lambda.amazonaws.com`), so the real assume is refused; cdkd then emulates the role's permissions with session policies and warns that it is an approximation. A caller that is not an IAM user (IAM Identity Center, role sessions) names a role it can assume with `--emulate-role-via '<arn>'`. A role with a permissions boundary, or with policies over the session-policy limits, is not emulated.
 
 Most `cdkd local` commands require Docker, and the first run pulls base images (up to ~600 MB). See the [local execution guide](https://cdkd.dev/local-emulation/) for the full subcommand list (ALB, CloudFront, AgentCore, Web Functions, MicroVMs) and flags.
 

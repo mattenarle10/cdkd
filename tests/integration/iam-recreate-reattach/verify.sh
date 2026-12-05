@@ -15,6 +15,16 @@
 # NO_CHANGE (their references resolve to the same names), so the re-created
 # role ran without the Deny guardrail and outside its profile, and the group
 # without its policy and member, while state recorded all of them.
+#
+# go-to-k/cdkd#7632 arm (Phase 3b): `--recreate-via-sdk-provider` of the
+# profile onto a role re-made out of band is refused BEFORE the old profile is
+# deleted (the create's role compare reads AWS, so it is awaited through
+# `refuseCreateAfterReads`); the old profile and its record stay.
+#
+# go-to-k/cdkd#6769 arm (Phase 1 / 1c): the UserToGroupAddition reads back, so
+# the stack drifts clean with exit 0 and no drift-unknown row; a user removed
+# from the group out of band is drift on its `Users` (exit 1); put back with
+# `drift --revert` (identities unchanged), drift is clean again.
 
 set -euo pipefail
 
@@ -50,6 +60,8 @@ assert_gone() { # usage: assert_gone "<leak description>" aws <service> <read-ve
 }
 # ---------------------------------------------------------------------------
 cd "$(dirname "$0")"
+. ../revert-identity.sh
+REVERT_WORK=""
 
 STACK="CdkdIamRecreateReattachExample"
 REGION="${AWS_REGION:-us-east-1}"
@@ -94,6 +106,47 @@ assert_attached() { # usage: assert_attached <phase>
   done
 }
 
+# go-to-k/cdkd#6609: the baseline captured right after cdkd's own write must
+# hold the member the deploy just wrote. `cdkd drift` alone cannot see a stale
+# baseline while the live member is the declared one (the drift heal rule
+# skips the key then), so this reads the record itself: its observed member
+# must be exactly what AWS holds now, key order aside.
+assert_observed_member() { # usage: assert_observed_member <logical-id> <jq path into observedProperties> <live JSON> <label>
+  local recorded live
+  recorded=$(state_json | jq -cS --arg l "$1" \
+    ".resources[\$l].observedProperties as \$o | if \$o == null then \"<no baseline>\" else ((\$o | $2) // \"<absent>\") end") \
+    || { echo "FAIL: cannot read the state record of $1 after $4" >&2; exit 1; }
+  live=$(jq -cS . <<<"$3") || { echo "FAIL: the live value of $1 $2 is not JSON after $4: $3" >&2; exit 1; }
+  if [ "${recorded}" != "${live}" ]; then
+    echo "FAIL: $1's recorded baseline $2 is not what AWS holds after $4 (#6609)" >&2
+    echo "  recorded: ${recorded}" >&2
+    echo "  live:     ${live}" >&2
+    exit 1
+  fi
+  echo "    OK: $1's baseline $2 is the live value after $4 (#6609)"
+}
+assert_iam_baselines() { # usage: assert_iam_baselines <phase>
+  local version
+  version=$(aws iam get-policy --policy-arn "${POLICY_ARN}" --query Policy.DefaultVersionId --output text) || return 1
+  assert_observed_member Guardrail .PolicyDocument "$(aws iam get-policy-version --policy-arn "${POLICY_ARN}" \
+    --version-id "${version}" --query PolicyVersion.Document --output json)" "$1"
+  assert_observed_member Guardrail '.Roles | sort' "$(aws iam list-entities-for-policy --policy-arn "${POLICY_ARN}" \
+    --query 'sort(PolicyRoles[].RoleName)' --output json)" "$1"
+  assert_observed_member Guardrail '.Groups | sort' "$(aws iam list-entities-for-policy --policy-arn "${POLICY_ARN}" \
+    --query 'sort(PolicyGroups[].GroupName)' --output json)" "$1"
+  assert_observed_member Guardrail '.Users | sort' "$(aws iam list-entities-for-policy --policy-arn "${POLICY_ARN}" \
+    --query 'sort(PolicyUsers[].UserName)' --output json)" "$1"
+  assert_observed_member Profile '.Roles | sort' "$(aws iam get-instance-profile --instance-profile-name "${PROFILE}" \
+    --query 'sort(InstanceProfile.Roles[].RoleName)' --output json)" "$1"
+  assert_observed_member Member '.Groups | sort' "$(aws iam list-groups-for-user --user-name "${USER_NAME}" \
+    --query 'sort(Groups[].GroupName)' --output json)" "$1"
+  # go-to-k/cdkd#6769: the membership's baseline is the users AWS lists in the group.
+  assert_observed_member Membership '.Users' "$(aws iam get-group --group-name "${GROUP}" \
+    --query "Users[?UserName=='${ADDED}'].UserName" --output json)" "$1"
+  assert_observed_member FixedRole .AssumeRolePolicyDocument "$(aws iam get-role --role-name "${ROLE}" \
+    --query Role.AssumeRolePolicyDocument --output json)" "$1"
+}
+
 cleanup() {
   echo "==> Cleanup"
   set +eu
@@ -118,6 +171,11 @@ cleanup() {
   aws iam delete-user --user-name "${RUSER}" >/dev/null 2>&1
   aws iam delete-group --group-name "${GROUP}" >/dev/null 2>&1
   aws iam delete-role --role-name "${ROLE}" >/dev/null 2>&1
+  if [ -n "${REVERT_WORK:-}" ]; then
+    rm -f "${REVERT_WORK}/revert-ids-1b-before" "${REVERT_WORK}/revert-ids-1b-after" "${REVERT_WORK}/revert-1b.log" \
+      "${REVERT_WORK}/revert-ids-1c-before" "${REVERT_WORK}/revert-ids-1c-after" "${REVERT_WORK}/revert-1c.log"
+    rmdir "${REVERT_WORK}" >/dev/null 2>&1
+  fi
   if [ -n "${STATE_BUCKET:-}" ]; then
     aws s3 rm "s3://${STATE_BUCKET}/${STATE_KEY}" >/dev/null 2>&1 || true
     aws s3 rm "s3://${STATE_BUCKET}/cdkd/${STACK}/${REGION}/rollback-journal.json" >/dev/null 2>&1 || true
@@ -139,6 +197,7 @@ ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
 POLICY_ARN="arn:aws:iam::${ACCOUNT}:policy/${MANAGED}"
 [ -d node_modules ] || npm install
 echo "==> Pre-run cleanup"; cleanup
+REVERT_WORK="$(mktemp -d)"
 
 node "${LOCAL_DIST}" synth --region "${REGION}" >/dev/null 2>&1
 TEMPLATE="cdk.out/${STACK}.template.json"
@@ -151,9 +210,122 @@ RUSER_ID=$(jq -r --arg n "${RUSER}" '.Resources | to_entries[] | select(.value.T
 echo "==> Phase 1: Deploy"
 node "${LOCAL_DIST}" deploy "${STACK}" --state-bucket "${STATE_BUCKET}" --region "${REGION}" --yes
 assert_attached "phase 1"
+assert_iam_baselines "phase 1"
+
+# go-to-k/cdkd#6609: `cdkd drift --revert` acts on what the capture recorded,
+# so an out-of-band change of a member must report, revert to the template in
+# place (same physical id, no delete / create), and leave drift clean.
+revert_drift_json() { # usage: revert_drift_json [env args...] -- prints `cdkd drift --json`; exit 0..2 is a report
+  local out rc=0
+  out=$(env "$@" node "${LOCAL_DIST}" drift "${STACK}" --state-bucket "${STATE_BUCKET}" --region "${REGION}" --json) || rc=$?
+  if [ "${rc}" -gt 2 ] || ! jq -e . >/dev/null 2>&1 <<<"${out}"; then
+    echo "FAIL: cdkd drift exited ${rc} without a JSON report (#6609 revert arm)" >&2
+    printf '%s\n' "${out}" >&2
+    return 1
+  fi
+  printf '%s' "${out}"
+}
+assert_member_drifted() { # usage: assert_member_drifted <drift JSON> <type> <member key> <label>
+  jq -e --arg t "$2" --arg k "$3" '
+    def member: .path == $k or (.path | startswith($k + ".")) or (.path | startswith($k + "["));
+    [.[] | (.drifted // [])[] | select(.type == $t) | .changes[] | select(member)] | length > 0
+  ' <<<"$1" >/dev/null || {
+    echo "FAIL: cdkd drift does not report the out-of-band $2 $3 after $4 (#6609)" >&2
+    printf '%s\n' "$1" >&2
+    exit 1
+  }
+  echo "    OK: cdkd drift reports the out-of-band $2 $3 after $4 (#6609)"
+}
+# Clean: exit 0 and every row compared. `Membership`
+# (AWS::IAM::UserToGroupAddition) reads back since go-to-k/cdkd#6769, so no
+# row is drift unknown; before, it was, and the run exited 2 (#6696).
+assert_drift_clean() { # usage: assert_drift_clean <label> [env args...]
+  local rc=0 label="$1" out
+  shift
+  out="$(env "$@" node "${LOCAL_DIST}" drift "${STACK}" --state-bucket "${STATE_BUCKET}" --region "${REGION}" 2>&1)" || rc=$?
+  [ "${rc}" -eq 0 ] || { echo "FAIL: cdkd drift exited ${rc} after ${label}, want 0: nothing drifted and every row compared (#6609, #6769)" >&2; printf '%s\n' "${out}" >&2; exit 1; }
+  if grep -qE '^ +\? ' <<<"${out}"; then
+    echo "FAIL: cdkd drift after ${label} reported a drift-unknown row; Membership must be compared (#6769)" >&2; printf '%s\n' "${out}" >&2; exit 1
+  fi
+  grep -qE "✓ ${STACK} \(${REGION}\): no drift detected \([0-9]+ resources checked, 0 unsupported\)" <<<"${out}" \
+    || { echo "FAIL: cdkd drift after ${label} did not print the fully-compared clean line (#6769)" >&2; printf '%s\n' "${out}" >&2; exit 1; }
+  echo "    OK: cdkd drift is clean after ${label}, every row compared (#6609, #6769)"
+}
+run_revert() { # usage: run_revert [env args...]
+  env "$@" node "${LOCAL_DIST}" drift "${STACK}" --state-bucket "${STATE_BUCKET}" --region "${REGION}" --revert --yes
+}
+assert_same() { # usage: assert_same <label> <before> <after>
+  [ -n "$2" ] && [ "$2" = "$3" ] || { echo "FAIL: $1 changed across the revert: '$2' -> '$3' (#6609: a delete / create)" >&2; exit 1; }
+  echo "    OK: $1 unchanged across the revert ($2)"
+}
+
+# go-to-k/cdkd#6769: the fresh deploy drifts clean with Membership compared.
+assert_drift_clean "the phase 1 deploy"
+
+echo "==> Phase 1b: a role removed from the instance profile out of band is reverted in place (#6609)"
+PROFILE_ID_BEFORE="$(aws iam get-instance-profile --instance-profile-name "${PROFILE}" --query InstanceProfile.InstanceProfileId --output text)"
+PROFILE_PID_BEFORE="$(state_json | jq -r '.resources.Profile.physicalId')"
+aws iam remove-role-from-instance-profile --instance-profile-name "${PROFILE}" --role-name "${ROLE}"
+DRIFT_1B="$(revert_drift_json)" || exit 1
+assert_member_drifted "${DRIFT_1B}" AWS::IAM::InstanceProfile Roles "an out-of-band remove-role-from-instance-profile"
+# go-to-k/cdkd#6639: the helpers run right after the revert returns, before any
+# assertion on its result; the revert's rc is captured, not acted on, first.
+revert_identity_snapshot "${REVERT_WORK}/revert-ids-1b-before" "${STACK}" Profile || exit 1
+REVERT_RC=0
+run_revert 2>&1 | tee "${REVERT_WORK}/revert-1b.log" || REVERT_RC=$?
+revert_identity_verify "${REVERT_WORK}/revert-ids-1b-before" "${REVERT_WORK}/revert-ids-1b-after" 1 "${REVERT_WORK}/revert-1b.log" ignore=CdkdIamRecreateReattachExample || exit 1
+[ "${REVERT_RC}" -eq 0 ] || { echo "FAIL: cdkd drift --revert exited ${REVERT_RC} (phase 1b)" >&2; exit 1; }
+[ "$(profile_roles)" = "1" ] || { echo "FAIL: ${ROLE} is not back in ${PROFILE} after the revert" >&2; exit 1; }
+echo "    OK: the revert put ${ROLE} back in ${PROFILE}"
+assert_same "${PROFILE}'s InstanceProfileId" "${PROFILE_ID_BEFORE}" \
+  "$(aws iam get-instance-profile --instance-profile-name "${PROFILE}" --query InstanceProfile.InstanceProfileId --output text)"
+assert_same "Profile's state physical id" "${PROFILE_PID_BEFORE}" "$(state_json | jq -r '.resources.Profile.physicalId')"
+assert_drift_clean "the phase 1b revert"
 R0=$(role_id); G0=$(group_id); U0=$(user_id)
 [ -n "${R0}" ] && [ -n "${G0}" ] && [ -n "${U0}" ] || { echo "FAIL: no RoleId / GroupId / UserId after phase 1" >&2; exit 1; }
 echo "    OK: role ${ROLE}, group ${GROUP} and user ${RUSER} with every attachment"
+
+echo "==> Phase 1c: a user removed from the group out of band is drift on the UserToGroupAddition (#6769)"
+# IAM reads lag its writes: wait until the user's own group list (what the
+# reader asks) shows the change, then a few seconds more, before each drift.
+wait_added_in_group() { # usage: wait_added_in_group <0|1>
+  local i n
+  for i in $(seq 1 12); do
+    n=$(aws iam list-groups-for-user --user-name "${ADDED}" --query "length(Groups[?GroupName=='${GROUP}'])" --output text) || return 1
+    [ "${n}" = "$1" ] && { sleep 5; return 0; }
+    sleep 5
+  done
+  echo "FAIL: ${ADDED}'s membership of ${GROUP} never read back as $1" >&2; exit 1
+}
+aws iam remove-user-from-group --group-name "${GROUP}" --user-name "${ADDED}"
+wait_added_in_group 0 || exit 1
+DRIFT_1C_RC=0
+DRIFT_1C="$(node "${LOCAL_DIST}" drift "${STACK}" --state-bucket "${STATE_BUCKET}" --region "${REGION}" 2>&1)" || DRIFT_1C_RC=$?
+printf '%s\n' "${DRIFT_1C}"
+[ "${DRIFT_1C_RC}" -eq 1 ] || { echo "FAIL: cdkd drift exited ${DRIFT_1C_RC} after the out-of-band removal, want 1 (#6769)" >&2; exit 1; }
+grep -qF '~ Membership (AWS::IAM::UserToGroupAddition)' <<<"${DRIFT_1C}" \
+  || { echo "FAIL: cdkd drift did not report Membership as drifted after the out-of-band removal (#6769)" >&2; exit 1; }
+grep -qE '^ +[-+~] Users' <<<"${DRIFT_1C}" \
+  || { echo "FAIL: cdkd drift did not name Users as Membership's drifted property (#6769)" >&2; exit 1; }
+if grep -qE '^ +\? ' <<<"${DRIFT_1C}"; then
+  echo "FAIL: cdkd drift reported a drift-unknown row after the out-of-band removal (#6769)" >&2; exit 1
+fi
+echo "    OK: cdkd drift reports Membership's Users after the out-of-band removal"
+# `drift --revert` puts the user back IN PLACE (AddUserToGroup), keeping the
+# group and the user (go-to-k/cdkd#6638, #6769). Membership itself is not
+# snapshot: its probe needs every recorded user in the group, which is the
+# drift being reverted; it is re-checked after.
+revert_identity_snapshot "${REVERT_WORK}/revert-ids-1c-before" "${STACK}" "${GROUP_ID}" Added || exit 1
+REVERT_RC=0
+run_revert 2>&1 | tee "${REVERT_WORK}/revert-1c.log" || REVERT_RC=$?
+revert_identity_verify "${REVERT_WORK}/revert-ids-1c-before" "${REVERT_WORK}/revert-ids-1c-after" 2 "${REVERT_WORK}/revert-1c.log" ignore=CdkdIamRecreateReattachExample || exit 1
+wait_added_in_group 1 || exit 1
+[ "${REVERT_RC}" -eq 0 ] || { echo "FAIL: cdkd drift --revert exited ${REVERT_RC} (phase 1c)" >&2; exit 1; }
+[ "$(group_added)" = "1" ] || { echo "FAIL: ${ADDED} is not back in ${GROUP} after the revert (phase 1c)" >&2; exit 1; }
+[ "$(state_json | jq -r '.resources.Membership.physicalId')" = "Membership" ] \
+  || { echo "FAIL: Membership's state physical id changed across the revert (phase 1c)" >&2; exit 1; }
+echo "    OK: the revert put ${ADDED} back in ${GROUP}"
+assert_drift_clean "the phase 1c revert"
 
 echo "==> Phase 2: premise -- the template diffs to no changes"
 set +e
@@ -198,6 +370,69 @@ set -e
   exit 1
 }
 echo "    OK: role, group and user re-created; every attachment is back"
+# go-to-k/cdkd#6609: the re-attach rewrote the attachments right after the
+# re-create, so their baselines must be the live values too.
+assert_iam_baselines "phase 3 (re-create and re-attach)"
+
+# --- Phase 3b: a re-create refused after a read keeps the old profile (go-to-k/cdkd#7632)
+# `--recreate-via-sdk-provider` deletes the recorded profile, then calls the
+# SDK provider's create, which compares the profile's in-stack role with its
+# recorded RoleId (#6722) and refuses a stranger under the name. That compare
+# needs an AWS read, so before #7632 it ran only inside create(), after the
+# delete: the deploy refused and the profile was gone. Now the arm awaits the
+# provider's `refuseCreateAfterReads` before the delete. The seed puts the
+# profile on Cloud Control (the flag acts on a cc-api record) while its role
+# is still the stack's; the stranger is the role re-made out of band.
+echo "==> Phase 3b: a re-create refused after a read keeps the old profile (#7632)"
+PROFILE_LID=$(jq -r '.Resources | to_entries[] | select(.value.Type == "AWS::IAM::InstanceProfile") | .key' "${TEMPLATE}" | head -1)
+[ -n "${PROFILE_LID}" ] || { echo "FAIL: no instance profile logical id in ${TEMPLATE}" >&2; exit 1; }
+SEED_OUT=$(node "${LOCAL_DIST}" deploy "${STACK}" --state-bucket "${STATE_BUCKET}" --region "${REGION}" \
+  --recreate-via-cc-api "${PROFILE_LID}" --yes 2>&1) || {
+  printf '%s\n' "${SEED_OUT}" >&2
+  echo "FAIL: #7632 seed: the --recreate-via-cc-api deploy of ${PROFILE_LID} failed" >&2
+  exit 1
+}
+[ "$(state_json | jq -r --arg k "${PROFILE_LID}" '.resources[$k].provisionedBy')" = "cc-api" ] ||
+  { echo "FAIL: #7632 premise: ${PROFILE_LID} is not recorded on cc-api after the seed" >&2; exit 1; }
+# The compare reads the role only when its record carries a RoleId.
+RECORDED_ROLE_ID=$(state_json | jq -r --arg k "${ROLE_ID}" '.resources[$k].attributes.RoleId // ""')
+[ -n "${RECORDED_ROLE_ID}" ] ||
+  { echo "FAIL: #7632 premise: ${ROLE_ID}'s record carries no RoleId, so no compare would run" >&2; exit 1; }
+IP_BEFORE=$(aws iam get-instance-profile --instance-profile-name "${PROFILE}" \
+  --query InstanceProfile.InstanceProfileId --output text)
+# The stranger: the role deleted and re-created under its name out of band
+# (its only attachments are the profile and the managed policy).
+aws iam remove-role-from-instance-profile --instance-profile-name "${PROFILE}" --role-name "${ROLE}"
+aws iam detach-role-policy --role-name "${ROLE}" --policy-arn "${POLICY_ARN}"
+aws iam delete-role --role-name "${ROLE}"
+aws iam create-role --role-name "${ROLE}" --assume-role-policy-document \
+  '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"ec2.amazonaws.com"},"Action":"sts:AssumeRole"}]}' >/dev/null
+STRANGER_ID=$(role_id)
+[ -n "${STRANGER_ID}" ] && [ "${STRANGER_ID}" != "${RECORDED_ROLE_ID}" ] ||
+  { echo "FAIL: #7632 premise: the out-of-band role kept the recorded RoleId (${RECORDED_ROLE_ID})" >&2; exit 1; }
+# THE ARM.
+REFUSED_LOG="$(mktemp)"
+if node "${LOCAL_DIST}" deploy "${STACK}" --state-bucket "${STATE_BUCKET}" --region "${REGION}" \
+  --recreate-via-sdk-provider "${PROFILE_LID}" --yes >"${REFUSED_LOG}" 2>&1; then
+  tail -30 "${REFUSED_LOG}" >&2
+  echo "FAIL: #7632: the re-create onto a stranger role succeeded; its create refuses it" >&2
+  exit 1
+fi
+grep -qF "IAM role ${ROLE_ID} (its RoleId differs)" "${REFUSED_LOG}" ||
+  { tail -30 "${REFUSED_LOG}" >&2; echo "FAIL: #7632: the failed deploy does not name the stranger role's refusal" >&2; exit 1; }
+rm -f "${REFUSED_LOG}"
+# The discriminator: before #7632 the profile was deleted before the refusal.
+IP_AFTER=$(aws iam get-instance-profile --instance-profile-name "${PROFILE}" \
+  --query InstanceProfile.InstanceProfileId --output text 2>&1) ||
+  { echo "FAIL: #7632: the refused re-create deleted the old profile ${PROFILE}: ${IP_AFTER}" >&2; exit 1; }
+[ "${IP_AFTER}" = "${IP_BEFORE}" ] ||
+  { echo "FAIL: #7632: the profile is not the old copy (InstanceProfileId ${IP_BEFORE} -> ${IP_AFTER})" >&2; exit 1; }
+[ "$(state_json | jq -r --arg k "${PROFILE_LID}" '.resources[$k].physicalId + " " + .resources[$k].provisionedBy')" = "${PROFILE} cc-api" ] ||
+  { echo "FAIL: #7632: the profile's record moved after the refused re-create" >&2; exit 1; }
+echo "    OK: the refused re-create kept ${PROFILE} (${IP_BEFORE}) and its record"
+# The stranger is not the stack's: removed out of band, so the destroy below
+# meets the role gone (its record's delete reads NotFound).
+aws iam delete-role --role-name "${ROLE}"
 
 echo "==> Phase 4: Destroy + gone-probes"
 node "${LOCAL_DIST}" destroy "${STACK}" --state-bucket "${STATE_BUCKET}" --region "${REGION}" --yes

@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vite-plus/test';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vite-plus/test';
 
 import { AsyncLocalStorage } from 'node:async_hooks';
 
@@ -16,6 +16,23 @@ vi.mock('../../../src/utils/aws-clients.js', () => ({
   }),
 }));
 
+// go-to-k/cdkd#7070: one synthetic table row on a type the committed snapshot
+// holds, so the snapshot arms are exercised (no real row is on such a type).
+vi.mock(
+  '../../../src/analyzer/replacement-rules/spec-replacement-properties.generated.js',
+  async (importOriginal) => {
+    const actual = await importOriginal<
+      typeof import('../../../src/analyzer/replacement-rules/spec-replacement-properties.generated.js')
+    >();
+    return {
+      SPEC_REPLACEMENT_PATHS: new Map([
+        ...actual.SPEC_REPLACEMENT_PATHS,
+        ['AWS::Glue::Database', [['ProbeOnlyPath']]],
+      ]),
+    };
+  }
+);
+
 vi.mock('../../../src/utils/logger.js', () => ({
   getLogger: () => ({
     child: () => ({
@@ -32,6 +49,7 @@ vi.mock('../../../src/utils/logger.js', () => ({
 }));
 
 import {
+  cachedCreateOnlyPropertyPaths,
   getCreateOnlyPropertyPaths,
   prefetchCreateOnlyPropertyPaths,
   templateResourceTypes,
@@ -51,7 +69,9 @@ import {
   describeTypeQueueDepth,
   describeTypeRetryDelays,
   describeTypeWithThrottleRetry,
+  resetAwsEmulatorRegistryMissReportForTests,
 } from '../../../src/provisioning/describe-type.js';
+import { setAwsEndpointOverrideSource } from '../../../src/utils/aws-client-defaults.js';
 
 /** A type cdkd holds no schema snapshot for. */
 const UNSNAPSHOTTED = 'AWS::NoSnapshot::Type';
@@ -1020,5 +1040,123 @@ describe('an unparseable DescribeType schema (issue #5254)', () => {
       warn: mockLoggerWarn,
       error: mockLoggerError,
     });
+  });
+});
+
+// go-to-k/cdkd#6249: under --aws-emulator a TypeNotFoundException is the
+// emulator's registry lacking the type, not a missing permission.
+describe('getCreateOnlyPropertyPaths under --aws-emulator (#6249)', () => {
+  function typeNotFound(type: string): Error {
+    const error = new Error(`The type '${type}' cannot be found.`);
+    error.name = 'TypeNotFoundException';
+    return error;
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockCloudFormationSend.mockReset();
+    clearCreateOnlyPropertiesCache();
+    resetAwsEmulatorRegistryMissReportForTests();
+  });
+  afterEach(() => {
+    setAwsEndpointOverrideSource(undefined);
+  });
+
+  it('falls back with no Grant warning and one info line for the whole run', async () => {
+    setAwsEndpointOverrideSource(() => ({ endpoint: 'https://127.0.0.1:9497' }));
+    mockCloudFormationSend.mockImplementation(async (cmd: { input: { TypeName: string } }) => {
+      throw typeNotFound(cmd.input.TypeName);
+    });
+
+    const sqs = await getCreateOnlyPropertyPaths('AWS::SQS::Queue');
+    const none = await getCreateOnlyPropertyPaths(UNSNAPSHOTTED);
+    await getCreateOnlyPropertyPaths('AWS::SNS::Topic');
+
+    expect(sqs).toEqual(CREATE_ONLY_PATHS_SNAPSHOT.get('AWS::SQS::Queue'));
+    expect(none).toEqual([]);
+    expect(mockLoggerWarn).not.toHaveBeenCalled();
+    expect(mockLoggerInfo).toHaveBeenCalledTimes(1);
+    expect(String(mockLoggerInfo.mock.calls[0]![0])).not.toContain('Grant');
+    const debug = mockLoggerDebug.mock.calls.map((c) => String(c[0])).join('\n');
+    expect(debug).toContain('AWS::SQS::Queue');
+    expect(debug).toContain(UNSNAPSHOTTED);
+  });
+
+  it('keeps the Grant warning for any other failure under the emulator', async () => {
+    setAwsEndpointOverrideSource(() => ({ endpoint: 'https://127.0.0.1:9497' }));
+    mockCloudFormationSend.mockRejectedValueOnce(new Error('AccessDenied'));
+    await getCreateOnlyPropertyPaths('AWS::SQS::Queue');
+    expect(mockLoggerWarn).toHaveBeenCalledTimes(1);
+    expect(String(mockLoggerWarn.mock.calls[0]![0])).toContain('Grant cloudformation:DescribeType');
+  });
+
+  it('keeps the Grant warning for TypeNotFoundException against real AWS', async () => {
+    mockCloudFormationSend.mockRejectedValueOnce(typeNotFound('AWS::SQS::Queue'));
+    await getCreateOnlyPropertyPaths('AWS::SQS::Queue');
+    expect(mockLoggerWarn).toHaveBeenCalledTimes(1);
+    expect(String(mockLoggerWarn.mock.calls[0]![0])).toContain('Grant cloudformation:DescribeType');
+    expect(mockLoggerInfo).not.toHaveBeenCalled();
+  });
+});
+
+// go-to-k/cdkd#7070: the measured spec-replacement paths join the create-only
+// paths whichever source answered.
+describe('spec-replacement paths (go-to-k/cdkd#7070)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    clearCreateOnlyPropertiesCache();
+  });
+
+  it('adds them to a live schema that leaves them mutable', async () => {
+    mockCloudFormationSend.mockResolvedValueOnce(schemaResponse(['/properties/RuleType']));
+    const paths = await getCreateOnlyPropertyPaths('AWS::Route53Resolver::ResolverRule');
+    expect(paths).toEqual([['RuleType'], ['DomainName']]);
+  });
+
+  it('adds them when the lookup fails and no snapshot exists', async () => {
+    mockCloudFormationSend.mockRejectedValueOnce(new Error('AccessDenied'));
+    const paths = await getCreateOnlyPropertyPaths('AWS::Route53Resolver::ResolverRule');
+    expect(paths).toEqual([['DomainName']]);
+  });
+
+  it('adds them to the committed snapshot on a failed lookup', async () => {
+    mockCloudFormationSend.mockRejectedValueOnce(new Error('AccessDenied'));
+    const paths = await getCreateOnlyPropertyPaths('AWS::Glue::Database');
+    expect(paths).toEqual([...CREATE_ONLY_PATHS_SNAPSHOT.get('AWS::Glue::Database')!, ['ProbeOnlyPath']]);
+  });
+
+  it('adds nothing twice when the schema already lists the path', async () => {
+    mockCloudFormationSend.mockResolvedValueOnce(schemaResponse(['/properties/DomainName']));
+    const paths = await getCreateOnlyPropertyPaths('AWS::Route53Resolver::ResolverRule');
+    expect(paths).toEqual([['DomainName']]);
+  });
+
+  it('adds them to the snapshot answer of the no-call reader', async () => {
+    expect(await cachedCreateOnlyPropertyPaths('AWS::Glue::Database')).toEqual([
+      ...CREATE_ONLY_PATHS_SNAPSHOT.get('AWS::Glue::Database')!,
+      ['ProbeOnlyPath'],
+    ]);
+    expect(mockCloudFormationSend).not.toHaveBeenCalled();
+  });
+
+  it('adds them on an emulator registry miss', async () => {
+    resetAwsEmulatorRegistryMissReportForTests();
+    setAwsEndpointOverrideSource(() => ({ endpoint: 'https://127.0.0.1:9497' }));
+    try {
+      const error = new Error("The type 'AWS::Route53Resolver::ResolverRule' cannot be found.");
+      error.name = 'TypeNotFoundException';
+      mockCloudFormationSend.mockRejectedValueOnce(error);
+      expect(await getCreateOnlyPropertyPaths('AWS::Route53Resolver::ResolverRule')).toEqual([
+        ['DomainName'],
+      ]);
+      expect(mockLoggerWarn).not.toHaveBeenCalled();
+    } finally {
+      setAwsEndpointOverrideSource(undefined);
+    }
+  });
+
+  it('leaves a type with no measured row untouched', async () => {
+    mockCloudFormationSend.mockResolvedValueOnce(schemaResponse(['/properties/Name']));
+    expect(await getCreateOnlyPropertyPaths('AWS::Location::Map')).toEqual([['Name']]);
   });
 });

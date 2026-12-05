@@ -1,13 +1,13 @@
 import { Option, Command } from 'commander';
+import { parsePositiveIntegerOption } from '../arg-parser.js';
 import {
   appOptions,
   commonOptions,
   contextOptions,
-  deprecatedRegionOption,
+  regionOption,
   parseContextOptions,
   stateOptions,
   useCdkBootstrapAssetsOption,
-  warnIfDeprecatedRegion,
 } from '../options.js';
 import { getLogger } from '../../utils/logger.js';
 import { bold, green } from '../../utils/colors.js';
@@ -24,6 +24,8 @@ import {
 import { PartialFailureError, withErrorHandling } from '../../utils/error-handler.js';
 import { AssetPublisher } from '../../assets/asset-publisher.js';
 import { AssetModeResolver } from '../../assets/asset-storage.js';
+import type { AssetMode } from '../../assets/asset-storage/marker.js';
+import { prepareLegacyStackAssets } from '../../assets/legacy-synthesizer-assets.js';
 import {
   buildAssetRedirectMap,
   loadPublishableAssetManifest,
@@ -35,6 +37,7 @@ import {
   synthesisStatusMessage,
   type SynthesisOptions,
 } from '../../synthesis/synthesizer.js';
+import { refuseFailedLookups } from '../../synthesis/failed-lookups.js';
 import type { StackInfo } from '../../synthesis/assembly-reader.js';
 import { WorkGraph } from '../../deployment/work-graph.js';
 import { AwsClients } from '../../utils/aws-clients.js';
@@ -46,6 +49,8 @@ import {
 import { matchStacks, describeStack, renderNoStackMatch } from '../stack-matcher.js';
 import { ambientClientDefaults } from '../../utils/ambient-client-defaults.js';
 import { safeStringify } from '../../utils/aws-failure-text.js';
+import { cdkdRemedy, proseQuoted } from '../../utils/pasteable-command.js';
+import { safeMsg } from '../../utils/display-safe.js';
 
 interface PublishAssetsOptions {
   app?: string;
@@ -53,6 +58,7 @@ interface PublishAssetsOptions {
   stack?: string;
   all?: boolean;
   context?: string[];
+  lookups?: boolean;
   verbose: boolean;
   region?: string;
   profile?: string;
@@ -97,10 +103,6 @@ async function publishAssetsCommand(
     logger.setLevel('debug');
   }
 
-  // PR 5: --region is deprecated on non-bootstrap commands. Warn but keep
-  // the rest of the pipeline working as before.
-  warnIfDeprecatedRegion(options);
-
   // Resolve --role-arn / CDKD_ROLE_ARN before any AWS call.
   // Issue #2065 - fold `--region` ONCE, at the boundary; same class and same
   // split as `deploy.ts` (raw spelling kept only for the bootstrap marker's
@@ -128,6 +130,8 @@ async function publishAssetsCommand(
     ...(options.region && { region: options.region }),
     ...(options.profile && { profile: options.profile }),
     ...(Object.keys(context).length > 0 && { context }),
+    ...(options.lookups !== undefined && { lookups: options.lookups }),
+    failedLookupsCheckedByCaller: true,
   };
   const result = await synthesizer.synthesize(synthOptions);
   const { stacks: allStacks } = result;
@@ -161,6 +165,8 @@ async function publishAssetsCommand(
   if (targetStacks.length === 0) {
     throw new Error(renderNoStackMatch(stackPatterns, allStacks));
   }
+  // A failed context lookup blocks only the stacks whose assets it publishes (go-to-k/cdkd#5807).
+  refuseFailedLookups(targetStacks, allStacks, result.failedLookups);
 
   // 3. Resolve account id once (asset-publish nodes need it for ECR / S3 paths).
   // go-to-k/cdkd#2100: the profile's region when none is named, not a
@@ -204,7 +210,7 @@ async function publishAssetsCommand(
     } catch {
       logger.info(
         'No cdkd state bucket found — publishing to the asset-manifest destinations ' +
-          "(CDK bootstrap storage) verbatim. Run 'cdkd bootstrap' to opt into cdkd-owned " +
+          safeMsg`(CDK bootstrap storage) verbatim. Run ${proseQuoted(cdkdRemedy('cdkd bootstrap'))} to opt into cdkd-owned ` +
           "asset storage that 'cdk gc' never touches."
       );
       markerAccess = null;
@@ -267,6 +273,59 @@ async function publishAssetsCommand(
       let error: Error | undefined;
 
       try {
+        // Issue #6421 — a LegacyStackSynthesizer stack: publish the plan its
+        // `aws:cdk:asset` metadata builds, to the bucket `cdkd deploy` binds.
+        if (stack.legacyAssets) {
+          logger.info(safeMsg`\nPublishing assets for stack: ${describeStack(stack)}`);
+          const stackRegion = await regionForStack(stack);
+          const plan = await prepareLegacyStackAssets(stack, {
+            assetMode: async (): Promise<AssetMode> => {
+              const modeResolver = useCdkBootstrapAssets ? null : await getModeResolver();
+              return modeResolver
+                ? modeResolver.resolve(stack.region || rawNamedRegion || stackRegion)
+                : { mode: 'legacy' };
+            },
+            accountId,
+            region: stackRegion,
+          });
+          const workGraph = new WorkGraph();
+          const nodeIds = plan
+            ? assetPublisher.addManifestToGraph(workGraph, plan.manifest, {
+                accountId,
+                region: stackRegion,
+                ...(options.profile && { profile: options.profile }),
+                nodePrefix: `${stack.stackName}:`,
+                cdkOutputDir: stack.legacyAssets.assemblyDir,
+                ...(stack.assetOutdir !== undefined && { assetOutdir: stack.assetOutdir }),
+                bucketsChosenByCdkd: true,
+                recognizedImageDestinations: plan.recognizedImageDestinations,
+                repositoriesToEnsure: plan.repositoriesToEnsure,
+              })
+            : [];
+          assetCount = nodeIds.filter((id) => id.startsWith('asset-publish:')).length;
+          if (assetCount === 0) {
+            logger.info('  (no assets to publish)');
+          } else {
+            await workGraph.execute(
+              {
+                'asset-build': options.imageBuildConcurrency,
+                'asset-publish': options.assetPublishConcurrency,
+                stack: 0,
+              },
+              (node) => assetPublisher.executeNode(node)
+            );
+            const seconds = ((Date.now() - startedAt) / 1000).toFixed(2);
+            logger.info(safeMsg`  ✓ Published ${assetCount} asset(s) in ${seconds}s`);
+          }
+          results.push({
+            stackName: stack.stackName,
+            displayName: stack.displayName,
+            assetCount,
+            durationMs: Date.now() - startedAt,
+          });
+          continue;
+        }
+
         if (!stack.assetManifestPath) {
           logger.debug(`Stack ${stack.stackName} has no asset manifest; nothing to publish`);
           results.push({
@@ -435,12 +494,12 @@ export function createPublishAssetsCommand(): Command {
         'Maximum concurrent asset publish operations'
       )
         .default(8)
-        .argParser((value) => parseInt(value, 10))
+        .argParser(parsePositiveIntegerOption)
     )
     .addOption(
       new Option('--image-build-concurrency <number>', 'Maximum concurrent Docker image builds')
         .default(4)
-        .argParser((value) => parseInt(value, 10))
+        .argParser(parsePositiveIntegerOption)
     )
     .addOption(useCdkBootstrapAssetsOption)
     .action(withErrorHandling(publishAssetsCommand));
@@ -457,9 +516,7 @@ export function createPublishAssetsCommand(): Command {
   // recommended form is positional.
   cmd.addOption(new Option('--stack <name>', 'Stack name to publish (alternative to positional)'));
 
-  // --region is deprecated for publish-assets (PR 5). Accepted for backward
-  // compatibility; warning emitted at runtime via warnIfDeprecatedRegion.
-  cmd.addOption(deprecatedRegionOption);
+  cmd.addOption(regionOption);
 
   return cmd;
 }

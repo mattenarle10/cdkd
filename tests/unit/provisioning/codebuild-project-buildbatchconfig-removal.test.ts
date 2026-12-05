@@ -7,7 +7,7 @@ vi.mock('@aws-sdk/client-codebuild', async () => {
   const actual = await vi.importActual('@aws-sdk/client-codebuild');
   return {
     ...actual,
-    CodeBuildClient: vi.fn().mockImplementation(() => ({
+    CodeBuildClient: vi.fn(() => ({
       send: mockSend,
       config: { region: () => Promise.resolve('us-east-1') },
     })),
@@ -20,7 +20,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -121,9 +121,13 @@ describe('CodeBuildProvider BuildBatchConfig removal reset (issue #1160)', () =>
   });
 
   it('kept: a desired BuildBatchConfig passes through with its members mapped', async () => {
-    const previous = { ...BASE, BuildBatchConfig: BATCH_CONFIG };
+    // A build-status-reporting source: CodeBuild accepts BatchReportMode only
+    // there (go-to-k/cdkd#7729).
+    const source = { Type: 'GITHUB', Location: 'https://github.com/o/r', ReportBuildStatus: true };
+    const previous = { ...BASE, Source: source, BuildBatchConfig: BATCH_CONFIG };
     const desired = {
       ...BASE,
+      Source: source,
       BuildBatchConfig: { ...BATCH_CONFIG, TimeoutInMins: 240, BatchReportMode: 'REPORT_INDIVIDUAL_BUILDS' },
     };
 

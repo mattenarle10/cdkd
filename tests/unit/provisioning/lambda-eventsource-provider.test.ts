@@ -21,7 +21,7 @@ vi.mock('../../../src/utils/aws-clients.js', () => ({
 // whose SDK retry refuses a 5xx); route it to the same mock.
 vi.mock('@aws-sdk/client-lambda', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@aws-sdk/client-lambda')>()),
-  LambdaClient: vi.fn().mockImplementation(() => ({
+  LambdaClient: vi.fn(() => ({
     send: (command: unknown) => mockSend(command),
     config: {},
   })),
@@ -33,7 +33,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -149,7 +149,7 @@ describe('LambdaEventSourceMappingProvider', () => {
 
     beforeEach(() => {
       // CreateEventSourceMapping returns the new mapping's UUID
-      mockSend.mockResolvedValue({ UUID });
+      mockSend.mockResolvedValue({ UUID, State: 'Enabled' });
     });
 
     function getCreateInput(): Record<string, unknown> {
@@ -395,6 +395,9 @@ describe('LambdaEventSourceMappingProvider', () => {
         if (cmd instanceof UpdateEventSourceMappingCommand) {
           return Promise.resolve({ UUID, EventSourceMappingArn: ARN });
         }
+        if (cmd instanceof GetEventSourceMappingCommand) {
+          return Promise.resolve({ State: 'Enabled', Tags: {} });
+        }
         return Promise.resolve({ Tags: {} });
       });
     });
@@ -461,20 +464,148 @@ describe('LambdaEventSourceMappingProvider', () => {
       expect(input['ScalingConfig']).toEqual({});
     });
 
-    it('sends DestinationConfig: {} when DestinationConfig is removed', async () => {
+    // Issue #6777 (measured on a DynamoDB stream mapping): Lambda ignores
+    // `DestinationConfig: {}` and keeps the destination, refuses
+    // `{ OnFailure: {} }`, and clears it on an empty `Destination`.
+    const DDB_STREAM_ARN =
+      'arn:aws:dynamodb:us-east-1:123456789012:table/T/stream/2026-11-21T00:00:00.000';
+    const DLQ_ARN = 'arn:aws:sqs:us-east-1:123456789012:dlq';
+
+    it('clears a removed on-failure destination with an empty Destination (#6777)', async () => {
       await provider.update(
         'L',
         UUID,
         'AWS::Lambda::EventSourceMapping',
-        { FunctionName: 'fn', EventSourceArn: SQS_ARN },
+        { FunctionName: 'fn', EventSourceArn: DDB_STREAM_ARN },
         {
           FunctionName: 'fn',
-          EventSourceArn: SQS_ARN,
-          DestinationConfig: { OnFailure: { Destination: 'arn:aws:sqs:us-east-1:123:dlq' } },
+          EventSourceArn: DDB_STREAM_ARN,
+          DestinationConfig: { OnFailure: { Destination: DLQ_ARN } },
         }
       );
 
-      expect(getUpdateInput()['DestinationConfig']).toEqual({});
+      expect(getUpdateInput()['DestinationConfig']).toEqual({
+        OnFailure: { Destination: '' },
+      });
+    });
+
+    it('clears a live destination when a drift revert restores the read-back empty OnFailure (#6777)', async () => {
+      const bag = {
+        FunctionName: 'fn',
+        EventSourceArn: DDB_STREAM_ARN,
+        BatchSize: 10,
+        DestinationConfig: { OnFailure: {} },
+      };
+      await provider.update(
+        'L',
+        UUID,
+        'AWS::Lambda::EventSourceMapping',
+        bag,
+        { ...bag, BatchSize: 50, DestinationConfig: { OnFailure: { Destination: DLQ_ARN } } },
+        { desiredFromAwsReadback: true }
+      );
+
+      const input = getUpdateInput();
+      expect(input['BatchSize']).toBe(10);
+      expect(input['DestinationConfig']).toEqual({ OnFailure: { Destination: '' } });
+    });
+
+    it('sends no DestinationConfig when a drift revert restores an empty OnFailure over none (#6777)', async () => {
+      // Lambda refuses `{ OnFailure: {} }`, and nothing needs clearing.
+      const bag = {
+        FunctionName: 'fn',
+        EventSourceArn: DDB_STREAM_ARN,
+        BatchSize: 10,
+        DestinationConfig: { OnFailure: {} },
+      };
+      await provider.update(
+        'L',
+        UUID,
+        'AWS::Lambda::EventSourceMapping',
+        bag,
+        { ...bag, BatchSize: 50 },
+        { desiredFromAwsReadback: true }
+      );
+
+      const input = getUpdateInput();
+      expect(input['BatchSize']).toBe(10);
+      expect(input['DestinationConfig']).toBeUndefined();
+    });
+
+    it('sends no DestinationConfig to an SQS mapping whose read-back bag carries an empty OnFailure (#6777)', async () => {
+      const bag = {
+        FunctionName: 'fn',
+        EventSourceArn: SQS_ARN,
+        BatchSize: 10,
+        DestinationConfig: { OnFailure: {} },
+      };
+      await provider.update(
+        'L',
+        UUID,
+        'AWS::Lambda::EventSourceMapping',
+        bag,
+        { ...bag, BatchSize: 5, DestinationConfig: {} },
+        { desiredFromAwsReadback: true }
+      );
+
+      const input = getUpdateInput();
+      expect(input['BatchSize']).toBe(10);
+      expect(input['DestinationConfig']).toBeUndefined();
+    });
+
+    it('clears a destination when the template declares DestinationConfig: {} (#6777)', async () => {
+      await provider.update(
+        'L',
+        UUID,
+        'AWS::Lambda::EventSourceMapping',
+        { FunctionName: 'fn', EventSourceArn: DDB_STREAM_ARN, DestinationConfig: {} },
+        {
+          FunctionName: 'fn',
+          EventSourceArn: DDB_STREAM_ARN,
+          DestinationConfig: { OnFailure: { Destination: DLQ_ARN } },
+        }
+      );
+
+      expect(getUpdateInput()['DestinationConfig']).toEqual({
+        OnFailure: { Destination: '' },
+      });
+    });
+
+    it('sends nothing for a removed DestinationConfig that named no destination (#6777)', async () => {
+      await provider.update(
+        'L',
+        UUID,
+        'AWS::Lambda::EventSourceMapping',
+        { FunctionName: 'fn', EventSourceArn: DDB_STREAM_ARN },
+        { FunctionName: 'fn', EventSourceArn: DDB_STREAM_ARN, DestinationConfig: { OnFailure: {} } }
+      );
+
+      expect(getUpdateInput()['DestinationConfig']).toBeUndefined();
+    });
+
+    it('sends a declared on-failure destination as it is (#6777)', async () => {
+      const declared = { OnFailure: { Destination: DLQ_ARN } };
+      await provider.update(
+        'L',
+        UUID,
+        'AWS::Lambda::EventSourceMapping',
+        { FunctionName: 'fn', EventSourceArn: DDB_STREAM_ARN, DestinationConfig: declared },
+        { FunctionName: 'fn', EventSourceArn: DDB_STREAM_ARN }
+      );
+
+      expect(getUpdateInput()['DestinationConfig']).toEqual(declared);
+    });
+
+    it('sends no DestinationConfig when neither side declares one (#6777)', async () => {
+      await provider.update(
+        'L',
+        UUID,
+        'AWS::Lambda::EventSourceMapping',
+        { FunctionName: 'fn', EventSourceArn: DDB_STREAM_ARN, BatchSize: 10 },
+        { FunctionName: 'fn', EventSourceArn: DDB_STREAM_ARN, BatchSize: 50 }
+      );
+
+      expect(getUpdateInput()['DestinationConfig']).toBeUndefined();
     });
 
     it('sends MetricsConfig: { Metrics: [] } when MetricsConfig is removed', async () => {
@@ -493,7 +624,7 @@ describe('LambdaEventSourceMappingProvider', () => {
       expect(getUpdateInput()['MetricsConfig']).toEqual({ Metrics: [] });
     });
 
-    it("sends KMSKeyArn: '' when KmsKeyArn is removed", async () => {
+    it('sends no KMSKeyArn when KmsKeyArn is removed: CloudFormation keeps the key (#7538)', async () => {
       await provider.update(
         'L',
         UUID,
@@ -506,7 +637,7 @@ describe('LambdaEventSourceMappingProvider', () => {
         }
       );
 
-      expect(getUpdateInput()['KMSKeyArn']).toBe('');
+      expect('KMSKeyArn' in getUpdateInput()).toBe(false);
     });
 
     it('restores numeric defaults on removal (retry -1, recordAge -1, parallelization 1, tumbling 0)', async () => {
@@ -622,7 +753,7 @@ describe('LambdaEventSourceMappingProvider', () => {
       expect(getUpdateInput()['FunctionResponseTypes']).toBeUndefined();
     });
 
-    it('clears SourceAccessConfigurations to [] on removal for a Kafka source', async () => {
+    it('keeps SourceAccessConfigurations on removal for a Kafka source, as CloudFormation does (#7538)', async () => {
       await provider.update(
         'L',
         UUID,
@@ -635,7 +766,7 @@ describe('LambdaEventSourceMappingProvider', () => {
         }
       );
 
-      expect(getUpdateInput()['SourceAccessConfigurations']).toEqual([]);
+      expect(getUpdateInput()['SourceAccessConfigurations']).toBeUndefined();
     });
 
     it('does NOT clear SourceAccessConfigurations for an SQS source (kind rejects [])', async () => {
@@ -875,6 +1006,16 @@ describe('LambdaEventSourceMappingProvider', () => {
     });
 
     it('forwards a still-declared Enabled: false instead of the reset', async () => {
+      // The mapping settles Disabled once the update turned it off.
+      mockSend.mockImplementation((cmd: unknown) => {
+        if (cmd instanceof UpdateEventSourceMappingCommand) {
+          return Promise.resolve({ UUID, EventSourceMappingArn: ARN });
+        }
+        if (cmd instanceof GetEventSourceMappingCommand) {
+          return Promise.resolve({ State: 'Disabled', Tags: {} });
+        }
+        return Promise.resolve({ Tags: {} });
+      });
       await provider.update(
         'L',
         UUID,
@@ -901,9 +1042,8 @@ describe('LambdaEventSourceMappingProvider', () => {
       expect(getUpdateInput()['BisectBatchOnFunctionError']).toBe(false);
     });
 
-    // Kafka / MSK take Bisect in provisioned mode only (Lambda API reference,
-    // unmeasured), so the reset is sent only while ProvisionedPollerConfig
-    // stays declared.
+    // Kafka / MSK take Bisect in provisioned mode only; `false` is accepted
+    // in every mode (go-to-k/cdkd#7727, measured).
     it.each([
       ['self-managed Kafka', { SelfManagedEventSource: { Endpoints: { KafkaBootstrapServers: ['b:9092'] } } }],
       ['MSK', { EventSourceArn: KAFKA_ARN }],
@@ -926,31 +1066,136 @@ describe('LambdaEventSourceMappingProvider', () => {
       }
     );
 
+    // go-to-k/cdkd#7727 (CloudFormation A/B): removing `true` while leaving
+    // provisioned mode fails in CloudFormation (it sends no Bisect, and Lambda
+    // refuses to leave provisioned mode while it is on), so cdkd refuses it
+    // before any call, naming the declared-`false` remedy.
     it.each([
-      ['removed in the same update', { ProvisionedPollerConfig: { MinimumPollers: 1, MaximumPollers: 2 } }],
-      ['never declared', {}],
+      ['self-managed Kafka, poller config removed in the same update', { SelfManagedEventSource: { Endpoints: { KafkaBootstrapServers: ['b:9092'] } } }, { ProvisionedPollerConfig: { MinimumPollers: 1, MaximumPollers: 2 } }, true],
+      ['MSK, poller config removed in the same update', { EventSourceArn: KAFKA_ARN }, { ProvisionedPollerConfig: { MinimumPollers: 1 } }, true],
+      ['MSK, the recorded value a CFn string', { EventSourceArn: KAFKA_ARN }, { ProvisionedPollerConfig: { MinimumPollers: 1 } }, 'true'],
     ])(
-      'warns and sends no BisectBatchOnFunctionError on a Kafka removal when ProvisionedPollerConfig is %s',
-      async (_case, previousExtra) => {
-        const { getLogger } = await import('../../../src/utils/logger.js');
-        const warn = vi.mocked(getLogger().child('x').warn);
-        const kafka = { FunctionName: 'fn', EventSourceArn: KAFKA_ARN };
-        await provider.update('L', UUID, 'AWS::Lambda::EventSourceMapping', kafka, {
-          ...kafka,
-          ...previousExtra,
-          BisectBatchOnFunctionError: true,
-        });
-
-        expect(getUpdateInput()['BisectBatchOnFunctionError']).toBeUndefined();
+      'refuses before any call removing Bisect true while leaving provisioned mode (%s)',
+      async (_case, source, previousExtra, recorded) => {
+        const kafka = { FunctionName: 'fn', ...source };
+        await expect(
+          provider.update('L', UUID, 'AWS::Lambda::EventSourceMapping', kafka, {
+            ...kafka,
+            ...previousExtra,
+            BisectBatchOnFunctionError: recorded,
+          })
+        ).rejects.toThrow(
+          'BisectBatchOnFunctionError: true cannot be removed in the same update that leaves provisioned mode'
+        );
         expect(
-          warn.mock.calls.filter((c) =>
-            String(c[0]).includes(
-              'L (AWS::Lambda::EventSourceMapping): BisectBatchOnFunctionError was removed from the template while the Kafka mapping does not declare ProvisionedPollerConfig'
-            )
-          )
-        ).toHaveLength(1);
+          mockSend.mock.calls.filter((c) => c[0] instanceof UpdateEventSourceMappingCommand)
+        ).toHaveLength(0);
       }
     );
+
+    // The refusal is gated on a recorded poller config, the shape CloudFormation
+    // was measured on; without one the removal resets to `false`.
+    it('resets a removed Bisect on a Kafka mapping with no recorded poller config', async () => {
+      const kafka = { FunctionName: 'fn', EventSourceArn: KAFKA_ARN };
+      await provider.update('L', UUID, 'AWS::Lambda::EventSourceMapping', kafka, {
+        ...kafka,
+        BisectBatchOnFunctionError: true,
+      });
+
+      const input = getUpdateInput();
+      expect(input['BisectBatchOnFunctionError']).toBe(false);
+      expect(input['ProvisionedPollerConfig']).toBeUndefined();
+    });
+
+    it('keeps a removed retry count on the template path leaving provisioned mode (CloudFormation keeps it)', async () => {
+      const kafka = { FunctionName: 'fn', EventSourceArn: KAFKA_ARN };
+      await provider.update(
+        'L',
+        UUID,
+        'AWS::Lambda::EventSourceMapping',
+        { ...kafka, BisectBatchOnFunctionError: false },
+        {
+          ...kafka,
+          ProvisionedPollerConfig: { MinimumPollers: 1 },
+          BisectBatchOnFunctionError: true,
+          MaximumRetryAttempts: 3,
+          MaximumRecordAgeInSeconds: 3600,
+        }
+      );
+
+      const input = getUpdateInput();
+      expect(input['MaximumRetryAttempts']).toBeUndefined();
+      expect(input['MaximumRecordAgeInSeconds']).toBeUndefined();
+    });
+
+    // The remedy names every value Lambda refuses to keep while leaving
+    // provisioned mode (measured: PPC {} + Bisect false with retry 3 / age 3600
+    // kept is refused; with both at -1 CloudFormation and Lambda accept it).
+    it.each([
+      [
+        'a recorded retry and record age',
+        { MaximumRetryAttempts: 3, MaximumRecordAgeInSeconds: 3600 },
+        {},
+        'Declare BisectBatchOnFunctionError: false, MaximumRetryAttempts: -1, MaximumRecordAgeInSeconds: -1 in this update instead',
+      ],
+      [
+        'a recorded retry only',
+        { MaximumRetryAttempts: 3 },
+        {},
+        'Declare BisectBatchOnFunctionError: false, MaximumRetryAttempts: -1 in this update instead',
+      ],
+      [
+        'both already declared -1',
+        { MaximumRetryAttempts: 3, MaximumRecordAgeInSeconds: 3600 },
+        { MaximumRetryAttempts: -1, MaximumRecordAgeInSeconds: '-1' },
+        'Declare BisectBatchOnFunctionError: false in this update instead',
+      ],
+    ])('names the remedy for %s', async (_case, previousExtra, desiredExtra, remedy) => {
+      const kafka = { FunctionName: 'fn', EventSourceArn: KAFKA_ARN };
+      await expect(
+        provider.update('L', UUID, 'AWS::Lambda::EventSourceMapping', { ...kafka, ...desiredExtra }, {
+          ...kafka,
+          ProvisionedPollerConfig: { MinimumPollers: 1 },
+          BisectBatchOnFunctionError: true,
+          ...previousExtra,
+        })
+      ).rejects.toThrow(remedy);
+    });
+
+    it('sends the declared Bisect false beside the poller clear in one call (the #7727 remedy)', async () => {
+      const kafka = { FunctionName: 'fn', EventSourceArn: KAFKA_ARN };
+      await provider.update(
+        'L',
+        UUID,
+        'AWS::Lambda::EventSourceMapping',
+        { ...kafka, BisectBatchOnFunctionError: false },
+        {
+          ...kafka,
+          ProvisionedPollerConfig: { MinimumPollers: 1, MaximumPollers: 2 },
+          BisectBatchOnFunctionError: true,
+        }
+      );
+
+      const input = getUpdateInput();
+      expect(input['BisectBatchOnFunctionError']).toBe(false);
+      expect(input['ProvisionedPollerConfig']).toEqual({});
+    });
+
+    it('resets a removed Bisect false beside the poller clear, with no warning', async () => {
+      const { getLogger } = await import('../../../src/utils/logger.js');
+      const warn = vi.mocked(getLogger().child('x').warn);
+      const kafka = { FunctionName: 'fn', EventSourceArn: KAFKA_ARN };
+      await provider.update('L', UUID, 'AWS::Lambda::EventSourceMapping', kafka, {
+        ...kafka,
+        ProvisionedPollerConfig: { MinimumPollers: 1, MaximumPollers: 2 },
+        BisectBatchOnFunctionError: false,
+      });
+
+      const input = getUpdateInput();
+      expect(input['BisectBatchOnFunctionError']).toBe(false);
+      expect(input['ProvisionedPollerConfig']).toEqual({});
+      expect(warn.mock.calls.filter((c) => String(c[0]).includes('Bisect'))).toHaveLength(0);
+    });
 
     it('warns and sends no BisectBatchOnFunctionError reset on a source it cannot classify', async () => {
       const { getLogger } = await import('../../../src/utils/logger.js');
@@ -1036,7 +1281,7 @@ describe('LambdaEventSourceMappingProvider', () => {
     const ARN = 'arn:aws:lambda:us-east-1:123456789012:event-source-mapping:' + UUID;
 
     it('create() caches EventSourceMappingArn under its CFn name so Fn::GetAtt resolves', async () => {
-      mockSend.mockResolvedValue({ UUID, EventSourceMappingArn: ARN });
+      mockSend.mockResolvedValue({ UUID, EventSourceMappingArn: ARN, State: 'Enabled' });
 
       const result = await provider.create('L', 'AWS::Lambda::EventSourceMapping', {
         FunctionName: 'fn',

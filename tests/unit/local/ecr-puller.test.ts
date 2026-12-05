@@ -5,32 +5,28 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test'
 const stsSendMock = vi.fn();
 const stsConstructorMock = vi.fn();
 vi.mock('@aws-sdk/client-sts', () => ({
-  STSClient: vi.fn().mockImplementation((config: unknown) => {
+  STSClient: vi.fn((config: unknown) => {
     stsConstructorMock(config);
     return {
       send: stsSendMock,
       destroy: vi.fn(),
     };
   }),
-  GetCallerIdentityCommand: vi
-    .fn()
-    .mockImplementation((input: unknown) => ({ _kind: 'GetCallerIdentity', input })),
-  AssumeRoleCommand: vi
-    .fn()
-    .mockImplementation((input: unknown) => ({ _kind: 'AssumeRole', input })),
+  GetCallerIdentityCommand: vi.fn((input: unknown) => ({ _kind: 'GetCallerIdentity', input })),
+  AssumeRoleCommand: vi.fn((input: unknown) => ({ _kind: 'AssumeRole', input })),
 }));
 
 const ecrSendMock = vi.fn();
 const ecrConstructorMock = vi.fn();
 vi.mock('@aws-sdk/client-ecr', () => ({
-  ECRClient: vi.fn().mockImplementation((config: unknown) => {
+  ECRClient: vi.fn((config: unknown) => {
     ecrConstructorMock(config);
     return {
       send: ecrSendMock,
       destroy: vi.fn(),
     };
   }),
-  GetAuthorizationTokenCommand: vi.fn().mockImplementation((input: unknown) => ({ input })),
+  GetAuthorizationTokenCommand: vi.fn((input: unknown) => ({ input })),
 }));
 
 // Mock the docker-cmd helpers. `vi.mock` is hoisted ABOVE top-level
@@ -1728,5 +1724,100 @@ describe('pullEcrImage — credential identity (#3588)', () => {
       `ASIAROLEFOR${B.accessKeyId}`,
       `ASIAROLEFOR${A.accessKeyId}`,
     ]);
+  });
+});
+
+describe('pullEcrImage in AWS Emulator mixed mode: per workload (go-to-k/cdkd#6150 / #6179)', () => {
+  const OVERRIDE = {
+    endpoint: 'https://127.0.0.1:9381',
+    credentials: { accessKeyId: 'EMULATORKEY000000000', secretAccessKey: 'e' },
+  };
+  beforeEach(async () => {
+    stsSendMock.mockReset();
+    stsConstructorMock.mockReset();
+    ecrSendMock.mockReset();
+    ecrConstructorMock.mockReset();
+    runDockerMock.mockReset();
+    runDockerMock.mockResolvedValue({ stdout: '', stderr: '' });
+    __resetStsCachesForTesting();
+    stsSendMock.mockResolvedValue({ Account: '111111111111' });
+    ecrSendMock.mockResolvedValue({
+      authorizationData: [
+        {
+          authorizationToken: Buffer.from('AWS:dummypw').toString('base64'),
+          proxyEndpoint: 'https://111111111111.dkr.ecr.us-east-1.amazonaws.com',
+        },
+      ],
+    });
+    process.env['AWS_REGION'] = 'us-east-1';
+    const { setActiveWorkloadAwsWiring, setAwsEmulatorServiceRouting } = await import('cdk-local/internal');
+    const { setAwsEndpointOverrideSource } = await import('../../../src/utils/aws-client-defaults.js');
+    const { mixedModeEmulatorOverride } = await import('../../../src/local/local-aws-wiring.js');
+    setActiveWorkloadAwsWiring({
+      mode: 'forward',
+      mixed: { realServices: ['ECR'], emulatorClientOverride: OVERRIDE },
+      dispose: () => {},
+    } as never);
+    setAwsEmulatorServiceRouting({
+      realServices: ['ECR'],
+      override: OVERRIDE,
+      envOverrides: { 'MyStack/FnA': { AWS_ENDPOINT_URL_ECR: 'real-aws' } },
+    });
+    setAwsEndpointOverrideSource(mixedModeEmulatorOverride);
+  });
+  afterEach(async () => {
+    const { setActiveWorkloadAwsWiring, setAwsEmulatorServiceRouting } = await import('cdk-local/internal');
+    const { setAwsEndpointOverrideSource } = await import('../../../src/utils/aws-client-defaults.js');
+    setActiveWorkloadAwsWiring(undefined);
+    setAwsEmulatorServiceRouting(undefined);
+    setAwsEndpointOverrideSource(undefined);
+  });
+
+  const URI = '111111111111.dkr.ecr.us-east-1.amazonaws.com/r:t';
+  const endpointOf = (m: typeof ecrConstructorMock): unknown =>
+    (m.mock.calls[0]![0] as { endpoint?: string }).endpoint;
+  const keyOf = (m: typeof ecrConstructorMock): unknown =>
+    (m.mock.calls[0]![0] as { credentials?: { accessKeyId?: string } }).credentials?.accessKeyId;
+
+  it('a workload whose own section excepts ECR pulls from REAL ECR (no emulator endpoint or keys)', async () => {
+    await pullEcrImage(URI, { skipPull: false, workload: { logicalId: 'FnA1234', cdkPath: 'MyStack/FnA' } });
+    expect(endpointOf(ecrConstructorMock)).toBeUndefined();
+    expect(keyOf(ecrConstructorMock)).not.toBe(OVERRIDE.credentials.accessKeyId);
+    expect(endpointOf(stsConstructorMock)).toBeUndefined();
+  });
+
+  it('an excepting workload logs in and pulls with the host docker config (#6187)', async () => {
+    const saved = process.env['DOCKER_CONFIG'];
+    process.env['DOCKER_CONFIG'] = '/host-docker-config';
+    try {
+      await pullEcrImage(URI, { skipPull: false, workload: { logicalId: 'FnA1234', cdkPath: 'MyStack/FnA' } });
+    } finally {
+      if (saved === undefined) delete process.env['DOCKER_CONFIG'];
+      else process.env['DOCKER_CONFIG'] = saved;
+    }
+    const login = runDockerMock.mock.calls.find((c) => (c[0] as string[])[0] === 'login')!;
+    expect((login[1] as { env: Record<string, string> }).env['DOCKER_CONFIG']).toBe('/host-docker-config');
+    const pull = spawnForegroundMock.mock.calls.find((c) => (c[1] as string[])[0] === 'pull')!;
+    expect((pull[2] as { env: Record<string, string> }).env['DOCKER_CONFIG']).toBe('/host-docker-config');
+  });
+
+  it('--no-pull is checked before the refusal: an unmarked workload verifies the cache (#6187)', async () => {
+    await expect(
+      pullEcrImage(URI, { skipPull: true, workload: { logicalId: 'FnB5678', cdkPath: 'MyStack/FnB' } })
+    ).resolves.toBe(URI);
+    expect(runDockerMock.mock.calls.map((c) => (c[0] as string[]).slice(0, 2))).toEqual([['image', 'inspect']]);
+  });
+
+  it('an unmarked workload is refused before any AWS call or docker spawn (#6187)', async () => {
+    const err = await pullEcrImage(URI, {
+      skipPull: false,
+      workload: { logicalId: 'FnB5678', cdkPath: 'MyStack/FnB' },
+    }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toContain('AWS_ENDPOINT_URL_ECR');
+    expect((err as Error).message).toContain('--no-pull');
+    expect(stsConstructorMock).not.toHaveBeenCalled();
+    expect(ecrConstructorMock).not.toHaveBeenCalled();
+    expect(runDockerMock).not.toHaveBeenCalled();
   });
 });

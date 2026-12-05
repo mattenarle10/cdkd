@@ -49,6 +49,7 @@ vi.mock('../../../src/provisioning/providers/create-token-ledger.js', () => ({
 import {
   DEFAULT_TIMING,
   GeneratedNameGuard,
+  GeneratedNameMismatchError,
   provenNothingCreated,
   type GeneratedNameGuardInput,
 } from '../../../src/deployment/generated-name-guard.js';
@@ -61,6 +62,7 @@ import {
   isInterruptedWaitError,
 } from '../../../src/provisioning/interrupt-watch.js';
 import type { ResourceProvider } from '../../../src/types/resource.js';
+import { guardReadRetryDelays } from '../../../src/deployment/guard-read-retry.js';
 
 const accessDenied = (): Error =>
   Object.assign(new Error('denied'), { name: 'AccessDenied', $metadata: { httpStatusCode: 403 } });
@@ -133,6 +135,8 @@ const BUCKET = 'AWS::S3::Bucket';
 const ROLE = 'AWS::IAM::Role';
 
 beforeEach(() => {
+  // go-to-k/cdkd#7269: a throttled (or 503) lookup is retried; no real waits.
+  guardReadRetryDelays.sleep = async () => {};
   ledger.recorded = new Map();
   ledger.readError = undefined;
   ledger.writeError = undefined;
@@ -563,6 +567,54 @@ describe('a lookup that needs the resolved properties waits for the create (revi
     expect(names).toEqual(['gen-R']);
     expect(ctx.propertiesByName.get('gen-R')).toEqual({ EventBusName: 'custom' });
   });
+
+  /** A queue provider naming a FIFO queue `.fifo` once `FifoQueue` reads true (go-to-k/cdkd#6100). */
+  const fifoQueue = (holders: Record<string, string> = {}) => {
+    const q = providerOf(holders);
+    q.generatedCreateName.mockImplementation(
+      (_t: string, logicalId: string, p: Record<string, unknown>) =>
+        `gen-${logicalId}${p['FifoQueue'] === true ? '.fifo' : ''}`
+    );
+    (q as unknown as { lookupNeedsResolvedProperties: unknown }).lookupNeedsResolvedProperties = (
+      _t: string,
+      p: Record<string, unknown>
+    ) => typeof p['FifoQueue'] === 'object';
+    return q;
+  };
+
+  it('a name that depends on an unresolved property is derived again, and that name is looked up (#6100)', async () => {
+    const q = fifoQueue({ 'gen-Q.fifo': 'https://sqs/123/gen-Q.fifo' });
+    const guard = GeneratedNameGuard.start(
+      inputOf([create('Q', QUEUE, { FifoQueue: { Ref: 'IsFifo' } })], { [QUEUE]: q })
+    )!;
+    expect(q.lookupNames).not.toHaveBeenCalled();
+    // The holder of the `.fifo` name the create sends is found, not missed
+    // under the plan's un-suffixed name.
+    await expect(guard.admit('Q', { FifoQueue: true })).resolves.toMatchObject({ kind: 'held' });
+    expect(q.lookupNames.mock.calls[0]![1]).toEqual(['gen-Q.fifo']);
+    expect(guard.candidate('Q')).toEqual({ name: 'gen-Q.fifo', property: 'QueueName' });
+  });
+
+  it('a deferred free name records the derived name as the intent (#6100)', async () => {
+    const q = fifoQueue();
+    const guard = GeneratedNameGuard.start(
+      inputOf([create('Q', QUEUE, { FifoQueue: { Ref: 'IsFifo' } })], { [QUEUE]: q })
+    )!;
+    await expect(guard.admit('Q', { FifoQueue: true })).resolves.toEqual({ kind: 'free' });
+    expect(ledger.writes).toEqual([[{ logicalId: 'Q', resourceType: QUEUE, name: 'gen-Q.fifo' }]]);
+  });
+
+  it('a create whose name differs from the one checked at plan time is refused (#6100)', async () => {
+    const q = fifoQueue();
+    // Not deferred: the plan read `FifoQueue` as absent.
+    const guard = GeneratedNameGuard.start(inputOf([create('Q', QUEUE)], { [QUEUE]: q }))!;
+    const verdict = await guard.admit('Q', { FifoQueue: true });
+    expect(verdict).toMatchObject({ kind: 'failed' });
+    const error = (verdict as { error: unknown }).error;
+    expect(error).toBeInstanceOf(GeneratedNameMismatchError);
+    expect(error).toMatchObject({ checked: 'gen-Q', sent: 'gen-Q.fifo' });
+    expect(ledger.writes).toEqual([]);
+  });
 });
 
 describe('a name property the plan cannot read is skipped, never a crash (review CB-13)', () => {
@@ -726,7 +778,8 @@ describe('review round CB2', () => {
       Object.assign(new Error(name), { name, $metadata: { httpStatusCode: code } });
     it.each([
       ['a validation 400', status(400, 'InvalidParameterValue'), true],
-      ['AlreadyExists 409', status(409, 'AlreadyExistsException'), true],
+      // go-to-k/cdkd#6655: a collision may be a replay meeting its own first create.
+      ['AlreadyExists 409', status(409, 'AlreadyExistsException'), false],
       ['AccessDenied 403', status(403, 'AccessDenied'), true],
       ['wrapped under a provider error', Object.assign(new Error('wrap'), { cause: status(400, 'ValidationError') }), true],
       ['a throttle', status(400, 'ThrottlingException'), false],

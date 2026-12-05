@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # verify.sh — cdkd AWS::EMR::Cluster SDK provider integ (issue #1043).
 #
-# The type is ProvisioningType: NON_PROVISIONABLE, so there is no Cloud
-# Control fallback — this fixture proves the new SDK provider end to end with
+# The type was ProvisioningType: NON_PROVISIONABLE when the provider landed
+# (AWS has since given it Cloud Control handlers) — this fixture proves the
+# SDK provider end to end with
 # the smallest / cheapest legal shape: a single master node (1x m5.xlarge, no
 # core/task), emr-7.9.0, in a public subnet.
 #
@@ -12,6 +13,12 @@
 #      MasterPublicDNS output (Fn::GetAtt) matches AWS, that the baseline
 #      tags / StepConcurrencyLevel / AutoTerminationPolicy reached AWS, and
 #      that state routes it via the SDK provider (provisionedBy=sdk).
+#      The same deploy creates `SessionCluster` (issue #5824), carrying the
+#      create-only `SessionEnabled` and `MonitoringConfiguration`; assert via
+#      `describe-cluster` that both reached AWS with non-default values and
+#      that it routes via the SDK provider. It is identical in every later
+#      phase, so no later deploy touches it, and Phase 4 asserts the destroy
+#      terminated it.
 #   2. Re-deploy with CDKD_TEST_UPDATE=true: StepConcurrencyLevel 1 -> 5
 #      (ModifyCluster) + AutoTerminationPolicy IdleTimeout 3600 -> 7200
 #      (PutAutoTerminationPolicy) + tag value change AND tag removal (AddTags
@@ -114,6 +121,11 @@ STATE_KEY="cdkd/${STACK}/${REGION}/state.json"
 CLUSTER_NAME="cdkd-integ-emr"
 CLEANUP_TAG_KEY="cdkd-integ"
 CLEANUP_TAG_VALUE="emr-cluster"
+# Issue #5824: SessionCluster's configured log group (lib/emr-cluster-stack.ts
+# SESSION_LOG_GROUP_NAME). Not a stack resource, and the instance profile
+# cannot create it; read in Phase 1 and deleted by cleanup in case anything
+# did create it.
+SESSION_LOG_GROUP="/cdkd-integ/emr-cluster/session"
 # Phase 2b (issue #1160): the provider's removal warning. The needle names the
 # removed property; the sentinel is an independent substring of the same line,
 # so a reworded warning fails loudly instead of reading as "not fired".
@@ -382,6 +394,12 @@ cleanup() {
   done
   fi
 
+  # Issue #5824: SessionCluster's log group, once no cluster can write to it.
+  if [ "${cluster_wait_failed}" != "true" ]; then
+    aws logs delete-log-group --log-group-name "${SESSION_LOG_GROUP}" \
+      --region "${REGION}" >/dev/null 2>&1
+  fi
+
   # The lock is always safe to drop — it only blocks the next run.
   if [ -n "${STATE_BUCKET:-}" ]; then
     aws s3 rm "s3://${STATE_BUCKET}/cdkd/${STACK}/${REGION}/lock.json" >/dev/null 2>&1 || true
@@ -453,7 +471,8 @@ output_value() {
 # `st` is the StackState object; the expression's value is printed raw (an
 # `undefined` / `null` result prints as the empty string so callers can test
 # with `[ -z ... ]`). Keeps the Phase 3 assertions readable instead of
-# repeating a 200-char `node -e` per check.
+# repeating a 200-char `node -e` per check. Arguments after the expression
+# reach it as `args`, so a value from AWS is never spliced into the code.
 #
 # A missing / unreadable state payload is reported as an explicit diagnostic
 # rather than a bare JSON parse trace. Callers assign in the `X="$(state_query
@@ -479,16 +498,17 @@ process.stdin.on("data", (d) => (s += d)).on("end", () => {
     process.stderr.write("state_query: could not parse state show output as JSON\n");
     process.exit(1);
   }
-  const v = new Function("st", "return (" + process.argv[1] + ");")(st);
+  const v = new Function("st", "args", "return (" + process.argv[1] + ");")(st, process.argv.slice(2));
   process.stdout.write(v === undefined || v === null ? "" : String(v));
-});' "$1"
+});' "$@"
 }
 
 # Logical id of the EMR cluster row in state. Derived (not hardcoded to
 # `Cluster`) so a future CDK logical-id hashing change does not silently
-# break the phase.
+# break the phase. `SessionCluster` (issue #5824) is the other cluster in
+# every phase, so it is excluded by name.
 cluster_logical_id() {
-  state_query 'Object.keys(st.resources).find((k) => st.resources[k].resourceType === "AWS::EMR::Cluster") || ""'
+  state_query 'Object.keys(st.resources).find((k) => st.resources[k].resourceType === "AWS::EMR::Cluster" && !k.startsWith("SessionCluster")) || ""'
 }
 
 # --- Phase 1: deploy baseline ------------------------------------------
@@ -528,6 +548,46 @@ if [ "${IDLE_P1}" != "3600" ]; then
 fi
 echo "    baseline StepConcurrencyLevel=1, AutoTerminationPolicy IdleTimeout=3600"
 
+# --- Phase 1a: declared AutoTerminationPolicy drift (issue #6854) ---------
+# AutoTerminationPolicy used to be skipped whole by drift. It is now read
+# (GetAutoTerminationPolicy) and compared when declared. Only this cluster's
+# AutoTerminationPolicy paths are asserted (the stack's other drift is not
+# this arm's subject): none before, one after an out-of-band
+# PutAutoTerminationPolicy, none again once it is put back.
+atp_drift_paths() {
+  local out err rc=0
+  err="$(mktemp)"
+  out="$(node "${LOCAL_DIST}" drift "${STACK}" --state-bucket "${STATE_BUCKET}" --region "${REGION}" --json 2>"${err}")" || rc=$?
+  if [ "${rc}" -ne 0 ] && [ "${rc}" -ne 1 ]; then
+    echo "FAIL [6854]: cdkd drift exited ${rc}" >&2
+    cat "${err}" >&2
+    return 1
+  fi
+  printf '%s' "${out}" | jq -c --arg id "$(cluster_logical_id)" \
+    '[.[].drifted[] | select(.logicalId == $id) | .changes[].path | select(test("^AutoTerminationPolicy"))]'
+}
+echo "==> Phase 1a: out-of-band AutoTerminationPolicy change is drift (#6854)"
+ATP_BEFORE="$(atp_drift_paths)" || exit 1
+if [ "${ATP_BEFORE}" != "[]" ]; then
+  echo "FAIL [6854]: AutoTerminationPolicy reported as drift on the freshly-deployed cluster: ${ATP_BEFORE}" >&2
+  exit 1
+fi
+aws emr put-auto-termination-policy --cluster-id "${CID_P1}" --region "${REGION}" \
+  --auto-termination-policy IdleTimeout=5400
+ATP_AFTER="$(atp_drift_paths)" || exit 1
+if [ "${ATP_AFTER}" != '["AutoTerminationPolicy.IdleTimeout"]' ]; then
+  echo "FAIL [6854]: expected drift at AutoTerminationPolicy.IdleTimeout after the out-of-band change, got ${ATP_AFTER}" >&2
+  exit 1
+fi
+aws emr put-auto-termination-policy --cluster-id "${CID_P1}" --region "${REGION}" \
+  --auto-termination-policy IdleTimeout=3600
+ATP_RESTORED="$(atp_drift_paths)" || exit 1
+if [ "${ATP_RESTORED}" != "[]" ]; then
+  echo "FAIL [6854]: AutoTerminationPolicy still reported after restoring IdleTimeout 3600: ${ATP_RESTORED}" >&2
+  exit 1
+fi
+echo "    out-of-band IdleTimeout 5400 reported at AutoTerminationPolicy.IdleTimeout; clean once restored"
+
 # Fn::GetAtt MasterPublicDNS output must match the AWS-side value.
 if [ -z "${DNS_OUT}" ] || [ "${DNS_OUT}" != "${DNS_AWS}" ]; then
   echo "FAIL: MasterPublicDns output '${DNS_OUT}' does not match AWS MasterPublicDnsName '${DNS_AWS}'" >&2
@@ -547,12 +607,54 @@ fi
 echo "    baseline tags reached AWS (env=test, dropme=yes)"
 
 # The cluster must route via the SDK provider (catch a routing flip).
-PROVISIONED_BY="$(state_query 'Object.values(st.resources).find((r) => r.resourceType === "AWS::EMR::Cluster")?.provisionedBy ?? "sdk"')"
+PROVISIONED_BY="$(state_query 'st.resources["'"$(cluster_logical_id)"'"]?.provisionedBy')"
 if [ "${PROVISIONED_BY}" != "sdk" ]; then
   echo "FAIL: expected EMR cluster provisionedBy=sdk, got '${PROVISIONED_BY}'" >&2
   exit 1
 fi
 echo "    cluster routed via SDK provider (provisionedBy=sdk)"
+
+# --- Assertions: issue #5824 SessionEnabled / MonitoringConfiguration ---
+# Both are create-only and were wired into RunJobFlow by #5824; before it
+# the SDK provider did not declare them, and AWS::EMR::Cluster has no Cloud
+# Control route, so the deploy was refused. Every expected value differs from
+# AWS's default, so a value the request did not carry reads back as the
+# default and fails here.
+SESSION_CID="$(output_value SessionClusterId)"
+if [ -z "${SESSION_CID}" ]; then
+  echo "FAIL [5824]: SessionClusterId output missing from cdkd state after Phase 1" >&2
+  exit 1
+fi
+SESSION_LID="$(state_query 'Object.keys(st.resources).find((k) => st.resources[k].physicalId === args[0]) || ""' "${SESSION_CID}")"
+SESSION_PROV="$(state_query 'st.resources["'"${SESSION_LID}"'"]?.provisionedBy')"
+if [ -z "${SESSION_LID}" ] || [ "${SESSION_PROV}" != "sdk" ]; then
+  echo "FAIL [5824]: SessionCluster ${SESSION_CID} expected provisionedBy=sdk, got row '${SESSION_LID}' provisionedBy '${SESSION_PROV}'" >&2
+  exit 1
+fi
+SESSION_JSON="$(aws emr describe-cluster --cluster-id "${SESSION_CID}" --region "${REGION}" \
+  --query 'Cluster.{state: Status.State, session: SessionEnabled, cw: MonitoringConfiguration.CloudWatchLogConfiguration}' \
+  --output json)" || { echo "FAIL [5824]: describe-cluster ${SESSION_CID} failed" >&2; exit 1; }
+echo "    SessionCluster ${SESSION_CID}: ${SESSION_JSON}"
+SESSION_CHECK="$(node -e '
+const c = JSON.parse(process.argv[1]);
+const cw = c.cw || {};
+const lt = cw.LogTypes || {};
+const bad = [];
+if (c.state !== "WAITING" && c.state !== "RUNNING") bad.push(`state ${c.state}`);
+if (c.session !== true) bad.push(`SessionEnabled ${c.session}`);
+if (cw.Enabled !== true) bad.push(`CloudWatchLogConfiguration.Enabled ${cw.Enabled}`);
+if (cw.LogGroupName !== process.argv[2]) bad.push(`LogGroupName ${cw.LogGroupName}`);
+if (cw.LogStreamNamePrefix !== "cdkd-integ") bad.push(`LogStreamNamePrefix ${cw.LogStreamNamePrefix}`);
+const types = Object.keys(lt).sort().join(",");
+const step = (lt.STEP_LOGS || []).slice().sort().join(",");
+if (types !== "STEP_LOGS" || step !== "STDERR") bad.push(`LogTypes ${JSON.stringify(lt)}`);
+process.stdout.write(bad.join("; "));
+' "${SESSION_JSON}" "${SESSION_LOG_GROUP}")" || { echo "FAIL [5824]: could not parse describe-cluster output" >&2; exit 1; }
+if [ -n "${SESSION_CHECK}" ]; then
+  echo "FAIL [5824]: SessionCluster's declared values did not reach AWS: ${SESSION_CHECK}" >&2
+  exit 1
+fi
+echo "    SessionEnabled=true and the CloudWatch log configuration reached AWS; provisionedBy=sdk"
 
 # --- Assertions: issue #1383 nested-key renames reached AWS ------------
 # CFn spells the property bag `ConfigurationProperties` and the step bag
@@ -779,16 +881,15 @@ echo "    sibling witness: ${VPC_LID} -> ${VPC_PHYS_PRE}"
 # rather than silently hollowing out the phase.
 #
 # FLAG NOTE: `orphan` accepts TWO different region flags. `--stack-region`
-# selects the STATE RECORD to operate on; `--region` is the deprecated
-# general AWS-region flag (hidden from --help, but still honored — it is the
-# highest-precedence region source, NOT a no-op). We pass `--stack-region`
+# selects the STATE RECORD to operate on; `--region` is the general
+# AWS-region flag (the highest-precedence region source, NOT a no-op). We pass `--stack-region`
 # because it names precisely what this call needs and matches the
 # `state show` / `state destroy` invocations above that read the same record.
 # The AWS region itself arrives via AWS_REGION, pinned explicitly here so the
 # synth / AWS region cannot fall back to the ambient profile when the caller
 # left AWS_REGION unset (REGION defaults to us-east-1 in that case, and the
 # two must not diverge). Verified against `cdkd orphan --help` and
-# src/cli/options.ts (deprecatedRegionOption, lines 71-73).
+# src/cli/options.ts (`regionOption`).
 AWS_REGION="${REGION}" env -u CDKD_TEST_UPDATE -u CDKD_TEST_REMOVAL node "${LOCAL_DIST}" orphan "${STACK}/Cluster" \
   --state-bucket "${STATE_BUCKET}" --stack-region "${REGION}" --yes
 
@@ -819,18 +920,10 @@ fi
 echo "    cluster still ${STATE_ORPHANED} in AWS (orphan left it alone)"
 
 echo "    re-adopting via cdkd import --resource ${CLUSTER_LID}=${CID_P2}"
-# FLAG NOTE: `cdkd import` has NO region flag at all — not `--region` (unlike
-# deploy / destroy / orphan, which accept it as a hidden deprecated-but-still-
-# honored option) and not `--stack-region` (unlike the `state` subcommands).
-# import.ts is the one command that never calls `addOption(
-# deprecatedRegionOption)`, which is exactly why this is easy to get wrong.
-# Passing `--region` makes
-# commander hard-fail the whole command with "unknown option '--region'", so
-# the import never runs. Region reaches import via the environment:
-# src/cli/commands/import.ts resolves `options.region || AWS_REGION ||
-# 'us-east-1'`, and since the option is never declared the env var is the
-# only live source. Set it explicitly here so the binding does not depend on
-# how verify.sh itself was invoked. Verified against `cdkd import --help`.
+# FLAG NOTE: `cdkd import` takes no `--stack-region` (unlike the `state`
+# subcommands), so the region reaches import via AWS_REGION. Set it
+# explicitly here so the binding does not depend on how verify.sh itself was
+# invoked.
 AWS_REGION="${REGION}" env -u CDKD_TEST_UPDATE -u CDKD_TEST_REMOVAL node "${LOCAL_DIST}" import "${STACK}" \
   --state-bucket "${STATE_BUCKET}" \
   --resource "${CLUSTER_LID}=${CID_P2}" --yes
@@ -1374,6 +1467,14 @@ fi
 assert_gone "security group ${EXTRA_SG} (ExtraMasterSg) still exists after destroy" \
   aws ec2 describe-security-groups --group-ids "${EXTRA_SG}" --region "${REGION}"
 echo "    replacement cluster ${CID_P3C} and replaced ${CID_P3C_OLD} terminated, ${EXTRA_SG} deleted"
+# Issue #5824: SessionCluster. Its idle timeout outlasts the run, so a
+# TERMINATED here is the destroy's.
+FINAL_STATE="$(strict_cluster_state "${SESSION_CID}")" || { echo "FAIL: could not read SessionCluster ${SESSION_CID} after destroy (DescribeCluster failed)" >&2; exit 1; }
+if [ "${FINAL_STATE}" != "TERMINATED" ] && [ "${FINAL_STATE}" != "TERMINATED_WITH_ERRORS" ]; then
+  echo "FAIL: SessionCluster ${SESSION_CID} not terminated after destroy (state '${FINAL_STATE}')" >&2
+  exit 1
+fi
+echo "    SessionCluster ${SESSION_CID} terminated"
 
 # Leak assertion — use the STRICT lookup so a throttled `emr list-clusters`
 # cannot masquerade as "no leftover clusters". Retry a few times before
@@ -1417,4 +1518,4 @@ if ! grep -qiE '404|Not Found' <<<"${HEAD_ERR}"; then
 fi
 echo "    cdkd state removed (confirmed via a 404, not an ambiguous error)"
 
-echo "[verify] PASS — AWS::EMR::Cluster SDK provider: deploy + in-place update (incl. tag removal) + StepConcurrencyLevel removal warning + import round-trip (orphan -> import -> observedProperties from live AWS) + fix-forward of a failed CREATE (#4606) + Instances change replaces the cluster (#5418) + core resize / UnhealthyNodeReplacement in place (#5422) + destroy (TERMINATED) all passed"
+echo "[verify] PASS — AWS::EMR::Cluster SDK provider: deploy + in-place update (incl. tag removal) + StepConcurrencyLevel removal warning + import round-trip (orphan -> import -> observedProperties from live AWS) + fix-forward of a failed CREATE (#4606) + Instances change replaces the cluster (#5418) + core resize / UnhealthyNodeReplacement in place (#5422) + SessionEnabled / MonitoringConfiguration on RunJobFlow (#5824) + destroy (TERMINATED) all passed"

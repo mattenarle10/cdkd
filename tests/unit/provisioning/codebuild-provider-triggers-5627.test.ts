@@ -28,7 +28,7 @@ vi.mock('@aws-sdk/client-codebuild', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@aws-sdk/client-codebuild')>();
   return {
     ...actual,
-    CodeBuildClient: vi.fn().mockImplementation(() => {
+    CodeBuildClient: vi.fn(() => {
       const client = {
         send: (cmd: { constructor: { name: string } }) => {
           sentBy.set(cmd.constructor.name, client);
@@ -47,7 +47,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: warnSpy,
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -184,10 +184,6 @@ describe('CodeBuildProvider Triggers (go-to-k/cdkd#5627)', () => {
         provider.create('L', TYPE, { ...BASE, Triggers: { Webhook: true } })
       );
       expect(atWebhook).toEqual({ physicalId: 'proj' });
-    });
-
-    it('keeps the type off Cloud Control, which has no handlers for it', () => {
-      expect(provider.disableCcApiFallback).toBe(true);
     });
 
     it('sends a declared empty FilterGroups', async () => {

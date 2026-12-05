@@ -1,6 +1,10 @@
 import { describe, it, expect } from 'vite-plus/test';
 import {
   parseEnrichmentSwitch,
+  importedHelperKeys,
+  readEnrichmentSwitch,
+  loadEnrichmentSwitch,
+  latentGapMessage,
   classifyType,
   buildReport,
   findLatentGaps,
@@ -115,6 +119,67 @@ describe('parseEnrichmentSwitch', () => {
     expect(map.get('AWS::OpenSearchService::Domain')).toEqual(
       new Set(['DomainEndpoint', 'Arn'])
     );
+  });
+});
+
+describe('readEnrichmentSwitch (a split provider: delegator + companion function)', () => {
+  const delegatorFile = `
+    class CloudControlProvider {
+      enrichResourceAttributes(resourceType: string): Promise<Record<string, unknown>> {
+        return enrichResourceAttributes.call(this, resourceType);
+      }
+    }
+  `;
+  const companionFile = `
+    export async function enrichResourceAttributes(
+      this: CloudControlProvider,
+      resourceType: string
+    ): Promise<Record<string, unknown>> {
+      const enriched: Record<string, unknown> = {};
+      switch (resourceType) {
+        case 'AWS::X::Y':
+          enriched['Arn'] = 'arn';
+          break;
+      }
+      return enriched;
+    }
+  `;
+
+  it('reads the switch from the companion FUNCTION, passing over the delegator', () => {
+    const { file, byType } = readEnrichmentSwitch([
+      { path: 'p.ts', source: delegatorFile },
+      { path: 'c/enrich.ts', source: companionFile },
+    ]);
+    expect(file).toBe('c/enrich.ts');
+    expect(byType.get('AWS::X::Y')).toEqual(new Set(['Arn']));
+  });
+
+  it('throws when no file of the family holds the switch', () => {
+    expect(() => readEnrichmentSwitch([{ path: 'p.ts', source: delegatorFile }])).toThrow(
+      /expected exactly one enrichResourceAttributes switch.*found 0/
+    );
+  });
+
+  it('throws when two files hold one', () => {
+    expect(() =>
+      readEnrichmentSwitch([
+        { path: 'a.ts', source: companionFile },
+        { path: 'b.ts', source: companionFile },
+      ])
+    ).toThrow(/found 2/);
+  });
+
+  it('finds the real switch in src/provisioning/cloud-control/enrich.ts', () => {
+    const { file, byType } = loadEnrichmentSwitch();
+    expect(file).toBe('src/provisioning/cloud-control/enrich.ts');
+    // 25 case labels today; a floor, not the count.
+    expect(byType.size).toBeGreaterThanOrEqual(20);
+  });
+
+  it("names the switch's file in the critic's FAIL message", () => {
+    const message = latentGapMessage(loadEnrichmentSwitch().file);
+    expect(message).toContain('in src/provisioning/cloud-control/enrich.ts, OR');
+    expect(message).not.toContain('cloud-control-provider.ts');
   });
 });
 
@@ -307,5 +372,60 @@ describe('ENRICHMENT_ALLOW_LIST seed', () => {
     const entry = ENRICHMENT_ALLOW_LIST.get('AWS::Elasticsearch::Domain');
     expect(entry).toBeDefined();
     expect(entry?.rationale).toMatch(/non-provisionable/i);
+  });
+});
+
+// go-to-k/cdkd#6242: a case that records through the SDK provider's helper
+// (`Object.assign(enriched, helper(...))`) is credited with the helper's keys.
+describe('enrichment through a shared attribute helper (#6242)', () => {
+  const wrap = (body: string): string => `
+    export async function enrichResourceAttributes(resourceType, physicalId, attributes) {
+      const enriched = { ...attributes };
+      switch (resourceType) {
+        ${body}
+        default:
+          break;
+      }
+      return enriched;
+    }
+  `;
+
+  it('credits the keys the helper returns', () => {
+    const map = parseEnrichmentSwitch(
+      wrap(`case 'AWS::X::Y': Object.assign(enriched, helper(r)); break;`),
+      'enrich.ts',
+      (name) => (name === 'helper' ? new Set(['A', 'B.C']) : undefined)
+    );
+    expect(map.get('AWS::X::Y')).toEqual(new Set(['A', 'B.C']));
+  });
+
+  it('fails loudly when the helper keys cannot be read', () => {
+    expect(() =>
+      parseEnrichmentSwitch(wrap(`case 'AWS::X::Y': Object.assign(enriched, other(r)); break;`))
+    ).toThrow(/cannot read the keys other\(\) records/);
+  });
+
+  it('reads the real RDS helpers through their imports', () => {
+    const { byType } = loadEnrichmentSwitch();
+    expect(byType.get('AWS::RDS::DBCluster')).toEqual(
+      // The computed express-writer key is cdkd's own, not a GetAtt name.
+      new Set([
+        'Endpoint.Address',
+        'Endpoint.Port',
+        'ReadEndpoint.Address',
+        'Arn',
+        'DBClusterResourceId',
+        'StorageEncryptionType',
+        'StorageThroughput',
+        'MasterUserSecret.SecretArn',
+      ])
+    );
+    expect(byType.get('AWS::RDS::DBInstance')).toContain('DBInstanceStatus');
+    expect(byType.get('AWS::RDS::DBInstance')).toContain('MasterUserSecret.SecretArn');
+    expect(byType.get('AWS::RDS::DBInstance')).toContain('Endpoint.HostedZoneId');
+  });
+
+  it('answers undefined for a name that is not a relative import', () => {
+    expect(importedHelperKeys(`import { x } from 'pkg';`, 'enrich.ts', 'x')).toBeUndefined();
   });
 });

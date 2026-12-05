@@ -87,6 +87,11 @@ class ChildNestedStack extends cdk.NestedStack {
       description: 'cdkd #464 PR B2 export integ - SSM parameter inside the nested child',
     });
     (this.param.node.defaultChild as cdk.CfnResource).overrideLogicalId('ChildParam');
+
+    // go-to-k/cdkd#7436: the IMPORT of this child refuses Outputs, so the
+    // export's phase 2 for this stack (nothing to create) must put it back.
+    // verify.sh step 10c asserts the child CFn stack holds it.
+    new cdk.CfnOutput(this, 'ChildParamName', { value: this.param.parameterName });
   }
 }
 
@@ -126,6 +131,11 @@ export class ExportNestedStackExample extends cdk.Stack {
     // hash suffix. Per memory rule `feedback_cdk_nested_stack_overridelogical_id.md`.
     if (child.nestedStackResource) {
       (child.nestedStackResource as cdk.CfnResource).overrideLogicalId('Child');
+      // go-to-k/cdkd#6887: the row's own literal Tags, which the child's
+      // CloudFormation stack gets on top of the parent's stack tags.
+      (child.nestedStackResource as cdk.CfnResource).addPropertyOverride('Tags', [
+        { Key: 'cdkd-integ-row-tag', Value: 'child-6887' },
+      ]);
     }
 
     const parentParam = new ssm.StringParameter(this, 'ParentParam', {

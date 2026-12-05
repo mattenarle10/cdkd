@@ -1,4 +1,5 @@
-import { noteRolledBackCreate, withReplayDeletePrinting } from './replay-scope.js';
+import { noteRolledBackCreate, replayStackMask, withReplayDeletePrinting } from './replay-scope.js';
+import { displayPhysicalId } from '../../provisioning/secret-physical-id.js';
 import { prepareCreateRollbackFinalSnapshot } from './names.js';
 import {
   safe,
@@ -8,10 +9,16 @@ import {
   rollbackCannotAddress,
   skipUnaddressableReplay,
   keptForAnotherHolder,
+  shownLogicalId,
+  rerunRollbackPhrase,
 } from './messages.js';
+import { CdkdError } from '../../utils/error-handler.js';
+import { safeMsg } from '../../utils/display-safe.js';
+import { cdkdRemedy, proseQuoted } from '../../utils/pasteable-command.js';
+import { markNonRetryable } from '../retryable-errors.js';
 import type { ReplayOpScope } from './replay-scope.js';
 import { noteRetainedResource } from '../../provisioning/providers/create-token-ledger.js';
-import { runDeleteAttempt } from '../../provisioning/providers/deletion-protection-compensation.js';
+import { deleteWithRollbackRetry } from './replay-retry.js';
 
 /** `replaySingle`'s 'orphan-flag' arm (#4426). */
 export async function replayOrphanFlag(s: ReplayOpScope): Promise<void> {
@@ -84,7 +91,7 @@ export async function replayOrphanFlag(s: ReplayOpScope): Promise<void> {
         // itself holds in the same bucket.
         reason: mask(
           `--orphan left ${op.logicalId} (${op.resourceType}) in AWS as ` +
-            `${record.physicalId} and dropped it from state; it is live, still billing, ` +
+            `${displayPhysicalId(record.resourceType, record.physicalId)} and dropped it from state; it is live, still billing, ` +
             `and no longer tracked by cdkd.`
         ),
       }),
@@ -171,7 +178,7 @@ export async function replayOrphanRetain(s: ReplayOpScope): Promise<void> {
       // Prose masked, field exact: the `--orphan` twin's note.
       reason: mask(
         `DeletionPolicy: Retain left ${op.logicalId} (${op.resourceType}) in AWS as ` +
-          `${record.physicalId} and dropped it from state; it is live, still billing, and ` +
+          `${displayPhysicalId(record.resourceType, record.physicalId)} and dropped it from state; it is live, still billing, and ` +
           `no longer tracked by cdkd.`
       ),
     }),
@@ -226,6 +233,58 @@ export async function replayDelete(s: ReplayOpScope): Promise<void> {
   // go-to-k/cdkd#4705: the automatic rollback keeps a created resource another
   // record holds (the create may have adopted it).
   if (await keptForAnotherHolder(s, logger, op, op.physicalId)) return;
+  // go-to-k/cdkd#7736, the CREATE twin of #7724's re-adopt guard: a resource
+  // whose revert failed in this replay still uses the created one, so deleting
+  // it would leave that resource on a copy AWS no longer holds. Nothing is
+  // sent: state and the journal keep it (the op fails, so its segment stays),
+  // and the re-run that reverts those resources deletes it then.
+  const readers = s.readersOnNewCopy?.();
+  const holders = readers?.blocking ?? [];
+  if (holders.length > 0) {
+    const one = holders.length === 1;
+    throw markNonRetryable(
+      new CdkdError(
+        safeMsg`Not deleting created ${shownLogicalId(op.logicalId)} yet: ` +
+          safeMsg`${holders.map(shownLogicalId).join(', ')} did not revert and still ${one ? 'uses' : 'use'} it ` +
+          safeMsg`(${mask(String(displayPhysicalId(op.resourceType, op.physicalId)))}). ` +
+          `State and the rollback journal keep it; re-running ` +
+          `${rerunRollbackPhrase(ctx, proseQuoted(cdkdRemedy('cdkd rollback'), '`'))} reverts ${one ? 'that resource' : 'them'} first, then deletes it.`,
+        'ROLLBACK_NEW_COPY_IN_USE'
+      )
+    );
+  }
+  // go-to-k/cdkd#7724 review: a resource skipped as a later attempt's record
+  // still uses it, and no re-run reverts that one: kept, recorded, warned.
+  const settled = readers?.settled ?? [];
+  if (settled.length > 0) {
+    // Worded by why each reader was settled: a later attempt's record, or a
+    // revert refused for good over a copy lost before the deploy (#7747).
+    const lost = new Set(readers?.settledLost ?? []);
+    const why = settled.every((id) => lost.has(id))
+      ? 'whose previous configuration names a copy lost before this deploy'
+      : settled.some((id) => lost.has(id))
+        ? "left as a later attempt's or naming a copy lost before this deploy"
+        : "left as a later attempt's";
+    logger.warn(
+      safeMsg`  Rollback: keeping created ${shownLogicalId(op.logicalId)} (${mask(String(displayPhysicalId(op.resourceType, op.physicalId)))}): ` +
+        safeMsg`${settled.map(shownLogicalId).join(', ')}, ${why}, still ${settled.length === 1 ? 'uses' : 'use'} it. It stays in state; ` +
+        safeMsg`the next ${proseQuoted(cdkdRemedy('cdkd deploy'), '`')} decides what it keeps.`
+    );
+    s.result.warnings++;
+    ctx.recordEvent?.({
+      eventType: 'ROLLBACK_RESOURCE_SUCCEEDED',
+      stackName,
+      operation: 'CREATE',
+      logicalId: op.logicalId,
+      resourceType: op.resourceType,
+      ...(deleteProvisionedBy && { provisionedBy: deleteProvisionedBy }),
+      reason:
+        lost.size > 0
+          ? 'Kept: a resource whose revert names a copy lost before this deploy still uses it, so the rollback did not delete it.'
+          : 'Kept: a resource a later attempt recorded still uses it, so the rollback did not delete it.',
+    });
+    return;
+  }
   s.createRollbackRoute = deleteProvisionedBy;
   const snapshotPolicy = action === 'delete-with-final-snapshot';
   const takeFinalSnapshot = snapshotPolicy && ctx.skipFinalSnapshot !== true;
@@ -270,15 +329,19 @@ export async function replayDelete(s: ReplayOpScope): Promise<void> {
   // which guard a journaled orphan no record holds). A deploy's automatic
   // rollback never sets the flag: a nested child's revert under it never sets
   // it; under `cdkd rollback --remove-protection` the child replay does
-  // (go-to-k/cdkd#4703). ONE
-  // attempt, no outer re-entry: the scope tells a protection flip's
-  // compensation that any failure is the last, so the guard is put back.
+  // (go-to-k/cdkd#4703). Each attempt is scoped (`deleteWithRollbackRetry`),
+  // so a protection flip's compensation puts the guard back on the last one.
   const removeProtection = ctx.removeProtection === true;
   const physicalId = op.physicalId;
   const deleteCreated = (): ReturnType<typeof provider.delete> =>
     withReplayDeletePrinting(s, () =>
       provider.delete(op.logicalId, physicalId, op.resourceType, op.properties, {
         expectedRegion: ctx.region,
+        maskStackSecretNames: replayStackMask(s), // #6772: printing only
+        // go-to-k/cdkd#6770 / #6808: the rolled-back run created it, so the
+        // holders the records or journal name are that run's (a membership a
+        // failed or unordered op added); any other is refused.
+        stackHoldersStillAttached: true,
         ...(removeProtection && { removeProtection: true }),
         ...(createRollbackClaimed && { inlinePolicyClaimed: createRollbackClaimed }),
         ...(finalSnapshotIdentifier !== undefined && { finalSnapshotIdentifier }),
@@ -289,15 +352,23 @@ export async function replayDelete(s: ReplayOpScope): Promise<void> {
         // Issue #4157. `classifyRollbackOp` reaches this arm only with a
         // record naming `op.physicalId`.
         recordedAttributes: stateResources[op.logicalId]?.attributes,
+        recordedCreateOnlyDrops: stateResources[op.logicalId]?.acceptedCreateOnlyDrops,
         // go-to-k/cdkd#4043: where the record holds a NoEcho mask.
         recordedNoEchoLeaves: stateResources[op.logicalId]?.noEchoLeaves,
+        // go-to-k/cdkd#6309: a custom resource's Delete payload types.
+        recordedTypedPayloadLeaves: stateResources[op.logicalId]?.typedPayloadLeaves,
+        recordedCustomResourceStackId: stateResources[op.logicalId]?.customResourceStackId, // #7400
         // go-to-k/cdkd#2007: the op's mask, the failed deploy's bag included.
         maskSecrets: mask,
       })
     );
-  const createRollbackDelete = removeProtection
-    ? await runDeleteAttempt(true, deleteCreated)
-    : await deleteCreated();
+  // go-to-k/cdkd#7532: retried as the deploy's delete is.
+  const createRollbackDelete = await deleteWithRollbackRetry(
+    provider,
+    deleteCreated,
+    op.logicalId,
+    { ...s, removeProtection }
+  );
   throwIfDeleteSkipped(
     createRollbackDelete,
     op.logicalId,

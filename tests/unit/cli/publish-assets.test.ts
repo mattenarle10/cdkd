@@ -6,7 +6,7 @@ import type { StackInfo } from '../../../src/synthesis/assembly-reader.js';
 // Synthesizer — only synthesize() is called.
 const mockSynthesize = vi.fn();
 vi.mock('../../../src/synthesis/synthesizer.js', () => ({
-  Synthesizer: vi.fn().mockImplementation(() => ({
+  Synthesizer: vi.fn(() => ({
     synthesize: mockSynthesize,
   })),
   synthesisStatusMessage: (_app: unknown, msg: string) => msg,
@@ -21,7 +21,7 @@ vi.mock('../../../src/synthesis/synthesizer.js', () => ({
 const mockAddAssetsToGraph = vi.fn();
 const mockExecuteNode = vi.fn();
 vi.mock('../../../src/assets/asset-publisher.js', () => ({
-  AssetPublisher: vi.fn().mockImplementation(() => ({
+  AssetPublisher: vi.fn(() => ({
     addAssetsToGraph: mockAddAssetsToGraph,
     executeNode: mockExecuteNode,
   })),
@@ -49,11 +49,11 @@ vi.mock('../../../src/cli/config-loader.js', () => ({
 const mockStsSend = vi.fn();
 const mockStsDestroy = vi.fn();
 vi.mock('@aws-sdk/client-sts', () => ({
-  STSClient: vi.fn().mockImplementation(() => ({
+  STSClient: vi.fn(() => ({
     send: mockStsSend,
     destroy: mockStsDestroy,
   })),
-  GetCallerIdentityCommand: vi.fn().mockImplementation((input) => ({
+  GetCallerIdentityCommand: vi.fn((input) => ({
     ...input,
     _type: 'GetCallerIdentity',
   })),
@@ -73,13 +73,13 @@ vi.mock('../../../src/assets/asset-redirect.js', async (importOriginal) => ({
   loadPublishableAssetManifest: (p: string) => mockLoadPublishableManifest(p),
 }));
 vi.mock('../../../src/assets/asset-storage.js', () => ({
-  AssetModeResolver: vi.fn().mockImplementation(() => ({ resolve: mockModeResolve })),
+  AssetModeResolver: vi.fn(() => ({ resolve: mockModeResolve })),
 }));
 vi.mock('../../../src/state/s3-state-backend.js', () => ({
-  S3StateBackend: vi.fn().mockImplementation(() => ({})),
+  S3StateBackend: vi.fn(() => ({})),
 }));
 vi.mock('../../../src/utils/aws-clients.js', () => ({
-  AwsClients: vi.fn().mockImplementation(() => ({ s3: {}, destroy: vi.fn() })),
+  AwsClients: vi.fn(() => ({ s3: {}, destroy: vi.fn() })),
   // The account-lookup STS client reads the ambient credential configuration
   // (issue #3588); an ambient with none degrades to plain awsClientDefaults().
   getAwsClients: vi.fn(() => ({})),
@@ -175,6 +175,28 @@ async function runCmd(
   };
 }
 
+/**
+ * Default `addAssetsToGraph` impl: actually populate the supplied graph so a
+ * subsequent `graph.execute(...)` runs `executeNode`. Tests can override this
+ * with mockReturnValue / mockImplementationOnce. Called from each top-level
+ * describe's `beforeEach`, since `mockReset` wipes it before every test.
+ */
+function primeAddAssetsToGraph(): void {
+  mockAddAssetsToGraph.mockImplementation(
+    (graph: { addNode: (n: unknown) => void }, _manifest: string, opts: { nodePrefix?: string }) => {
+      const id = `asset-publish:${opts.nodePrefix ?? ''}file:default`;
+      graph.addNode({
+        id,
+        type: 'asset-publish',
+        dependencies: new Set(),
+        state: 'pending',
+        data: {},
+      });
+      return [id];
+    }
+  );
+}
+
 describe('cdkd publish-assets', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -183,22 +205,7 @@ describe('cdkd publish-assets', () => {
     mockStsSend.mockResolvedValue({ Account: '111111111111' });
     mockExecuteNode.mockResolvedValue(undefined);
 
-    // Default `addAssetsToGraph` impl: actually populate the supplied graph
-    // so a subsequent `graph.execute(...)` runs `executeNode`. Tests can
-    // override this with mockReturnValue / mockImplementationOnce.
-    mockAddAssetsToGraph.mockImplementation(
-      (graph: { addNode: (n: unknown) => void }, _manifest: string, opts: { nodePrefix?: string }) => {
-        const id = `asset-publish:${opts.nodePrefix ?? ''}file:default`;
-        graph.addNode({
-          id,
-          type: 'asset-publish',
-          dependencies: new Set(),
-          state: 'pending',
-          data: {},
-        });
-        return [id];
-      }
-    );
+    primeAddAssetsToGraph();
   });
 
   describe('synth + publish', () => {
@@ -542,7 +549,7 @@ describe('cdkd publish-assets', () => {
       expect(new PartialFailureError('x').exitCode).toBe(2);
     });
 
-    it('emits the --region deprecation warning to stderr (PR 5)', async () => {
+    it('accepts --region without a deprecation warning (issue #6504)', async () => {
       mockSynthesize.mockResolvedValue({
         stacks: [makeStack({ stackName: 'StackA' })],
         manifest: {},
@@ -552,7 +559,7 @@ describe('cdkd publish-assets', () => {
 
       const { stderr, error } = await runCmd(['--region', 'us-east-1']);
       expect(error).toBeUndefined();
-      expect(stderr).toMatch(/--region is deprecated and will be removed in a future release/);
+      expect(stderr).not.toMatch(/deprecat/i);
     });
   });
 
@@ -574,9 +581,9 @@ describe('cdkd publish-assets', () => {
       };
     }
 
-    // NOTE: use *Once variants for per-test stubbing — `vi.clearAllMocks()`
-    // in the top-level beforeEach clears call history but NOT implementations,
-    // so a plain mockReturnValue would leak into later tests.
+    // NOTE: per-test stubs below use *Once variants. `mockReset: true`
+    // resets every mock before each test, so neither form leaks into a later
+    // test; *Once keeps each stub scoped to the one call it describes.
     it('passes the §6 redirect table to addAssetsToGraph in cdkd-assets mode', async () => {
       mockResolveStateBucketWithDefault.mockResolvedValueOnce('test-bucket');
       mockLoadPublishableManifest.mockReturnValueOnce(publishableManifest());
@@ -680,5 +687,49 @@ describe('cdkd publish-assets', () => {
       const opts = mockAddAssetsToGraph.mock.calls[0]![2] as { redirect?: unknown };
       expect(opts.redirect).toBeUndefined();
     });
+  });
+});
+
+// go-to-k/cdkd#5807: a failed context lookup blocks only the stacks it publishes.
+describe('cdkd publish-assets and a failed context lookup (go-to-k/cdkd#5807)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockResolveApp.mockReset();
+    mockResolveApp.mockReturnValue('node app.ts');
+    mockStsSend.mockResolvedValue({ Account: '111111111111' });
+    mockExecuteNode.mockResolvedValue(undefined);
+    primeAddAssetsToGraph();
+    mockSynthesize.mockResolvedValue({
+      stacks: [
+        makeStack({ stackName: 'Other' }),
+        makeStack({
+          stackName: 'Asking',
+          messages: [{ level: 'error', path: '/Asking', message: 'AccessDenied' }],
+        }),
+      ],
+      manifest: {},
+      assemblyDir: '/tmp/cdk.out',
+      failedLookups: [{ key: 'ssm:k', error: 'AccessDenied' }],
+    });
+  });
+
+  it('refuses a selection holding the stack that asked, before publishing', async () => {
+    const { exitCode } = await runCmd(['Asking']);
+
+    expect(exitCode).toBe(1);
+    expect(mockSynthesize.mock.calls[0]![0]).toMatchObject({ failedLookupsCheckedByCaller: true });
+    const reported = mockLoggerError.mock.calls.map((c) => String(c[0])).join('\n');
+    expect(reported).toContain('Context lookup failed: ssm:k: AccessDenied');
+    expect(mockStsSend).not.toHaveBeenCalled();
+    expect(mockAddAssetsToGraph).not.toHaveBeenCalled();
+    expect(mockExecuteNode).not.toHaveBeenCalled();
+  });
+
+  it('publishes a stack that did not ask', async () => {
+    const { error, exitCode } = await runCmd(['Other']);
+
+    expect(error).toBeUndefined();
+    expect(exitCode).toBeUndefined();
+    expect(mockAddAssetsToGraph).toHaveBeenCalled();
   });
 });

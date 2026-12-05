@@ -3,11 +3,10 @@ import {
   appOptions,
   commonOptions,
   contextOptions,
-  deprecatedRegionOption,
+  regionOption,
   destroyOptions,
   parseContextOptions,
   stateOptions,
-  warnIfDeprecatedRegion,
   parseStackRegion,
 } from '../options.js';
 import { getLogger } from '../../utils/logger.js';
@@ -15,6 +14,7 @@ import { describeAwsFailure } from '../../utils/aws-failure-text.js';
 import { confirmOrRefuse } from './confirm-prompt.js';
 import { withErrorHandling } from '../../utils/error-handler.js';
 import { Synthesizer, synthesisStatusMessage } from '../../synthesis/synthesizer.js';
+import { refuseFailedLookups } from '../../synthesis/failed-lookups.js';
 import { S3StateBackend } from '../../state/s3-state-backend.js';
 import { LockManager } from '../../state/lock-manager.js';
 import { buildLockContentionMessage } from '../../state/lock-contention-message.js';
@@ -60,7 +60,12 @@ import {
   displayStackName,
   STACK_REF_MAX_CODE_POINTS,
 } from '../../utils/display-safe.js';
-import { plainOrDescribed } from '../../utils/pasteable-command.js';
+import {
+  cdkdRemedy,
+  pasteableCommand,
+  plainOrDescribed,
+  proseQuoted,
+} from '../../utils/pasteable-command.js';
 import type { StackState } from '../../types/state.js';
 import type { RecordedSecretValues } from '../../deployment/secret-redaction.js';
 import { secretNamedRecordNeedles } from '../../deployment/secret-name-needles.js';
@@ -190,6 +195,7 @@ interface OrphanOptions {
   dryRun: boolean;
   verbose: boolean;
   context?: string[];
+  lookups?: boolean;
 }
 
 /**
@@ -239,8 +245,6 @@ async function orphanCommand(pathArgs: string[], options: OrphanOptions): Promis
   const logger = getLogger();
   if (options.verbose) logger.setLevel('debug');
 
-  warnIfDeprecatedRegion(options);
-
   // Resolve --role-arn / CDKD_ROLE_ARN before any AWS call.
   // Issue #2065 - fold `--region` ONCE, at the boundary, so no raw spelling
   // reaches an SDK client, an ARN segment or a state key. Rationale (and why
@@ -252,7 +256,7 @@ async function orphanCommand(pathArgs: string[], options: OrphanOptions): Promis
     throw new Error(
       "'cdkd orphan' requires at least one construct path, e.g. 'cdkd orphan MyStack/MyTable'.\n" +
         "       To remove a stack's state record (the previous behavior), use:\n" +
-        '         cdkd state orphan MyStack'
+        `         ${pasteableCommand('cdkd state orphan', [{ value: 'MyStack', hole: 'stack' }]).command}`
     );
   }
 
@@ -266,7 +270,7 @@ async function orphanCommand(pathArgs: string[], options: OrphanOptions): Promis
         `'cdkd orphan' now expects a construct path like 'MyStack/MyTable'.\n` +
           `       Got: '${p}'\n` +
           `       To remove a stack's state record (the previous behavior), use:\n` +
-          `         cdkd state orphan ${p}`
+          `         ${pasteableCommand('cdkd state orphan', [{ value: p, hole: 'stack', opts: { patternMatched: true } }]).command}`
       );
     }
   }
@@ -324,10 +328,12 @@ async function orphanCommand(pathArgs: string[], options: OrphanOptions): Promis
       app: appCmd,
       output: options.output || 'cdk.out',
       ...(Object.keys(context).length > 0 && { context }),
+      ...(options.lookups !== undefined && { lookups: options.lookups }),
       // Threaded so the macro-expander has a real state bucket for
       // the > 51,200-byte template upload path (Issue #463).
       stateBucket,
       ...(options.profile && { macroExpandS3ClientOpts: { profile: options.profile } }),
+      failedLookupsCheckedByCaller: true,
     });
 
     // Resolve each path to (stack, logicalId). Every path must reference the
@@ -335,6 +341,8 @@ async function orphanCommand(pathArgs: string[], options: OrphanOptions): Promis
     const resolved = resolveConstructPaths(pathArgs, result.stacks);
     const stackInfo = resolved.stack;
     const orphanLogicalIds = resolved.logicalIds;
+    // A failed context lookup blocks only the stack it orphans from (go-to-k/cdkd#5807).
+    refuseFailedLookups([stackInfo], result.stacks, result.failedLookups);
 
     const { region: targetRegion, recordRegion } = await pickStackRegion(
       stateBackend,
@@ -534,7 +542,8 @@ async function orphanCommand(pathArgs: string[], options: OrphanOptions): Promis
           throw new Error(
             `Orphan aborted: ${result.unresolvable.length} reference(s) could not be resolved.\n` +
               `Re-run with --force to fall back to cached attribute values from state, ` +
-              `or fix the underlying provider/AWS issue and retry.`
+              `or fix the underlying provider/AWS issue and retry. A reference refused as secret-derived ` +
+              `stays in place under --force too.`
           );
         }
         if (result.unresolvable.length > 0) {
@@ -664,7 +673,7 @@ function resolveConstructPaths(
       throw new Error(
         `All construct paths must reference the same stack. ` +
           `Got ${displayStackName(stack.stackName)} and ${displayStackName(candidate.stackName)}. ` +
-          `Run 'cdkd orphan' once per stack.`
+          `Run ${proseQuoted(cdkdRemedy('cdkd orphan'))} once per stack.`
       );
     }
 
@@ -716,10 +725,11 @@ interface PickedStackRegion {
 }
 
 /**
- * Decide which region's state to operate on. Mirrors the disambiguation
- * logic shared with `state resources` / `state show`: prefer the
- * synthesized stack's region, then `--stack-region`, then the single
- * region in state. Errors out with a clear list when ambiguous.
+ * Decide which region's state to operate on: `--stack-region`, then the
+ * synthesized stack's region, then the single region in state -- never, for a
+ * stack pinned to another region, a single record there, which is another
+ * deployment's (go-to-k/cdkd#7430). Errors out with a clear list when
+ * ambiguous.
  */
 async function pickStackRegion(
   stateBackend: S3StateBackend,
@@ -735,7 +745,7 @@ async function pickStackRegion(
     if (synthRegion) return { region: synthRegion, recordRegion: synthRegion };
     throw new Error(
       `No state found for stack ${displayStackName(stackName)}. ` +
-        `Run 'cdkd state list' to see available stacks.`
+        `Run ${proseQuoted(cdkdRemedy('cdkd state list'))} to see available stacks.`
     );
   }
   if (flag) {
@@ -752,6 +762,15 @@ async function pickStackRegion(
   if (synthRegion) {
     const found = refs.find((r) => r.region === synthRegion);
     if (found) return { region: synthRegion, recordRegion: synthRegion };
+    // go-to-k/cdkd#7430: the name's only record in ANOTHER region is another
+    // deployment's, never the pinned stack's (a legacy region-less one may be).
+    if (refs.length === 1 && refs[0]!.region !== undefined) {
+      throw new Error(
+        `No state found for stack ${displayStackName(stackName)} in region ${displayIdent(synthRegion)} ` +
+          `(the app's env.region). Its name has state in ${displayRegionList(refs)}, another ` +
+          `deployment; pass --stack-region to select it.`
+      );
+    }
   }
   if (refs.length === 1) {
     const recordRegion = refs[0]!.region;
@@ -885,8 +904,7 @@ export function createOrphanCommand(): Command {
     ...contextOptions,
   ].forEach((opt) => cmd.addOption(opt));
 
-  // --region is deprecated outside of bootstrap (PR 5).
-  cmd.addOption(deprecatedRegionOption);
+  cmd.addOption(regionOption);
 
   return cmd;
 }

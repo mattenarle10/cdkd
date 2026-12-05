@@ -57,9 +57,13 @@ import { reportCreatedResource } from '../created-resource-sink.js';
 import { injectiveKey, injectiveKeyPrefix } from '../../state/record-keys.js';
 import { ambientRegion } from '../../utils/stack-aws-scope.js';
 import { withoutServerErrorRetries } from './ambiguous-create.js';
-
-const POLL_INTERVAL_MS = 5000;
-const POLL_TIMEOUT_MS = 30 * 60 * 1000;
+import { startInterruptWatch } from '../interrupt-watch.js';
+import {
+  POLL_TIMEOUT_MS,
+  pauseBeforeNextPoll,
+  waitForDBProxyDeleteGone,
+} from './rds-dbproxy/shared.js';
+import { endpointSecurityGroupsToSend } from './rds-dbproxy/endpoint-security-groups.js';
 
 /**
  * AWS RDS DBProxyEndpoint Provider
@@ -80,9 +84,12 @@ const POLL_TIMEOUT_MS = 30 * 60 * 1000;
  *   until `Status === 'available'`. Returns `physicalId = DBProxyEndpointName`
  *   plus `Endpoint` / `DBProxyEndpointArn` / `IsDefault` / `VpcId` in
  *   `attributes`.
- * - `update`: `ModifyDBProxyEndpointCommand` for the mutable fields
- *   (`VpcSecurityGroupIds` → SDK input `VpcSecurityGroupIds`,
- *   `NewDBProxyEndpointName` via rename). Tags diff via separate
+ * - `update`: `ModifyDBProxyEndpointCommand` for the one mutable field
+ *   (`VpcSecurityGroupIds` → SDK input `VpcSecurityGroupIds`), then polls
+ *   until `Status === 'available'` again, as create does. A removed
+ *   `VpcSecurityGroupIds` keeps the live groups, as CloudFormation does
+ *   (go-to-k/cdkd#7506, `rds-dbproxy/endpoint-security-groups.ts`). A
+ *   `DBProxyEndpointName` change is refused as immutable. Tags diff via separate
  *   `AddTagsToResource` / `RemoveTagsFromResource` calls. DBProxyName /
  *   VpcSubnetIds / TargetRole / EndpointNetworkType are immutable on AWS
  *   (`EndpointNetworkType` is create-only in the CFn schema and
@@ -158,13 +165,33 @@ export class RDSDBProxyEndpointProvider implements ResourceProvider {
     return this.createClient as RDSClient;
   }
 
-  async create(
+  /** `create()`'s pre-flight, run before a destroy-then-create replacement's delete (go-to-k/cdkd#7627). */
+  refuseCreate(
     logicalId: string,
     resourceType: string,
     properties: Record<string, unknown>,
     context?: CreateContext
-  ): Promise<ResourceCreateResult> {
-    const mask = maskerOrIdentity(context?.maskSecrets);
+  ): void {
+    this.createPreflight(logicalId, resourceType, properties, context);
+  }
+
+  /**
+   * `create()`'s pre-flight: every check it makes on the bag before any AWS
+   * call, and the reads the create then uses. It makes no call, so a
+   * destroy-then-create replacement runs it BEFORE deleting the old endpoint
+   * (`refuseCreate`, go-to-k/cdkd#7627).
+   */
+  private createPreflight(
+    logicalId: string,
+    resourceType: string,
+    properties: Record<string, unknown>,
+    _context?: CreateContext
+  ): {
+    tags: ReturnType<typeof refuseMalformedDesiredTags>;
+    dbProxyName: string;
+    dbProxyEndpointName: string;
+    vpcSubnetIds: string[];
+  } {
     // go-to-k/cdkd#3994: a malformed Tags is refused before any call.
     const tags = refuseMalformedDesiredTags(
       properties['Tags'],
@@ -194,6 +221,22 @@ export class RDSDBProxyEndpointProvider implements ResourceProvider {
         logicalId
       );
     }
+    return { tags, dbProxyName, dbProxyEndpointName, vpcSubnetIds };
+  }
+
+  async create(
+    logicalId: string,
+    resourceType: string,
+    properties: Record<string, unknown>,
+    context?: CreateContext
+  ): Promise<ResourceCreateResult> {
+    const mask = maskerOrIdentity(context?.maskSecrets);
+    const { tags, dbProxyName, dbProxyEndpointName, vpcSubnetIds } = this.createPreflight(
+      logicalId,
+      resourceType,
+      properties,
+      context
+    );
 
     const client = this.getClient();
     this.logger.debug(`Creating DBProxyEndpoint ${dbProxyEndpointName} (proxy=${dbProxyName})`);
@@ -222,8 +265,14 @@ export class RDSDBProxyEndpointProvider implements ResourceProvider {
     let vpcId: string | undefined;
     const deadline = Date.now() + POLL_TIMEOUT_MS;
     let status: string | undefined;
+    // go-to-k/cdkd#6517: Ctrl-C ends the wait, and so does what the resource
+    // deadline leaves, so the timeout below is what fails the resource.
+    const watch = startInterruptWatch(
+      mask(`DBProxyEndpoint ${dbProxyEndpointName} wait for available`)
+    );
     try {
       while (Date.now() < deadline) {
+        if (watch.isInterrupted()) throw watch.onInterrupted();
         try {
           // NOTE: filter by DBProxyEndpointName only — passing both
           // `DBProxyName` AND `DBProxyEndpointName` returned an empty array
@@ -249,7 +298,9 @@ export class RDSDBProxyEndpointProvider implements ResourceProvider {
           }
           if (status === 'incompatible-network' || status === 'insufficient-resource-limits') {
             throw new ProvisioningError(
-              `DBProxyEndpoint ${dbProxyEndpointName} entered terminal failure state: ${status}`,
+              mask(
+                `DBProxyEndpoint ${dbProxyEndpointName} entered terminal failure state: ${status}`
+              ),
               resourceType,
               logicalId,
               dbProxyEndpointName
@@ -274,11 +325,13 @@ export class RDSDBProxyEndpointProvider implements ResourceProvider {
             );
           }
         }
-        await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
+        if (!(await pauseBeforeNextPoll(deadline, watch))) break;
       }
       if (!endpoint || !arn) {
         throw new ProvisioningError(
-          `Timed out waiting for DBProxyEndpoint ${dbProxyEndpointName} to become available (last status: ${status ?? 'unknown'})`,
+          mask(
+            `Timed out waiting for DBProxyEndpoint ${dbProxyEndpointName} to become available (last status: ${status ?? 'unknown'})`
+          ),
           resourceType,
           logicalId,
           dbProxyEndpointName
@@ -290,6 +343,8 @@ export class RDSDBProxyEndpointProvider implements ResourceProvider {
       // for --revert-failed.
       markCreatedBeforeFailure(error, logicalId, resourceType, dbProxyEndpointName);
       throw error;
+    } finally {
+      watch.dispose();
     }
 
     return {
@@ -369,10 +424,18 @@ export class RDSDBProxyEndpointProvider implements ResourceProvider {
 
     // AWS only allows VpcSecurityGroupIds + NewDBProxyEndpointName on
     // ModifyDBProxyEndpoint. TargetRole / VpcSubnetIds / DBProxyName /
-    // EndpointNetworkType are immutable (rejected above).
-    const oldSG = (previousProperties['VpcSecurityGroupIds'] as string[]) ?? [];
-    const newSG = (properties['VpcSecurityGroupIds'] as string[]) ?? [];
-    if (JSON.stringify(oldSG) !== JSON.stringify(newSG)) {
+    // EndpointNetworkType are immutable (rejected above). A removed list sends
+    // nothing, as CloudFormation keeps the live groups; only a rollback revert
+    // puts back the restored record's observed list (go-to-k/cdkd#7506).
+    const newSG = endpointSecurityGroupsToSend({
+      desired: properties['VpcSecurityGroupIds'],
+      previous: previousProperties['VpcSecurityGroupIds'],
+      replayingState: context?.replayingState === true,
+      restoredObservedProperties: context?.restoredObservedProperties,
+      logicalId,
+      warn: (message) => this.logger.warn(message),
+    });
+    if (newSG !== undefined) {
       this.logger.debug(`Updating DBProxyEndpoint ${mask(physicalId)} security groups`);
       try {
         await client.send(
@@ -384,6 +447,11 @@ export class RDSDBProxyEndpointProvider implements ResourceProvider {
       } catch (error) {
         throw this.wrapCaughtError(error, 'UPDATE', resourceType, logicalId, physicalId, mask);
       }
+      // ModifyDBProxyEndpoint returns while the endpoint is `modifying`. Wait
+      // for `available`, as create() does and as Cloud Control's update
+      // handler does (go-to-k/cdkd#6490): the next modify, or a delete, is
+      // refused while it is still `modifying`.
+      await this.waitForAvailableAfterModify(physicalId, resourceType, logicalId, mask);
     }
 
     // Invalidate attribute cache BEFORE applyTagDiff so the ARN warm-up
@@ -404,6 +472,80 @@ export class RDSDBProxyEndpointProvider implements ResourceProvider {
     return { physicalId, wasReplaced: false };
   }
 
+  /**
+   * Polls `DescribeDBProxyEndpoints` until the endpoint reports `available`
+   * after a `ModifyDBProxyEndpoint`, bounded by the same cap as create() and
+   * by what the resource deadline leaves (go-to-k/cdkd#6517). A missing
+   * endpoint, a terminal failure state or the cap is a `ProvisioningError`;
+   * Ctrl-C ends it with the interrupt watch's error. The DBProxy provider's
+   * update waits the same way.
+   */
+  private async waitForAvailableAfterModify(
+    physicalId: string,
+    resourceType: string,
+    logicalId: string,
+    mask: MaskerFn
+  ): Promise<void> {
+    const client = this.getClient();
+    const deadline = Date.now() + POLL_TIMEOUT_MS;
+    let status: string | undefined;
+    const watch = startInterruptWatch(mask(`DBProxyEndpoint ${physicalId} wait after modify`));
+    try {
+      while (Date.now() < deadline) {
+        if (watch.isInterrupted()) throw watch.onInterrupted();
+        try {
+          const describe = await client.send(
+            new DescribeDBProxyEndpointsCommand({ DBProxyEndpointName: physicalId })
+          );
+          const ep = describe.DBProxyEndpoints?.[0];
+          // No endpoint is the answer DBProxyEndpointNotFoundFault gives: fail
+          // now instead of waiting out the deadline.
+          if (!ep) {
+            throw new ProvisioningError(
+              mask(`DBProxyEndpoint ${physicalId} was not found while waiting for it after modify`),
+              resourceType,
+              logicalId,
+              physicalId
+            );
+          }
+          status = ep.Status;
+        } catch (error) {
+          if (error instanceof ProvisioningError) throw error;
+          throw this.wrapCaughtError(
+            error,
+            'UPDATE (poll)',
+            resourceType,
+            logicalId,
+            physicalId,
+            mask
+          );
+        }
+        if (status === 'available') return;
+        if (status === 'incompatible-network' || status === 'insufficient-resource-limits') {
+          throw new ProvisioningError(
+            mask(
+              `DBProxyEndpoint ${physicalId} entered terminal failure state after modify: ${status}`
+            ),
+            resourceType,
+            logicalId,
+            physicalId
+          );
+        }
+        if (!(await pauseBeforeNextPoll(deadline, watch))) break;
+      }
+    } finally {
+      watch.dispose();
+    }
+    throw new ProvisioningError(
+      mask(
+        `Timed out waiting for DBProxyEndpoint ${physicalId} to become available after modify (last status: ${status ?? 'unknown'})`
+      ),
+      resourceType,
+      logicalId,
+      physicalId
+    );
+  }
+
   async delete(
     logicalId: string,
     physicalId: string,
@@ -414,7 +556,7 @@ export class RDSDBProxyEndpointProvider implements ResourceProvider {
     const client = this.getClient();
     const mask = maskerOrIdentity(context?.maskSecrets);
 
-    this.logger.debug(`Deleting DBProxyEndpoint ${physicalId}`);
+    this.logger.debug(mask(`Deleting DBProxyEndpoint ${physicalId}`));
 
     try {
       await client.send(new DeleteDBProxyEndpointCommand({ DBProxyEndpointName: physicalId }));
@@ -429,42 +571,40 @@ export class RDSDBProxyEndpointProvider implements ResourceProvider {
           physicalId
         );
         this.logger.debug(
-          `DBProxyEndpoint ${physicalId} or parent already gone, treating as success`
+          mask(`DBProxyEndpoint ${physicalId} or parent already gone, treating as success`)
         );
         return;
       }
       throw this.wrapDeleteError(error, 'DELETE', resourceType, logicalId, physicalId, mask);
     }
 
-    const deadline = Date.now() + POLL_TIMEOUT_MS;
-    while (Date.now() < deadline) {
-      try {
-        await client.send(new DescribeDBProxyEndpointsCommand({ DBProxyEndpointName: physicalId }));
-      } catch (error) {
-        if (
-          error instanceof DBProxyEndpointNotFoundFault ||
-          error instanceof DBProxyNotFoundFault
-        ) {
-          this.logger.debug(`DBProxyEndpoint ${physicalId} fully deleted`);
-          return;
-        }
-        throw this.wrapDeleteError(
-          error,
-          'DELETE (poll)',
-          resourceType,
-          logicalId,
-          physicalId,
-          mask
-        );
-      }
-      await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
-    }
-    throw new ProvisioningError(
-      `Timed out waiting for DBProxyEndpoint ${physicalId} to fully delete`,
+    // go-to-k/cdkd#6522: the shared post-delete wait, bounded by the resource
+    // deadline. Outside the try: its only throw is its own marked error.
+    await waitForDBProxyDeleteGone({
+      what: `DBProxyEndpoint ${physicalId}`,
       resourceType,
       logicalId,
-      physicalId
-    );
+      physicalId,
+      readStatus: async () => {
+        try {
+          const out = await client.send(
+            new DescribeDBProxyEndpointsCommand({ DBProxyEndpointName: physicalId })
+          );
+          // An answer with no status keeps the wait going (`unknown`).
+          return out.DBProxyEndpoints?.[0]?.Status ?? 'unknown';
+        } catch (error) {
+          if (
+            error instanceof DBProxyEndpointNotFoundFault ||
+            error instanceof DBProxyNotFoundFault
+          ) {
+            return undefined;
+          }
+          throw error;
+        }
+      },
+      logger: this.logger,
+      mask,
+    });
   }
 
   async getAttribute(
@@ -575,6 +715,15 @@ export class RDSDBProxyEndpointProvider implements ResourceProvider {
         );
         result['Tags'] = normalizeAwsTagsToCfn(tagResp.TagList ?? []);
       } catch (error) {
+        // go-to-k/cdkd#6759: only an endpoint (or its proxy) gone between the
+        // calls keeps the `[]`; any other failure throws, so `cdkd drift`
+        // reports the endpoint not compared rather than "has no tags".
+        if (
+          !(error instanceof DBProxyEndpointNotFoundFault) &&
+          !(error instanceof DBProxyNotFoundFault)
+        ) {
+          throw error;
+        }
         this.logger.debug(
           `ListTagsForResource failed for ${physicalId}: ${describeAwsFailure(error).detail}`
         );

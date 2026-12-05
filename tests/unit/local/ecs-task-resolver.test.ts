@@ -1,11 +1,13 @@
 import { describe, expect, it, vi } from 'vite-plus/test';
 import {
+  assertEcsTaskImagesResolvable,
   derivePartitionAndUrlSuffix,
   detectEcsImageResolutionNeeds,
   EcsTaskResolutionError,
   parseEcsTarget,
   resolveEcsTaskTarget,
   TASK_ROLE_ACCOUNT_PLACEHOLDER,
+  TASK_ROLE_PARTITION_PLACEHOLDER,
 } from '../../../src/local/ecs-task-resolver.js';
 import type { StackInfo } from '../../../src/synthesis/assembly-reader.js';
 import type { CloudFormationTemplate, TemplateResource } from '../../../src/types/resource.js';
@@ -121,6 +123,9 @@ describe('resolveEcsTaskTarget', () => {
     const r = resolveEcsTaskTarget('TD', [stack]);
     expect(r.networkMode).toBe('awsvpc');
     expect(r.warnings.some((w) => /awsvpc/i.test(w))).toBe(true);
+    // The warning is printed under --aws-emulator and with forwarded
+    // AWS_ENDPOINT_URL* too, where SDK calls do NOT reach public endpoints.
+    expect(r.warnings.some((w) => /public endpoint/i.test(w))).toBe(false);
   });
 
   it('Issue #544 — warns when ProxyConfiguration (App Mesh / Envoy) is declared', () => {
@@ -382,7 +387,7 @@ describe('resolveEcsTaskTarget', () => {
         TD: makeTaskDef({ taskRoleArn: { Ref: 'MyRole' } }),
       });
       const r = resolveEcsTaskTarget('TD', [stack]);
-      expect(r.taskRoleArn).toBe(`arn:aws:iam::${TASK_ROLE_ACCOUNT_PLACEHOLDER}:role/MyRole`);
+      expect(r.taskRoleArn).toBe(`arn:${TASK_ROLE_PARTITION_PLACEHOLDER}:iam::${TASK_ROLE_ACCOUNT_PLACEHOLDER}:role/MyRole`);
     });
 
     it('surfaces a placeholder ARN when TaskRoleArn is {Fn::GetAtt: [<IAM::Role>, "Arn"]}', () => {
@@ -391,7 +396,7 @@ describe('resolveEcsTaskTarget', () => {
         TD: makeTaskDef({ taskRoleArn: { 'Fn::GetAtt': ['MyRole', 'Arn'] } }),
       });
       const r = resolveEcsTaskTarget('TD', [stack]);
-      expect(r.taskRoleArn).toBe(`arn:aws:iam::${TASK_ROLE_ACCOUNT_PLACEHOLDER}:role/MyRole`);
+      expect(r.taskRoleArn).toBe(`arn:${TASK_ROLE_PARTITION_PLACEHOLDER}:iam::${TASK_ROLE_ACCOUNT_PLACEHOLDER}:role/MyRole`);
     });
 
     it('returns undefined when TaskRoleArn references a non-IAM-Role resource type', () => {
@@ -634,7 +639,9 @@ describe('resolveEcsTaskTarget', () => {
     });
   });
 
-  it('hard-errors with --from-state hint when Fn::Sub references a same-stack ECR Repo and no state was provided', () => {
+  // go-to-k/cdkd#5768: returned as a `same-stack-ecr` pin `--image-override`
+  // can cover, refused by `assertEcsTaskImagesResolvable` when nothing does.
+  it('resolves a Fn::Sub same-stack ECR Repo with no state to a same-stack-ecr pin the assertion refuses', () => {
     const stack = buildStack('S1', {
       MyRepo: { Type: 'AWS::ECR::Repository', Properties: {} },
       TD: makeTaskDef({
@@ -644,16 +651,23 @@ describe('resolveEcsTaskTarget', () => {
       }),
     });
     // Tier 1 only — substitutes pseudo parameters but leaves `${MyRepo}` for state.
+    const task = resolveEcsTaskTarget('TD', [stack], {
+      pseudoParameters: {
+        accountId: '123456789012',
+        region: 'us-east-1',
+        partition: 'aws',
+        urlSuffix: 'amazonaws.com',
+      },
+    });
+    const image = task.containers[0]!.image;
+    expect(image).toMatchObject({ kind: 'same-stack-ecr', repoLogicalId: 'MyRepo' });
+    expect(() => assertEcsTaskImagesResolvable(task)).toThrow(
+      /references same-stack ECR repository 'MyRepo'\. .*--from-state.*or pass --image-override to build it from a local Dockerfile\./
+    );
+    // Covered by an override: no refusal.
     expect(() =>
-      resolveEcsTaskTarget('TD', [stack], {
-        pseudoParameters: {
-          accountId: '123456789012',
-          region: 'us-east-1',
-          partition: 'aws',
-          urlSuffix: 'amazonaws.com',
-        },
-      })
-    ).toThrow(/--from-state/);
+      assertEcsTaskImagesResolvable(task, new Map([[task.containers[0]!.name, 'tag']]))
+    ).not.toThrow();
   });
 
   it('resolves Fn::Sub with same-stack ECR Repo Ref via Tier 2 state', () => {
@@ -932,21 +946,38 @@ describe('resolveEcsTaskTarget', () => {
       }
     });
 
-    it('hard-errors with a --from-state hint when state is missing', () => {
+    it('resolves to a same-stack-ecr pin (via Fn::Join) the assertion refuses when state is missing', () => {
       const stack = buildStack('S1', {
         MyEcrRepo: { Type: 'AWS::ECR::Repository', Properties: {} },
         TD: makeTaskDef({ image: makeFromEcrRepositoryJoin('MyEcrRepo') }),
       });
-      expect(() =>
-        resolveEcsTaskTarget('TD', [stack], {
-          pseudoParameters: {
-            accountId: '123456789012',
-            region: 'us-east-1',
-            partition: 'aws',
-            urlSuffix: 'amazonaws.com',
-          },
-        })
-      ).toThrow(/--from-state/);
+      const task = resolveEcsTaskTarget('TD', [stack], {
+        pseudoParameters: {
+          accountId: '123456789012',
+          region: 'us-east-1',
+          partition: 'aws',
+          urlSuffix: 'amazonaws.com',
+        },
+      });
+      expect(task.containers[0]!.image).toMatchObject({
+        kind: 'same-stack-ecr',
+        repoLogicalId: 'MyEcrRepo',
+      });
+      expect(() => assertEcsTaskImagesResolvable(task)).toThrow(
+        /references same-stack ECR repository 'MyEcrRepo' via Fn::Join\. .*--from-state/
+      );
+    });
+
+    it('resolves a RepositoryUri GetAtt with no state to a same-stack-ecr pin', () => {
+      const stack = buildStack('S1', {
+        MyEcrRepo: { Type: 'AWS::ECR::Repository', Properties: {} },
+        TD: makeTaskDef({ image: { 'Fn::GetAtt': ['MyEcrRepo', 'RepositoryUri'] } }),
+      });
+      const task = resolveEcsTaskTarget('TD', [stack]);
+      expect(task.containers[0]!.image).toMatchObject({
+        kind: 'same-stack-ecr',
+        repoLogicalId: 'MyEcrRepo',
+      });
     });
 
     it('synthesizes the ECR image URI from the physical name + pseudo parameters when state lacks the Repository Arn attribute', () => {
@@ -1541,6 +1572,8 @@ describe('resolveEcsTaskTarget --from-state env / secret substitution', () => {
     expect(r.containers[0]!.warnings).toContain(
       "Secret 'DB_PASSWORD' dropped: intrinsic-valued ValueFrom; pass --from-state to resolve the deployed ARN"
     );
+    // go-to-k/cdkd#5756: the runner keeps an --env-vars value for it off argv.
+    expect(r.containers[0]!.droppedSecretNames).toEqual(['DB_PASSWORD']);
   });
 
   it('drops env intrinsic with a per-key reason when state lacks the referenced logical ID', () => {
@@ -1654,7 +1687,7 @@ describe('resolveRoleArn Fn::Join / Fn::Sub intrinsics (Gap 5 of #286)', () => {
     expect(needs.needsEnvOrSecretSubstitution).toBe(true);
   });
 
-  it('does NOT flag a Ref/Fn::GetAtt TaskRoleArn (resolves via placeholder shape, no state needed)', () => {
+  it('does NOT flag a Ref/Fn::GetAtt TaskRoleArn as env substitution (needsTaskRoleState carries it)', () => {
     const stack = buildStack('S1', {
       MyRole: {
         Type: 'AWS::IAM::Role',
@@ -1666,6 +1699,182 @@ describe('resolveRoleArn Fn::Join / Fn::Sub intrinsics (Gap 5 of #286)', () => {
     });
     const needs = detectEcsImageResolutionNeeds(stack);
     expect(needs.needsEnvOrSecretSubstitution).toBe(false);
+    expect(needs.needsTaskRoleState).toBe(true);
+  });
+});
+
+// go-to-k/cdkd#6189: a same-stack TaskRoleArn reads the deployed role from the
+// state record; the logical-id placeholder is only the no-record fallback.
+describe('same-stack TaskRoleArn against a state record (go-to-k/cdkd#6189)', () => {
+  const role = (props: Record<string, unknown> = {}): TemplateResource => ({
+    Type: 'AWS::IAM::Role',
+    Properties: { AssumeRolePolicyDocument: { Version: '2012-10-17', Statement: [] }, ...props },
+  });
+  const record = (physicalId: string, attributes: Record<string, unknown>): ResourceState =>
+    ({
+      physicalId,
+      resourceType: 'AWS::IAM::Role',
+      properties: {},
+      attributes,
+      dependencies: [],
+    }) as ResourceState;
+  const deployedArn = 'arn:aws:iam::123456789012:role/S1-TaskRole30FC0FBB-abc123';
+
+  it.each([
+    ['Fn::GetAtt', { 'Fn::GetAtt': ['TaskRole30FC0FBB', 'Arn'] }],
+    ['Ref', { Ref: 'TaskRole30FC0FBB' }],
+  ])('%s: returns the recorded Arn attribute (--from-state)', (_label, ref) => {
+    const stack = buildStack('S1', {
+      TaskRole30FC0FBB: role(),
+      TD: makeTaskDef({ taskRoleArn: ref }),
+    });
+    const r = resolveEcsTaskTarget('TD', [stack], {
+      stateResources: {
+        TaskRole30FC0FBB: record('S1-TaskRole30FC0FBB-abc123', { Arn: deployedArn }),
+      },
+    });
+    expect(r.taskRoleArn).toBe(deployedArn);
+    expect(r.taskRoleUnresolved).toBeUndefined();
+  });
+
+  it('builds the ARN from the physical name when the record has no Arn (--from-cfn-stack)', () => {
+    const stack = buildStack('S1', {
+      TaskRole30FC0FBB: role(),
+      TD: makeTaskDef({ taskRoleArn: { 'Fn::GetAtt': ['TaskRole30FC0FBB', 'Arn'] } }),
+    });
+    const r = resolveEcsTaskTarget('TD', [stack], {
+      stateResources: { TaskRole30FC0FBB: record('S1-TaskRole30FC0FBB-abc123', {}) },
+    });
+    expect(r.taskRoleArn).toBe(
+      `arn:${TASK_ROLE_PARTITION_PLACEHOLDER}:iam::${TASK_ROLE_ACCOUNT_PLACEHOLDER}:role/S1-TaskRole30FC0FBB-abc123`
+    );
+    expect(r.taskRoleUnresolved).toBeUndefined();
+  });
+
+  it.each([
+    ['/svc/', 'role/svc/Name'],
+    ['/', 'role/Name'],
+    [undefined, 'role/Name'],
+  ])('reads the template Path %j into the name-built ARN', (path, tail) => {
+    const stack = buildStack('S1', {
+      R: role(path === undefined ? {} : { Path: path }),
+      TD: makeTaskDef({ taskRoleArn: { Ref: 'R' } }),
+    });
+    const r = resolveEcsTaskTarget('TD', [stack], {
+      stateResources: { R: record('Name', {}) },
+    });
+    expect(r.taskRoleArn).toBe(
+      `arn:${TASK_ROLE_PARTITION_PLACEHOLDER}:iam::${TASK_ROLE_ACCOUNT_PLACEHOLDER}:${tail}`
+    );
+    expect(r.taskRoleUnresolved).toBeUndefined();
+  });
+
+  it.each([['no-slashes'], [{ Ref: 'PathParam' }]])(
+    'refuses to build the ARN from a non-literal Path %j and says so',
+    (path) => {
+      const stack = buildStack('S1', {
+        R: role({ Path: path }),
+        TD: makeTaskDef({ taskRoleArn: { Ref: 'R' } }),
+      });
+      const r = resolveEcsTaskTarget('TD', [stack], {
+        stateResources: { R: record('Name', {}) },
+      });
+      expect(r.taskRoleArn).toBe(
+        `arn:${TASK_ROLE_PARTITION_PLACEHOLDER}:iam::${TASK_ROLE_ACCOUNT_PLACEHOLDER}:role/R`
+      );
+      expect(r.taskRoleUnresolved).toEqual({ logicalId: 'R', reason: 'path-not-literal' });
+    }
+  );
+
+  it('a recorded role whose name IS its logical id is not flagged', () => {
+    const stack = buildStack('S1', {
+      TaskRole: role({ RoleName: 'TaskRole' }),
+      TD: makeTaskDef({ taskRoleArn: { Ref: 'TaskRole' } }),
+    });
+    const r = resolveEcsTaskTarget('TD', [stack], {
+      stateResources: { TaskRole: record('TaskRole', {}) },
+    });
+    expect(r.taskRoleUnresolved).toBeUndefined();
+  });
+
+  it('ignoreStateForRoles resolves the roles without the record', () => {
+    const stack = buildStack('S1', {
+      TaskRole30FC0FBB: role(),
+      TD: makeTaskDef({ taskRoleArn: { 'Fn::GetAtt': ['TaskRole30FC0FBB', 'Arn'] } }),
+    });
+    const r = resolveEcsTaskTarget('TD', [stack], {
+      stateResources: {
+        TaskRole30FC0FBB: record('S1-TaskRole30FC0FBB-abc123', { Arn: deployedArn }),
+      },
+      ignoreStateForRoles: true,
+    });
+    expect(r.taskRoleUnresolved).toEqual({ logicalId: 'TaskRole30FC0FBB', reason: 'no-record' });
+  });
+
+  it('ignoreStateForRoles keeps resolving a Fn::Sub role ARN over pseudo parameters', () => {
+    const stack = buildStack('S1', {
+      TaskRole30FC0FBB: role(),
+      TD: makeTaskDef({
+        taskRoleArn: { 'Fn::Sub': 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/Fixed' },
+      }),
+    });
+    const r = resolveEcsTaskTarget('TD', [stack], {
+      stateResources: {
+        TaskRole30FC0FBB: record('S1-TaskRole30FC0FBB-abc123', { Arn: deployedArn }),
+      },
+      pseudoParameters: { accountId: '123456789012', partition: 'aws' },
+      ignoreStateForRoles: true,
+    });
+    expect(r.taskRoleArn).toBe('arn:aws:iam::123456789012:role/Fixed');
+  });
+
+  it('keeps the logical-id placeholder and flags it when the record lacks the role', () => {
+    const stack = buildStack('S1', {
+      TaskRole30FC0FBB: role(),
+      TD: makeTaskDef({ taskRoleArn: { 'Fn::GetAtt': ['TaskRole30FC0FBB', 'Arn'] } }),
+    });
+    const r = resolveEcsTaskTarget('TD', [stack], { stateResources: {} });
+    expect(r.taskRoleArn).toBe(
+      `arn:${TASK_ROLE_PARTITION_PLACEHOLDER}:iam::${TASK_ROLE_ACCOUNT_PLACEHOLDER}:role/TaskRole30FC0FBB`
+    );
+    expect(r.taskRoleUnresolved).toEqual({ logicalId: 'TaskRole30FC0FBB', reason: 'no-record' });
+  });
+
+  it('flags the placeholder with no state source at all', () => {
+    const stack = buildStack('S1', {
+      MyRole: role(),
+      TD: makeTaskDef({ taskRoleArn: { Ref: 'MyRole' } }),
+    });
+    const r = resolveEcsTaskTarget('TD', [stack]);
+    expect(r.taskRoleUnresolved).toEqual({ logicalId: 'MyRole', reason: 'no-state' });
+  });
+
+  it('does not flag a literal TaskRoleArn, and the ExecutionRoleArn reads state too', () => {
+    const stack = buildStack('S1', {
+      Exec: role(),
+      TD: makeTaskDef({
+        taskRoleArn: 'arn:aws:iam::111111111111:role/Literal',
+        executionRoleArn: { 'Fn::GetAtt': ['Exec', 'Arn'] },
+      }),
+    });
+    const execArn = 'arn:aws:iam::123456789012:role/S1-Exec-xyz';
+    const r = resolveEcsTaskTarget('TD', [stack], {
+      stateResources: { Exec: record('S1-Exec-xyz', { Arn: execArn }) },
+    });
+    expect(r.taskRoleUnresolved).toBeUndefined();
+    expect(r.executionRoleArn).toBe(execArn);
+  });
+
+  it('needsTaskRoleState is false for a literal or non-role TaskRoleArn', () => {
+    const literal = buildStack('S1', {
+      TD: makeTaskDef({ taskRoleArn: 'arn:aws:iam::111111111111:role/Literal' }),
+    });
+    const bucket = buildStack('S2', {
+      B: { Type: 'AWS::S3::Bucket', Properties: {} },
+      TD: makeTaskDef({ taskRoleArn: { Ref: 'B' } }),
+    });
+    expect(detectEcsImageResolutionNeeds(literal).needsTaskRoleState).toBe(false);
+    expect(detectEcsImageResolutionNeeds(bucket).needsTaskRoleState).toBe(false);
   });
 });
 

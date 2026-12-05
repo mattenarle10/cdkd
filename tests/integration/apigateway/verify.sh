@@ -34,7 +34,13 @@
 # lists. The authorizer keeps
 # its id and its authorizerUri, as CloudFormation keeps them (A/B, us-east-1).
 #
-# Then destroys and confirms a clean teardown.
+# Issue #7538: the CDKD_TEST_REMOVAL redeploy also removes a standalone TOKEN
+# authorizer's AuthType, AuthorizerCredentials, AuthorizerResultTtlInSeconds,
+# IdentitySource and IdentityValidationExpression (and renames it), and
+# asserts all five are kept, as CloudFormation keeps them (A/B, us-east-1).
+#
+# Then destroys and confirms a clean teardown that leaves the account's
+# CloudWatch role set, as CloudFormation's delete does (issue #7322).
 #
 # Required env vars:
 #   STATE_BUCKET — cdkd state bucket (e.g. cdkd-state-{accountId})
@@ -194,7 +200,8 @@ cleanup() {
   if [ -x "${LOCAL_DIST}" ]; then
     env -u CDKD_TEST_REMOVAL -u CDKD_TEST_DEPLOYMENT_DESCRIPTION_REMOVAL -u CDKD_TEST_AUTHORIZER_POOL_SWAP -u CDKD_TEST_AUTHORIZER_BACK_TO_TOKEN node "${LOCAL_DIST}" state destroy "${STACK}" --state-bucket "${STATE_BUCKET:-}" --region "${REGION}" --yes >/dev/null 2>&1
   fi
-  # After the destroy: it clears the account's CloudWatch role.
+  # After the destroy: the deploy pointed the account at the fixture role,
+  # and the destroy leaves it there (#7322).
   if ! restore_account_role; then
     echo "WARN: could not restore the API Gateway account CloudWatch role in ${REGION} to '${PRE_ACCOUNT_ROLE}' (NONE = unset); set it by hand" >&2
   fi
@@ -340,6 +347,22 @@ if [ -z "${AUTHORIZER_ID}" ] || [ "${AUTHORIZER_TYPE}" != "REQUEST" ]; then
   echo "FAIL: Authorizer cdkd-request-authorizer is id '${AUTHORIZER_ID}' type '${AUTHORIZER_TYPE}', expected a REQUEST authorizer" >&2
   exit 1
 fi
+# Issue #7538: the TOKEN authorizer whose five optional fields the
+# CDKD_TEST_REMOVAL redeploy removes. Its fields as
+# `<name>|<authType>|<credentials set>|<ttl>|<identitySource>|<validation>`.
+KEEP_AUTHORIZER_ID=$(echo "${AUTHORIZERS}" | jq -r '.items[] | select(.name == "cdkd-keep-authorizer") | .id // empty')
+keep_authorizer() {
+  aws apigateway get-authorizer --rest-api-id "${API_ID}" --authorizer-id "${KEEP_AUTHORIZER_ID}" \
+    --region "${REGION}" --output json \
+    | jq -r '"\(.name)|\(.authType)|\(.authorizerCredentials != null and .authorizerCredentials != "")|\(.authorizerResultTtlInSeconds)|\(.identitySource)|\(.identityValidationExpression)"'
+}
+KEEP_FIELDS="custom-7538|true|120|method.request.header.X-Cdkd-Token|^cdkd-.*$"
+if [ -z "${KEEP_AUTHORIZER_ID}" ] || [ "$(keep_authorizer)" != "cdkd-keep-authorizer|${KEEP_FIELDS}" ]; then
+  echo "FAIL: Authorizer cdkd-keep-authorizer (id '${KEEP_AUTHORIZER_ID}') is '$(keep_authorizer 2>&1)', expected 'cdkd-keep-authorizer|${KEEP_FIELDS}' (issue #7538 baseline)" >&2
+  exit 1
+fi
+echo "    OK: Authorizer cdkd-keep-authorizer carries its five optional fields (issue #7538 baseline)"
+
 # Ids of the API's deployments carrying the given description, one per line.
 deployments_described() { # usage: deployments_described <description>
   aws apigateway get-deployments --rest-api-id "${API_ID}" --region "${REGION}" \
@@ -436,6 +459,7 @@ case "${ACCOUNT_ROLE_NOW}" in
     ;;
 esac
 echo "    OK: account CloudWatch role == the fixture role (baseline for the #1160 removal)"
+FIXTURE_ROLE_ARN="${ACCOUNT_ROLE_NOW}"
 
 # --- Phase 1b: remove CloudWatchRoleArn from the Account (issue #1160) ---
 # CloudFormation clears the account's role ARN when the property is removed
@@ -473,6 +497,15 @@ if [ "${DESCRIBED_AFTER}" != "cdkd-5391-v2" ]; then
   exit 1
 fi
 echo "    OK: deployment ${DESCRIBED_DEPLOYMENT_ID} description updated in place to 'cdkd-5391-v2' (issue #5391)"
+
+# --- Phase 1b (issue #7538): the five removed authorizer fields are KEPT, as
+# CloudFormation keeps them; the rename proves the update ran.
+KEEP_AFTER=$(keep_authorizer)
+if [ "${KEEP_AFTER}" != "cdkd-keep-authorizer-renamed|${KEEP_FIELDS}" ]; then
+  echo "FAIL: Authorizer ${KEEP_AUTHORIZER_ID} is '${KEEP_AFTER}' after the removal redeploy, expected 'cdkd-keep-authorizer-renamed|${KEEP_FIELDS}' (renamed, the five removed fields kept as CloudFormation keeps them; issue #7538)" >&2
+  exit 1
+fi
+echo "    OK: Authorizer ${KEEP_AUTHORIZER_ID} renamed, its five removed fields kept (issue #7538)"
 
 # --- Phase 1b (issue #5408): TOKEN -> COGNITO_USER_POOLS on pool A, in place.
 # Pre-fix, cdkd sent `replace /providerARNs`, which API Gateway refuses, and
@@ -542,6 +575,12 @@ fi
 echo "    OK: Authorizer ${POOL_AUTHORIZER_ID} switched COGNITO_USER_POOLS -> TOKEN in place, pools removed (issue #5408)"
 
 # --- Phase 2: destroy -------------------------------------------------
+# Issue #7322: CloudFormation's delete leaves the account's CloudWatch role
+# set ("API Gateway can still assume the provided IAM role" after a stack
+# delete). Phase 1b cleared it, so point the account at the fixture role again
+# out of band; the destroy must leave it there. Pre-fix, cdkd's delete sent
+# UpdateAccount and cleared it. restore_account_role puts the pre-run value back.
+set_account_role "${FIXTURE_ROLE_ARN}" || { echo "FAIL: could not point the account at ${FIXTURE_ROLE_ARN} before the destroy" >&2; exit 1; }
 echo "==> Phase 2: destroy"
 CDKD_TEST_REMOVAL=true CDKD_TEST_DEPLOYMENT_DESCRIPTION_REMOVAL=true CDKD_TEST_AUTHORIZER_POOL_SWAP=true CDKD_TEST_AUTHORIZER_BACK_TO_TOKEN=true node "${LOCAL_DIST}" destroy "${STACK}" \
   --state-bucket "${STATE_BUCKET}" \
@@ -558,6 +597,13 @@ echo "    OK: REST API is gone"
 
 assert_gone "state file s3://${STATE_BUCKET}/${STATE_KEY} still exists after destroy" aws s3api head-object --bucket "${STATE_BUCKET}" --key "${STATE_KEY}"
 echo "    OK: state file is gone"
+
+ACCOUNT_ROLE_AFTER=$(account_role)
+if [ "${ACCOUNT_ROLE_AFTER}" != "${FIXTURE_ROLE_ARN}" ]; then
+  echo "FAIL: account CloudWatch role is '${ACCOUNT_ROLE_AFTER}' after the destroy, expected it left at ${FIXTURE_ROLE_ARN}: CloudFormation's delete leaves it set (issue #7322)" >&2
+  exit 1
+fi
+echo "    OK: the destroy left the account's CloudWatch role set, as CloudFormation's delete does (issue #7322)"
 
 assert_gone "account CloudWatch role ${ROLE_PATH}${ACCOUNT_ROLE_NAME} still exists after destroy" aws iam get-role --role-name "${ACCOUNT_ROLE_NAME}"
 echo "    OK: account CloudWatch role is gone"

@@ -60,11 +60,11 @@ vi.mock('../../../src/utils/logger.js', () => {
 // The client double below is standard-shaped, so `resolveExpectedBucketOwner`
 // would otherwise issue a LIVE GetCallerIdentity.
 vi.mock('@aws-sdk/client-sts', () => ({
-  STSClient: vi.fn().mockImplementation(() => ({
+  STSClient: vi.fn(() => ({
     send: vi.fn().mockResolvedValue({ Account: '999999999999' }),
     destroy: vi.fn(),
   })),
-  GetCallerIdentityCommand: vi.fn().mockImplementation((input) => ({ ...input })),
+  GetCallerIdentityCommand: vi.fn((input) => ({ ...input })),
 }));
 
 vi.mock('../../../src/utils/aws-region-resolver.js', async () => {
@@ -122,6 +122,7 @@ import {
 import { IDENT_MAX_CODE_POINTS } from '../../../src/utils/display-safe.js';
 import { CdkdError } from '../../../src/utils/error-handler.js';
 import { AwsClients } from '../../../src/utils/aws-clients.js';
+import { deploySourceFiles } from '../cli/_deploy-source.js';
 
 const CONFIG: StateBackendConfig = { bucket: 'state-bucket', prefix: 'cdkd' };
 const STACK = 'MyStack';
@@ -565,6 +566,8 @@ describe('runDestroyForStack acts on the KEY region (go-to-k/cdkd#3328)', () => 
       ...(divergentBodyRegion !== undefined && { divergentBodyRegion }),
       stateBackend: {
         getState: vi.fn(async () => (reread === undefined ? null : { state: reread, etag: 'e' })),
+        // go-to-k/cdkd#7710: no create-token ledger.
+        loadCreateTokenLedger: vi.fn(async () => null),
         deleteState,
         saveState,
         listStacks: vi.fn().mockResolvedValue([]),
@@ -697,7 +700,12 @@ describe('runDestroyForStack acts on the KEY region (go-to-k/cdkd#3328)', () => 
       encoding: 'utf-8',
     })
       .split('\n')
-      .filter((line) => line !== '' && !line.endsWith('destroy-runner.ts'))
+      // The runner itself: its entry and the `destroy-runner/` modules split
+      // out of it (go-to-k/cdkd#5835), where `runDestroyForStack` is defined.
+      .filter(
+        (line) =>
+          line !== '' && !line.endsWith('destroy-runner.ts') && !line.includes('/destroy-runner/')
+      )
       // A CALL, not a mention: a doc comment writing `runDestroyForStack(ctx)`
       // in prose would otherwise join the population and fail this for a reason
       // that is not a defect. Excluding COMMENT lines rather than requiring a
@@ -714,9 +722,12 @@ describe('runDestroyForStack acts on the KEY region (go-to-k/cdkd#3328)', () => 
     // The SET, not a count: when a fourth caller appears the failure names it,
     // where a bare length would say only "expected 3".
     expect(files).toEqual([
-      'cli/commands/destroy.ts',
-      'cli/commands/state.ts',
-      'provisioning/providers/nested-stack-provider.ts',
+      // `cdkd destroy`'s handler, moved out of `destroy.ts` (go-to-k/cdkd#5835).
+      'cli/commands/destroy/command.ts',
+      // `cdkd state destroy`, moved out of `state.ts` (go-to-k/cdkd#5835).
+      'cli/commands/state/destroy.ts',
+      // `NestedStackProvider.delete`, in its companion directory (go-to-k/cdkd#5835).
+      'provisioning/providers/nested-stack/delete.ts',
     ]);
     for (const file of files) {
       const source = readFileSync(`${root}/${file}`, 'utf-8');
@@ -756,8 +767,11 @@ describe('runDestroyForStack acts on the KEY region (go-to-k/cdkd#3328)', () => 
    * hard-coded `true`.
    */
   it('the deploy stateful-recreate probe is wired from the same divergence report', () => {
-    const deployTs = fileURLToPath(new URL('../../../src/cli/commands/deploy.ts', import.meta.url));
-    const source = readFileSync(deployTs, 'utf-8');
+    // `cdkd deploy` is `deploy.ts` plus every module under `deploy/`
+    // (go-to-k/cdkd#5835). Each file is windowed ON ITS OWN, so a window never
+    // straddles two modules joined end to end.
+    const repoRoot = fileURLToPath(new URL('../../../', import.meta.url));
+    const files = deploySourceFiles().map((file) => readFileSync(`${repoRoot}${file}`, 'utf-8'));
 
     // PROXIMITY rather than one spelling: the conditional spread and a direct
     // `expectedRegionDiverged: x.divergentBodyRegion !== undefined` mean the
@@ -770,15 +784,19 @@ describe('runDestroyForStack acts on the KEY region (go-to-k/cdkd#3328)', () => 
     // line above a hard-coded `true` satisfied the window otherwise (review
     // round 5), which is the same "a comment is not code" defect the caller
     // fence carried.
-    const code = source
-      .split('\n')
-      .map((line) => line.replace(/\/\/.*$/, '').replace(/^\s*\*.*$/, ''))
-      .join('\n');
+    const codes = files.map((source) =>
+      source
+        .split('\n')
+        .map((line) => line.replace(/\/\/.*$/, '').replace(/^\s*\*.*$/, ''))
+        .join('\n')
+    );
     // EVERY site, not the first: a second one added later would otherwise be
     // unwatched (review round 4).
-    const sites = [...code.matchAll(/expectedRegionDiverged:/g)].map((m) => m.index);
-    expect(sites.length, '`deploy.ts` sets no expectedRegionDiverged at all').toBeGreaterThan(0);
-    for (const at of sites) {
+    const sites = codes.flatMap((code) =>
+      [...code.matchAll(/expectedRegionDiverged:/g)].map((m) => ({ code, at: m.index }))
+    );
+    expect(sites.length, '`cdkd deploy` sets no expectedRegionDiverged at all').toBeGreaterThan(0);
+    for (const { code, at } of sites) {
       const window = code.slice(Math.max(0, at - 200), at + 200);
       // The DERIVATION, and its POLARITY: `=== undefined` is the inverted
       // wiring — it would set the flag on every healthy record and clear it on

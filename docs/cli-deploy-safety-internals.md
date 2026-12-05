@@ -47,8 +47,8 @@ replace the resource. A deploy WITHOUT the flag does see one: AWS never held
 the value, and an added create-only property is a replacement. cdkd refuses
 that replacement rather than doing it on its own — see
 [`CREATE_ONLY_DROP_NEEDS_REPLACEMENT`](cli-deploy-safety-recreate.md#create-only-drop-needs-replacement).
-The same `sdk-to-cc-autoroute` fixture measures it on an `AWS::EC2::Subnet`'s
-`AvailabilityZoneId`.
+The same `sdk-to-cc-autoroute` fixture measures it on an `AWS::EFS::AccessPoint`'s
+`ClientToken`.
 
 The flag is for the cases the auto-routed update cannot deliver:
 
@@ -233,9 +233,12 @@ Step Functions `CreateStateMachine` and ECS `CreateCluster` return the resource
 already holding the name, as do ELBv2 `CreateLoadBalancer` and
 `CreateTargetGroup` when the settings match, EventBridge `PutRule` and
 CloudWatch `PutMetricAlarm` overwrite it, and
-cdkd's CloudWatch Logs provider reads `ResourceAlreadyExistsException` as
-success, as its S3 provider reads `BucketAlreadyOwnedByYou` for a generated
-bucket name (an explicit `BucketName` a bucket already holds is refused, except the bucket an earlier attempt of the same create made and could not delete, which its retry takes back while that bucket's name, region and creation date are unchanged). For those types
+cdkd's S3 provider reads `BucketAlreadyOwnedByYou` as success for a generated
+bucket name (an explicit `BucketName` a bucket already holds is refused, except the bucket an earlier attempt of the same create made and could not delete, which its retry takes back while that bucket's name, region and creation date are unchanged). A log group's create fails on a taken name
+with `ResourceAlreadyExistsException`, as CloudFormation's does, except for
+the log group the generated-name check licensed from the stack's own records
+([Name check before a create](state-store-name-check.md)); log groups are
+checked like these types. For those types and log groups
 on cdkd's SDK providers, a replacement that changes the name — or moves an
 EventBridge rule to another bus, or changes `Type` onto one of these types, or,
 for an ELBv2 load balancer or target group, sends another name only because
@@ -307,13 +310,20 @@ equal id is the existing resource, and the replacement is refused with
 `NAMED_REPLACEMENT_IDEMPOTENT_CREATE` rather than deleting what it just created
 (`--replace` deletes the old resource first instead, as for any name-idempotent
 create).
-Within one type an equal id is the same resource, with one exception: two
-`AWS::Glue::Table` records in DIFFERENT databases can share an id when either
-name contains `|` (table `db|orders` in database `my`, table `orders` in
-database `my|db`). When both records' `DatabaseName` prefix the shared id and
-differ, cdkd treats them as two tables, so such a replacement keeps the new
-table and deletes the old one through its own record, and a rollback reverses
-it.
+Within one type an equal id is the same resource, with these exceptions, where
+two records under one id name two resources:
+
+| Type | Two resources when |
+| --- | --- |
+| `AWS::Glue::Table` | Both records' `DatabaseName` prefix the shared id and differ (table `db\|orders` in database `my`, table `orders` in database `my\|db`). |
+| `AWS::Lambda::Permission` | The two `FunctionName`s name different functions. |
+| `AWS::EC2::SecurityGroupIngress` | The two rules admit traffic from different sources (`CidrIp`, `CidrIpv6`, `SourcePrefixListId` or `SourceSecurityGroupId`); the id holds only the group, protocol and ports. |
+| `AWS::ApiGateway::Stage`, `AWS::ApiGatewayV2::Stage` | The two stages belong to different APIs (`RestApiId` / `ApiId`); the id is the bare stage name, such as `$default`. |
+
+Such a replacement keeps the new resource and deletes the old one through its
+own record, and a rollback reverses it. A value cdkd cannot read (masked or
+unresolved), or a group named by `SourceSecurityGroupName`, keeps the
+same-resource reading.
 When the new resource's create collides on a name instead, the error says that
 the holder may be an unrelated resource of the new type, which `--replace`
 cannot free. Under `--replace`, cdkd deletes the old resource first only
@@ -445,9 +455,10 @@ is not empty.`, and the Cloud Control delete fails the same way. cdkd's own
 delete for a namespace issues a bare `DeleteNamespace` and enumerates no
 tables, so a namespace rename (a replacement a plain `cdkd deploy` reaches with
 no flag) cannot take a table with it. The replacement creates the new
-namespace first; if the old one still holds tables, its delete is refused, and
-the retry cdkd makes after the rest of the deploy (go-to-k/cdkd#4900) is too,
-so cdkd warns `Failed to delete old resource` and carries on. The old namespace
+namespace first; if the old one still holds tables, its delete is refused. That
+delete is the post-deploy cleanup; the retry cdkd makes for the cases that
+delete right away (an IAM inline policy) does not apply to it,
+and the next deploy retries it. cdkd warns `Failed to delete old resource` and carries on. The old namespace
 and its tables stay in AWS, no longer tracked in state, for you to move or
 delete by hand. A delete-first replacement (`--recreate-via-*`, or `--replace`
 when the create collides) fails at that delete instead — unless the template
@@ -461,9 +472,9 @@ reasons, for the categories where the data is not obvious:
 
 - **Data warehouse.** An `AWS::RedshiftServerless::Namespace` owns the
   databases, and a snapshot is a copy of them.
-- **Table / vector storage.** Deleting a table bucket or a vector bucket
-  empties it first, with no opt-in. A namespace is not guarded, as described
-  above.
+- **Table / vector storage.** A replacement under `--force-stateful-recreation`
+  empties a table bucket or a vector bucket before deleting it. A namespace is
+  not guarded, as described above.
 - **Managed compute with local storage.** Terminating an `AWS::EMR::Cluster`
   destroys the HDFS volumes on its core nodes, and the replacement comes back
   empty. `AWS::EKS::Cluster` is guarded for the same reason one level up: the
@@ -482,7 +493,9 @@ reasons, for the categories where the data is not obvious:
 - **Backup vaults.** A vault holds the recovery points, the data whose whole
   purpose is to outlive the resource it was taken from.
 - **Service domains holding records.** These hold cases, profiles, a catalog
-  and every user's home directory.
+  and every user's home directory. An `AWS::Connect::Instance` holds what the
+  template does not declare: users, queues, routing profiles, contact flows
+  made in the console, claimed phone numbers and contact history.
 - **Encryption keys.** Deleting an `AWS::CloudHSM::Cluster` destroys the key
   material inside it, and every ciphertext produced under those keys with it.
   An `AWS::KMS::Key` delete schedules the key for deletion, and once the
@@ -509,9 +522,10 @@ reasons, for the categories where the data is not obvious:
   `--prefer-sdk-route AWS::CloudFormation::Stack:StackName` is a replacement.
 - **Edge / identifier immutability.** For an `AWS::CloudFront::Distribution`
   the URL changes, which breaks consumers, and propagation takes roughly 20
-  minutes. `AWS::SMSVOICE::PhoneNumber` and `AWS::SMSVOICE::SenderId` are the
-  same class: a release returns the identifier to the pool, the replacement
-  gets a different one, and the original may be unobtainable.
+  minutes. `AWS::SMSVOICE::PhoneNumber`, `AWS::SMSVOICE::SenderId` and
+  `AWS::Connect::PhoneNumber` are the same class: a release returns the
+  identifier to the pool, the replacement gets a different one, and the
+  original may be unobtainable.
 
 ## Log group retention
 
@@ -629,30 +643,51 @@ It is raised before any stack deploys.
 
 ## `Fn::GetAtt` attributes read live
 
-**An attribute cdkd reads live never falls back to the physical ID.** A
-few attributes are read from AWS at resolution time when the state record
-does not hold them: an EC2 instance's `PrivateIp` / `PublicIp` /
-`PrivateDnsName` / `PublicDnsName` / `AvailabilityZone`, a VPC's
-`DefaultSecurityGroup`, a CloudFront distribution's `DomainName`, a
-security group's `VpcId` (recorded at create from `DescribeSecurityGroups`,
-so a group declared without `VpcId` resolves to the default VPC's id as
-CloudFormation answers, and re-read when the record lacks it — or holds
-`''`, which an older cdkd wrote for such a group; that record keeps `''`
-until the group's next update, only the resolution changes — so on such a
-record `cdkd diff` issues one `DescribeSecurityGroups` and shows a one-time
+**An attribute cdkd reads live never falls back to the physical ID.** These
+attributes are read from AWS at resolution time when the state record does
+not hold them:
+
+- an EC2 instance's `PrivateIp` / `PublicIp` / `PrivateDnsName` /
+  `PublicDnsName` / `AvailabilityZone`;
+- a VPC's `DefaultSecurityGroup` and `DefaultNetworkAcl`, and its
+  `CidrBlockAssociations` (always, since a later `VPCCidrBlock` grows it);
+- an S3 Express directory bucket's `AvailabilityZoneName`, from the zone ID in
+  its name;
+- a CloudFront distribution's `DomainName`;
+- a security group's `VpcId` (see below);
+- a subnet's `OutpostArn` / `AvailabilityZone` / `AvailabilityZoneId` /
+  `CidrBlock` / `VpcId`, after the record is first re-read from the subnet.
+
+A subnet's `Ipv6CidrBlocks`, `NetworkAclAssociationId` and
+`BlockPublicAccessStates` (including a dotted
+`BlockPublicAccessStates.<member>`) are read live even when the record holds
+them: an in-place IPv6 block change, a network ACL association or a
+block-public-access exclusion changes them after the create. A subnet with no
+IPv6 block answers an empty `Ipv6CidrBlocks`; one
+whose block is still associating is re-read for about 30 seconds.
+
+A security group's `VpcId` is recorded at create from
+`DescribeSecurityGroups`, so a group declared without `VpcId` resolves to the
+default VPC's id as CloudFormation answers. It is re-read when the record lacks
+it, or holds `''`, which an older cdkd wrote for such a group. That record
+keeps `''` until the group's next update; only the resolution changes. On such
+a record `cdkd diff` issues one `DescribeSecurityGroups` and shows a one-time
 `'' → vpc-…` Output delta, which `--fail` exits 1 on once and the next
 deploy's Outputs persist heals; if the read is refused, the Output lands in
-the failed keys and the Outputs section is suppressed with a warning). When
-the read finds the value not yet assigned (an instance still `pending`
-under `--no-wait`) or the read fails, cdkd refuses to resolve the reference
-rather than substituting the instance / VPC / distribution / group ID,
-which can never be the right value there; the message names the resource, the
+the failed keys and the Outputs section is suppressed with a warning.
+
+When the read finds the value not yet assigned (an instance still `pending`
+under `--no-wait`, a subnet's IPv6 block still associating), AWS reports no
+value (a subnet's `OutpostArn` off an Outpost, its `CidrBlock` when it is
+IPv6-only), or the read fails, cdkd refuses to resolve the reference rather
+than substituting the instance / VPC / distribution / group / subnet ID, which
+can never be the right value there. The message names the resource, the
 attribute, what was observed (the instance state, or the error class —
-`--verbose` shows the AWS text) and the remedy. Nothing is cached, so the
-next deploy re-reads. An RDS `DBProxy` / `DBProxyEndpoint` `VpcId` the
-record lacks is refused the same way without a live read. The
-`--no-wait` section of [`cdkd deploy`](cli-deploy.md)
-says what the refusal does in a resource property versus an Output.
+`--verbose` shows the AWS text) and the remedy. Nothing is cached, so the next
+deploy re-reads. An RDS `DBProxy` / `DBProxyEndpoint` `VpcId` the record lacks
+is refused the same way without a live read. The `--no-wait` section of
+[`cdkd deploy`](cli-deploy.md) says what the refusal does in a resource
+property versus an Output.
 
 ## Cloud assembly checks
 

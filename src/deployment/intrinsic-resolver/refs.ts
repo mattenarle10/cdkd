@@ -1,5 +1,6 @@
+import { cdkdRemedy, proseQuoted } from '../../utils/pasteable-command.js';
 import type { IntrinsicFunctionResolver } from '../intrinsic-function-resolver.js';
-import { displayMasked, logRender, maskValueLeaves } from './masking-display.js';
+import { displayMasked, logOperand, logRender, maskValueLeaves } from './masking-display.js';
 import {
   recordInheritedParameterSecrets,
   recordNoEchoParameterValue,
@@ -14,6 +15,8 @@ import {
   refStateLookupFromResource,
   cfnRefValueFromPhysicalId,
   lacksRecordedTableArn,
+  lacksRecordedRefArn,
+  isPlaceholderArn,
   stringifyParameterForLog,
   isStructured,
 } from './support.js';
@@ -192,8 +195,31 @@ export async function resolveRef(
             `usable TableARN for this S3 Tables table (a cdkd older than v0.201.0 recorded none), ` +
             `and CloudFormation's Ref of a table is its TableARN, which its physical id does not ` +
             `contain. No usable one could be read from AWS either. If the state records none, ` +
-            `run 'cdkd deploy' with permission to call s3tables:GetTable so cdkd records it; if ` +
-            `it records a value that is not the table's ARN, re-import the table with 'cdkd import'.`
+            `run ${proseQuoted(cdkdRemedy('cdkd deploy'))} with permission to call s3tables:GetTable so cdkd records it; if ` +
+            `it records a value that is not the table's ARN, re-import the table with ${proseQuoted(cdkdRemedy('cdkd import'))}.`
+        )
+      );
+    }
+    // go-to-k/cdkd#6243 / #7285: a GraphQL API / vector bucket / Batch job
+    // definition's `Ref` is its ARN attribute, which a record imported before
+    // `cdkd import` recorded it lacks; its physical id is the bare id / name.
+    // Served as `Fn::GetAtt` of the ARN is: the healer re-reads a vector
+    // bucket's or job definition's from AWS, a GraphQL API's is built from the
+    // deploy's account and region. Refused otherwise.
+    const healedAttribute = lacksRecordedRefArn(resource);
+    if (healedAttribute !== undefined) {
+      // An unhealed miss is refused inside: an `*Arn` name never takes the
+      // physical-id fallback when that id is not ARN-shaped.
+      const arn = await resolveGetAtt(resolver, [logicalId, healedAttribute], context);
+      if (typeof arn === 'string' && arn.startsWith('arn:') && !isPlaceholderArn(arn)) {
+        return arn;
+      }
+      throw markNonRetryable(
+        new IntrinsicResolutionRefusalError(
+          `Cannot resolve Ref ${displayMasked(resolver, logicalId, context)}: the Ref value ` +
+            `CloudFormation returns for this resource is its ${healedAttribute}, which its physical ` +
+            `id is not, and the value read for it is not a usable ARN. Re-import the resource ` +
+            `with ${proseQuoted(cdkdRemedy('cdkd import'))}.`
         )
       );
     }
@@ -216,7 +242,7 @@ export async function resolveRef(
     // follows, so a template value would choose a file to truncate
     // (go-to-k/cdkd#4161).
     resolver.logger.debug(
-      `Resolved Ref to resource: ${logRender(resolver, logicalId, context)} resolved to ${logRender(resolver, String(refValue), context)}`
+      `Resolved Ref to resource: ${logRender(resolver, logicalId, context)} resolved to ${logOperand(resolver, String(refValue), context)}`
     );
     // A `Ref` served out of the record's `properties` / `attributes` (an
     // AppSync data source's `DataSourceArn`) can be a leaf persisted as its
@@ -278,11 +304,15 @@ export async function resolveRef(
     // the author's own `NoEcho` declaration, and a CDK-synthesized
     // nested-stack parameter never carries one.
     resolver.logger.debug(
-      `Resolved Ref to parameter: ${logRender(resolver, logicalId, context)} resolved to ${logRender(
+      `Resolved Ref to parameter: ${logRender(resolver, logicalId, context)} resolved to ${logOperand(
         resolver,
         stringifyParameterForLog(paramDef, maskValueLeaves(resolver, value, context)),
         context,
-        { structured: isStructured(value), redacted: declaresNoEcho(paramDef) }
+        {
+          structured: isStructured(value),
+          redacted: declaresNoEcho(paramDef),
+          parameter: { name: logicalId, value },
+        }
       )}`
     );
     onParameter?.();
@@ -320,7 +350,7 @@ export async function resolveRef(
     // VALUE is not constrained the way its name is -- `AWS::StackName` is the
     // manifest-derived stack name.
     resolver.logger.debug(
-      `Resolved Ref to pseudo parameter: ${logicalId} resolved to ${logRender(resolver, valueStr, context)}`
+      `Resolved Ref to pseudo parameter: ${logicalId} resolved to ${logOperand(resolver, valueStr, context)}`
     );
     return pseudoValue;
   }
@@ -380,14 +410,15 @@ export async function resolveRef(
  * stores. But for a few types CFn's `Ref` returns a sub-component of the
  * physical id, and returning the raw physical id breaks downstream consumers.
  *
- * The {@link REF_RETURNS_SEGMENT_AFTER_PIPE} types store a COMPOUND physical
+ * The `REF_RETURNS_SEGMENT_AFTER_PIPE` types store a COMPOUND physical
  * id `<parentId>|<ref>` while CFn's `Ref` returns only the trailing `<ref>`
- * segment. Most are compound because Cloud Control provisions them (either
+ * segment. They are compound because Cloud Control provisions them (either
  * they have no SDK provider, or the #614 SDK-unwired routing sent an
- * SDK-backed type through CC) and its primaryIdentifier is compound; the rest
- * — `AWS::S3Tables::Namespace` — are compound because their own SDK provider
- * packs the segments. (`AWS::Glue::Table` builds one too, but
- * takes {@link glueTableRefFromPhysicalId}: either of its segments may
+ * SDK-backed type through CC) and its primaryIdentifier is compound.
+ * (`AWS::S3Tables::Namespace`, whose own SDK provider packs the segments, was
+ * one until issue #6243 measured its `Ref` as the whole composite.
+ * `AWS::Glue::Table` builds one too, but
+ * takes `glueTableRefFromPhysicalId`: either of its segments may
  * contain `|`.) The Set's header records the split per type; examples:
  *   - `AWS::ApiGateway::Model` → Ref is the model NAME; physical id is
  *     `<restApiId>|<modelName>`. A method wiring
@@ -406,12 +437,12 @@ export async function resolveRef(
  * In every case the `Ref` value is the segment after the pipe (the parent id
  * is the first identifier component).
  *
- * The {@link REF_RETURNS_SEGMENT_BEFORE_FIRST_PIPE} types are the mirror
+ * The `REF_RETURNS_SEGMENT_BEFORE_FIRST_PIPE` types are the mirror
  * image: their compound primaryIdentifier puts the `Ref` component FIRST
  * (`<refId>|<parentId>` — e.g. `AWS::ApiGateway::Deployment`), so the value
  * is the segment before the first pipe.
  *
- * The {@link REF_RETURNS_NAME_FROM_ARN} types are SDK-provisioned with the
+ * The `REF_RETURNS_NAME_FROM_ARN` types are SDK-provisioned with the
  * resource ARN stored as the physical id, while CFn's `Ref` returns the
  * resource NAME (the CFn physical resource id) — e.g. `AWS::Events::Rule`
  * (`Ref` is the rule name such as `mystack-ScheduledRule-ABC`; a consumer
@@ -427,9 +458,9 @@ export async function resolveRef(
  * `TableARN` attribute.
  *
  * Two further mechanisms cover compounds neither Set can express (issue
- * #1681): {@link REF_RETURNS_SEGMENT_AT_INDEX} for an INTERIOR segment
+ * #1681): `REF_RETURNS_SEGMENT_AT_INDEX` for an INTERIOR segment
  * (`AWS::Route53::RecordSet`'s `<hostedZoneId>|<name>|<type>` -> the record
- * name), and {@link REF_RETURNS_ARN_FROM_STATE} for the `AWS::AppSync::*`
+ * name), and `REF_RETURNS_ARN_FROM_STATE` for the `AWS::AppSync::*`
  * children, whose `Ref` is an ARN recovered from the provider-recorded ARN
  * attribute through the same `stateLookup` seam.
  */
@@ -465,7 +496,7 @@ export function resolveRefValue(
 }
 
 /**
- * The `Ref` twin of {@link noteAttributeSecrecy} (issue
+ * The `Ref` twin of `noteAttributeSecrecy` (issue
  * [#2847](https://github.com/go-to-k/cdkd/issues/2847) review).
  *
  * `noteAttributeSecrecy`'s own contract is "every branch serving a value out

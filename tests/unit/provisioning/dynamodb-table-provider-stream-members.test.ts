@@ -22,7 +22,7 @@ const { mockSend, childLogger } = vi.hoisted(() => ({
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn(),
+    child: vi.fn((): unknown => childLogger),
   },
 }));
 
@@ -40,14 +40,12 @@ vi.mock('@aws-sdk/client-dynamodb', async (importOriginal) => {
   const { getAwsClients } = await import('../../../src/utils/aws-clients.js');
   return {
     ...actual,
-    DynamoDBClient: vi.fn().mockImplementation((cfg: { region?: string } | undefined) =>
-      cfg?.region === 'us-east-1' ? getAwsClients().dynamoDB : new actual.DynamoDBClient(cfg ?? {})
-    ),
+    DynamoDBClient: vi.fn((cfg: { region?: string } | undefined) =>
+      cfg?.region === 'us-east-1' ? getAwsClients().dynamoDB : new actual.DynamoDBClient(cfg ?? {})),
   };
 });
 
 vi.mock('../../../src/utils/logger.js', () => {
-  childLogger.child.mockReturnValue(childLogger);
   return {
     getLogger: () => ({
       child: () => childLogger,
@@ -235,7 +233,6 @@ describe('DynamoDBTableProvider StreamSpecification.ResourcePolicy / Tags (issue
   beforeEach(() => {
     vi.clearAllMocks();
     mockSend.mockReset();
-    childLogger.child.mockReturnValue(childLogger);
     provider = new DynamoDBTableProvider();
     // The absence re-ask exists for real-AWS read lag; one case below puts it back.
     setRereadDelays([]);
@@ -376,6 +373,30 @@ describe('DynamoDBTableProvider StreamSpecification.ResourcePolicy / Tags (issue
         .filter((line) => line.includes('Transient error'));
       expect(retryLines).toHaveLength(2);
       for (const line of retryLines) expect(line).not.toContain(TABLE_NAME);
+    });
+
+    // go-to-k/cdkd#7428: a stream policy naming a role this deploy just created
+    // is refused until IAM propagates it; the table is kept and only the
+    // policy call is retried.
+    it('retries a stream policy refused for a not-yet-propagated principal, keeping the table', async () => {
+      vi.useFakeTimers();
+      const aws = primeAws();
+      aws.failures.set(PutResourcePolicyCommand, [
+        Object.assign(
+          new Error('One or more parameter values were invalid: Invalid principal in policy document.'),
+          { name: 'ValidationException' }
+        ),
+      ]);
+      const pending = provider.create(
+        'T',
+        RESOURCE_TYPE,
+        tableProps(streamBlock('NEW_IMAGE', MEMBERS))
+      );
+      await vi.runAllTimersAsync();
+      await pending;
+      expect(sent(PutResourcePolicyCommand)).toHaveLength(2);
+      expect(sent(DeleteTableCommand)).toHaveLength(0);
+      expect(aws.policies.get(streamArnOf(1))).toBe(JSON.stringify(DOC));
     });
 
     it('fails LOUDLY when the created table reports no stream arn to apply the members to', async () => {
@@ -836,7 +857,8 @@ describe('DynamoDBTableProvider StreamSpecification.ResourcePolicy / Tags (issue
       expect(sent(ListTagsOfResourceCommand)).toHaveLength(1);
     });
 
-    it('degrades a failed member read to an omitted member, not a failed drift read', async () => {
+    it('rejects the whole read when a member read fails (not an omitted member)', async () => {
+      // go-to-k/cdkd#6759: a sub-read failing with anything but not-found rejects the read.
       const aws = primeAws({ generation: 1, streamEnabled: true, viewType: 'NEW_IMAGE' });
       aws.policies.set(streamArnOf(1), JSON.stringify(DOC));
       const denied = Object.assign(new Error('not authorized'), { name: 'AccessDeniedException' });
@@ -846,11 +868,7 @@ describe('DynamoDBTableProvider StreamSpecification.ResourcePolicy / Tags (issue
         if (arn === streamArnOf(1)) return Promise.reject(denied);
         return inner(cmd);
       });
-      const live = await read(streamBlock('NEW_IMAGE', MEMBERS));
-      expect(live!['StreamSpecification']).toEqual({
-        StreamEnabled: true,
-        StreamViewType: 'NEW_IMAGE',
-      });
+      await expect(read(streamBlock('NEW_IMAGE', MEMBERS))).rejects.toThrow('not authorized');
     });
 
     it('re-asks an ABSENT answer for a declared member before believing it (eventually consistent reads)', async () => {
@@ -986,7 +1004,7 @@ describe('DynamoDBTableProvider StreamSpecification.ResourcePolicy / Tags (issue
         );
       });
 
-      it('records a PRESENT answer that differs as read: AWS may store the document in another spelling', async () => {
+      it('keeps the DECLARED policy over a PRESENT answer that differs (the replaced one, go-to-k/cdkd#6604); tags record it as read', async () => {
         const aws = primeAws({ generation: 1, streamEnabled: true, viewType: 'NEW_IMAGE' });
         aws.policies.set(streamArnOf(1), JSON.stringify(DOC));
         aws.tags.set(streamArnOf(1), new Map([['team', 'old']]));
@@ -996,11 +1014,14 @@ describe('DynamoDBTableProvider StreamSpecification.ResourcePolicy / Tags (issue
             Tags: MEMBERS.Tags,
           })
         );
-        expect(streamOf(baseline)['ResourcePolicy']).toEqual({ PolicyDocument: DOC });
+        // Recording DOC would let --revert re-grant the policy the put replaced.
+        expect(streamOf(baseline)['ResourcePolicy']).toEqual({ PolicyDocument: OTHER_DOC });
         expect(streamOf(baseline)['Tags']).toEqual([{ Key: 'team', Value: 'old' }]);
-        expect(
-          childLogger.debug.mock.calls.some(([message]) => String(message).includes('Kept the'))
-        ).toBe(false);
+        const kept = childLogger.debug.mock.calls
+          .map(([message]) => String(message))
+          .filter((line) => line.includes('Kept the'));
+        expect(kept).toHaveLength(1);
+        expect(kept[0]).toContain('the read still found another policy');
       });
 
       /** Every stream-arn read rejects with `error`; table-level reads pass through. */
@@ -1056,22 +1077,17 @@ describe('DynamoDBTableProvider StreamSpecification.ResourcePolicy / Tags (issue
             $metadata: { httpStatusCode: 400 },
           }),
         ],
-      ])('omits BOTH members on a DETERMINISTIC failure (%s), as a drift read would', async (_n, error) => {
+      ])('rejects the capture on a DETERMINISTIC failure (%s), as a drift read does', async (_n, error) => {
+        // go-to-k/cdkd#6759: no member is omitted and no baseline is recorded; the read fails.
         primeAws({ generation: 1, streamEnabled: true, viewType: 'NEW_IMAGE' });
         failStreamReads(error);
         const desired = streamBlock('NEW_IMAGE', MEMBERS);
-        const baseline = await capture(desired);
-        expect(streamOf(baseline)).toEqual({ StreamEnabled: true, StreamViewType: 'NEW_IMAGE' });
-        // The drift read fails the same way, so baseline and drift agree.
-        const live = await read(desired);
-        expect(
-          calculateResourceDrift({ StreamSpecification: streamOf(baseline) }, live!, {
-            unionWalkObjects: true,
-          })
-        ).toEqual([]);
+        await expect(capture(desired)).rejects.toThrow(error.message);
+        // The drift read fails the same way.
+        await expect(read(desired)).rejects.toThrow(error.message);
       });
 
-      it('records a PRESENT answer that differs when a later re-ask throws', async () => {
+      it('keeps the declared policy, and records the differing tags, when a later re-ask throws', async () => {
         const aws = primeAws({ generation: 1, streamEnabled: true, viewType: 'NEW_IMAGE' });
         aws.policies.set(streamArnOf(1), JSON.stringify(DOC));
         aws.tags.set(streamArnOf(1), new Map([['team', 'old']]));
@@ -1099,7 +1115,7 @@ describe('DynamoDBTableProvider StreamSpecification.ResourcePolicy / Tags (issue
         );
         expect(reads.get(GetResourcePolicyCommand)).toBe(2);
         expect(reads.get(ListTagsOfResourceCommand)).toBe(2);
-        expect(streamOf(baseline)['ResourcePolicy']).toEqual({ PolicyDocument: DOC });
+        expect(streamOf(baseline)['ResourcePolicy']).toEqual({ PolicyDocument: OTHER_DOC });
         expect(streamOf(baseline)['Tags']).toEqual([{ Key: 'team', Value: 'old' }]);
       });
 

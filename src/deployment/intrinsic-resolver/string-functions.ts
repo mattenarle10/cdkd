@@ -1,7 +1,7 @@
 import type { IntrinsicFunctionResolver } from '../intrinsic-function-resolver.js';
 import {
   displayMasked,
-  logRender,
+  logOperand,
   maskValueLeaves,
   splitDelimiterRender,
 } from './masking-display.js';
@@ -17,7 +17,10 @@ import {
   rememberLogTwin,
   splitLogTwins,
 } from './masking.js';
-import { IntrinsicResolutionRefusalError } from '../../utils/error-handler.js';
+import {
+  IntrinsicResolutionRefusalError,
+  SelectOutOfBoundsRefusalError,
+} from '../../utils/error-handler.js';
 import {
   type LogTwin,
   type ResolverContext,
@@ -267,7 +270,7 @@ export async function resolveJoin(
   });
   rememberLogTwin(resolver, context, result, twin);
   resolver.logger.debug(
-    `Resolved Fn::Join: ${logRender(resolver, logTwinText(resolver, result, twin, context), context)}`
+    `Resolved Fn::Join: ${logOperand(resolver, logTwinText(resolver, result, twin, context), context)}`
   );
   return result;
 }
@@ -308,7 +311,9 @@ export async function resolveSelect(
   const position = selectIndexPosition(resolvedIndex);
   if (position === undefined) {
     const source = describeSplitValueSource(resolver, index);
-    const sourceClause = source ? ` (from ${displayMasked(resolver, source.label, context)})` : '';
+    const sourceClause = source
+      ? ` (from ${logOperand(resolver, source.label, context, { render: 'plain' })})`
+      : '';
     throw markNonRetryable(
       new IntrinsicResolutionRefusalError(
         `Fn::Select: the index${sourceClause} must resolve to a non-negative integer ` +
@@ -336,22 +341,35 @@ export async function resolveSelect(
   // `displayMasked` masks it where the bare integer would not be.
   const loggedPosition = displayMasked(resolver, String(position), context);
   if (position >= resolvedList.length) {
-    if (loggedPosition !== String(position)) {
-      // The placeholder is a PROPERTY VALUE sent to AWS and persisted, so a
-      // masked position cannot go into it.
-      throw markNonRetryable(
-        new IntrinsicResolutionRefusalError(
-          `Fn::Select: the index ${loggedPosition} is out of bounds (array length: ` +
-            `${resolvedList.length}), and it resolves from a secret value, so cdkd will ` +
-            `not write it into the OutOfBounds placeholder.`
-        )
+    // The one exception keeps the old answer: a list cut from `AWS::StackId`
+    // on a stack whose stack id still ends in the legacy `cdkd`
+    // (go-to-k/cdkd#6170). CloudFormation's ends in a UUID, so its template
+    // is valid there, and the stack keeps `cdkd` for life; a refusal would
+    // fail every later deploy of a stack that deployed green before.
+    if (
+      context?.stackIdTail?.() === undefined &&
+      loggedPosition === String(position) &&
+      readsStackId(list)
+    ) {
+      resolver.logger.warn(
+        `Fn::Select: index ${position} out of bounds (array length: ${resolvedList.length}) ` +
+          "over this stack's AWS::StackId, which ends in `cdkd` because the stack was first " +
+          'deployed before cdkd derived it from a UUID; the value is a placeholder'
       );
+      return `{{Fn::Select:${position}:OutOfBounds}}`;
     }
-    // Reached only when the position did not mask, so it renders as is.
-    resolver.logger.warn(
-      `Fn::Select: index ${position} out of bounds (array length: ${resolvedList.length})`
+    // REFUSED, as CloudFormation refuses the template at CreateStack
+    // ("Fn::Select cannot select nonexistent value at index N", measured
+    // go-to-k/cdkd#6181). It used to warn and answer a
+    // `{{Fn::Select:N:OutOfBounds}}` literal, which a create sent to AWS and
+    // state kept wherever AWS accepts free text (a parameter value, a tag).
+    throw markNonRetryable(
+      new SelectOutOfBoundsRefusalError(
+        `Fn::Select: the index ${logOperand(resolver, String(position), context, { render: () => loggedPosition })} is out of bounds (array length: ` +
+          `${resolvedList.length}). CloudFormation refuses this template too ("Fn::Select ` +
+          'cannot select nonexistent value"); select an index inside the list.'
+      )
     );
-    return `{{Fn::Select:${position}:OutOfBounds}}`;
   }
 
   const result: unknown = resolvedList[position];
@@ -361,8 +379,8 @@ export async function resolveSelect(
     // escapes a leaf holding `"` / `\` / a control character, and a needle
     // matches literally — so a mask over the ENCODED text misses exactly the
     // secrets that carry those bytes. Leaf-masking also reaches the
-    // whole-value arm, which has no {@link MIN_NEEDLE_LENGTH} floor.
-    `Resolved Fn::Select: index ${loggedPosition} resolved to ${logRender(resolver, JSON.stringify(maskValueLeaves(resolver, result, context)), context, { structured: true })}`
+    // whole-value arm, which has no `MIN_NEEDLE_LENGTH` floor.
+    `Resolved Fn::Select: index ${logOperand(resolver, String(position), context, { render: () => loggedPosition })} resolved to ${logOperand(resolver, JSON.stringify(maskValueLeaves(resolver, result, context)), context, { structured: true })}`
   );
   return result;
 }
@@ -396,9 +414,9 @@ export function describeOperandShape(
   if (value === null) return 'null';
   if (Array.isArray(value)) return `an array of ${value.length}`;
   if (typeof value === 'string')
-    return `string ${quotedRender(displayMasked(resolver, value, context), '"')}`;
+    return `string ${quotedRender(logOperand(resolver, value, context, { render: 'plain' }), '"')}`;
   if (typeof value === 'number' || typeof value === 'boolean') {
-    return `${typeof value} ${displayMasked(resolver, String(value), context)}`;
+    return `${typeof value} ${logOperand(resolver, String(value), context, { render: 'plain' })}`;
   }
   return typeof value;
 }
@@ -575,7 +593,9 @@ export async function resolveSplit(
     // contradicted by `describeSplitValueSource`'s own doc comment one method
     // up ("interpolates template-controlled text"). Wrapped once here rather
     // than at each throw, so a THIRD consumer of the clause inherits it.
-    const sourceClause = source ? ` (from ${displayMasked(resolver, source.label, context)})` : '';
+    const sourceClause = source
+      ? ` (from ${logOperand(resolver, source.label, context, { render: 'plain' })})`
+      : '';
     if (Array.isArray(resolvedValue)) {
       // The remedy is per-source, and the DEFAULT is the neutral one. Only a
       // value that IS an Fn::GetAtt gets the Route 53 example and the #1868
@@ -727,7 +747,29 @@ export async function resolveSplit(
     // (issue [#2759](https://github.com/go-to-k/cdkd/issues/2759)). The
     // delimiter through the builder (issue #3479): it is raw template text,
     // and a structural operand is still arbitrary JSON.
-    `Resolved Fn::Split: split by ${splitDelimiterRender(resolver, String(delimiter), lineContext)} resolved to ${logRender(resolver, JSON.stringify(maskValueLeaves(resolver, pieceTwins, lineContext)), lineContext, { structured: true })}`
+    `Resolved Fn::Split: split by ${logOperand(resolver, String(delimiter), lineContext, { render: (text) => splitDelimiterRender(resolver, text, lineContext) })} resolved to ${logOperand(resolver, JSON.stringify(maskValueLeaves(resolver, pieceTwins, lineContext)), lineContext, { structured: true })}`
   );
   return result;
+}
+
+/** Does a raw template node read `AWS::StackId` (a `Ref`, or `${AWS::StackId}` in an `Fn::Sub`)? */
+function readsStackId(node: unknown): boolean {
+  if (typeof node === 'string') return false;
+  if (Array.isArray(node)) return node.some(readsStackId);
+  if (node === null || typeof node !== 'object') return false;
+  const record = node as Record<string, unknown>;
+  if (record['Ref'] === 'AWS::StackId') return true;
+  const sub = record['Fn::Sub'];
+  const subText = typeof sub === 'string' ? sub : Array.isArray(sub) ? sub[0] : undefined;
+  if (typeof subText === 'string' && subText.includes('${AWS::StackId}')) return true;
+  return Object.values(record).some(readsStackId);
+}
+
+/** Is `error`, or a link of its `cause` chain, {@link SelectOutOfBoundsRefusalError}? */
+export function isSelectOutOfBounds(error: unknown): boolean {
+  for (let link = error, depth = 0; link instanceof Error && depth < 16; depth++) {
+    if (link instanceof SelectOutOfBoundsRefusalError) return true;
+    link = (link as { cause?: unknown }).cause;
+  }
+  return false;
 }

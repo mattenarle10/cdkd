@@ -2,6 +2,7 @@ import * as cdk from 'aws-cdk-lib';
 import { Construct } from 'constructs';
 import * as sns from 'aws-cdk-lib/aws-sns';
 import * as sqs from 'aws-cdk-lib/aws-sqs';
+import * as ssm from 'aws-cdk-lib/aws-ssm';
 
 /**
  * cdkd standalone `AWS::SNS::Subscription` UPDATE integ (issue
@@ -59,6 +60,12 @@ export class SnsSubscriptionUpdateStack extends cdk.Stack {
       queueName: 'cdkd-sub-update-queue',
     });
 
+    // Always present: `dlq` (phase 2d) only points the subscription's
+    // RedrivePolicy at it, and the next step drops that property again.
+    const deadLetterQueue = new sqs.Queue(this, 'DeadLetterQueue', {
+      queueName: 'cdkd-sub-update-dlq',
+    });
+
     // A scalar PROPERTY of an always-present resource, never the presence of a
     // resource: a mode-gated RESOURCE is deleted by every later step whose mode
     // list omits the token, and here that would delete the subscription this
@@ -67,10 +74,21 @@ export class SnsSubscriptionUpdateStack extends cdk.Stack {
     const rawDelivery = modes.includes('raw-delivery');
     // `filter-b` edits the policy in place; `body-scope` then moves it to the
     // message body (a scope-only edit, also in place); `drop-filter` removes
-    // both, which must leave the live subscription with no filter (#4853).
+    // both, which must leave the live subscription with no filter (#4853);
+    // `filter-c` (with `drop-filter` gone) adds a policy on the message body
+    // to the subscription 2b left with neither, which the provider carries out
+    // by re-creating the subscription and `cdkd diff` must say so (#6509).
+    // `filter-d` (go-to-k/cdkd#7677) adds a policy with NO scope to a
+    // subscription whose MessageBody filter was dropped: SNS keeps the old
+    // scope hidden, so the policy must still land on the message attributes.
     const dropFilter = modes.includes('drop-filter');
-    const filterPolicy = dropFilter ? undefined : { kind: [modes.includes('filter-b') ? 'b' : 'a'] };
-    const filterPolicyScope = !dropFilter && modes.includes('body-scope') ? 'MessageBody' : undefined;
+    const filterC = modes.includes('filter-c');
+    const filterD = modes.includes('filter-d');
+    const filterPolicy = dropFilter
+      ? undefined
+      : { kind: [filterD ? 'd' : filterC ? 'c' : modes.includes('filter-b') ? 'b' : 'a'] };
+    const filterPolicyScope =
+      !dropFilter && !filterD && (filterC || modes.includes('body-scope')) ? 'MessageBody' : undefined;
 
     // BOTH polarities are explicit. Leaving the false arm to the AWS default
     // would make the mode-off deploy indistinguishable from one where cdkd
@@ -83,7 +101,42 @@ export class SnsSubscriptionUpdateStack extends cdk.Stack {
       rawMessageDelivery: rawDelivery,
       filterPolicy,
       filterPolicyScope,
+      // go-to-k/cdkd#6835: SNS clears a RedrivePolicy only with the value
+      // omitted, so dropping it (phase 2b) failed the deploy.
+      redrivePolicy: modes.includes('dlq')
+        ? { deadLetterTargetArn: deadLetterQueue.queueArn }
+        : undefined,
+      // go-to-k/cdkd#7538: dropping it (phase 2b) re-created the subscription;
+      // SNS clears it in place with the value omitted, as CloudFormation does.
+      // The literal was probed on a throwaway sqs subscription.
+      deliveryPolicy: modes.includes('delivery')
+        ? {
+            healthyRetryPolicy: {
+              minDelayTarget: 1,
+              maxDelayTarget: 20,
+              numRetries: 3,
+              numMinDelayRetries: 0,
+              numMaxDelayRetries: 0,
+              numNoDelayRetries: 0,
+              backoffFunction: 'linear',
+            },
+          }
+        : undefined,
     });
+
+    // `fail-after` (go-to-k/cdkd#6731): a parameter AWS refuses (its value
+    // breaks its own AllowedPattern), created after the subscription, so the
+    // deploy fails once the subscription's re-create ran. It never exists, so
+    // no later step deletes it.
+    // allow-mode-gated-drop: failure-injection parameter that never succeeds at CREATE; the rollback and every later step correctly omit it.
+    if (modes.includes('fail-after')) {
+      const breaker = new ssm.CfnParameter(this, 'Breaker', {
+        type: 'String',
+        value: 'not-a-number',
+        allowedPattern: '^[0-9]+$',
+      });
+      breaker.addDependency(subscription);
+    }
 
     new cdk.CfnOutput(this, 'TopicArn', { value: topic.topicArn });
     new cdk.CfnOutput(this, 'QueueArn', { value: queue.queueArn });

@@ -31,7 +31,7 @@ vi.mock('p-limit', () => ({
 }));
 
 vi.mock('../../../src/deployment/intrinsic-function-resolver.js', () => ({
-  IntrinsicFunctionResolver: vi.fn().mockImplementation(() => ({
+  IntrinsicFunctionResolver: vi.fn(() => ({
     getPhysicalIdFallbackCount: vi.fn().mockReturnValue(0),
     resetPhysicalIdFallbackCount: vi.fn(),
     resolve: vi.fn().mockImplementation((value: unknown) => Promise.resolve(value)),
@@ -54,19 +54,20 @@ vi.mock('../../../src/deployment/resource-deadline.js', () => ({
  * that replacement unless the user opted into it (`--replace`, or naming the
  * resource in `--recreate-via-cc-api`), before anything is deleted.
  *
- * `AWS::EC2::Subnet` / `AvailabilityZoneId` is the pair
- * `tests/integration/sdk-to-cc-autoroute/` deploys.
+ * `AWS::EC2::Subnet` / `OutpostArn` is a create-only SDK-unwired pair
+ * (`tests/integration/sdk-to-cc-autoroute/` deploys the same shape on an
+ * `AWS::EFS::AccessPoint`'s `ClientToken`).
  */
 describe('DeployEngine — a replacement driven only by an unwritten create-only drop (#2790)', () => {
   const TYPE = 'AWS::EC2::Subnet';
-  const CREATE_ONLY = 'AvailabilityZoneId';
-  const PLAIN = 'EnableDns64';
+  const CREATE_ONLY = 'OutpostArn';
+  const PLAIN = 'EnableLniAtDeviceIndex';
   const WRITTEN = { VpcId: 'vpc-1', CidrBlock: '10.0.0.0/24' };
-  const DECLARED = { ...WRITTEN, [CREATE_ONLY]: 'use1-az1' };
+  const DECLARED = { ...WRITTEN, [CREATE_ONLY]: 'arn:aws:outposts:us-east-1:123456789012:outpost/op-1' };
   const ADDED: PropertyChange = {
     path: CREATE_ONLY,
     oldValue: undefined,
-    newValue: 'use1-az1',
+    newValue: 'arn:aws:outposts:us-east-1:123456789012:outpost/op-1',
     requiresReplacement: true,
   };
 
@@ -93,7 +94,7 @@ describe('DeployEngine — a replacement driven only by an unwritten create-only
     };
   });
 
-  it('PREMISE: AvailabilityZoneId is a create-only drop, EnableDns64 a plain one', () => {
+  it('PREMISE: OutpostArn is a create-only drop, EnableLniAtDeviceIndex a plain one', () => {
     const cov = getPropertyCoverage(TYPE);
     if (!cov) throw new Error(`${TYPE} lost its property-coverage record`);
     expect(cov.createOnlyDrops.has(CREATE_ONLY)).toBe(true);
@@ -255,10 +256,10 @@ describe('DeployEngine — a replacement driven only by an unwritten create-only
   });
 
   it('lets a replacement through when the template CHANGED the create-only value', async () => {
-    const desired = { ...DECLARED, [CREATE_ONLY]: 'use1-az2' };
+    const desired = { ...DECLARED, [CREATE_ONLY]: 'arn:aws:outposts:us-east-1:123456789012:outpost/op-2' };
     await provision(makeEngine(), {
       desired,
-      changes: [{ ...ADDED, newValue: 'use1-az2' }],
+      changes: [{ ...ADDED, newValue: 'arn:aws:outposts:us-east-1:123456789012:outpost/op-2' }],
     });
     expect(callOrder).toContain('create');
   });
@@ -295,61 +296,107 @@ describe('DeployEngine — a replacement driven only by an unwritten create-only
 
   it('names every route-driving drop in the keep-dropping remedy', async () => {
     allowed = new Set([`${TYPE}:${CREATE_ONLY}`]);
-    const err = await refusal(makeEngine(), { desired: { ...DECLARED, [PLAIN]: true } });
+    const err = await refusal(makeEngine(), { desired: { ...DECLARED, [PLAIN]: 1 } });
     expect(err!.cause?.code).toBe('CREATE_ONLY_DROP_NEEDS_REPLACEMENT');
     expect(err!.cause?.message).toContain(
-      `--prefer-sdk-route ${TYPE}:${CREATE_ONLY},${TYPE}:${PLAIN}.`
+      `--prefer-sdk-route ${TYPE}:${PLAIN},${TYPE}:${CREATE_ONLY}.`
     );
   });
 
   it('names the deletion protection a replacement cannot clear (#2610)', async () => {
+    // A DBInstance create-only key still SDK-unwired (go-to-k/cdkd#5639 wired
+    // the last DBCluster one, SourceRegion; BackupTarget is out of #5640's scope).
     const recorded = {
-      Engine: 'aurora-mysql',
-      SnapshotIdentifier: 'snap-1',
+      Engine: 'mysql',
+      BackupTarget: 'outposts',
       DeletionProtection: true,
     };
     const change: ResourceChange = {
-      logicalId: 'MyCluster',
+      logicalId: 'MyInstance',
       changeType: 'UPDATE',
-      resourceType: 'AWS::RDS::DBCluster',
+      resourceType: 'AWS::RDS::DBInstance',
       currentProperties: recorded,
       desiredProperties: recorded,
       propertyChanges: [
         {
-          path: 'SnapshotIdentifier',
+          path: 'BackupTarget',
           oldValue: undefined,
-          newValue: 'snap-1',
+          newValue: 'outposts',
           requiresReplacement: true,
         },
       ],
     };
-    expect(getPropertyCoverage('AWS::RDS::DBCluster')?.createOnlyDrops.has('SnapshotIdentifier')).toBe(
+    expect(getPropertyCoverage('AWS::RDS::DBInstance')?.createOnlyDrops.has('BackupTarget')).toBe(
       true
     );
     const engine = makeEngine();
     const err = await provisionResource(
       engine,
-      'MyCluster',
+      'MyInstance',
       change,
       {
-        MyCluster: {
-          physicalId: 'cluster-1',
-          resourceType: 'AWS::RDS::DBCluster',
+        MyInstance: {
+          physicalId: 'instance-1',
+          resourceType: 'AWS::RDS::DBInstance',
           properties: recorded,
           attributes: {},
           dependencies: [],
           provisionedBy: 'sdk',
-          acceptedCreateOnlyDrops: ['SnapshotIdentifier'],
+          acceptedCreateOnlyDrops: ['BackupTarget'],
         },
       } as unknown as Record<string, never>,
       'MyStack',
-      { Resources: { MyCluster: { Type: 'AWS::RDS::DBCluster', Properties: recorded } } }
+      { Resources: { MyInstance: { Type: 'AWS::RDS::DBInstance', Properties: recorded } } }
     ).then(
       () => null,
       (e: unknown) => e as Error & { cause?: Error & { code?: string } }
     );
     expect(err!.cause?.code).toBe('CREATE_ONLY_DROP_NEEDS_REPLACEMENT');
     expect(err!.cause?.message).toContain('AWS refuses to delete the resource while that protection is on');
+    expect(callOrder).toEqual([]);
+  });
+
+  // go-to-k/cdkd#5639 / #5640: SourceRegion is handled on both RDS types but
+  // never sent, so a record that accepted it as a create-only drop lacks
+  // nothing: no refusal, no replacement, nothing sent (HANDLED_NEVER_SENT_CREATE_ONLY).
+  it.each([
+    ['AWS::RDS::DBCluster', { Engine: 'aurora-mysql' }],
+    ['AWS::RDS::DBInstance', { Engine: 'mysql', DBInstanceClass: 'db.t3.micro' }],
+  ])('%s: an accepted SourceRegion drop is not refused and skips as NO_CHANGE', async (type, base) => {
+    const recorded = { ...base, SourceRegion: 'us-west-2', DeletionProtection: true };
+    const change: ResourceChange = {
+      logicalId: 'MyDb',
+      changeType: 'UPDATE',
+      resourceType: type,
+      currentProperties: recorded,
+      desiredProperties: recorded,
+      propertyChanges: [
+        { path: 'SourceRegion', oldValue: undefined, newValue: 'us-west-2', requiresReplacement: true },
+      ],
+    };
+    expect(getPropertyCoverage(type)?.handled.has('SourceRegion')).toBe(true);
+    const err = await provisionResource(
+      makeEngine(),
+      'MyDb',
+      change,
+      {
+        MyDb: {
+          physicalId: 'db-1',
+          resourceType: type,
+          properties: recorded,
+          attributes: {},
+          dependencies: [],
+          provisionedBy: 'sdk',
+          acceptedCreateOnlyDrops: ['SourceRegion'],
+        },
+      } as unknown as Record<string, never>,
+      'MyStack',
+      { Resources: { MyDb: { Type: type, Properties: recorded } } }
+    ).then(
+      () => null,
+      (e: unknown) => e as Error
+    );
+    expect(err).toBeNull();
     expect(callOrder).toEqual([]);
   });
 

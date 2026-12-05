@@ -43,11 +43,11 @@ vi.mock('../../../src/utils/aws-clients.js', () => ({
 }));
 vi.mock('@aws-sdk/client-kinesis', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@aws-sdk/client-kinesis')>();
-  return { ...actual, KinesisClient: vi.fn().mockImplementation(() => client) };
+  return { ...actual, KinesisClient: vi.fn(() => client) };
 });
 vi.mock('@aws-sdk/client-codecommit', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@aws-sdk/client-codecommit')>();
-  return { ...actual, CodeCommitClient: vi.fn().mockImplementation(() => client) };
+  return { ...actual, CodeCommitClient: vi.fn(() => client) };
 });
 
 import { IAMRoleProvider } from '../../../src/provisioning/providers/iam-role-provider.js';
@@ -189,6 +189,12 @@ describe('a pasted provider ` -> ` line redirects nothing (#4239)', () => {
   // go-to-k/cdkd#1710: a non-numeric RetentionPeriodHours is refused before
   // any call, so only a number reaches this line.
   it('kinesis: the retention line', async () => {
+    // go-to-k/cdkd#7563: a record without the retention reads the live one.
+    send.mockImplementation((cmd: { constructor: { name: string } }) =>
+      cmd.constructor.name === 'DescribeStreamSummaryCommand'
+        ? Promise.resolve({ StreamDescriptionSummary: { RetentionPeriodHours: 24 } })
+        : stop()
+    );
     await settle(
       new KinesisStreamProvider().update(
         'S',

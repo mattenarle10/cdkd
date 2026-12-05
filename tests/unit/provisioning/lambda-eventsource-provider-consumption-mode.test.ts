@@ -22,7 +22,7 @@ vi.mock('../../../src/utils/aws-clients.js', () => ({
 // whose SDK retry refuses a 5xx); route it to the same mock.
 vi.mock('@aws-sdk/client-lambda', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@aws-sdk/client-lambda')>()),
-  LambdaClient: vi.fn().mockImplementation(() => ({
+  LambdaClient: vi.fn(() => ({
     send: (command: unknown) => mockSend(command),
     config: {},
   })),
@@ -34,7 +34,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: mockWarn,
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return { getLogger: () => ({ child: () => childLogger }) };
 });
@@ -69,7 +69,7 @@ describe('LambdaEventSourceMappingProvider — ConsumptionMode (issue #3850)', (
   beforeEach(() => {
     vi.clearAllMocks();
     provider = new LambdaEventSourceMappingProvider();
-    mockSend.mockResolvedValue({ UUID, EventSourceMappingArn: `arn:esm:${UUID}` });
+    mockSend.mockResolvedValue({ UUID, EventSourceMappingArn: `arn:esm:${UUID}`, State: 'Enabled' });
   });
 
   it.each(['Stream', 'Queue'])('sends a declared %s on create', async (mode) => {
@@ -132,7 +132,7 @@ describe('LambdaEventSourceMappingProvider — ConsumptionMode (issue #3850)', (
     await provider.create('Esm', TYPE, sendable, { replayingState: true });
     await provider.create('Esm', TYPE, { ...sendable, StartingPosition: 'TRIM_HORIZON' });
     expect(mockWarn).not.toHaveBeenCalled();
-    for (const call of mockSend.mock.calls) {
+    for (const call of mockSend.mock.calls.filter((c) => c[0] instanceof CreateEventSourceMappingCommand)) {
       const command = call[0] as CreateEventSourceMappingCommand;
       expect(command.input.SelfManagedKafkaEventSourceConfig).toEqual({ ConsumptionMode: 'Queue' });
     }

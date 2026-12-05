@@ -8,7 +8,7 @@
  *
  * Another instance of one class — NOT the third of that SHAPE, which the rule
  * file says in as many words: issue #2728 fixed
- * `handleOutputResolutionFailure` (`deploy-engine/outputs.ts`), and `rollback-executor.ts` and
+ * `handleOutputResolutionFailure` (`deploy-engine/outputs/failure.ts`), and `rollback-executor.ts` and
  * `drift.ts` already hoist their bags above the `try` for the same reason and
  * say so at their own declarations. Import was the site that had been MISSED.
  *
@@ -381,7 +381,7 @@ describe('cdkd import masks the resolver error text it logs (issue #2803)', () =
     expect(text, 'the resource id is still named').toContain('Res');
     expect(text, 'the resource type is still named').toContain('AWS::SQS::Queue');
     expect(text, 'the remedy sentence survives').toContain(
-      "remove this resource from state with 'cdkd orphan <StackPath>/<Path/To/Resource>'"
+      "remove this resource from state with cdkd orphan '<StackPath/Path/To/Resource>'"
     );
   });
 

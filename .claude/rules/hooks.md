@@ -74,9 +74,18 @@ refused for any commit**, and a merge waits on the six contexts.
 
 - **`bughunt-clean-gate.sh`** — blocks `git commit`, `gh pr create` and
   `gh pr merge` while `/hunt-bugs` has un-destroyed AWS resources in its
-  sentinel; only `bughunt-track.sh clear`, after destroy + orphan-zero
-  verification, releases it. Sentinels are per-owner: `git commit` blocks on the
-  CALLER's file alone, the `gh` verbs on all of them.
+  sentinel, until `bughunt-track.sh clear` after a verified destroy.
+  `git commit` / `gh pr create` block on the CALLER's owner file; `gh pr merge`
+  on THIS session's in any tree (lane trees have no owner key), unattributed or
+  12h-stale ones; a peer's live hunt only notes (#7473).
+
+## Maintainer-approved exception (meets neither clause)
+
+- **`tla-sync-gate.sh`** — blocks `gh pr merge` while this branch changes a
+  file the TLA+ models in `specs/tla/` cite and the `tla-sync` marker is stale.
+  Only the `tla-sync` skill sets it, on a PASS sync review. Markgate-backed,
+  `hash: diff`, no TTL; scope = the `--explain` file list, so an empty one
+  passes; a foreign target without the gate passes.
 
 ## Another session's work
 

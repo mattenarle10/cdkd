@@ -1,12 +1,17 @@
+import {
+  isMaskLeaf,
+  holdsMaskLeaf,
+  mentionsDynamicReference,
+} from './secret-redaction/recorded-secrecy.js';
 import { isDeepStrictEqual } from 'node:util';
 import {
-  carriesSecretMask,
   dynamicReferenceTokens,
+  keepRecordedLiteralLeaves,
   mergeResolvedPairs,
   redactForState,
-  SECRET_MASK,
   spanNamesResolvableService,
   wholeStringLeavesOf,
+  withoutObservedMaskedLeaves,
   type RecordedSecretValues,
 } from './secret-redaction.js';
 import type { ResourceState } from '../types/state.js';
@@ -67,9 +72,13 @@ import type { ResolverContext } from './intrinsic-function-resolver.js';
 export function isMaskedBaselineRecaptureCandidate(record: ResourceState): boolean {
   if (record.observedBaselineRefused === true) return false;
   const observed = record.observedProperties;
-  if (observed === undefined || !carriesSecretMask(observed)) return false;
+  // go-to-k/cdkd#7158: a mask the record names in `observedMaskedLeaves` is a
+  // secret echo masked by design, which no re-capture certifies.
+  if (observed === undefined || !holdsMaskLeaf(withoutObservedMaskedLeaves(observed, record))) {
+    return false;
+  }
   const properties = record.properties;
-  if (carriesSecretMask(properties)) return false;
+  if (holdsMaskLeaf(properties)) return false;
   return secretReferenceTokensOf(properties).length > 0;
 }
 
@@ -84,7 +93,7 @@ export function secretReferenceTokensOf(bag: unknown): string[] {
   const seen = new Set<object>();
   const walk = (node: unknown): void => {
     if (typeof node === 'string') {
-      if (!node.includes('{{resolve:')) return;
+      if (!mentionsDynamicReference(node)) return;
       for (const token of dynamicReferenceTokens(node)) {
         if (spanNamesResolvableService(token)) tokens.add(token);
       }
@@ -167,8 +176,8 @@ function reproducesBaseline(
   admissible: ReadonlySet<string>
 ): boolean {
   const walk = (fresh: unknown, old: unknown): boolean => {
-    if (fresh === SECRET_MASK) {
-      return old === SECRET_MASK || (typeof old === 'string' && admissible.has(old));
+    if (isMaskLeaf(fresh)) {
+      return isMaskLeaf(old) || (typeof old === 'string' && admissible.has(old));
     }
     if (Array.isArray(fresh)) {
       return (
@@ -213,7 +222,7 @@ export function recaptureMaskedBaseline(args: {
   // holds whatever the map says.
   const admissible = new Set<string>(secretReferenceTokensOf(properties));
   for (const leaf of wholeStringLeavesOf(properties)) {
-    if (leaf.includes('{{resolve:')) admissible.add(leaf);
+    if (mentionsDynamicReference(leaf)) admissible.add(leaf);
   }
   // What an ordinary capture persists today: nothing resolved, fail closed.
   //
@@ -223,12 +232,24 @@ export function recaptureMaskedBaseline(args: {
   // there is none in this empty-map pass, and the populated pass below is read
   // only at positions this one masked, where the walk refused to position
   // anything. Marking would change no answer.
-  const ordinary = redactForState(readback, {
+  const scanned = redactForState(readback, {
     provenance: 'state-baseline',
     secrets: new Map(),
     source: properties,
   });
-  if (!reproducesBaseline(ordinary, previous, admissible)) return undefined;
+  // go-to-k/cdkd#7353: an ordinary capture now keeps a literal the record
+  // holds in the clear where the value scan re-spelled it (`postgresql`
+  // around the username `postgres`, in a list AWS extended). A baseline an
+  // earlier binary wrote still holds the re-spelling, so either form
+  // reproduces it. This decides only WHETHER masks may be replaced; the
+  // overlay below writes `previous` unchanged outside them.
+  const ordinary = keepRecordedLiteralLeaves(readback, scanned, properties);
+  if (
+    !reproducesBaseline(ordinary, previous, admissible) &&
+    (ordinary === scanned || !reproducesBaseline(scanned, previous, admissible))
+  ) {
+    return undefined;
+  }
   // The same readback, with the record's own references resolved. Still the
   // fail-closed rules: a populated map is not evidence that every plaintext in
   // the readback is covered (a rotated secret is not in it).
@@ -239,8 +260,8 @@ export function recaptureMaskedBaseline(args: {
   });
   let changed = false;
   const overlay = (old: unknown, fresh: unknown): unknown => {
-    if (old === SECRET_MASK) {
-      if (typeof fresh === 'string' && fresh !== SECRET_MASK && admissible.has(fresh)) {
+    if (isMaskLeaf(old)) {
+      if (typeof fresh === 'string' && !isMaskLeaf(fresh) && admissible.has(fresh)) {
         changed = true;
         return fresh;
       }

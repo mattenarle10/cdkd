@@ -1,3 +1,4 @@
+import { holdsMaskLeaf, mentionsDynamicReference } from './secret-redaction/recorded-secrecy.js';
 import * as fs from 'node:fs';
 import type { CloudFormationTemplate } from '../types/resource.js';
 import type { ResourceState } from '../types/state.js';
@@ -5,7 +6,6 @@ import { IntrinsicFunctionResolver } from './intrinsic-function-resolver.js';
 import {
   type NoEchoCoordinate,
   type RecordedSecretValues,
-  carriesSecretMask,
   carryLogOnlyValues,
   carryLogOnlyValuesCarriedBy,
   createSecretMasker,
@@ -84,7 +84,7 @@ export function maskedNoEchoCoordinates(
   recordedLeaves: readonly NoEchoCoordinate[] | undefined
 ): NoEchoCoordinate[] {
   return (recordedLeaves ?? []).filter((coordinate) =>
-    carriesSecretMask(valueAtCoordinate(properties, coordinate))
+    holdsMaskLeaf(valueAtCoordinate(properties, coordinate))
   );
 }
 
@@ -163,12 +163,14 @@ async function fingerprintsUnchanged(
  * The deploy's twin (a replacement deleting the resource it replaced): the
  * resource is still in the template, so the values are today's RESOLVED bag
  * at each coordinate the template still serves from a `NoEcho` parameter.
- * `secrets` is the resolution pass's bag; it is copied, never written. The one
- * CLI route that replaces a custom resource still in its template is
+ * `secrets` is the resolution pass's bag; it is copied, never written. Two
+ * routes replace a custom resource still in its template. One is
  * `cdkd deploy --recreate-via-cc-api <id>`: validation does not refuse a custom
  * type and `getProviderFor` rule 1 sends both halves to the custom-resource
- * provider. Nothing else does (no create-only list, #1016; a `ServiceToken`
- * change is refused, #4749), and this fails closed where it cannot re-resolve.
+ * provider. The other route is an in-place update whose handler answered a
+ * new physical id, whose old id is deleted after the deploy (#6117). Nothing
+ * else does (no create-only list, #1016; a `ServiceToken` change is refused,
+ * #4749), and this fails closed where it cannot re-resolve.
  */
 export async function noEchoDeleteValuesFromResolved(options: {
   record: ResourceState;
@@ -209,7 +211,7 @@ export async function noEchoDeleteValuesFromResolved(options: {
     if (!nodes.has(canonicalJson(coordinate))) continue;
     if (!(await fingerprintsUnchanged(record, templateProps, coordinate, fingerprinter))) continue;
     const value = valueAtCoordinate(resolvedProperties, coordinate);
-    if (value === undefined || carriesSecretMask(value)) continue;
+    if (value === undefined || holdsMaskLeaf(value)) continue;
     recordLeaves(bag, value);
     leaves.push({ coordinate, value });
   }
@@ -250,7 +252,7 @@ function readsParametersOnly(
     typeof name === 'string' &&
     ((declared.has(name) && !refused.has(name)) || PSEUDO_PARAMETERS.has(name));
   const walk = (value: unknown): boolean => {
-    if (typeof value === 'string') return !value.includes('{{resolve:');
+    if (typeof value === 'string') return !mentionsDynamicReference(value);
     if (value === null || typeof value !== 'object') return true;
     if (Array.isArray(value)) return value.every(walk);
     const record = value as Record<string, unknown>;
@@ -266,7 +268,7 @@ function readsParametersOnly(
     if (intrinsic === 'Ref') return isParameter(argument);
     if (intrinsic === 'Fn::Sub') {
       const [text, variables] = Array.isArray(argument) ? argument : [argument, undefined];
-      if (typeof text !== 'string' || text.includes('{{resolve:')) return false;
+      if (typeof text !== 'string' || mentionsDynamicReference(text)) return false;
       const local =
         variables !== null && typeof variables === 'object' && !Array.isArray(variables)
           ? (variables as Record<string, unknown>)
@@ -340,6 +342,18 @@ export class TemplateNoEchoReresolver {
     }
     for (const name of options.inheritedNoEchoParameters ?? []) declared.add(name);
     this.noEchoParameters = declared;
+  }
+
+  /**
+   * The synthesized template this source holds -- `usable` and of the
+   * record's region -- when it is `stackName`'s own, else `undefined`.
+   * go-to-k/cdkd#7710 reads the type and `DeletionPolicy` of a create only the
+   * create-token ledger names from it; a destroy context passed down to
+   * another stack's record (a child record's retire carries its parent's)
+   * must not lend that stack's template, whose same logical id may differ.
+   */
+  templateOf(stackName: string): CloudFormationTemplate | undefined {
+    return stackName === this.options.stackName ? this.options.template : undefined;
   }
 
   /** A template a macro would rewrite is not what was deployed: never re-resolved from. */
@@ -557,7 +571,7 @@ export class TemplateNoEchoReresolver {
         );
         continue;
       }
-      if (value === undefined || carriesSecretMask(value)) continue;
+      if (value === undefined || holdsMaskLeaf(value)) continue;
       recordLeaves(bag, value);
       leaves.push({ coordinate, value });
     }
@@ -615,7 +629,7 @@ export class TemplateNoEchoReresolver {
           Object.hasOwn(rowParameters, name)
             ? (rowParameters as Record<string, unknown>)[name]
             : value;
-        if (carriesSecretMask(raw) || carriesSecretMask(value)) masked.add(name);
+        if (holdsMaskLeaf(raw) || holdsMaskLeaf(value)) masked.add(name);
       }
       // The child masks what it was handed, and every parent NoEcho value it
       // carries (one a row EMBEDS, e.g. `user:${Password}@host`), as a deploy

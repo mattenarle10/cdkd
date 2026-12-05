@@ -31,7 +31,7 @@ vi.mock('../../../src/cli/config-loader.js', () => ({
 
 vi.mock('../../../src/utils/aws-clients.ts', () => {
   return {
-    AwsClients: vi.fn().mockImplementation(() => ({
+    AwsClients: vi.fn(() => ({
       get s3() {
         return {};
       },
@@ -49,7 +49,7 @@ const mockListStacks =
   vi.fn<() => Promise<Array<{ stackName: string; region?: string }>>>();
 const mockVerifyBucketExists = vi.fn<() => Promise<void>>();
 vi.mock('../../../src/state/s3-state-backend.js', () => ({
-  S3StateBackend: vi.fn().mockImplementation(() => ({
+  S3StateBackend: vi.fn(() => ({
     destroyClient: vi.fn(),
     getState: mockGetState,
     listStacks: mockListStacks,
@@ -60,7 +60,7 @@ vi.mock('../../../src/state/s3-state-backend.js', () => ({
 const mockGetLockInfo =
   vi.fn<(stackName: string, region?: string) => Promise<LockInfo | null>>();
 vi.mock('../../../src/state/lock-manager.js', () => ({
-  LockManager: vi.fn().mockImplementation(() => ({
+  LockManager: vi.fn(() => ({
     getLockInfo: mockGetLockInfo,
   })),
 }));
@@ -231,8 +231,8 @@ describe('cdkd state show', () => {
     await expect(runStateShow(['show', 'MyStack'])).rejects.toThrow();
     const message = String(errorSpy.mock.calls[0]?.[0] ?? '');
     expect(message).toMatch(/multiple regions/);
-    // Direct users to --stack-region, not the deprecated top-level
-    // --region (which would emit a deprecation warning and be ignored).
+    // Direct users to --stack-region, not the top-level --region, which
+    // does not pick the state record.
     expect(message).toMatch(/--stack-region/);
     expect(message).not.toMatch(/--region\b(?!-)/);
   });
@@ -297,6 +297,8 @@ describe('cdkd state show', () => {
 
     const out = await runStateShow(['show', 'MyStack']);
 
+    // `state show` reads the record read-only (older-reader tolerance, #6440).
+    expect(mockGetState).toHaveBeenCalledWith('MyStack', expect.any(String), { readOnly: true });
     expect(out).toMatch(/Lock: locked by alice@workstation:1234 \(operation: deploy\), expires in /);
   });
 

@@ -1,4 +1,5 @@
 import AdmZip from 'adm-zip';
+import { NoSuchEntityException } from '@aws-sdk/client-iam';
 import {
   ACCOUNT,
   TAG_THROWS,
@@ -141,6 +142,17 @@ export const CASES_3: TypeCase[] = [
       {
         name: 'every declared property',
         bag: { InstanceProfileName: 'ip', Path: '/p/', Roles: ['r1'] },
+        // go-to-k/cdkd#7580: an absent Roles is refused on the template path
+        // rather than read as "no roles" (which detached every role).
+        expectedRemovalThrows: Object.fromEntries(
+          ['update-add:Roles', 'update-remove:Roles'].map((label) => [
+            label,
+            {
+              why: 'a template-path update with no Roles refuses before any call (iam-instance-profile-roles.ts, planProfileRoleChanges)',
+              says: /declares no Roles, which AWS::IAM::InstanceProfile requires/,
+            },
+          ])
+        ),
       },
     ],
   },
@@ -187,6 +199,19 @@ export const CASES_3: TypeCase[] = [
     resourceType: 'AWS::IAM::Policy',
     provider: () => new IAMPolicyProvider(),
     physicalId: 'pol',
+    // go-to-k/cdkd#7432: a create first reads each principal for a holder of
+    // the name; none holds it yet (the fake would answer one that does).
+    arm: (_physicalId, bag) => {
+      if (Object.keys(bag).length > 0) return setOutputOverrides(undefined);
+      const absent = (): never => {
+        throw new NoSuchEntityException({ message: 'cannot be found', $metadata: {} });
+      };
+      setOutputOverrides({
+        GetRolePolicyCommand: absent,
+        GetGroupPolicyCommand: absent,
+        GetUserPolicyCommand: absent,
+      });
+    },
     createOnly: createOnlyOf('AWS::IAM::Policy'),
     // Put{Role,Group,User}Policy replaces the whole document.
     wholeFromNext: {
@@ -603,6 +628,8 @@ export const CASES_3: TypeCase[] = [
             SqsParameters: { MessageGroupId: 'm' },
             KinesisParameters: { PartitionKey: 'pk' },
             EventBridgeParameters: { DetailType: 'dt', Source: 'src' },
+            EventBridgePutEventsV2Parameters: { DetailType: 'dt2', Source: 'src2' },
+            EventBridgePutRawEventsParameters: { Metadata: { mk: 'mv' } },
             SageMakerPipelineParameters: {
               PipelineParameterList: [{ Name: 'pn', Value: 'pv' }],
             },

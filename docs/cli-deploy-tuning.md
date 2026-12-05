@@ -6,20 +6,23 @@ description: "cdkd deploy tuning flags: per-resource warn and timeout budgets, p
 # cdkd deploy: tuning
 
 These `cdkd deploy` flags change how long one resource may run, what cdkd
-names resources, how much it records for drift detection, and how it orders
-VPC work. None of them change what the template means. For the full list of
+names resources, how much it records for drift detection, how it orders VPC
+work, and whether it honors a template's `UpdatePolicy`. For the full list of
 deploy flags, see [cdkd deploy](cli-deploy.md#options).
 
 ```bash
 # abort a stuck resource sooner
 cdkd deploy MyStack --resource-timeout 10m
-cdkd deploy MyStack --resource-timeout AWS::RDS::DBCluster=1h30m
+cdkd deploy MyStack --resource-timeout AWS::RDS::DBCluster=2h
 
 # prefix declared names with the stack name
 cdkd deploy MyStack --prefix-user-supplied-names
 
 # skip the drift baseline
 cdkd deploy MyStack --no-capture-observed-state
+
+# honor the template's UpdatePolicy
+cdkd deploy MyStack --update-policy
 
 # keep CDK's VPC route ordering
 cdkd deploy MyStack --no-aggressive-vpc-parallel
@@ -36,9 +39,11 @@ cdkd deploy MyStack --strict
 | `--resource-timeout <duration>` or `<TYPE>=<duration>` | `30m` | Abort one resource operation that runs longer than this. Repeatable. |
 | `--prefix-user-supplied-names` | `false` | Prefix physical names you declared with the stack name. |
 | `--no-capture-observed-state` | capture on | Skip recording each resource's current AWS properties as the drift baseline. |
+| `--update-policy`, `--no-update-policy` | skipped | Honor, or skip, the `UpdatePolicy` attributes cdkd supports. |
 | `--no-aggressive-vpc-parallel` | relaxation on | Keep CDK's `DependsOn` edges from VPC Lambdas onto private-subnet routes. |
 | `--strict` | `false` | Also fail when a stack carries CDK warning annotations. |
 | `--ignore-errors` | `false` | Print CDK annotations but never fail the run. |
+| `--no-local-custom-resources` | run locally | Under `--aws-emulator`, invoke custom resource functions in the emulator's own runtime instead of the official Lambda runtime image in Docker. See [Custom resources run on your machine](aws-emulator.md#custom-resources-run-on-your-machine). |
 
 Some of these flags work on other commands too:
 
@@ -46,6 +51,7 @@ Some of these flags work on other commands too:
 | --- | --- |
 | `--resource-warn-after`, `--resource-timeout` | `cdkd destroy`, `cdkd state destroy` |
 | `--strict`, `--ignore-errors` | `cdkd synth` |
+| `--no-local-custom-resources` | `cdkd destroy`, `cdkd state destroy`, `cdkd rollback` |
 | The rest | `cdkd deploy` only |
 
 ## Per-resource timeout
@@ -62,11 +68,12 @@ cdkd deploy MyStack --resource-warn-after 90s --resource-timeout 10m
 # Keep the default, and raise it only for types known to take longer
 cdkd deploy MyStack \
   --resource-timeout AWS::CloudFront::Distribution=1h \
-  --resource-timeout AWS::RDS::DBCluster=1h30m
+  --resource-timeout AWS::RDS::DBCluster=2h
 ```
 
 When an operation passes the `--resource-warn-after` threshold, its progress
-line gains `[taking longer than expected, Nm+]` and cdkd logs a `WARN` line.
+line gains `[taking longer than expected, Nm+]` (`Ns+` below a minute) and cdkd
+logs a `WARN` line.
 The operation keeps running.
 
 When an operation passes the `--resource-timeout` threshold, the deploy or
@@ -113,7 +120,8 @@ the two.
 | --- | --- |
 | `AWS::CloudFormation::CustomResource` | 1 hour |
 | `AWS::DynamoDB::Table`, `AWS::DynamoDB::GlobalTable` | 30 minutes; 75 minutes for an update |
-| Slow types such as `AWS::OpenSearchService::Domain`, and Redshift, ElastiCache and RDS clusters | 60 minutes |
+| `AWS::RDS::DBCluster` | 60 minutes; 90 minutes for an update |
+| Slow types such as `AWS::OpenSearchService::Domain`, Redshift, ElastiCache and MemoryDB clusters, and Image Builder images | 60 minutes |
 
 The minimums exist for these reasons:
 
@@ -128,6 +136,9 @@ The minimums exist for these reasons:
 - Deleting one of the slow types routinely takes 15 to 30 minutes.
 - Changing an ElastiCache cache cluster's node type is an in-place update
   that cdkd waits out, and a large node can scale for longer than 30 minutes.
+- Changing a Multi-AZ RDS DB cluster's instance class or storage is an
+  in-place update that cdkd waits out. RDS applies it to the three instances
+  one at a time, with a failover, which can take longer than 30 minutes.
 
 The default is `30m` and not `1h` so that one stuck resource of an ordinary
 type does not hold the stack for an hour.
@@ -155,13 +166,14 @@ type does not hold the stack for an hour.
 
 `--resource-timeout` also reaches the [ECS service steady-state
 wait](cli-deploy-waits.md#ecs-service-steady-state) the default runs and the
-wait [`--full-wait`](cli-deploy-waits.md#what-full-wait-adds) adds, so that a
+waits [`--full-wait`](cli-deploy-waits.md#what-full-wait-adds) adds, so that a
 wait does not give up before the limit you raised:
 
 | Wait | Limit |
 | --- | --- |
 | ECS service steady state (default and `--full-wait`) | The larger of 600 seconds and the resolved `--resource-timeout`. |
 | CloudFront `Deployed` (`--full-wait`) | The larger of 20 minutes and the resolved `--resource-timeout`. |
+| Multi-AZ RDS DB cluster `available` after a class or storage change (`--full-wait`) | The larger of 90 minutes and a bare `--resource-timeout`; a `TYPE=DURATION` value for `AWS::RDS::DBCluster` replaces it. A storage optimization can take hours: raise it, such as `--resource-timeout AWS::RDS::DBCluster=6h`. |
 
 ## `--prefix-user-supplied-names`
 
@@ -196,7 +208,8 @@ prefix is what makes them unique across stacks.
 | Environment | `CDKD_PREFIX_USER_SUPPLIED_NAMES=true` |
 | `cdk.json` | `context.cdkd.prefixUserSuppliedNames: true` |
 
-cdkd uses the first one that is set, in that order.
+cdkd uses the first one that is set, in that order. `cdkd diff` reads the
+same three, so it previews the naming the deploy uses.
 
 ```json
 {
@@ -210,9 +223,10 @@ cdkd uses the first one that is set, in that order.
 
 - **It cannot be limited to one resource.** cdkd decides it once per deploy,
   and it applies to every name generated in that run.
-- **It does not rename an existing resource.** The name is recorded as the
-  resource's physical ID, so changing the setting later makes cdkd propose a
-  replacement.
+- **It does not rename an existing resource by itself.** Changing the setting
+  later makes the next deploy that updates an IAM role or managed policy
+  replace it under the other name. The other types keep the name they were
+  created with.
 
 ### Edge cases
 
@@ -226,8 +240,8 @@ cdkd uses the first one that is set, in that order.
   `context.cdkd.noPrefixUserSuppliedNames` ask for what is already the
   default. Setting one prints a deprecation warning and changes nothing.
 - **A stack first deployed before v0.94.0.** Earlier versions prefixed
-  declared names by default, so the first deploy on a newer version proposes
-  replacements. See
+  declared names by default, so a deploy on a newer version can replace a
+  role or managed policy it updates. See
   [cdkd deploy: names prefixed before v0.94.0](cli-deploy-tuning-name-migration.md).
 
 ## `--no-capture-observed-state`
@@ -278,11 +292,62 @@ cdkd state refresh-observed MyStack
   The first deploy that loads such a record fills the baseline in, with the
   same background reads, and later deploys are unaffected.
   `--no-capture-observed-state` skips this as well.
+- **A rollback that restores a resource.** When a failed deploy's rollback
+  puts an updated resource back as it was, cdkd reads that resource back and
+  records it as the new baseline, so `cdkd drift` compares against what the
+  restore left in AWS. `--no-capture-observed-state` skips this read too.
+  `cdkd rollback` has no such flag and always takes it.
 - **One read that the flag does not skip.** When a
   [`NoEcho` custom resource](state-management-secrets.md#custom-resource-responses-marked-noecho)
   runs again, and another resource holds its value in a property that cannot
   change in place, cdkd reads that resource back to decide whether it must be
   replaced. cdkd compares the result in memory and never stores it.
+
+## `--update-policy`
+
+A template's `UpdatePolicy` is skipped by default; it is honored with
+`--update-policy`. Skipped, cdkd applies each update in one step.
+`--no-update-policy` skips it even when `cdk.json` turns it on.
+
+```bash
+cdkd deploy MyStack --update-policy
+```
+
+| Policy | With `--update-policy` |
+| --- | --- |
+| `AutoScalingScheduledAction` (`IgnoreUnmodifiedGroupSizeProperties: true`) | An Auto Scaling group update sends only the size properties the template changed. |
+| `AutoScalingRollingUpdate` | A launch template, launch configuration, subnet or placement group change replaces the instances with an instance refresh, and the deploy waits for it. |
+| `AutoScalingInstanceRefresh` | The same changes, plus `MixedInstancesPolicy` and the Availability Zones, start the instance refresh the policy declares, and the deploy waits for it. |
+| `AutoScalingReplacingUpdate` (`WillReplace: true`) | The rolling update's changes create a new group, wait for its instances to be in service, then delete the old one. |
+| `CodeDeployLambdaAliasUpdate` | A Lambda alias's `FunctionVersion` change shifts the alias through a CodeDeploy deployment, and the deploy waits for it. |
+| Any other `UpdatePolicy` | Still skipped. |
+
+A refresh needs the `autoscaling:StartInstanceRefresh`,
+`autoscaling:DescribeInstanceRefreshes` and `autoscaling:CancelInstanceRefresh`
+permissions. A CodeDeploy deployment needs `codedeploy:CreateDeployment`
+(with `codedeploy:GetDeploymentConfig`, `codedeploy:GetApplicationRevision`
+and `codedeploy:RegisterApplicationRevision`, which the IAM reference lists
+as its dependent actions), `codedeploy:GetDeployment`,
+`codedeploy:GetDeploymentGroup`, `codedeploy:ListDeployments`,
+`codedeploy:StopDeployment`, `lambda:GetAlias` and `lambda:UpdateAlias`. `--no-wait` starts a refresh
+without waiting; a CodeDeploy deployment is waited for anyway. How a rolling update maps
+onto a refresh, and how a rollback reverts one, is in
+[`UpdatePolicy` is opt-in](supported-features.md#updatepolicy-is-opt-in).
+
+To turn it on for a whole project, set it in `cdk.json`:
+
+```json
+{
+  "context": {
+    "cdkd": { "updatePolicy": true }
+  }
+}
+```
+
+The command-line flag wins over `cdk.json`. With neither set, cdkd skips
+the policy and prints a one-line hint on each update that a policy
+`--update-policy` would honor applies to. See
+[`UpdatePolicy` is opt-in](supported-features.md#updatepolicy-is-opt-in).
 
 ## `--no-aggressive-vpc-parallel`
 
@@ -315,12 +380,22 @@ provisioned. `CreateFunctionUrlConfig`, `AddPermission` and
 invokes the function, waits for the function to report `Active` first,
 whatever this flag says.
 
+An edge whose dependent is upstream of a custom resource or a nested stack is
+kept, in every wait mode: the custom resource's handler (or one in the nested
+stack) runs during the deploy and may need the route, and the NAT gateway
+behind it, when it does. So a custom resource's VPC handler function is
+created after the subnet's default route, as CDK asked, and under `--no-wait`
+the custom resource also waits for that NAT gateway to be `available` before
+it is invoked. Every other function, role, URL and event source mapping is
+still created in parallel with the NAT gateway.
+
 ### When to opt out
 
-- **A custom resource invokes a VPC Lambda indirectly**, through SNS or as a
-  Step Functions task, and you want the NAT route up before the function is
-  hit. cdkd's own `Active` wait covers only a Lambda used directly as the
-  `ServiceToken`.
+- **A VPC Lambda is invoked during the deploy by something other than a
+  custom resource upstream of it**, such as an SNS topic or a Step Functions
+  task, and you want the NAT route up before the function is hit. cdkd keeps
+  the edge only for a function upstream of a custom resource or a nested
+  stack.
 - **You want to avoid a slow rollback.** Suppose a Lambda's network interface
   fails to provision after the deploy has started creating a distribution
   against its Function URL. The rollback then has to delete both, and deleting

@@ -513,11 +513,21 @@ describe('the local --from-cfn-stack surface names the API that actually runs (#
    */
   const MUST_NAME_THE_API = [
     'src/cli/commands/local-invoke-agentcore.ts',
+    // The `fromCfnStack` option's JSDoc, since the invoke-agentcore split (go-to-k/cdkd#5835).
+    'src/cli/commands/local-invoke-agentcore/types.ts',
     'src/cli/commands/local-invoke.ts',
+    // The `fromCfnStack` option's JSDoc, since the invoke split (go-to-k/cdkd#5835).
+    'src/cli/commands/local-invoke/types.ts',
     'src/cli/commands/local-run-task.ts',
+    // The `fromCfnStack` option's JSDoc, since the run-task split (go-to-k/cdkd#5835).
+    'src/cli/commands/local-run-task/types.ts',
     'src/cli/commands/local-start-api.ts',
+    // The `fromCfnStack` option's JSDoc, since the start-api split (go-to-k/cdkd#5835).
+    'src/cli/commands/local-start-api/types.ts',
     'src/cli/commands/local-state-source.ts',
     'src/local/local-state-provider.ts',
+    // `withCfnRefPhysicalIds`' JSDoc: what `--from-cfn-stack` hands cdk-local as the physical id (go-to-k/cdkd#6419).
+    'src/local/s3-local-state-provider.ts',
   ];
 
   it('the surface POSITIVELY names the API that runs, not merely nothing', () => {
@@ -554,7 +564,9 @@ describe('the local --from-cfn-stack surface names the API that actually runs (#
     // call `DescribeStackResources`, and the fence must not be excusing it by a
     // rule broad enough to excuse the local files as well. It falls out because
     // it never mentions the flag — asserted here, not assumed.
-    const retire = joinPath(SRC, 'cli', 'commands', 'retire-cfn-stack.ts');
+    // The `DescribeStackResources` calls live in `retire-cfn-stack/resource-tree.ts`
+    // since the split (go-to-k/cdkd#5835).
+    const retire = joinPath(SRC, 'cli', 'commands', 'retire-cfn-stack', 'resource-tree.ts');
     expect(reallyCallsDescribeStackResources(readFileSync(retire, 'utf8'))).toBe(true);
     expect(population).not.toContain(retire);
   });

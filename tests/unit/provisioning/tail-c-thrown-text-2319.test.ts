@@ -20,7 +20,9 @@ function routedClient(pkg: string, ...classes: string[]) {
     const actual = await vi.importActual<Record<string, unknown>>(pkg);
     const out: Record<string, unknown> = { ...actual };
     for (const name of classes) {
-      out[name] = vi.fn().mockImplementation((cfg: { region?: string } | undefined) => ({
+      // `vi.fn(impl)`: `mockReset` restores it before every test, where a
+      // `.mockImplementation(...)` set here would be wiped.
+      out[name] = vi.fn((cfg: { region?: string } | undefined) => ({
         send: mockSend,
         config: { region: () => Promise.resolve(cfg?.region ?? 'us-east-1') },
         middlewareStack: { add: vi.fn(), addRelativeTo: vi.fn() },
@@ -65,6 +67,7 @@ vi.mock('../../../src/utils/logger.js', () => {
 });
 
 import { EC2Provider } from '../../../src/provisioning/providers/ec2-provider.js';
+import { companionFiles } from '../../../scripts/provider-companion-files.ts';
 import { DynamoDBTableProvider } from '../../../src/provisioning/providers/dynamodb-table-provider.js';
 import { ASGProvider } from '../../../src/provisioning/providers/asg-provider.js';
 import { CognitoUserPoolProvider } from '../../../src/provisioning/providers/cognito-provider.js';
@@ -330,6 +333,16 @@ const ec2Cases: Case[] = [
     ),
   },
   {
+    // go-to-k/cdkd#6514: a description-only change is updated in place.
+    wrap: 'Failed to update the description of SecurityGroupIngress Res',
+    run: ec2Update(
+      'AWS::EC2::SecurityGroupIngress',
+      'sg-1|tcp|443|443',
+      { ...EC2_INGRESS, Description: 'new' },
+      EC2_INGRESS
+    ),
+  },
+  {
     wrap: 'Failed to create EC2 Instance Res',
     run: ec2Create('AWS::EC2::Instance', { ImageId: 'ami-1', InstanceType: 't3.micro' }),
   },
@@ -369,6 +382,12 @@ const ec2Cases: Case[] = [
     wrap: 'Failed to create SubnetNetworkAclAssociation Res',
     run: ec2Create('AWS::EC2::SubnetNetworkAclAssociation', {
       SubnetId: 'subnet-1',
+      NetworkAclId: 'acl-1',
+    }),
+  },
+  {
+    wrap: 'Failed to delete SubnetNetworkAclAssociation Res',
+    run: ec2Delete('AWS::EC2::SubnetNetworkAclAssociation', 'aclassoc-1', {
       NetworkAclId: 'acl-1',
     }),
   },
@@ -473,15 +492,22 @@ describe('tail-c provider wraps withhold AWS text (#2319)', () => {
     // the delete-then-create Route / SecurityGroupIngress updates' own wraps,
     // which no single rejection reaches (the latter two pass the inner delete
     // wrap through, which the two update rows here reach instead).
-    const ec2Source = readFileSync(
-      fileURLToPath(new URL('../../../src/provisioning/providers/ec2-provider.ts', import.meta.url)),
-      'utf8'
+    // The provider file and its companion files (scripts/provider-companion-files.ts),
+    // where the wrap sites now live.
+    const ec2Path = fileURLToPath(
+      new URL('../../../src/provisioning/providers/ec2-provider.ts', import.meta.url)
     );
-    // Minus one: `wrapDeleteError`'s own call into `wrapCaughtError`.
-    const ec2Wraps = (ec2Source.match(/this\.wrap(Caught|Delete)Error\(/g) ?? []).length - 1;
-    expect(ec2Wraps).toBe(40);
+    const ec2Source = [ec2Path, ...companionFiles(ec2Path)]
+      .map((p) => readFileSync(p, 'utf8'))
+      .join('\n');
+    // Minus one: `wrapDeleteError`'s own call into `wrapCaughtError`. A plain
+    // wrap helper shared by a pre-flight and a catch (`wrapEipCreateError`,
+    // go-to-k/cdkd#7627) calls it as `provider.`.
+    const ec2Wraps =
+      (ec2Source.match(/(this|provider)\.wrap(Caught|Delete)Error\(/g) ?? []).length - 1;
+    expect(ec2Wraps).toBe(42);
     expect(new Set(ec2Cases.map((c) => c.wrap)).size).toBe(ec2Wraps - 3);
-    expect(ec2Cases).toHaveLength(39);
+    expect(ec2Cases).toHaveLength(41);
     expect(otherCases).toHaveLength(9);
   });
 
@@ -561,9 +587,9 @@ describe('tail-c provider wraps withhold AWS text (#2319)', () => {
   // deleted"; the mark keeps the record (only the typed not-found means gone).
   const deleteCases = cases.filter((c) => /^Failed to (delete|terminate) /.test(c.wrap));
   it('covers every delete wrap', () => {
-    // 14 EC2 delete wraps plus the two updates reaching one, and one each for
+    // 15 EC2 delete wraps plus the two updates reaching one, and one each for
     // DynamoDB, ASG and Cognito.
-    expect(deleteCases).toHaveLength(19);
+    expect(deleteCases).toHaveLength(20);
   });
 
   it.each(deleteCases)('$wrap: a foreign NotFound is marked not gone', async (c) => {
@@ -588,6 +614,19 @@ describe('tail-c provider wraps withhold AWS text (#2319)', () => {
     const failure = await caught(c.run());
 
     expect(isMarkedNotGone(failure)).toBe(false);
+  });
+
+  // go-to-k/cdkd#7299: AWS refusing an argument is no proof the resource is
+  // gone, so every EC2 delete fails on it instead of returning as deleted.
+  const ec2DeleteCases = deleteCases.filter((c) => ec2Cases.includes(c));
+  it('covers every EC2 delete wrap', () => {
+    expect(ec2DeleteCases).toHaveLength(17);
+  });
+
+  it.each(ec2DeleteCases)('$wrap: an InvalidParameterValue refusal fails the delete', async (c) => {
+    reject(c, awsSdkError('InvalidParameterValue: the value is invalid', 'InvalidParameterValue'));
+
+    await expect(c.run()).rejects.toThrow(c.wrap);
   });
 
   // A ConflictException matches no collision pattern by its class, so only the

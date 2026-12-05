@@ -1,0 +1,266 @@
+#!/usr/bin/env bash
+# Run cdkd's TLA+ models with TLC. See specs/tla/README.md.
+#
+#   specs/tla/run.sh fetch          download the pinned tla2tools.jar (checksum-verified)
+#   specs/tla/run.sh ci             every config whose invariants must hold on main
+#   specs/tla/run.sh bugs           every bug-reproducing / assumption config (must still FAIL)
+#   specs/tla/run.sh one lock/A     one config, output as-is
+#   specs/tla/run.sh trace <dir>    check the lock traces in <dir>/TraceData.tla
+#   specs/tla/run.sh mbt <model|all> [check]
+#                                   write (or check) tests/fixtures/tla-mbt/<model>.json
+#
+# Java: $TLA_JAVA, else a working `java` on PATH, else Docker (eclipse-temurin:21-jre).
+set -euo pipefail
+
+TLA_VERSION=1.7.4
+TLA_SHA256=936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+JAR="${TLA_JAR:-$HERE/.tools/tla2tools.jar}"
+
+# Configs whose invariants hold on main. CI runs these.
+CI_CONFIGS="lock/A lock/B lock/C lock/D lock/E journal/P1w journal/P3 journal/P3b
+journal/P2 journal/P2d journal/P4 journal/P24x journal/P5
+dag/S1 dag/S2 dag/S3 dag/S4 dag/S5 dag/S6 dag/S8 dag/S9 dag/S10 dag/S10w dag/D1 dag/D2 dag/L1 dag/L2
+traits/R traits/R-7632 traits/R-7723 traits/R-7725 traits/R-7725b traits/R-7747
+rollback-order/O3 rollback-order/O3n rollback-order/O4
+rollback-order/F1 rollback-order/F2 rollback-order/F3 rollback-order/F4 rollback-order/F5"
+
+# Configs that MUST report a violation of the NAMED invariant: a bug that is
+# open on main (issue number in README.md) or an assumption switched off on
+# purpose, or a `-prefix` witness that keeps a merged fix's counterexample
+# reproducing with the fix switched off. Not in CI. When the fix for an issue
+# merges, move its configs to CI_CONFIGS and keep a `-prefix` copy here.
+BUG_CONFIGS="lock/B-prefix:NoLostUpdate lock/D-prefix:NoLostUpdate
+journal/P2-prefix:NoStaleReplay journal/P2d-prefix:NoStaleReplay journal/P4-prefix:NoStaleJournal journal/P1w-prefix:NoUntrackedOrphan journal/P5-prefix:NoUntrackedOrphan
+dag/S3-prefix:NoLostResource dag/S5-prefix:NoDispatchAfterFailure dag/S9-prefix:NoLostLearnedResource dag/S10-prefix:NoLostLearnedResource traits/R-prefix:P2 traits/R-7619-prefix:RefusedReplacementKeepsOld traits/R-7653-prefix:P2
+traits/R-7632-prefix:RefusedReplacementKeepsOld traits/R-7723-prefix:ReaderOnLiveCopy traits/R-7725-prefix:ReaderOnLiveCopy traits/R-7747-prefix:RerunConverges traits/R-7725b-prefix:LateRecreateConverges
+rollback-order/O3-6423-prefix:NoRefusal rollback-order/O3-7377-prefix:NoRefusal rollback-order/O3-7537-prefix:NoRefusal
+rollback-order/F1-prefix:NoRefusal rollback-order/F2-prefix:NoRefusal rollback-order/F3-prefix:NoRefusal rollback-order/F4-prefix:NoRefusal rollback-order/F5-prefix:NoRefusal
+journal/P1:NoUntrackedOrphan dag/S7:NoLostResource rollback-order/I3:NoRefusal"
+# observed-restore/CdkdObservedRestore.tla (README.md, "Configs").
+CI_CONFIGS="$CI_CONFIGS observed-restore/R observed-restore/K1 observed-restore/LL"
+CI_CONFIGS="$CI_CONFIGS create-settle/S"
+CI_CONFIGS="$CI_CONFIGS segments/S-7746"
+BUG_CONFIGS="$BUG_CONFIGS segments/S-7746-prefix:ReplayConverges segments/S-7746-persist-prefix:ReplayConverges"
+BUG_CONFIGS="$BUG_CONFIGS create-settle/S-prefix:NoPropagationFailureSurfaced"
+BUG_CONFIGS="$BUG_CONFIGS observed-restore/BlindRollbackReset:RollbackRestoresPreDeploy
+observed-restore/BlindUnsettledReset:UnsettledRetryNeverInvents
+observed-restore/K1-prefix:DeclaredIsApplied observed-restore/K2:RollbackRestoresPreDeployStrict
+observed-restore/L:UnsettledRetryNeverInvents
+observed-restore/LL-prefix:RollbackRestoresPreDeploy"
+
+module_for() {
+  case "$1" in
+    lock) echo CdkdLock.tla ;;
+    journal) echo CdkdJournal.tla ;;
+    dag) echo MC.tla ;;
+    traits) echo CdkdTraits.tla ;;
+    rollback-order) echo CdkdRollbackOrder.tla ;;
+    observed-restore) echo CdkdObservedRestore.tla ;;
+    create-settle) echo CdkdCreateSettle.tla ;;
+    segments) echo CdkdSegments.tla ;;
+    *) echo "unknown model directory: $1" >&2; return 1 ;;
+  esac
+}
+
+sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
+  else shasum -a 256 "$1" | cut -d' ' -f1; fi
+}
+
+fetch() {
+  if [ -f "$JAR" ] && [ "$(sha256 "$JAR")" = "$TLA_SHA256" ]; then return 0; fi
+  mkdir -p "$(dirname "$JAR")"
+  curl -fsSL -o "$JAR.part" \
+    "https://github.com/tlaplus/tlaplus/releases/download/v${TLA_VERSION}/tla2tools.jar"
+  got="$(sha256 "$JAR.part")"
+  if [ "$got" != "$TLA_SHA256" ]; then
+    rm -f "$JAR.part"
+    echo "tla2tools.jar v${TLA_VERSION}: sha256 $got, expected $TLA_SHA256" >&2
+    return 1
+  fi
+  mv "$JAR.part" "$JAR"
+}
+
+# tlc <dir> <config file> <module file> [extra TLC args]
+tlc() {
+  local dir=$1 cfg=$2 mod=$3; shift 3
+  fetch
+  local java=${TLA_JAVA:-}
+  if [ -z "$java" ] && command -v java >/dev/null 2>&1 && java -version >/dev/null 2>&1; then
+    java=java
+  fi
+  local meta
+  meta="$(mktemp -d "${TMPDIR:-/tmp}/tlc-meta.XXXXXX")"
+  local rc=0
+  if [ -n "$java" ]; then
+    (cd "$dir" && "$java" -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -workers "${TLC_WORKERS:-2}" \
+      -metadir "$meta" "$@" -config "$cfg" "$mod") || rc=$?
+  else
+    docker run --rm -v "$dir":/w -v "$JAR":/tools/tla2tools.jar:ro -w /w \
+      eclipse-temurin:21-jre java -XX:+UseParallelGC -cp /tools/tla2tools.jar \
+      tlc2.TLC -workers "${TLC_WORKERS:-2}" -metadir /tmp/tlc-meta "$@" -config "$cfg" "$mod" || rc=$?
+  fi
+  rm -rf "$meta"
+  return "$rc"
+}
+
+# run_cfg lock/A -> TLC output on stdout, TLC's exit code
+run_cfg() {
+  local model=${1%%/*} name=${1#*/}
+  local mod
+  mod="$(module_for "$model")"
+  # The lock and journal models end in terminal states by design; only the
+  # DAG model (with fairness and a Done self-loop) checks for deadlock.
+  local extra=()
+  [ "$model" = dag ] || extra=(-deadlock)
+  # `${a[@]+...}`: bash 3.2 under `set -u` calls an empty array unbound.
+  tlc "$HERE/$model" "$name.cfg" "$mod" ${extra[@]+"${extra[@]}"}
+}
+
+expect_all() {
+  local want=$1; shift
+  local failed=0 entry cfg inv out start secs
+  for entry in "$@"; do
+    cfg=${entry%%:*} inv=${entry#*:}
+    start=$(date +%s)
+    out="$(run_cfg "$cfg" 2>&1)" || true
+    secs=$(( $(date +%s) - start ))
+    if [ "$want" = hold ] && printf '%s\n' "$out" | grep -q '^Model checking completed. No error has been found.'; then
+      printf 'ok    %-12s %3ss  %s\n' "$cfg" "$secs" "$(printf '%s\n' "$out" | grep 'distinct states found' | tail -1)"
+    elif [ "$want" = violate ] && printf '%s\n' "$out" | grep -qx "Error: Invariant $inv is violated."; then
+      printf 'ok    %-12s %3ss  %s\n' "$cfg" "$secs" "$(printf '%s\n' "$out" | grep -m1 -E '^Error: ')"
+    else
+      printf 'FAIL  %-12s %3ss  expected: %s\n' "$cfg" "$secs" "$want"
+      printf '%s\n' "$out" | sed 's/^/    | /'
+      failed=1
+    fi
+  done
+  return "$failed"
+}
+
+trace() {
+  local dir=${1:?usage: run.sh trace <dir holding TraceData.tla>}
+  dir="$(cd "$dir" && pwd)"
+  # Every expected trace must be there: a missing one is a failure, never a pass.
+  local need
+  for need in TraceData.tla journal/TraceData.tla journal-mbt/TraceData.tla; do
+    if [ ! -f "$dir/$need" ]; then
+      echo "trace validation FAILED: $dir/$need is missing (lock-trace, journal-trace and mbt-journal record them)" >&2
+      return 1
+    fi
+  done
+  # The journal's traces: journal-trace.test.ts (kill -9 at random steps) and
+  # mbt-journal.test.ts (the MBT replays).
+  local sub
+  for sub in journal journal-mbt; do
+    cp "$HERE/journal/CdkdJournal.tla" "$HERE/journal/CdkdJournalTrace.tla" "$HERE/journal/CdkdJournalTrace.cfg" "$dir/$sub/"
+    local jout jrc=0
+    jout="$(tlc "$dir/$sub" CdkdJournalTrace.cfg CdkdJournalTrace.tla 2>&1)" || jrc=$?
+    printf '%s\n' "$jout"
+    if [ "$jrc" -ne 0 ] || ! printf '%s\n' "$jout" | grep -q '^Model checking completed. No error has been found.'; then
+      echo "trace validation FAILED: a recorded $sub trace is not a behavior of CdkdJournal" >&2
+      return 1
+    fi
+  done
+  cp "$HERE/lock/CdkdLock.tla" "$HERE/lock/CdkdLockTrace.tla" "$HERE/lock/CdkdLockTrace.cfg" "$dir/"
+  local out rc=0
+  # Deadlock checking stays ON: a trace event no CdkdLock action explains
+  # leaves the trace spec with no successor, which TLC reports as a deadlock.
+  out="$(tlc "$dir" CdkdLockTrace.cfg CdkdLockTrace.tla 2>&1)" || rc=$?
+  printf '%s\n' "$out"
+  if [ "$rc" -ne 0 ] || ! printf '%s\n' "$out" | grep -q '^Model checking completed. No error has been found.'; then
+    echo "trace validation FAILED: a recorded trace is not a behavior of CdkdLock" >&2
+    return 1
+  fi
+}
+
+# Model-based testing (README.md, "Model-based testing"): the models whose
+# traces the MBT tests replay on the real code, and the CI config whose state
+# graph each one's coverage sample is drawn from. Its witnesses are every
+# `-prefix` config of the model in BUG_CONFIGS.
+MBT_MODELS="journal segments traits dag"
+# The dag model is replayed for its save-chain tail only (#7700): its witnesses are these.
+MBT_DAG_WITNESSES="S10-prefix"
+mbt_coverage_config() {
+  case "$1" in
+    journal) echo P5 ;;      # NextD: deploys, rollbacks, destroys, kills, a failing delete
+    segments) echo S-7746 ;;
+    traits) echo R-7632 ;;   # R with the read-side refusal enabled: every trait
+    dag) echo S10 S10w ;;    # the success path's tail, without and with the post-create window
+    *) echo "no MBT for model: $1" >&2; return 1 ;;
+  esac
+}
+FIXTURES="$HERE/../../tests/fixtures/tla-mbt"
+
+# mbt_raw <model> <dir>: TLC's witness traces and coverage graph into <dir>.
+mbt_raw() {
+  local model=$1 raw=$2 mod entry cfg inv out
+  mod="$(module_for "$model")"
+  for entry in $BUG_CONFIGS; do
+    cfg=${entry%%:*} inv=${entry#*:}
+    case "$cfg" in "$model"/*-prefix) ;; *) continue ;; esac
+    if [ "$model" = dag ]; then case " $MBT_DAG_WITNESSES " in *" ${cfg#*/} "*) ;; *) continue ;; esac; fi
+    # One worker: the BFS counterexample is then the same on every run.
+    local dl=-deadlock
+    [ "$model" = dag ] && dl=""
+    out="$(TLC_WORKERS=1 tlc "$HERE/$model" "${cfg#*/}.cfg" "$mod" $dl -tool -fp 0 2>&1)" || true
+    if ! printf '%s\n' "$out" | grep -qx "Invariant $inv is violated."; then
+      printf '%s\n' "$out" >&2
+      echo "mbt: $cfg did not violate $inv" >&2
+      return 1
+    fi
+    printf '%s\n' "$out" > "$raw/${cfg#*/}.witness.out"
+  done
+  local dl=-deadlock
+  [ "$model" = dag ] && dl=""
+  for cfg in $(mbt_coverage_config "$model"); do
+    local dump=".mbt-$cfg.dot"
+    if ! out="$(tlc "$HERE/$model" "$cfg.cfg" "$mod" $dl -fp 0 -dump dot,actionlabels "$dump" 2>&1)" ||
+      ! printf '%s\n' "$out" | grep -q '^Model checking completed. No error has been found.'; then
+      printf '%s\n' "$out" >&2
+      rm -f "$HERE/$model/$dump" "$HERE/$model/.mbt-${cfg}_liveness.dot"
+      return 1
+    fi
+    mv "$HERE/$model/$dump" "$raw/$cfg.graph.dot"
+    rm -f "$HERE/$model/.mbt-${cfg}_liveness.dot"
+  done
+}
+
+# mbt <model|all> [check]: regenerate tests/fixtures/tla-mbt/<model>.json, or
+# with `check`, fail when the committed file differs from a regenerated one.
+mbt() {
+  local which=${1:?usage: run.sh mbt <model|all> [check]} mode=${2:-write} models model raw failed=0
+  if [ "$which" = all ]; then models=$MBT_MODELS; else models=$which; fi
+  mkdir -p "$FIXTURES"
+  for model in $models; do
+    mbt_coverage_config "$model" >/dev/null
+    raw="$(mktemp -d "${TMPDIR:-/tmp}/tla-mbt.XXXXXX")"
+    mbt_raw "$model" "$raw"
+    node --experimental-strip-types "$HERE/../../scripts/tla-mbt.ts" "$model" "$raw" > "$raw/out.json"
+    if [ "$mode" = check ]; then
+      if ! cmp -s "$raw/out.json" "$FIXTURES/$model.json"; then
+        echo "mbt: tests/fixtures/tla-mbt/$model.json is stale; run specs/tla/run.sh mbt $model" >&2
+        diff "$FIXTURES/$model.json" "$raw/out.json" | head -40 >&2 || true
+        failed=1
+      else
+        echo "ok    mbt $model"
+      fi
+    else
+      mv "$raw/out.json" "$FIXTURES/$model.json"
+      echo "wrote tests/fixtures/tla-mbt/$model.json"
+    fi
+    rm -rf "$raw"
+  done
+  return "$failed"
+}
+
+case "${1:-}" in
+  fetch) fetch ;;
+  mbt) mbt "${2:-}" "${3:-}" ;;
+  ci) expect_all hold $CI_CONFIGS ;;
+  bugs) expect_all violate $BUG_CONFIGS ;;
+  one) run_cfg "${2:?usage: run.sh one <model>/<config>}" ;;
+  trace) trace "${2:-}" ;;
+  *) sed -n '2,11p' "$0" >&2; exit 64 ;;
+esac

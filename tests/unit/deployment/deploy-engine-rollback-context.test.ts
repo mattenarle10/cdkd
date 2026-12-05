@@ -1,7 +1,7 @@
 /**
  * DeployEngine -> rollback-executor context threading (issue #1363).
  *
- * `rollbackExecutorContext()` (`deploy-engine/rollback.ts`) hands the executor two fields the
+ * `rollbackExecutorContext()` (`deploy-engine/rollback/context.ts`) hands the executor two fields the
  * `DeletionPolicy: Snapshot` rollback path (issue #1358) depends on:
  *
  *   finalSnapshotClients: deps.options.finalSnapshotClients,
@@ -29,6 +29,7 @@ import {
   rollbackExecutorContext,
 } from '../../../src/deployment/deploy-engine/rollback.js';
 import type { CompletedOperation } from '../../../src/deployment/rollback-executor.js';
+import { recordLogOnlyValue } from '../../../src/deployment/secret-redaction.js';
 import type { ResourceProvider } from '../../../src/types/resource.js';
 import type { ResourceState, StackState } from '../../../src/types/state.js';
 
@@ -147,6 +148,28 @@ describe('DeployEngine rollback context threading (#1363)', () => {
     return deleteMock.mock.calls[0][4] as Record<string, unknown>;
   }
 
+  it.each(['AWS::IAM::Group', 'AWS::IAM::Role'])(
+    "a rolled-back CREATE of an %s strips its holders, which are the run's own (go-to-k/cdkd#6770)",
+    async (resourceType) => {
+      // A UserToGroupAddition that failed after adding a user records no
+      // physical id, so nothing removes that user before the group's delete;
+      // refusing it would leave the rollback failed.
+      await rollbackSnapshotCreate(makeEngine({ skipFinalSnapshot: true }), resourceType);
+      expect(deleteContextArg()['stackHoldersStillAttached']).toBe(true);
+    }
+  );
+
+  it("hands a rolled-back CREATE's delete the run's stack-wide printing masker (go-to-k/cdkd#6772)", async () => {
+    const engine = makeEngine({ skipFinalSnapshot: true });
+    const kept = new Map();
+    recordLogOnlyValue(kept, 'kept-secret-name');
+    engine.secretsRun.preDeploySecretNamedRecords = kept;
+    await rollbackSnapshotCreate(engine, 'AWS::IAM::Role');
+    const mask = deleteContextArg()['maskStackSecretNames'] as (text: string) => string;
+    expect(mask('profile kept-secret-name')).toBe('profile ***');
+    expect(mask('plain-profile-name')).toBe('plain-profile-name');
+  });
+
   it('threads finalSnapshotClients into the pre-delete snapshot call', async () => {
     const state = await rollbackSnapshotCreate(
       makeEngine({ finalSnapshotClients: pinnedClients }),
@@ -221,6 +244,25 @@ describe('DeployEngine rollback context: a nested child names itself for the rem
 
   it('a top-level engine passes none, so its remedy keeps the stack-less command', () => {
     expect('nestedChildStack' in contextOf({}, 'Top')).toBe(false);
+  });
+});
+
+describe('DeployEngine rollback context: --no-capture-observed-state reaches the rollback (go-to-k/cdkd#6526)', () => {
+  function contextOf(options: Record<string, unknown>): Record<string, unknown> {
+    const engine = new DeployEngine({} as never, {} as never, {} as never, {} as never, {} as never, options, 'us-east-1');
+    return rollbackExecutorContext(
+      engine.rollbackDeps(),
+      { version: 8, stackName: 'Top', region: 'us-east-1', resources: {}, outputs: {}, lastModified: 0 } as StackState,
+      'Top'
+    ) as unknown as Record<string, unknown>;
+  }
+
+  it('threads the opt-out, so the restore skips its baseline re-read', () => {
+    expect(contextOf({ captureObservedState: false })['captureObservedState']).toBe(false);
+  });
+
+  it('threads the default capture through as on', () => {
+    expect(contextOf({})['captureObservedState']).toBe(true);
   });
 });
 

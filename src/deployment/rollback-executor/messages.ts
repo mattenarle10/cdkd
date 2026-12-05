@@ -1,8 +1,12 @@
+import { displayPhysicalId } from '../../provisioning/secret-physical-id.js';
+import { protectionRefusalNote } from '../../provisioning/protection-refusal.js';
 import {
+  cdkdRemedy,
   commandHole,
   pasteableCommand,
   physicalIdShownBesideCommand,
   plainOrDescribed,
+  proseQuoted,
   quotedOrDescribed,
   withheldTargetClause,
 } from '../../utils/pasteable-command.js';
@@ -13,6 +17,7 @@ import {
 import type { DeploymentEventError } from '../../types/deployment-events.js';
 import { extractDeploymentEventError } from '../../types/deployment-events.js';
 import type { ResourceState } from '../../types/state.js';
+import { journalOpPhysicalId, type JournalOpIdentitySource } from '../../types/rollback-journal.js';
 import type { CreateContext, ResourceDeleteResult } from '../../types/resource.js';
 import { type MaskerFn } from '../../provisioning/masked-retry-logger.js';
 import {
@@ -75,7 +80,14 @@ export function throwIfDeleteSkipped(
   recordRollbackDeleteGuards(result, logicalId, physicalId, guardScope);
   const reason = deleteSkipReason(result);
   if (reason === undefined) return;
-  throw new Error(deleteSkippedMessage(logicalId, physicalId, reason, duringClause));
+  throw new Error(
+    deleteSkippedMessage(
+      logicalId,
+      displayPhysicalId(guardScope.resourceType, physicalId),
+      reason,
+      duringClause
+    )
+  );
 }
 
 /** What a rollback delete arm hands {@link throwIfDeleteSkipped} to record a guard row. */
@@ -156,7 +168,7 @@ export const SKIP_FINAL_SNAPSHOT_FLAG = '--skip-final-snapshot';
  * What issue [#3141](https://github.com/go-to-k/cdkd/issues/3141) changed is
  * that the INFORMATION now exists on that path — `UpdateContext` carries its
  * own `replayingState`, set by both revert arms (`replay-revert.ts` and the
- * failed-operations replay in `rollback-executor.ts`) — so such a provider
+ * failed-operations replay in `replay-failed.ts`) — so such a provider
  * could build a `CreateContext` from it instead of relying on the constraint.
  * None does today: none of the five sites forwards `replayingState`. Read
  * that as a route that opened, not as a constraint that lifted.
@@ -168,7 +180,7 @@ const REPLAYING_STATE_CREATE_CONTEXT: CreateContext = { replayingState: true };
  * in (issue #1932 item 3).
  *
  * The rollback path needs this MORE than the forward deploy does, not less:
- * {@link resolveReplayProps} deliberately re-resolves every redacted
+ * `resolveReplayProps` deliberately re-resolves every redacted
  * `{{resolve:...}}` expression back to plaintext before handing the bag to a
  * provider, so a replayed bag is guaranteed to carry the concrete secret
  * whenever the resource has one. Leaving the masker off here would have left
@@ -183,8 +195,20 @@ const REPLAYING_STATE_CREATE_CONTEXT: CreateContext = { replayingState: true };
  * bag by reference on every call and so does not depend on that ordering, but
  * the ordering is what makes it correct here without relying on that.
  */
-export function replayingStateCreateContext(secrets: RecordedSecretValues): CreateContext {
-  return { ...REPLAYING_STATE_CREATE_CONTEXT, maskSecrets: createSecretMasker(secrets) };
+export function replayingStateCreateContext(
+  secrets: RecordedSecretValues,
+  // go-to-k/cdkd#6309: the restored record's custom-resource positions.
+  typedPayloadLeaves?: (string | number)[][],
+  // go-to-k/cdkd#7400: the restored record's own request StackId, which the
+  // record it is rebuilt from carries; absent keeps the legacy value.
+  customResourceStackId?: string
+): CreateContext {
+  return {
+    ...REPLAYING_STATE_CREATE_CONTEXT,
+    maskSecrets: createSecretMasker(secrets),
+    ...(typedPayloadLeaves !== undefined && { typedPayloadLeaves }),
+    ...(customResourceStackId !== undefined && { customResourceStackId }),
+  };
 }
 
 /**
@@ -201,7 +225,7 @@ export function replayingStateCreateContext(secrets: RecordedSecretValues): Crea
  * replay's re-resolved secrets, so without this the plaintext the terminal
  * line masks is persisted one statement later.
  *
- * The in-process caller (`deploy-engine/rollback.ts`'s `rollbackExecutorContext`) routes through
+ * The in-process caller (`deploy-engine/rollback/context.ts`'s `rollbackExecutorContext`) routes through
  * `maskSecretsInEvent`, but that masks with the DEPLOY's `perResourceSecrets`
  * for the resource — a different bag from the one this replay re-resolved from
  * the JOURNAL, which can name a different secret version or a reference the
@@ -351,8 +375,9 @@ export function skipUnaddressableReplay(
     safeMsg`  Rollback: Cannot ${what} ${shownLogicalId(op.logicalId)} (${refusalResourceType(op.resourceType)}) ` +
       `\u2014 its state record has no non-empty string 'physicalId', so cdkd cannot address it in ` +
       `AWS and sent nothing for it. The resource and its state record are left exactly as they ` +
-      `are. Repair the record's 'physicalId' (inspect it with \`cdkd state show\`), then ` +
-      `re-converge it with \`cdkd deploy\`.`
+      `are. Repair the record's 'physicalId' (inspect it with ` +
+      safeMsg`${proseQuoted(cdkdRemedy('cdkd state show'), '`')}), then re-converge it with ` +
+      safeMsg`${proseQuoted(cdkdRemedy('cdkd deploy'), '`')}.`
   );
   recordRollbackSkip(scope, op, UNADDRESSABLE_SKIP_CAUSE);
 }
@@ -473,11 +498,40 @@ function isOwnRemedyError(error: unknown): boolean {
 /**
  * The per-op failure text through the op's masker, except for one of this
  * module's own refusals, which {@link maskedRollbackEventError} explains: a
- * short id needle would otherwise cut into their pasteable commands.
+ * short id needle would otherwise cut into their pasteable commands. Given the
+ * op's `physicalId` (stripped from AWS text before matching), a protection
+ * refusal gets cdkd's own clause after the mask (go-to-k/cdkd#7635).
  */
-export function maskedFailureText(prefix: string, error: unknown, mask: MaskerFn): string {
+export function maskedFailureText(
+  prefix: string,
+  error: unknown,
+  mask: MaskerFn,
+  physicalId?: string
+): string {
   const text = rollbackFailureText(error);
-  return prefix + (isOwnRemedyError(error) ? text : mask(text));
+  if (isOwnRemedyError(error)) return prefix + text;
+  const note = physicalId === undefined ? '' : protectionRefusalNote(error, physicalId);
+  return prefix + mask(text) + note;
+}
+
+/**
+ * An op's `Rollback failed for` line. Only a CREATE's rollback is a delete, so
+ * only it passes its physical id and can carry the deletion-protection clause
+ * (go-to-k/cdkd#7635). `label` prefixes the id (`failed-op `).
+ */
+export function rollbackFailedLine(
+  label: string,
+  op: JournalOpIdentitySource,
+  error: unknown,
+  mask: MaskerFn
+): string {
+  const prefix = `  Rollback failed for ${label}${shownLogicalId(op.logicalId)} (${shownChangeType(op.changeType)}): `;
+  return maskedFailureText(
+    prefix,
+    error,
+    mask,
+    op.changeType === 'CREATE' ? journalOpPhysicalId(op) : undefined
+  );
 }
 
 /** Register an error {@link rollbackFailureText} may render per line. */
@@ -810,7 +864,7 @@ export function rerunRollbackPhrase(
  * being reverted. Recorded as a scope decision on issue #1354.
  *
  * NOT the same call as the rolled-back-CREATE path
- * ({@link prepareCreateRollbackFinalSnapshot}, issue #1358): there the
+ * (`prepareCreateRollbackFinalSnapshot`, issue #1358): there the
  * resource is being deleted under `DeletionPolicy` and a shape cdkd cannot
  * snapshot is REFUSED rather than plain-deleted, because the user is losing
  * a resource that existed before this op — nothing downstream depends on

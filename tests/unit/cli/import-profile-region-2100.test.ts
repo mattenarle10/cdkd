@@ -26,7 +26,7 @@ vi.mock('../../../src/utils/logger.js', () => {
 
 const profile = vi.hoisted(() => ({ region: 'ap-northeast-1' as string | undefined }));
 vi.mock('@aws-sdk/client-sts', () => ({
-  STSClient: vi.fn().mockImplementation(() => ({
+  STSClient: vi.fn(() => ({
     config: {
       region: async (): Promise<string> => {
         if (!profile.region) throw new Error('Region is missing');
@@ -39,6 +39,8 @@ vi.mock('@aws-sdk/client-sts', () => ({
 }));
 
 vi.mock('../../../src/cli/config-loader.js', () => ({
+  // No cdk.json "tags" (go-to-k/cdkd#6909).
+  loadCdkJson: vi.fn(() => null),
   resolveStateBucketWithDefault: vi.fn(async () => 'test-bucket'),
   resolveApp: vi.fn(() => 'cdk-out'),
   resolveUseCdkBootstrapAssets: vi.fn(() => false),
@@ -62,7 +64,7 @@ const cfnSend = vi.hoisted(() =>
 /** The region of the client each CloudFormation call went through. */
 const cfnRegions = vi.hoisted(() => [] as unknown[]);
 vi.mock('../../../src/utils/aws-clients.ts', () => ({
-  AwsClients: vi.fn().mockImplementation((cfg?: { region?: string }) => ({
+  AwsClients: vi.fn((cfg?: { region?: string }) => ({
     get s3() {
       return {};
     },
@@ -114,12 +116,10 @@ const backend = vi.hoisted(() => ({
   getState: vi.fn(),
   saveState: vi.fn(),
   stateExistsOwnedBy: vi.fn(),
-  stackInstanceIdForFirstWrite: vi
-    .fn()
-    .mockResolvedValue('00000000-0000-4000-8000-000000000000'),
+  stackInstanceIdForFirstWrite: vi.fn(async () => '00000000-0000-4000-8000-000000000000'),
 }));
 vi.mock('../../../src/state/s3-state-backend.js', () => ({
-  S3StateBackend: vi.fn().mockImplementation(() => ({
+  S3StateBackend: vi.fn(() => ({
     destroyClient: vi.fn(),
     verifyBucketExists: vi.fn(async () => undefined),
     getState: backend.getState,
@@ -133,7 +133,7 @@ vi.mock('../../../src/state/s3-state-backend.js', () => ({
 
 const releaseLock = vi.hoisted(() => vi.fn(async () => undefined));
 vi.mock('../../../src/state/lock-manager.js', () => ({
-  LockManager: vi.fn().mockImplementation(() => ({
+  LockManager: vi.fn(() => ({
     acquireLock: vi.fn(async () => true),
     getLockInfo: vi.fn(async () => null),
     releaseLock,
@@ -142,7 +142,7 @@ vi.mock('../../../src/state/lock-manager.js', () => ({
 
 const synthesize = vi.hoisted(() => vi.fn());
 vi.mock('../../../src/synthesis/synthesizer.js', () => ({
-  Synthesizer: vi.fn().mockImplementation(() => ({ synthesize })),
+  Synthesizer: vi.fn(() => ({ synthesize })),
   synthesisStatusMessage: (_app: unknown, msg: string) => msg,
 }));
 
@@ -159,7 +159,7 @@ vi.mock('../../../src/provisioning/provider-registry.js', () => {
     })),
   };
   return {
-    ProviderRegistry: vi.fn().mockImplementation(() => ({
+    ProviderRegistry: vi.fn(() => ({
       hasProvider: () => true,
       getProvider: () => provider,
       getProviderFor: () => ({ provider, provisionedBy: 'sdk' }),
@@ -345,5 +345,20 @@ describe('cdkd import runs its providers in the target region (review B2)', () =
     expect(backend.stateExistsOwnedBy).not.toHaveBeenCalled();
     expect(stateRegions('S')).toEqual({ read: ['ap-northeast-1'], written: ['ap-northeast-1'] });
     expect(clientRegions()).toEqual(['ap-northeast-1']);
+  });
+
+  it('--region is accepted, folded and obeyed like AWS_REGION (go-to-k/cdkd#6504)', async () => {
+    // `import` declared no `--region` until #6504, so commander refused the
+    // flag before the handler's fold ever ran. Upper-cased to prove the fold:
+    // the state key, the clients and the env all see the canonical spelling.
+    held.value.set('S', new Set(['us-east-1']));
+    synthesize.mockResolvedValue({ stacks: [envAgnostic('S')] });
+
+    await runImport(['S', '--app', 'x', '--yes', '--region', 'EU-WEST-1']);
+
+    expect(backend.stateExistsOwnedBy).not.toHaveBeenCalled();
+    expect(stateRegions('S')).toEqual({ read: ['eu-west-1'], written: ['eu-west-1'] });
+    expect(clientRegions()).toEqual(['eu-west-1']);
+    expect(process.env['AWS_REGION']).toBe('eu-west-1');
   });
 });

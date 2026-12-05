@@ -4,7 +4,7 @@
  * WHAT THIS CHECKS
  * ----------------
  * `ResourceProvider.update`'s `context` parameter is OPTIONAL
- * (`context?: UpdateContext`, `src/types/resource.ts`), so a provider that
+ * (`context?: UpdateContext`, `src/types/resource/provider.ts`), so a provider that
  * simply does not declare it compiles fine and the argument the deploy engine
  * passes is dropped on the floor — silently, with no type error and no lint.
  * Issue #2301 item 1 put `expectedRegion` on that context and threaded it from
@@ -155,7 +155,7 @@
  *     `class WidgetFactory extends BaseFactory { create() }` — none of which
  *     could be a provider, and the cache appended to a real provider file made
  *     the shipped binary exit 1. (`HostedZoneNameNotFoundError` in
- *     `route53-provider.ts` is the in-tree instance; it extends
+ *     `route53/shared.ts` is the in-tree instance; it extends
  *     `ProvisioningError`, not `Error` — no class under `providers/` extends
  *     `Error` directly.)
  *
@@ -198,10 +198,12 @@
  */
 
 import { readdirSync, readFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import ts from 'typescript-v6';
+
+import { companionFiles } from './provider-companion-files.ts';
 
 const SCRIPT_DIR = fileURLToPath(new URL('.', import.meta.url));
 const REPO_ROOT = resolve(SCRIPT_DIR, '..');
@@ -601,6 +603,30 @@ export function analyzeSource(
   return { classes, refusals };
 }
 
+/**
+ * Every `.ts` / `.mts` / `.cts` file (not `.d.ts`, not `.test.ts`) under a
+ * module split's sibling directory, recursively, sorted by path.
+ */
+function moduleSiblingFiles(root: string): string[] {
+  const out: string[] = [];
+  const walk = (dir: string): void => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) walk(path);
+      else if (
+        entry.isFile() &&
+        /\.(?:ts|mts|cts)$/.test(entry.name) &&
+        !entry.name.endsWith('.d.ts') &&
+        !entry.name.endsWith('.test.ts')
+      ) {
+        out.push(path);
+      }
+    }
+  };
+  walk(root);
+  return out.sort();
+}
+
 export function buildReport(providersDir: string): Report {
   const entries = readdirSync(providersDir, { withFileTypes: true });
   // `.mts` / `.cts` too: a `.ts`-only filter SKIPPED such a file outright, so a
@@ -615,8 +641,27 @@ export function buildReport(providersDir: string): Report {
   // The scan is deliberately NOT recursive, so a provider added under a
   // subdirectory would be invisible and the run would exit 0 (found in review).
   // Refusing the subdirectory makes that fail CLOSED: either flatten the file
-  // back, or teach this checker to walk.
+  // back, or teach this checker to walk. A provider's COMPANION directory
+  // (`<stem>/` beside `<stem>-provider.ts`, scripts/provider-companion-files.ts)
+  // is walked instead: its files are scanned like any other. So is a MODULE
+  // split's sibling directory (`<stem>/` beside a non-provider `<stem>.ts`,
+  // e.g. deletion-protection-compensation/, #5835): a provider written there
+  // is scanned, not refused, and a subdirectory with no sibling entry file is
+  // still refused.
+  const companions = new Set<string>();
+  for (const file of files) {
+    for (const companion of companionFiles(join(providersDir, file))) {
+      companions.add(relative(providersDir, companion).split(sep).join('/'));
+    }
+    const stem = file.replace(/\.(?:ts|mts|cts)$/, '');
+    if (!stem.endsWith('-provider') && entries.some((e) => e.isDirectory() && e.name === stem)) {
+      for (const moved of moduleSiblingFiles(join(providersDir, stem))) {
+        companions.add(relative(providersDir, moved).split(sep).join('/'));
+      }
+    }
+  }
   for (const entry of entries.filter((e) => e.isDirectory())) {
+    if ([...companions].some((c) => c.startsWith(`${entry.name}/`))) continue;
     refusals.push({
       file: `${entry.name}/`,
       name: '<directory>',
@@ -624,6 +669,7 @@ export function buildReport(providersDir: string): Report {
         'the provider scan is not recursive, so every provider under this subdirectory would be invisible',
     });
   }
+  files.push(...companions);
   for (const file of files) {
     const filePath = join(providersDir, file);
     const text = readFileSync(filePath, 'utf8');

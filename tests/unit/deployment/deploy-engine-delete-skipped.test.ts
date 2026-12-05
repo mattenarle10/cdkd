@@ -49,7 +49,7 @@ vi.mock('p-limit', () => ({
 }));
 
 vi.mock('../../../src/deployment/intrinsic-function-resolver.js', () => ({
-  IntrinsicFunctionResolver: vi.fn().mockImplementation(() => ({
+  IntrinsicFunctionResolver: vi.fn(() => ({
     getPhysicalIdFallbackCount: vi.fn().mockReturnValue(0),
     resetPhysicalIdFallbackCount: vi.fn(),
     resolve: vi.fn().mockImplementation((value: unknown) => Promise.resolve(value)),
@@ -155,12 +155,14 @@ describe('DeployEngine — a provider-reported delete skip (#1762)', () => {
   let createFailures: Error[];
   /** The record's `attributes` (issue #4157 sets distinctive ones). */
   let recordAttributes: Record<string, unknown>;
+  let recordDrops: string[] | undefined;
 
   beforeEach(() => {
     vi.clearAllMocks();
     events = [];
     createFailures = [];
     recordAttributes = {};
+    recordDrops = undefined;
     provider = {
       create: vi.fn().mockImplementation(async () => {
         const failure = createFailures.shift();
@@ -243,6 +245,7 @@ describe('DeployEngine — a provider-reported delete skip (#1762)', () => {
         resourceType: TYPE,
         properties: { Name: 'a|b' },
         attributes: recordAttributes,
+        ...(recordDrops !== undefined && { acceptedCreateOnlyDrops: recordDrops }),
         dependencies: [],
         provisionedBy: 'sdk',
       },
@@ -551,6 +554,8 @@ describe('DeployEngine — a provider-reported delete skip (#1762)', () => {
 
     beforeEach(() => {
       recordAttributes = { ...RECORDED };
+      // go-to-k/cdkd#6104: the record's accepted drops ride beside it.
+      recordDrops = ['SnapshotIdentifier'];
       // The replacement's own attributes differ, so a site handing the NEW
       // record's attributes to the OLD resource's delete is caught.
       (provider.create as ReturnType<typeof vi.fn>).mockImplementation(async () => {
@@ -563,6 +568,7 @@ describe('DeployEngine — a provider-reported delete skip (#1762)', () => {
     it('template-DELETE branch', async () => {
       await invokeTemplateDelete(makeEngine(), freshCounts());
       expect(deleteContext()['recordedAttributes']).toEqual(RECORDED);
+      expect(deleteContext()['recordedCreateOnlyDrops']).toEqual(['SnapshotIdentifier']);
     });
 
     it('UPDATE-not-supported replacement', async () => {
@@ -571,11 +577,13 @@ describe('DeployEngine — a provider-reported delete skip (#1762)', () => {
       );
       await invokeReplacingUpdate(makeEngine({ replace: true }), { requiresReplacement: false });
       expect(deleteContext()['recordedAttributes']).toEqual(RECORDED);
+      expect(deleteContext()['recordedCreateOnlyDrops']).toEqual(['SnapshotIdentifier']);
     });
 
     it('create-first cleanup', async () => {
       await invokeReplacingUpdate(makeEngine(), { requiresReplacement: true });
       expect(deleteContext()['recordedAttributes']).toEqual(RECORDED);
+      expect(deleteContext()['recordedCreateOnlyDrops']).toEqual(['SnapshotIdentifier']);
     });
 
     it('--recreate-via-cc-api', async () => {
@@ -583,6 +591,7 @@ describe('DeployEngine — a provider-reported delete skip (#1762)', () => {
         requiresReplacement: false,
       });
       expect(deleteContext()['recordedAttributes']).toEqual(RECORDED);
+      expect(deleteContext()['recordedCreateOnlyDrops']).toEqual(['SnapshotIdentifier']);
     });
 
     it('--replace delete-first fallback', async () => {
@@ -594,7 +603,66 @@ describe('DeployEngine — a provider-reported delete skip (#1762)', () => {
       ];
       await invokeReplacingUpdate(makeEngine({ replace: true }), { requiresReplacement: true });
       expect(deleteContext()['recordedAttributes']).toEqual(RECORDED);
+      expect(deleteContext()['recordedCreateOnlyDrops']).toEqual(['SnapshotIdentifier']);
       // Reached through the collision: the create-first ran, then the re-create.
+      expect(provider.create).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  // go-to-k/cdkd#6770: only a same-name re-create's delete-first tells the
+  // provider the stack's own holders (an instance profile, a group
+  // membership) still hold the old copy; every other delete site leaves it
+  // absent, so a role or group delete refuses an out-of-stack holder there.
+  describe('stackHoldersStillAttached on every delete site (#6770)', () => {
+    function holdersFlag(): unknown {
+      const del = provider.delete as ReturnType<typeof vi.fn>;
+      expect(del).toHaveBeenCalledTimes(1);
+      expect(del.mock.calls[0]?.[1]).toBe('api1|Query|field');
+      return (del.mock.calls[0]?.[4] as Record<string, unknown>)['stackHoldersStillAttached'];
+    }
+
+    beforeEach(() => {
+      (provider.create as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+        const failure = createFailures.shift();
+        if (failure) throw failure;
+        return { physicalId: 'new-pid', attributes: {} };
+      });
+    });
+
+    it('template-DELETE branch: absent', async () => {
+      await invokeTemplateDelete(makeEngine(), freshCounts());
+      expect(holdersFlag()).toBeUndefined();
+    });
+
+    it('create-first cleanup: absent', async () => {
+      await invokeReplacingUpdate(makeEngine(), { requiresReplacement: true });
+      expect(holdersFlag()).toBeUndefined();
+    });
+
+    it('UPDATE-not-supported replacement (delete-first): set', async () => {
+      (provider.update as ReturnType<typeof vi.fn>).mockRejectedValue(
+        new ResourceUpdateNotSupportedError(TYPE, 'MyResource', 'no update API')
+      );
+      await invokeReplacingUpdate(makeEngine({ replace: true }), { requiresReplacement: false });
+      expect(holdersFlag()).toBe(true);
+    });
+
+    it('--recreate-via-cc-api (delete-first): set', async () => {
+      await invokeReplacingUpdate(makeEngine({ recreateViaCcApi: true }), {
+        requiresReplacement: false,
+      });
+      expect(holdersFlag()).toBe(true);
+    });
+
+    it('--replace delete-first fallback: set', async () => {
+      createFailures = [
+        ccAlreadyExistsError(
+          `CREATE failed for MyResource: Resource of type '${TYPE}' with identifier ` +
+            `'api1|Query|field' already exists.`
+        ),
+      ];
+      await invokeReplacingUpdate(makeEngine({ replace: true }), { requiresReplacement: true });
+      expect(holdersFlag()).toBe(true);
       expect(provider.create).toHaveBeenCalledTimes(2);
     });
   });

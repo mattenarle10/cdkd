@@ -9,7 +9,12 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vite-plus/test';
 import { DeployEngine } from '../../../src/deployment/deploy-engine.js';
 import { getLogger } from '../../../src/utils/logger.js';
-import { DEFAULT_TIMING, GeneratedNameGuard } from '../../../src/deployment/generated-name-guard.js';
+import { buildProgram } from '../../../src/cli/program.js';
+import {
+  setPasteableRunFlags,
+  setPasteableVerbFlags,
+} from '../../../src/utils/pasteable-run-context.js';
+import { DEFAULT_TIMING, GeneratedNameGuard, GeneratedNameMismatchError } from '../../../src/deployment/generated-name-guard.js';
 import {
   InterruptedWaitError,
   isInterruptedWaitError,
@@ -21,6 +26,8 @@ import {
   withStackScope,
 } from '../../../src/provisioning/resource-name.js';
 import type { ResourceChange, ResourceState, StackState } from '../../../src/types/state.js';
+import { licensedNameHolder } from '../../../src/provisioning/licensed-name-holder.js';
+import { guardedReplacementCreate } from '../../../src/deployment/deploy-engine/create.js';
 
 vi.mock('../../../src/utils/aws-clients.js', async (importOriginal) =>
   (await import('./_inert-cloudformation-client.js')).withInertCloudFormationClient(importOriginal)
@@ -38,7 +45,7 @@ vi.mock('../../../src/utils/logger.js', () => {
 });
 
 vi.mock('../../../src/deployment/intrinsic-function-resolver.js', () => ({
-  IntrinsicFunctionResolver: vi.fn().mockImplementation(() => ({
+  IntrinsicFunctionResolver: vi.fn(() => ({
     getPhysicalIdFallbackCount: vi.fn().mockReturnValue(0),
     resetPhysicalIdFallbackCount: vi.fn(),
     resolve: vi.fn().mockImplementation((props: unknown) => Promise.resolve(props)),
@@ -111,6 +118,8 @@ describe('the generated-name guard through the deploy engine (go-to-k/cdkd#4705)
   }) {
     const levels = opts.levels ?? [['Q1'], ['Q2'], ['Q3']];
     const ids = levels.flat();
+    // go-to-k/cdkd#6655: the holder each create ran licensed to take back.
+    const licenses: Record<string, string | undefined> = {};
     const provider = {
       generatedCreateName: vi.fn((_t: string, logicalId: string) => `${STACK}-${logicalId}`),
       lookupNames: vi.fn(async (_t: string, names: readonly string[]) => {
@@ -120,6 +129,7 @@ describe('the generated-name guard through the deploy engine (go-to-k/cdkd#4705)
       }),
       create: vi.fn(async (logicalId: string) => {
         events.push(`create:${logicalId}`);
+        licenses[logicalId] = licensedNameHolder();
         const fails = opts.createFails?.[logicalId];
         if (fails) throw fails;
         return { physicalId: urlOf(`${STACK}-${logicalId}`), attributes: {} };
@@ -212,8 +222,50 @@ describe('the generated-name guard through the deploy engine (go-to-k/cdkd#4705)
         .filter(([, e]) => e.base.startsWith('adopt-by-name:'))
         .map(([id]) => id)
         .sort();
-    return { engine, provider, stateBackend, adoptIntents, diffCalculator };
+    return { engine, provider, stateBackend, adoptIntents, diffCalculator, licenses };
   }
+
+  it('go-to-k/cdkd#6655: a create runs licensed to take back exactly the holder the guard licensed, and nothing else', async () => {
+    const kept = [{ logicalId: 'Q2', resourceType: QUEUE, physicalId: urlOf('App-Q2') }];
+    const { engine, licenses } = buildEngine({
+      records: {},
+      holders: { 'App-Q2': urlOf('App-Q2') },
+      retained: kept,
+    });
+    await engine.deploy(STACK, template);
+    expect(licenses).toEqual({ Q1: undefined, Q2: urlOf('App-Q2'), Q3: undefined });
+    // Outside the create, nothing is licensed.
+    expect(licensedNameHolder()).toBeUndefined();
+  });
+
+  it('go-to-k/cdkd#6655: a replacement create runs licensed to take back the licensed holder only', async () => {
+    const guardOf = (verdict: unknown) => ({
+      candidate: vi.fn(() => ({ name: 'App-Q2', property: 'QueueName' })),
+      admit: vi.fn(async () => verdict),
+      noteSent: vi.fn(),
+      noteFailed: vi.fn(),
+      noteReturned: vi.fn(),
+    });
+    const input = {
+      logicalId: 'Q2',
+      resourceType: QUEUE,
+      stackName: STACK,
+      createdVia: 'sdk' as const,
+      resolvedProps: {},
+    };
+    const engineWith = (verdict: unknown) =>
+      ({ generatedNameGuard: guardOf(verdict), logger: getLogger() }) as never;
+    await expect(
+      guardedReplacementCreate(
+        engineWith({ kind: 'licensed', holder: urlOf('App-Q2'), via: 'ledger' }),
+        input,
+        async () => licensedNameHolder()
+      )
+    ).resolves.toBe(urlOf('App-Q2'));
+    await expect(
+      guardedReplacementCreate(engineWith({ kind: 'free' }), input, async () => licensedNameHolder())
+    ).resolves.toBeUndefined();
+  });
 
   it('looks every planned name up in ONE call before the first create, and records them before any create', async () => {
     const { engine, provider } = buildEngine({});
@@ -248,6 +300,45 @@ describe('the generated-name guard through the deploy engine (go-to-k/cdkd#4705)
     expect(all).toMatch(
       /cdkd import App --resource 'Q1=https:\/\/sqs\.us-east-1\.amazonaws\.com\/123456789012\/App-Q1' --profile dev --state-bucket my-bucket --state-prefix team-a/
     );
+  });
+
+  it("go-to-k/cdkd#6262: the held-name refusals' adopt prose and command carry the run's --aws-emulator", async () => {
+    buildProgram();
+    const refusal = async (ownIntent?: 'abandoned'): Promise<string> => {
+      const { engine } = buildEngine({ holders: { 'App-Q1': urlOf('App-Q1') } });
+      const admit =
+        ownIntent === undefined
+          ? undefined
+          : vi
+              .spyOn(GeneratedNameGuard.prototype, 'admit')
+              .mockResolvedValue({ kind: 'held', holder: urlOf('App-Q1'), ownIntent });
+      try {
+        const error = await engine.deploy(STACK, template).catch((e: unknown) => e);
+        const text: string[] = [];
+        for (let e: unknown = error; e instanceof Error && text.length < 6; e = (e as { cause?: unknown }).cause) {
+          text.push(e.message);
+        }
+        return text.join('\n');
+      } finally {
+        admit?.mockRestore();
+      }
+    };
+    const WITH = '--aws-emulator=https://127.0.0.1:4599';
+    try {
+      for (const ownIntent of [undefined, 'abandoned'] as const) {
+        setPasteableRunFlags({});
+        const plain = await refusal(ownIntent);
+        setPasteableRunFlags({ awsEmulator: 'https://127.0.0.1:4599' });
+        const emulated = await refusal(ownIntent);
+        expect(plain).toMatch(/adopt it with cdkd import App --resource 'Q1=[^']+' and re-run/);
+        expect(emulated).toMatch(
+          new RegExp(`adopt it with cdkd import App --resource 'Q1=[^']+' ${WITH} and re-run`)
+        );
+      }
+    } finally {
+      setPasteableRunFlags({});
+      setPasteableVerbFlags(undefined);
+    }
   });
 
   it.each([
@@ -431,7 +522,10 @@ describe('the generated-name guard through the deploy engine (go-to-k/cdkd#4705)
       ],
     });
     await expect(viaHistory.engine.deploy(STACK, template)).rejects.toThrow(/Q2/);
-    expect(viaHistory.stateBackend.earlierStateResources).not.toHaveBeenCalled();
+    expect(viaHistory.provider.create.mock.calls.map((c) => c[0])).not.toContain('Q2');
+    // Read once, for the first deploy's warning only (#5760): it licenses
+    // nothing, so the holder is still refused above.
+    expect(viaHistory.stateBackend.earlierStateResources).toHaveBeenCalledTimes(1);
   });
 
   it('a lookup that FAILS refuses every create it was asked about: nothing is created (fail closed)', async () => {
@@ -710,6 +804,27 @@ describe('the generated-name guard through the deploy engine (go-to-k/cdkd#4705)
       }
     });
 
+    it('#6100: a name mismatch refuses as a cdkd defect to report, never "re-run once the check can succeed"', async () => {
+      const levels = [['Q1']];
+      const { engine, provider } = buildEngine({ levels });
+      const admit = vi
+        .spyOn(GeneratedNameGuard.prototype, 'admit')
+        .mockResolvedValue({ kind: 'failed', error: new GeneratedNameMismatchError('gen-Q1', 'gen-Q1.fifo') });
+      try {
+        const error = await engine.deploy(STACK, templateOf(levels)).catch((e: unknown) => e);
+        expect(provider.create).not.toHaveBeenCalled();
+        const chain: Error[] = [];
+        for (let e: unknown = error; e instanceof Error && chain.length < 6; e = (e as { cause?: unknown }).cause) chain.push(e);
+        const refusal = chain.find((e) => (e as { code?: unknown }).code === 'GENERATED_NAME_HELD');
+        expect(refusal?.message).toContain('cdkd internal error');
+        expect(refusal?.message).toContain('gen-Q1.fifo');
+        expect(refusal?.message).toContain('Please report this');
+        expect(refusal?.message).not.toContain('Re-run the deploy');
+      } finally {
+        admit.mockRestore();
+      }
+    });
+
     it('G-6: when the overlap window fails too, the overlapped gate\'s refusal is the error reported', async () => {
       const refused = buildEngine({
         stateGate: async () => {
@@ -731,16 +846,18 @@ describe('the generated-name guard through the deploy engine (go-to-k/cdkd#4705)
       await engine.deploy(STACK, templateOf(levels));
       // One lookup; the ledger read once; two ledger writes (the intent, and
       // the success cleanup run beside the post-save writes); no evidence
-      // read (nothing held), no history, no re-read. retained.json is read
-      // ONCE, beside the diff: a first deploy says what an earlier lifetime
-      // kept (go-to-k/cdkd#5064), and the guard would share that read.
+      // read (nothing held), no re-read. retained.json is read ONCE, beside
+      // the diff: a first deploy says what an earlier lifetime kept
+      // (go-to-k/cdkd#5064), and the guard would share that read. Absent, the
+      // warning reads the prefix's history once instead (#5760): the earlier
+      // versions, and the event index (no runs here, so no run read).
       expect(provider.lookupNames).toHaveBeenCalledTimes(1);
       expect(stateBackend.loadCreateTokenLedger).toHaveBeenCalledTimes(1);
       expect(stateBackend.saveCreateTokenLedger).toHaveBeenCalledTimes(2);
       expect(stateBackend.loadRetainedRecord).toHaveBeenCalledTimes(1);
       expect(stateBackend.saveRetainedResources).not.toHaveBeenCalled();
-      expect(stateBackend.earlierStateResources).not.toHaveBeenCalled();
-      expect(stateBackend.getRawObject).not.toHaveBeenCalled();
+      expect(stateBackend.earlierStateResources).toHaveBeenCalledTimes(1);
+      expect(stateBackend.getRawObject).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -828,7 +945,27 @@ describe('the generated-name guard through the deploy engine (go-to-k/cdkd#4705)
         .slice(before)
         .filter((w) => w.includes('kept 1 resource(s)'));
       expect(notes).toHaveLength(1);
-      expect(notes[0]).toContain("adopt it with 'cdkd import'");
+      expect(notes[0]).toContain("adopt it with: cdkd import");
+    });
+
+    it("under --aws-emulator the kept-resource import remedy carries the run's flag (go-to-k/cdkd#6245)", async () => {
+      buildProgram();
+      setPasteableRunFlags({ awsEmulator: 'https://127.0.0.1:9493' });
+      try {
+        const kept = { logicalId: 'KeptRole', resourceType: 'AWS::IAM::Role', physicalId: 'App-KeptRole' };
+        const { engine, provider } = buildEngine({ retained: [kept] });
+        deriving(provider);
+        const before = warned().length;
+        await engine.deploy(STACK, template);
+        const notes = warned()
+          .slice(before)
+          .filter((w) => w.includes('kept 1 resource(s)'));
+        expect(notes).toHaveLength(1);
+        expect(notes[0]).toMatch(/adopt it with: cdkd import --aws-emulator=https:\/\/127\.0\.0\.1:9493$/);
+      } finally {
+        setPasteableRunFlags({});
+        setPasteableVerbFlags(undefined);
+      }
     });
 
     it('names cdkd import for a kept resource of a type no create adopts (an IAM role)', async () => {
@@ -841,7 +978,59 @@ describe('the generated-name guard through the deploy engine (go-to-k/cdkd#4705)
         .slice(before)
         .filter((w) => w.includes('kept 1 resource(s)'));
       expect(notes).toHaveLength(1);
-      expect(notes[0]).toContain("adopt it with 'cdkd import'");
+      expect(notes[0]).toContain("adopt it with: cdkd import");
+    });
+
+    it('with no retained.json (an older destroy), warns from what the earlier records kept (#5760)', async () => {
+      // Two earlier versions name the same kept queue: one resource, said once.
+      const keptQ1 = { resourceType: QUEUE, physicalId: urlOf('App-Q1'), deletionPolicy: 'Retain' };
+      const { engine, provider, stateBackend } = buildEngine({
+        earlierRecords: [
+          { resources: { Q1: keptQ1, Q2: { resourceType: QUEUE, physicalId: urlOf('App-Q2') } }, writtenAt: 2 },
+          { resources: { Q1: keptQ1 }, writtenAt: 1 },
+        ],
+      });
+      deriving(provider);
+      const before = warned().length;
+      await engine.deploy(STACK, template);
+      expect(stateBackend.loadRetainedRecord).toHaveBeenCalledTimes(1);
+      expect(stateBackend.earlierStateResources).toHaveBeenCalledTimes(1);
+      // Still not taken back: the new lifetime creates all three.
+      expect(provider.create.mock.calls.map((c) => c[0])).toEqual(['Q1', 'Q2', 'Q3']);
+      const notes = warned()
+        .slice(before)
+        .filter((w) => w.includes('resource(s) here'));
+      expect(notes).toHaveLength(1);
+      expect(notes[0]).toContain('kept 1 resource(s)');
+      expect(notes[0]).toContain("adopt it with: cdkd import");
+    });
+
+    it('an empty retained.json (this cdkd kept nothing) reads no history and warns nothing (#5760)', async () => {
+      const { engine, provider, stateBackend } = buildEngine({
+        retained: [],
+        earlierRecords: [
+          { resources: { Q1: { resourceType: QUEUE, physicalId: urlOf('App-Q1'), deletionPolicy: 'Retain' } } },
+        ],
+      });
+      deriving(provider);
+      const before = warned().length;
+      await engine.deploy(STACK, template);
+      expect(stateBackend.earlierStateResources).not.toHaveBeenCalled();
+      expect(warned().slice(before).filter((w) => w.includes('resource(s) here'))).toEqual([]);
+    });
+
+    it('an unreadable history warns nothing and does not fail the first deploy (#5760)', async () => {
+      const { engine, provider, stateBackend } = buildEngine({});
+      // A synchronous throw escapes `loadKeptForWarning`'s per-source catches:
+      // the warning's own outer catch is what keeps the deploy going.
+      stateBackend.earlierStateResources.mockImplementation(() => {
+        throw new Error('AccessDenied: ListObjectVersions');
+      });
+      deriving(provider);
+      const before = warned().length;
+      await engine.deploy(STACK, template);
+      expect(provider.create).toHaveBeenCalledTimes(3);
+      expect(warned().slice(before).some((w) => w.includes('resource(s) here'))).toBe(false);
     });
 
     it('warns about nothing kept: an empty record, or a stack that has one', async () => {

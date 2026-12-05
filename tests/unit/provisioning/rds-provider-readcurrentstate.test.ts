@@ -12,7 +12,7 @@ vi.mock('@aws-sdk/client-rds', async (importOriginal) => {
   const orig = (await importOriginal()) as Record<string, unknown>;
   return {
     ...orig,
-    RDSClient: vi.fn().mockImplementation(() => ({
+    RDSClient: vi.fn(() => ({
       send: mockSend,
       config: { region: () => Promise.resolve('us-east-1') },
     })),
@@ -25,7 +25,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -72,6 +72,8 @@ describe('RDSProvider.readCurrentState', () => {
     expect(mockSend.mock.calls[0]?.[0]).toBeInstanceOf(DescribeDBInstancesCommand);
     expect(result).toEqual({
       DBInstanceIdentifier: 'my-instance',
+      // go-to-k/cdkd#5639 / #5640: always a list, empty with no role.
+      AssociatedRoles: [],
       DBInstanceClass: 'db.t3.micro',
       Engine: 'aurora-postgresql',
       DBClusterIdentifier: 'my-cluster',
@@ -112,6 +114,8 @@ describe('RDSProvider.readCurrentState', () => {
 
     expect(result).toEqual({
       DBInstanceIdentifier: 'my-instance',
+      // go-to-k/cdkd#5639 / #5640: always a list, empty with no role.
+      AssociatedRoles: [],
       DBInstanceClass: 'db.t3.micro',
       Engine: 'postgres',
       AllocatedStorage: 20,
@@ -203,6 +207,8 @@ describe('RDSProvider.readCurrentState', () => {
     expect(mockSend.mock.calls[0]?.[0]).toBeInstanceOf(DescribeDBClustersCommand);
     expect(result).toEqual({
       DBClusterIdentifier: 'my-cluster',
+      // go-to-k/cdkd#5639 / #5640: always a list, empty with no role.
+      AssociatedRoles: [],
       Engine: 'aurora-postgresql',
       EngineVersion: '15.3',
       MasterUsername: 'admin',
@@ -253,6 +259,8 @@ describe('RDSProvider.readCurrentState', () => {
 
     expect(result).toEqual({
       DBInstanceIdentifier: 'my-instance',
+      // go-to-k/cdkd#5639 / #5640: always a list, empty with no role.
+      AssociatedRoles: [],
       DBInstanceClass: 'db.t3.micro',
       Engine: 'postgres',
       KmsKeyId: 'arn:aws:kms:us-east-1:123:key/storage',

@@ -10,7 +10,7 @@ vi.mock('@aws-sdk/client-appsync', async () => {
   );
   return {
     ...actual,
-    AppSyncClient: vi.fn().mockImplementation(() => ({
+    AppSyncClient: vi.fn(() => ({
       send: mockSend,
       config: { region: () => Promise.resolve('us-east-1') },
     })),
@@ -23,7 +23,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: warnSpy,
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -281,8 +281,24 @@ describe('AppSync GraphQLApi config properties (#609)', () => {
       });
     });
 
+    it('warns instead of silently no-op-ing when MergedApiExecutionRoleArn is removed', async () => {
+      mockSend.mockResolvedValueOnce({});
+
+      await provider.update('L', 'api-1', TYPE, base, {
+        ...base,
+        MergedApiExecutionRoleArn: 'arn:aws:iam::1:role/Merged',
+      });
+
+      const warned = warnSpy.mock.calls.map((c) => String(c[0])).join('\n');
+      expect(warned).toContain('cannot clear MergedApiExecutionRoleArn');
+      const cmd = mockSend.mock.calls[0]?.[0];
+      expect(cmd?.input?.mergedApiExecutionRoleArn).toBeUndefined();
+    });
+
+    // go-to-k/cdkd#7538, measured: `UpdateGraphqlApi` resets every member it
+    // omits, so leaving a removed block off IS the clear (CloudFormation's end
+    // state for EnhancedMetricsConfig), with no "cannot clear" warning.
     it.each([
-      ['MergedApiExecutionRoleArn', 'arn:aws:iam::1:role/Merged', 'mergedApiExecutionRoleArn'],
       [
         'UserPoolConfig',
         { UserPoolId: 'us-east-1_abc', AwsRegion: 'us-east-1', DefaultAction: 'ALLOW' },
@@ -299,7 +315,7 @@ describe('AppSync GraphQLApi config properties (#609)', () => {
         { ResolverLevelMetricsBehavior: 'PER_RESOLVER_METRICS' },
         'enhancedMetricsConfig',
       ],
-    ])('warns instead of silently no-op-ing when %s is removed (no AWS reset sentinel)', async (
+    ])('clears a removed %s by leaving it off the call, without a warning', async (
       property,
       value,
       sdkMember
@@ -308,11 +324,11 @@ describe('AppSync GraphQLApi config properties (#609)', () => {
 
       await provider.update('L', 'api-1', TYPE, base, { ...base, [property]: value });
 
-      const warned = warnSpy.mock.calls.map((c) => String(c[0])).join('\n');
-      expect(warned).toContain(`cannot clear ${property}`);
-      // ...and the input must not carry a half-built block for it.
+      expect(mockSend).toHaveBeenCalledTimes(1);
       const cmd = mockSend.mock.calls[0]?.[0];
+      expect(cmd).toBeInstanceOf(UpdateGraphqlApiCommand);
       expect(cmd?.input?.[sdkMember]).toBeUndefined();
+      expect(warnSpy).not.toHaveBeenCalled();
     });
 
     it('skips UpdateGraphqlApi entirely when no config member diffs', async () => {
@@ -634,24 +650,16 @@ describe('AppSync GraphQLApi config properties (#609)', () => {
       ).rejects.toBeInstanceOf(ProvisioningError);
     });
 
-    it('warns rather than failing the drift read when the env-var read is denied', async () => {
+    it('fails the drift read when the env-var read is denied', async () => {
+      // go-to-k/cdkd#6759: a failed sub-read rejects instead of warning and dropping the key.
       mockSend
         .mockResolvedValueOnce({
           graphqlApi: { name: 'MyApi', authenticationType: 'API_KEY', xrayEnabled: false },
         })
         .mockRejectedValueOnce(new Error('AccessDeniedException'));
 
-      const state = (await provider.readCurrentState!('api-1', 'L', TYPE)) as Record<
-        string,
-        unknown
-      >;
-
-      expect(state['Name']).toBe('MyApi');
-      expect(state).not.toHaveProperty('EnvironmentVariables');
-      // WARN, not debug: a silenced failure makes this read asymmetric with the
-      // recorded baseline and manufactures a phantom removal.
-      expect(warnSpy.mock.calls.map((c) => String(c[0])).join('\n')).toContain(
-        'environment variables'
+      await expect(provider.readCurrentState!('api-1', 'L', TYPE)).rejects.toThrow(
+        'AccessDeniedException'
       );
     });
   });

@@ -54,19 +54,29 @@ If the attribute is still missing, cdkd substitutes the resource's physical
 ID. That guess can be wrong, and what happens next depends on the attribute's
 name:
 
-| Attribute name | The guess | Result |
+| Attribute | The guess | Result |
 | --- | --- | --- |
 | Ends in `Arn` | Is not `arn:`-shaped | The deploy fails |
 | Ends in `Url` | Is not an http(s) URL | The deploy fails |
+| Defined by CloudFormation for the type, on a resource cdkd's SDK provider created, and not the resource's own identifier or ARN | Any value | The deploy fails |
 | Anything else | Any value | A warning; the deploy continues |
 
 A failure names the resource and the attribute and carries an issue link. The
 warning reads
 `Unknown attribute X for resource type Y, returning physical ID`.
 
+An attribute CloudFormation defines for the type (a read-only attribute of its
+schema) fails rather than warns: measured against CloudFormation, the physical
+ID was the wrong value for almost every such attribute. The few whose value
+really is the physical ID are still served: the resource's own identifier
+(such as a secret's `Id`), its own ARN when the physical ID is that ARN, and a
+few measured ones such as an EFS mount target's `Id`. A resource provisioned
+through Cloud Control keeps the warning, since cdkd records every attribute
+Cloud Control reports. The [SDK attribute coverage matrix](_generated/sdk-attr-coverage.md)
+lists most of the attributes cdkd cannot answer yet.
+
 Other attribute names only warn because cdkd cannot tell a wrong value from a
-right one by its shape. An alias or an endpoint looks like a plain name, so
-failing there would break correct deploys.
+right one by its shape.
 
 A summary line counts the guesses, once per distinct place and per stack. A
 nested stack counts its own.
@@ -82,7 +92,7 @@ value for it and exports nothing, and the deploy exits `0`.
 
 With `--strict-getatt`, every substituted physical ID is an error, whatever
 the attribute's name. That includes a substitute that happens to look like an
-ARN for an attribute ending in `Arn`.
+ARN for an attribute ending in `Arn` or `ARN`.
 
 An Output that cannot be resolved also fails the deploy. Without the flag it
 would break other stacks' `Fn::ImportValue` with "export not found" long after
@@ -106,13 +116,18 @@ physical ID for them:
   and `AvailabilityZone`;
 - a VPC's `DefaultSecurityGroup`;
 - a CloudFront distribution's `DomainName`;
-- a security group's `VpcId`.
+- a security group's `VpcId`;
+- a subnet's `Ipv6CidrBlocks`, `NetworkAclAssociationId`,
+  `BlockPublicAccessStates`, `OutpostArn`, `AvailabilityZone`,
+  `AvailabilityZoneId`, `CidrBlock` and `VpcId`.
 
 When AWS has not assigned the value yet, as for an instance still `pending`
-under `--no-wait`, or when the read fails, cdkd refuses to resolve the
+under `--no-wait`, when it reports no value, as for the `OutpostArn` of a
+subnet not on an Outpost, or when the read fails, cdkd refuses to resolve the
 reference. The message names the resource, the attribute, what cdkd observed
 and the remedy. [`cdkd deploy`](cli-deploy.md) describes the effect under
-`--no-wait`.
+`--no-wait`. A subnet with no IPv6 block is not such a case: its
+`Ipv6CidrBlocks` resolves to `[]`, as in CloudFormation.
 
 An RDS `DBProxy` or `DBProxyEndpoint` `VpcId` that is missing from the state
 record is refused the same way.
@@ -123,8 +138,11 @@ not exist warns and keeps its `${...}` text.
 
 ## `--allow-unaddressed` (deploy)
 
-A deploy in which no resource failed can still leave a resource alive in AWS
-that cdkd was responsible for. That outcome exits `2`, as `cdkd destroy` does
+A deploy that applied the template can still leave a resource alive in AWS
+that cdkd was responsible for: a delete it skipped, or a resource removed from
+the template that its cleanup phase kept: a delete AWS refused, an interrupted
+one, one past its `--resource-timeout`, or one the interrupted cleanup never
+reached. That outcome exits `2`, as `cdkd destroy` does
 for the same case. `--allow-unaddressed` makes it exit `0`.
 
 ```bash
@@ -287,8 +305,11 @@ level to have cdkd ask.
 
 `destructive` uses the same classification as
 [`cdkd diff --fail-on=destructive`](cli-diff.md), and counts a
-`--recreate-via-*` target as a replacement. It lists the affected resources
-before the question:
+`--recreate-via-*` target as a replacement. It also counts an old resource an
+earlier deploy replaced and kept in state, which the deploy deletes even when
+nothing else changed (`any-change` asks about it too, in the same question as
+an Outputs change). It lists the affected
+resources before the question:
 
 ```console
 $ cdkd deploy --require-approval=destructive
@@ -301,7 +322,7 @@ The output:
 Destructive changes:
   MyStack: AWS::DynamoDB::Table MyTable MyTable794EDED1 will be orphaned
 
-Stack MyStack: 0 to create, 1 to update, 1 to delete.
+Stack MyStack: 0 to create, 1 to update, 0 to delete, 1 to orphan.
 Stack includes destructive updates and "--require-approval" is set to 'destructive'.
 Do you wish to deploy these changes? (y/n)
 ```
@@ -355,8 +376,11 @@ and property without the value.
 - **A nested stack** asks for its own changes when the parent reaches it. For
   `broadening` this is stricter than the AWS CDK CLI, whose deploy checks the
   root template only.
-  Declining fails the nested stack, and the parent rolls back. The nested
-  stack's `--resource-timeout` clock stops while its question is open.
+  Until each nested stack has asked, the parent changes only the resources
+  that nested stack reads from (its parameters and dependencies), so declining
+  leaves the parent's other resources untouched; the nested stack fails and
+  the parent rolls back what did change. The nested stack's
+  `--resource-timeout` clock stops while its question is open.
 - **Under `any-change`**, a parent whose only changes are nested-stack updates
   does not ask for them itself.
 - **Stacks deployed in parallel** ask one at a time.

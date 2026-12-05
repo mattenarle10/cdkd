@@ -25,6 +25,8 @@
  *     no-op WARN).
  */
 
+import { cdkdRemedy } from '../utils/pasteable-command.js';
+import { attachLocalLoopbackForwarder } from './local-aws-wiring.js';
 import { basename, dirname } from 'node:path';
 import { promisify } from 'node:util';
 import { execFile as execFileCb } from 'node:child_process';
@@ -82,7 +84,7 @@ export interface RunAgentCoreWatchLoopArgs {
   /** Original CDK target string (display path / logical id) so the resolver can re-pick the stack on reload. */
   resolvedTarget: string;
   resolved: ResolvedAgentCoreRuntime;
-  synthesizer: Synthesizer;
+  synthesizer: Pick<Synthesizer, 'synthesize'>;
   synthOpts: SynthesisOptions;
   stacks: StackInfo[];
   /**
@@ -261,7 +263,7 @@ export async function runAgentCoreWatchLoop(args: RunAgentCoreWatchLoopArgs): Pr
         logger.error(
           `Reload failed: ${describeAwsFailure(err).detail}. ` +
             'The previous container may already be torn down; exiting --watch loop. ' +
-            'Re-run cdkd local invoke-agentcore --watch to recover.'
+            `Re-run ${cdkdRemedy('cdkd local invoke-agentcore', '--watch')} to recover.`
         );
         reloadFailed = true;
         currentAbort?.abort();
@@ -380,6 +382,9 @@ export async function softReloadAgentContainer(
       'LOCAL_INVOKE_AGENTCORE_WATCH_SOFT_RELOAD_RESTART_FAILED'
     );
   }
+  // The restart ended the loopback forwarder (it shares the container's pid
+  // namespace; `local-aws-wiring.ts`): start a fresh one on the same ports.
+  await attachLocalLoopbackForwarder(containerId);
 }
 
 /**
@@ -434,7 +439,10 @@ export async function loadAgentCoreAssetContext(args: {
   const assetOutdir = cdkdRecord?.assetOutdir ?? manifestDir;
   if (resolved.codeArtifact) {
     if (resolved.codeArtifact.s3Source) return undefined;
-    const manifest = await assetLoader.loadManifest(manifestDir, newCandidate.stackName);
+    const manifest = await assetLoader.loadStackManifest(
+      { stackName: newCandidate.stackName, assetManifestPath: cdkdRecord?.assetManifestPath },
+      manifestDir
+    );
     if (!manifest) return undefined;
     const fileAssets = assetLoader.getFileAssets(manifest);
     const asset = fileAssets.get(resolved.codeArtifact.codeAssetHash);
@@ -463,7 +471,10 @@ export async function loadAgentCoreAssetContext(args: {
     };
   }
   if (resolved.containerUri === undefined) return undefined;
-  const manifest = await assetLoader.loadManifest(manifestDir, newCandidate.stackName);
+  const manifest = await assetLoader.loadStackManifest(
+    { stackName: newCandidate.stackName, assetManifestPath: cdkdRecord?.assetManifestPath },
+    manifestDir
+  );
   if (!manifest) return undefined;
   const dockerImageEntry = getDockerImageBySourceHash(manifest, resolved.containerUri);
   if (!dockerImageEntry) return undefined;
@@ -524,7 +535,10 @@ export async function deriveOldAssetHash(args: {
   // pair on the old lookup is how the twins drift apart.
   const manifestFile = stacks.find((s) => s.stackName === candidate.stackName)?.assetManifestPath;
   const manifestDir = manifestFile !== undefined ? dirname(manifestFile) : cdkOutDir;
-  const manifest = await assetLoader.loadManifest(manifestDir, candidate.stackName);
+  const manifest = await assetLoader.loadStackManifest(
+    { stackName: candidate.stackName, assetManifestPath: manifestFile },
+    manifestDir
+  );
   if (!manifest) return undefined;
   const entry = getDockerImageBySourceHash(manifest, resolved.containerUri);
   return entry?.hash;

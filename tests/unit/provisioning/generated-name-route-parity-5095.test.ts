@@ -1,5 +1,5 @@
 import { readdirSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { describe, expect, it } from 'vite-plus/test';
 import {
   applyDefaultNameForFallback,
@@ -14,6 +14,7 @@ import {
   withoutGeneratedFallbackName,
   type ResourceNameOptions,
 } from '../../../src/provisioning/resource-name.js';
+import { companionFiles } from '../../../scripts/provider-companion-files.ts';
 import { reverseReplacementRewrittenNameTypes } from '../../../src/deployment/replacement-name-holder.js';
 
 /**
@@ -47,7 +48,9 @@ const ccProps = (type: string): Record<string, unknown> =>
     ? { LocationName: ZONE }
     : type === 'AWS::Glue::Connection'
       ? { ConnectionInput: { ConnectionType: 'JDBC' } }
-      : {};
+      : type === 'AWS::Budgets::Budget'
+        ? { Budget: { BudgetType: 'COST' } }
+        : {};
 /** The value at `path` (a Glue connection's name is `ConnectionInput.Name`). */
 const at = (bag: Record<string, unknown>, path: readonly string[]): unknown =>
   path.reduce<unknown>((v, k) => (v as Record<string, unknown> | undefined)?.[k], bag);
@@ -59,7 +62,7 @@ const sdkName = (type: string, logicalId: string): string =>
 /** Types whose SDK provider sends `generateResourceNameWithFallback` (IAM, ELBv2). */
 const rewritten = reverseReplacementRewrittenNameTypes();
 /** No SDK provider: Cloud Control only. */
-const CC_ONLY = ['AWS::Lambda::CapacityProvider'];
+const CC_ONLY = ['AWS::Lambda::CapacityProvider', 'AWS::CloudWatch::MetricStream'];
 
 /**
  * The SDK providers' name expressions before go-to-k/cdkd#5064 / #5095,
@@ -72,6 +75,7 @@ const OLD_SDK: Record<string, (id: string) => string> = {
   'AWS::AutoScaling::AutoScalingGroup': gen({ maxLength: 255 }),
   'AWS::CloudWatch::Alarm': gen({ maxLength: 256 }),
   'AWS::CloudTrail::Trail': (id) => id,
+  'AWS::Budgets::Budget': gen({ maxLength: 100, allowedPattern: /[^a-zA-Z0-9\-_.]/g }),
   'AWS::CodeBuild::Project': (id) => id,
   'AWS::CodeCommit::Repository': gen({ maxLength: 100 }),
   'AWS::Cognito::UserPool': gen({ maxLength: 128 }),
@@ -170,7 +174,6 @@ const OLD_CC: Record<string, ResourceNameOptions> = {
 /** Where a legacy stack's two routes differ, kept from before go-to-k/cdkd#5095. */
 const LEGACY_DIVERGENT: Record<string, { sdk: string; cc: string | undefined }> = {
   'AWS::Logs::LogGroup': { sdk: '/cdkd/MyStack-Resource', cc: 'MyStack-Resource' },
-  'AWS::SSM::Parameter': { sdk: '/MyStack-Resource', cc: 'MyStack-Resource' },
   'AWS::CodeBuild::Project': { sdk: 'Resource', cc: 'MyStack-Resource' },
   'AWS::AutoScaling::AutoScalingGroup': { sdk: 'MyStack-Resource', cc: undefined },
   'AWS::DynamoDB::GlobalTable': { sdk: 'MyStack-Resource', cc: undefined },
@@ -191,6 +194,12 @@ const LEGACY_DIVERGENT: Record<string, { sdk: string; cc: string | undefined }> 
   'AWS::S3Vectors::VectorBucket': { sdk: 'mystack-resource', cc: undefined },
   // go-to-k/cdkd#5348: the same, for a Cloud Map service.
   'AWS::ServiceDiscovery::Service': { sdk: 'MyStack-Resource', cc: undefined },
+  // go-to-k/cdkd#6578: no SDK provider before; the handler named it.
+  'AWS::Events::Archive': { sdk: 'MyStack-Resource', cc: undefined },
+  // go-to-k/cdkd#7366: the SDK provider refused it; the handler named it.
+  'AWS::Glue::Workflow': { sdk: 'MyStack-Resource', cc: undefined },
+  // go-to-k/cdkd#7366: the same, for an API Gateway stage.
+  'AWS::ApiGateway::Stage': { sdk: 'MyStack-Resource', cc: undefined },
 };
 
 /**
@@ -201,6 +210,14 @@ const LEGACY_DIVERGENT: Record<string, { sdk: string; cc: string | undefined }> 
 const SDK_NAMED_SINCE: readonly string[] = [
   'AWS::S3Vectors::VectorBucket',
   'AWS::ServiceDiscovery::Service',
+  // go-to-k/cdkd#6578: an SDK provider since, which names it through the rule.
+  'AWS::Events::Archive',
+  // go-to-k/cdkd#6830: the same, for a Lightsail alarm (its AlarmName is required).
+  'AWS::Lightsail::Alarm',
+  // go-to-k/cdkd#7366: the same, for a Glue workflow.
+  'AWS::Glue::Workflow',
+  // go-to-k/cdkd#7366: the same, for an API Gateway stage.
+  'AWS::ApiGateway::Stage',
 ];
 
 const sdkGeneratedTypes = [...Object.keys(OLD_SDK), ...SDK_NAMED_SINCE];
@@ -278,8 +295,23 @@ describe('the SDK and Cloud Control routes generate the same name (#5095)', () =
   });
 });
 
+/**
+ * go-to-k/cdkd#6272: the SDK provider's SSM parameter name lost its leading
+ * `/`, which made CDK's `grantRead` ARN `parameter//<name>`. SSM stores a
+ * one-level `/x` as `x`, so the moved name is the same parameter.
+ */
+const SDK_DROPPED_SLASH = ['AWS::SSM::Parameter'];
+
 describe("a legacy stack's names do not move (#5095)", () => {
-  it.each(Object.keys(OLD_SDK))('the SDK provider: %s', (type) => {
+  it.each(SDK_DROPPED_SLASH)('the SDK provider: %s drops only its leading slash (#6272)', (type) => {
+    for (const id of [...IDS, 'Lg_A.b/C']) {
+      const before = legacy(() => OLD_SDK[type]!(id));
+      expect(before.startsWith('/'), before).toBe(true);
+      expect(legacy(() => sdkName(type, id)), `${type} ${id}`).toBe(before.slice(1));
+    }
+  });
+
+  it.each(Object.keys(OLD_SDK).filter((t) => !SDK_DROPPED_SLASH.includes(t)))('the SDK provider: %s', (type) => {
     // The SDK provider's own pattern kept `_`, `.` and `/`: not CloudFormation
     // logical ids, but byte-identical anyway.
     for (const id of [...idsBelow(SDK_LOWERED, type), 'Lg_A.b/C']) {
@@ -371,6 +403,11 @@ describe("a legacy stack's names do not move (#5095)", () => {
       'AWS::KinesisFirehose::DeliveryStream',
       'AWS::S3Vectors::VectorBucket',
       'AWS::ServiceDiscovery::Service',
+      'AWS::Events::Archive',
+      'AWS::Glue::Workflow',
+      'AWS::ApiGateway::Stage',
+      // go-to-k/cdkd#6555: Cloud Control only.
+      'AWS::CloudWatch::MetricStream',
     ]) {
       expect(fallbackNamePathFor(type), type).toBeDefined();
       expect(explicitNamePropertyFor(type), type).toBeUndefined();
@@ -471,18 +508,26 @@ describe("a Glue connection's nested name on the Cloud Control route (#5095)", (
 
 describe('every SDK provider names an un-named resource through the rule (#5095)', () => {
   const dir = join(process.cwd(), 'src/provisioning/providers');
-  const files = readdirSync(dir).filter((f) => f.endsWith('.ts'));
+  // A provider's companion files (scripts/provider-companion-files.ts) hold
+  // code split out of it, so they are scanned as the provider's own.
+  const files = readdirSync(dir)
+    .filter((f) => f.endsWith('.ts'))
+    .flatMap((f) => [f, ...companionFiles(join(dir, f)).map((c) => relative(dir, c))]);
   const text = files.map((f) => readFileSync(join(dir, f), 'utf-8')).join('\n');
 
   it('no provider generates a logical-id name of its own', () => {
     const own = files.filter((f) =>
       /\bgenerateResourceName\(\s*logicalId\b/.test(readFileSync(join(dir, f), 'utf-8'))
     );
-    // A budget's name is nested (`Budget.BudgetName`) and the type has no
-    // Cloud Control route in cdkd, so it has no rule. A Lambda permission has
+    // A Lambda permission has
     // no name property: its statement id is generated (go-to-k/cdkd#5137),
     // and Cloud Control's handler picks its own, so there is no rule to share.
-    expect(own).toEqual(['budgets-budget-provider.ts', 'lambda-permission-provider.ts']);
+    // A Route 53 record set group has no name property and no Cloud Control
+    // route either; its generated name is only its `Ref` (go-to-k/cdkd#6540).
+    expect(own).toEqual([
+      'lambda-permission-provider.ts',
+      'route53/record-set-group-shape.ts',
+    ]);
   });
 
   it("each generatedNameFor call is the fallback of its own type's name property", () => {
@@ -494,18 +539,18 @@ describe('every SDK provider names an un-named resource through the rule (#5095)
     // pinned to its exact read and fallback below instead.
     const VIA_VARIABLE: Record<string, { file: string; read: RegExp; fallback: RegExp }> = {
       'AWS::CloudTrail::Trail': {
-        file: 'cloudtrail-provider.ts',
+        file: 'cloudtrail/core.ts',
         read: /const trailName = properties\['TrailName'\] as string \| undefined;/,
         fallback: /Name: trailName \?\? generatedNameFor\('AWS::CloudTrail::Trail', logicalId\)/,
       },
       'AWS::KinesisFirehose::DeliveryStream': {
-        file: 'firehose-provider.ts',
+        file: 'firehose/create.ts',
         read: /const deliveryStreamName = properties\['DeliveryStreamName'\] as string \| undefined;/,
         fallback:
           /DeliveryStreamName:\s+deliveryStreamName \|\| generatedNameFor\('AWS::KinesisFirehose::DeliveryStream', logicalId\)/,
       },
       'AWS::Glue::Connection': {
-        file: 'glue-provider.ts',
+        file: 'glue/connection.ts',
         read: /const connectionInput = properties\['ConnectionInput'\] as Record<string, unknown> \| undefined;/,
         fallback:
           /const name =\s+\(connectionInput\['Name'\] as string \| undefined\) \?\?\s+generatedNameFor\('AWS::Glue::Connection', logicalId\);/,

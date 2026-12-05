@@ -50,14 +50,18 @@ vi.mock('../../../src/provisioning/register-providers.js', () => ({
 }));
 
 const replayProvider = {
-  delete: vi.fn().mockResolvedValue(undefined),
-  update: vi.fn().mockResolvedValue({ physicalId: 'p' }),
-  create: vi.fn().mockResolvedValue({ physicalId: 'old' }),
+  delete: vi.fn(async (_logicalId: string, ..._rest: unknown[]): Promise<void> => undefined),
+  update: vi.fn(
+    async (_logicalId: string, ..._rest: unknown[]): Promise<{ physicalId: string; wasReplaced?: boolean }> => ({
+      physicalId: 'p',
+    })
+  ),
+  create: vi.fn(async () => ({ physicalId: 'old' })),
   // go-to-k/cdkd#4658: the live identity matches the journaled token.
   resourceIdentity: async () => 'created-token',
 };
 vi.mock('../../../src/provisioning/provider-registry.js', () => ({
-  ProviderRegistry: vi.fn().mockImplementation(() => ({
+  ProviderRegistry: vi.fn(() => ({
     getProviderFor: ({ resourceType }: { resourceType: string }) => ({
       // Real-shaped: only these types' providers read a creation identity.
       provider: [
@@ -80,7 +84,7 @@ vi.mock('../../../src/cli/commands/deployment-events-run.js', () => ({
   startRunRecorder: () => ({ record: vi.fn(), finalize: vi.fn().mockResolvedValue(undefined) }),
 }));
 vi.mock('../../../src/utils/aws-clients.js', () => ({
-  AwsClients: vi.fn().mockImplementation(() => ({ destroy: vi.fn() })),
+  AwsClients: vi.fn(() => ({ destroy: vi.fn() })),
   setAwsClients: vi.fn(),
   runWithStackAwsClients: (_c: unknown, fn: () => unknown) => fn(),
   getAwsClients: vi.fn(() => ({})),
@@ -266,6 +270,14 @@ function install(opts: {
     saveState.mockRejectedValueOnce(new Error('PreconditionFailed'));
   }
   saveState.mockResolvedValue('etag-2');
+  // go-to-k/cdkd#7523: the retry overwrites only this run's own write. An
+  // agreeing re-read models that (the lost first save landed); a divergent
+  // rewrite is never a body this run wrote.
+  const readOwnStateWrite = vi
+    .fn()
+    .mockResolvedValue(
+      opts.rereadBodyRegion === KEY_REGION ? { kind: 'own', etag: 'etag-own' } : { kind: 'foreign' }
+    );
   setupMock.mockResolvedValue({
     stateBackend: {
       listTopLevelPrefixes: vi.fn().mockResolvedValue([]),
@@ -284,9 +296,13 @@ function install(opts: {
         ],
       }),
       saveState,
+      readOwnStateWrite,
+      stackRef: vi.fn((stack: string, region: string) => `${stack} (${region})`),
       popRollbackJournalSegment,
       setRollbackJournalFailedOperations,
       deleteState,
+      // go-to-k/cdkd#7704: no ledger, so nothing holds the emptied record.
+      loadCreateTokenLedger: vi.fn(async () => null),
       deleteRollbackJournal: vi.fn().mockResolvedValue(undefined),
     },
     lockManager: {
@@ -300,7 +316,14 @@ function install(opts: {
     exportIndexStore: {},
     dispose: vi.fn(),
   });
-  return { getState, saveState, popRollbackJournalSegment, deleteState, setRollbackJournalFailedOperations };
+  return {
+    getState,
+    saveState,
+    readOwnStateWrite,
+    popRollbackJournalSegment,
+    deleteState,
+    setRollbackJournalFailedOperations,
+  };
 }
 
 const opts = (revertFailed?: boolean) =>
@@ -531,7 +554,6 @@ describe('cdkd rollback does not write over a record rewritten mid-run with a di
       expect((thrown as Error).message).toContain('1 operation(s) also failed');
     } finally {
       replayProvider.delete.mockReset();
-      replayProvider.delete.mockResolvedValue(undefined);
     }
   });
 
@@ -551,7 +573,10 @@ describe('cdkd rollback does not write over a record rewritten mid-run with a di
     const h = install({ ...TWO_CREATES, bodyRegion: KEY_REGION, rereadBodyRegion: KEY_REGION });
     const thrown = await rollbackCommand(STACK, opts()).catch((e: unknown) => e);
     expect(thrown).toBeUndefined();
-    expect(h.getState).toHaveBeenCalledTimes(2);
+    // The retry proved the record its own (go-to-k/cdkd#7523), so it re-read
+    // nothing else.
+    expect(h.readOwnStateWrite).toHaveBeenCalledTimes(1);
+    expect(h.getState).toHaveBeenCalledTimes(1);
     // Lost first save + its retry, then the second op's save.
     expect(h.saveState).toHaveBeenCalledTimes(3);
     expect(replayProvider.delete).toHaveBeenCalledTimes(2);

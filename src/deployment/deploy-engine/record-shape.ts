@@ -87,6 +87,144 @@ export function extractAllDependencies(
 }
 
 /**
+ * go-to-k/cdkd#6308: `resources` with each record the deployed template still
+ * declares carrying that template's `dependencies`, or `undefined` when every
+ * record already does. Called on a SUCCESSFUL deploy's save (the change path
+ * and the no-change path): the diff ignores `DependsOn`, so a record whose
+ * only change was its dependencies diffs NO_CHANGE, is never provisioned, and
+ * otherwise keeps the list an older template wrote. Destroy orders by these
+ * lists, so a reversed explicit dependency left both directions recorded and
+ * refused as a cycle. Not on a failed deploy's saves: a NO_CHANGE record
+ * moved to the new template beside an updated one a rollback puts back could
+ * record that cycle itself.
+ *
+ * `removalsOnly` (a nested child's engine): a record only DROPS the ids the
+ * template no longer lists and gains none. A child's success leaves its
+ * completed operations journaled until the ROOT succeeds, and a failed parent
+ * puts each updated record back to its previous one, dependencies included:
+ * a NO_CHANGE record that gained an edge to such a record (old U -> X, new
+ * X -> U, U updated) would then record the cycle after the revert. Dropping an
+ * edge can never form one. The rest is journaled with the child's ops
+ * (go-to-k/cdkd#6314, `nestedDependencySnapshot`): the ROOT's success writes
+ * the ids the child could not add, and a failed parent's revert puts back the
+ * ids it dropped.
+ *
+ * Compared as sets, so a record listing the same ids in another order is
+ * left as it is and a no-change deploy writes nothing for it. A changed
+ * record is a copy (its bags are the same objects, keeping their marks); the
+ * map returned is new, and `resources` is never mutated.
+ */
+export function withTemplateDependencies(
+  resources: Readonly<Record<string, ResourceState>>,
+  template: CloudFormationTemplate,
+  { removalsOnly = false }: { removalsOnly?: boolean } = {}
+): Record<string, ResourceState> | undefined {
+  let refreshed: Record<string, ResourceState> | undefined;
+  for (const [logicalId, record] of Object.entries(resources)) {
+    if (!Object.hasOwn(template.Resources ?? {}, logicalId)) continue;
+    const derived = extractAllDependencies(template, logicalId) ?? [];
+    const have = Array.isArray(record.dependencies) ? record.dependencies : [];
+    const haveSet = new Set(have);
+    const want = removalsOnly ? [...haveSet].filter((id) => derived.includes(id)) : derived;
+    if (want.length === haveSet.size && want.every((id) => haveSet.has(id))) continue;
+    refreshed ??= { ...resources };
+    const { dependencies: _stale, ...rest } = record;
+    refreshed[logicalId] = want.length > 0 ? { ...rest, dependencies: want } : rest;
+  }
+  return refreshed;
+}
+
+function sameIds(a: readonly string[], b: readonly string[]): boolean {
+  const set = new Set(a);
+  return set.size === new Set(b).size && b.every((id) => set.has(id));
+}
+
+function dependenciesOf(record: ResourceState | undefined): string[] {
+  return Array.isArray(record?.dependencies) ? record.dependencies : [];
+}
+
+/**
+ * go-to-k/cdkd#6314: what a nested child's success journals beside its ops
+ * about the removals-only refresh ({@link withTemplateDependencies}).
+ * `previousDependencies`: the pre-deploy list of each record no op touched
+ * whose list the refresh trimmed, for a failed parent's revert to put back.
+ * `templateDependencies`: the full template list of each saved record lacking
+ * part of it, for the root's success to write. `saved` is the record map the
+ * child saved, or the pre-deploy one on the no-change path, which is
+ * refreshed here exactly as that path's save did.
+ */
+export function nestedDependencySnapshot(
+  previous: Readonly<Record<string, ResourceState>>,
+  saved: Readonly<Record<string, ResourceState>>,
+  template: CloudFormationTemplate,
+  touchedLogicalIds: ReadonlySet<string>
+): {
+  previousDependencies?: Record<string, string[]>;
+  templateDependencies?: Record<string, string[]>;
+} {
+  const final = withTemplateDependencies(saved, template, { removalsOnly: true }) ?? saved;
+  const previousDependencies: Record<string, string[]> = {};
+  const templateDependencies: Record<string, string[]> = {};
+  for (const [logicalId, record] of Object.entries(final)) {
+    if (!Object.hasOwn(template.Resources ?? {}, logicalId)) continue;
+    const before = Object.hasOwn(previous, logicalId) ? previous[logicalId] : undefined;
+    if (before !== undefined && !touchedLogicalIds.has(logicalId)) {
+      const had = dependenciesOf(before);
+      if (!sameIds(had, dependenciesOf(record))) previousDependencies[logicalId] = [...had];
+    }
+    const derived = extractAllDependencies(template, logicalId) ?? [];
+    if (!sameIds(derived, dependenciesOf(record))) templateDependencies[logicalId] = derived;
+  }
+  return {
+    ...(Object.keys(previousDependencies).length > 0 && { previousDependencies }),
+    ...(Object.keys(templateDependencies).length > 0 && { templateDependencies }),
+  };
+}
+
+/**
+ * `resources` with each record `lists` names (and `resources` holds) carrying
+ * that list, or `undefined` when nothing changes. Also `undefined` when the
+ * result would hold a dependency cycle among `resources`' records, which
+ * `cdkd destroy` refuses: the caller then keeps the records as they are.
+ */
+export function withRecordedDependencies(
+  resources: Readonly<Record<string, ResourceState>>,
+  lists: Readonly<Record<string, readonly string[]>>,
+  /** Told when a change was held back because it would form a cycle. */
+  onCycle?: () => void
+): Record<string, ResourceState> | undefined {
+  let next: Record<string, ResourceState> | undefined;
+  for (const [logicalId, list] of Object.entries(lists)) {
+    const record = Object.hasOwn(resources, logicalId) ? resources[logicalId] : undefined;
+    if (record === undefined || sameIds(dependenciesOf(record), list)) continue;
+    next ??= { ...resources };
+    const { dependencies: _old, ...rest } = record;
+    next[logicalId] = list.length > 0 ? { ...rest, dependencies: [...list] } : rest;
+  }
+  if (next === undefined) return undefined;
+  if (!hasDependencyCycle(next)) return next;
+  onCycle?.();
+  return undefined;
+}
+
+/** Whether `resources`' recorded dependencies (among its own ids) form a cycle. */
+export function hasDependencyCycle(resources: Readonly<Record<string, ResourceState>>): boolean {
+  const state = new Map<string, 'open' | 'done'>();
+  const visit = (id: string): boolean => {
+    const mark = state.get(id);
+    if (mark === 'done') return false;
+    if (mark === 'open') return true;
+    state.set(id, 'open');
+    for (const dep of dependenciesOf(resources[id])) {
+      if (Object.hasOwn(resources, dep) && visit(dep)) return true;
+    }
+    state.set(id, 'done');
+    return false;
+  };
+  return Object.keys(resources).some((id) => visit(id));
+}
+
+/**
  * `rebuilt`, a spread copy of a record's `properties` that only drops elements
  * of the record's own lists (a lost attachment), with the REDACTION marks
  * `original` carries (`carryRedactionMarks`, go-to-k/cdkd#5076): a spread
@@ -256,8 +394,9 @@ export function acceptedCreateOnlyDropsField(
  * (go-to-k/cdkd#3869): the result's `secretNamedAttributeNames` when it
  * reports them (a nested-stack row's create or update, which re-judged the
  * child), else `previous`'s, for an in-place update whose attributes were
- * carried forward. KEYS only. Empty when there is none, so a rebuilt record
- * drops a stale value.
+ * carried forward. KEYS only. A reported list is kept even empty, as `[]`
+ * (go-to-k/cdkd#7409), and so is an empty previous list; a previous list whose
+ * every entry is malformed is dropped, and a non-array is absent.
  */
 export function secretNamedAttributesField(
   result: { readonly secretNamedAttributeNames?: readonly string[] | undefined },
@@ -267,5 +406,10 @@ export function secretNamedAttributesField(
   const source: unknown = reported !== undefined ? reported : previous?.secretNamedAttributes;
   if (!Array.isArray(source)) return {};
   const names = source.filter((name): name is string => typeof name === 'string' && name !== '');
-  return names.length > 0 ? { secretNamedAttributes: names } : {};
+  // go-to-k/cdkd#7409: a nested row's create / update records the list even
+  // EMPTY, so a reader can tell a row whose outputs were judged for a child
+  // credential from one an older cdkd wrote (`nested-output-credentials.ts`).
+  return names.length > 0 || reported !== undefined || source.length === 0
+    ? { secretNamedAttributes: names }
+    : {};
 }

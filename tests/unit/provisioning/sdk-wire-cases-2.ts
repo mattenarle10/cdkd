@@ -39,6 +39,17 @@ const REQUIRED_THROWS = (directions: string[], properties: string[]): Record<str
     directions.flatMap((d) => properties.map((p) => [`${d}:${p}`, REQUIRED(p)]))
   );
 
+/**
+ * An absent Lambda URL `AuthType` is refused on the template path (go-to-k/cdkd#7571):
+ * CloudFormation refuses the template, and the `NONE` default made the URL public.
+ */
+const URL_AUTH_TYPE_THROWS: Record<string, Throw> = Object.fromEntries(
+  ['create', 'update-remove'].map((d) => [
+    `${d}:AuthType`,
+    { why: 'an absent AuthType is refused before any call', says: /declares no AuthType/ },
+  ])
+);
+
 const OAC_FIELD_REQUIRED: Throw = {
   why: 'toSdkConfig refuses a config missing a required field, before any call',
   says: /OriginAccessControlConfig is missing required field/,
@@ -147,7 +158,10 @@ export const CASES_2: TypeCase[] = [
             MaxAge: 60,
           },
         },
-        expectedRemovalThrows: REQUIRED_THROWS(['create'], ['TargetFunctionArn']),
+        expectedRemovalThrows: {
+          ...REQUIRED_THROWS(['create'], ['TargetFunctionArn']),
+          ...URL_AUTH_TYPE_THROWS,
+        },
       },
       {
         name: 'falsy values',
@@ -156,8 +170,10 @@ export const CASES_2: TypeCase[] = [
           AuthType: 'NONE',
           Cors: { AllowCredentials: false, MaxAge: 0 },
         },
-        expectedSilent: { 'create:AuthType': DECLARED_DEFAULT },
-        expectedRemovalThrows: REQUIRED_THROWS(['create'], ['TargetFunctionArn']),
+        expectedRemovalThrows: {
+          ...REQUIRED_THROWS(['create'], ['TargetFunctionArn']),
+          ...URL_AUTH_TYPE_THROWS,
+        },
       },
     ],
   },
@@ -181,13 +197,27 @@ export const CASES_2: TypeCase[] = [
             OnFailure: { Destination: QUEUE_ARN('failed') },
           },
         },
+        expectedSilent: Object.fromEntries(
+          ['DestinationConfig', 'MaximumEventAgeInSeconds', 'MaximumRetryAttempts'].map((p) => [
+            `update-remove:${p}`,
+            'kept on removal: CloudFormation keeps the live value when the template removes it (real CloudFormation A/B, go-to-k/cdkd#7538), so a removal-only update() sends nothing; only a rollback revert puts back the observed value (lambda-event-invoke-config-restore.ts)',
+          ])
+        ),
         expectedRemovalThrows: REQUIRED_THROWS(['create'], ['FunctionName']),
       },
       {
         name: 'falsy values',
         bag: { FunctionName: FUNCTION_ARN, Qualifier: '$LATEST', MaximumRetryAttempts: 0 },
         expectedSilent: { 'create:Qualifier': DECLARED_DEFAULT },
-        expectedRemovalThrows: REQUIRED_THROWS(['create'], ['FunctionName']),
+        expectedRemovalThrows: {
+          ...REQUIRED_THROWS(['create'], ['FunctionName']),
+          // go-to-k/cdkd#7538: AWS and CloudFormation refuse a config left with
+          // none of the three fields (measured), so update() refuses first.
+          'update-remove:MaximumRetryAttempts': {
+            why: 'a config with none of DestinationConfig / MaximumEventAgeInSeconds / MaximumRetryAttempts is refused before any call (AWS and CloudFormation refuse it too, #7538)',
+            says: /declares none of DestinationConfig, MaximumEventAgeInSeconds and MaximumRetryAttempts/,
+          },
+        },
       },
     ],
   },
@@ -234,18 +264,28 @@ export const CASES_2: TypeCase[] = [
         },
         // Not sent on create or update: the repository is the one cdkd created
         // in the caller's own registry, which is PutLifecyclePolicy's default.
-        expectedSilent: Object.fromEntries(
-          ['create', 'create-vary', 'update-vary'].map((d) => [
-            `${d}:LifecyclePolicy.RegistryId`,
-            "the only registry holding this repository is the caller's own, PutLifecyclePolicy's default",
-          ])
-        ),
+        expectedSilent: {
+          ...Object.fromEntries(
+            ['create', 'create-vary', 'update-vary'].map((d) => [
+              `${d}:LifecyclePolicy.RegistryId`,
+              "the only registry holding this repository is the caller's own, PutLifecyclePolicy's default",
+            ])
+          ),
+          'update-remove:ImageScanningConfiguration':
+            'kept on removal: CloudFormation keeps the live scan-on-push setting when ImageScanningConfiguration is removed (real CloudFormation A/B, go-to-k/cdkd#7538), so update() sends nothing; only a rollback revert puts back the observed value (ecr-provider.ts, ecr/removal-restore.ts)',
+          'update-remove:ImageTagMutability':
+            'kept on removal: CloudFormation keeps the live tag mutability when ImageTagMutability is removed (real CloudFormation A/B, go-to-k/cdkd#7538), so update() sends nothing; only a rollback revert puts back the observed mode and filters (ecr-provider.ts, ecr/removal-restore.ts)',
+        },
         expectedRemovalThrows: TAG_THROWS(['create', 'update-add', 'update-remove'], 2),
       },
       {
         name: 'falsy values',
         bag: { RepositoryName: 'r', ImageScanningConfiguration: { ScanOnPush: false } },
-        expectedSilent: { 'create:ImageScanningConfiguration.ScanOnPush': DECLARED_DEFAULT },
+        expectedSilent: {
+          'create:ImageScanningConfiguration.ScanOnPush': DECLARED_DEFAULT,
+          'update-remove:ImageScanningConfiguration':
+            'kept on removal: CloudFormation keeps the live scan-on-push setting when ImageScanningConfiguration is removed (real CloudFormation A/B, go-to-k/cdkd#7538), so update() sends nothing',
+        },
       },
     ],
   },
@@ -300,6 +340,9 @@ export const CASES_2: TypeCase[] = [
     provider: () => new S3BucketPolicyProvider(),
     physicalId: 'b',
     createOnly: createOnlyOf('AWS::S3::BucketPolicy'),
+    // go-to-k/cdkd#6109: create() refuses a bucket that already holds a
+    // policy, so the bucket under probe holds none.
+    arm: () => setOutputOverrides({ GetBucketPolicyCommand: () => ({ Policy: undefined }) }),
     wholeFromNext: { keys: (k) => k === 'PolicyDocument', reason: WHOLE_FROM_NEXT },
     exempt: {},
     targets: [],

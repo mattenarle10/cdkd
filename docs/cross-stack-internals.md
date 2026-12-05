@@ -339,11 +339,31 @@ to v4 cdkd:
    no `imports[]` for that consumer → strong-ref check finds nothing
    → producer destroy proceeds (= the previous behavior, no regression).
 2. Once the consumer is re-deployed under v4, its `imports[]` is
-   populated.
+   populated. A diff-clean deploy counts: the no-change save fires
+   whenever the deploy resolved a cross-stack read (`Fn::ImportValue` or
+   `Fn::GetStackOutput`) the record does not list. A nested child's record
+   is reached only by a deploy that runs the child, since a parent skips an
+   unchanged nested-stack row.
 3. Subsequent producer destroy attempts correctly refuse.
 
 This means the enforcement activates **gradually as consumers are
 re-deployed**, with no explicit migration step from the user.
+
+### `cdkd import` records the same reads
+
+`cdkd import` resolves the imported resources' properties and the template's
+Outputs with the same recording bags a deploy uses, so the record it writes
+lists every `Fn::ImportValue` (and `Fn::GetStackOutput`) it resolved. The
+names are redacted the way a deploy's are. An import into an existing record,
+a `--force` rebuild and a nested child's re-import included, keeps the reads
+that record already held and adds this run's, never dropping one: a read the
+template no longer makes stays until the next successful deploy replaces the
+list, the fail-closed direction of every non-final save. In the Outputs, and
+in a resource whose properties failed to resolve, each `Fn::ImportValue` /
+`Fn::GetStackOutput` is resolved on its own, so a read sitting next to a
+reference to an unimported resource is still recorded; an `Fn::If` branch whose
+condition is known false is not read. A record an older binary imported without them is repaired by the
+consumer's next deploy, as in step 2 above.
 
 ### A FAILED consumer deploy used to leave the same hole
 
@@ -884,7 +904,7 @@ The design points behind it:
 
 `cdkd destroy '<producer>'` refuses with `StackHasActiveImportsError` when a
 consumer still imports from the producer. The check is `scanActiveConsumers`
-in [`src/cli/commands/destroy-runner.ts`](https://github.com/go-to-k/cdkd/blob/main/src/cli/commands/destroy-runner.ts):
+in [`src/state/active-import-consumers.ts`](https://github.com/go-to-k/cdkd/blob/main/src/state/active-import-consumers.ts):
 
 1. It only runs when the producing stack's `state.outputs` is non-empty. A
    stack with no outputs skips the scan.
@@ -897,18 +917,65 @@ in [`src/cli/commands/destroy-runner.ts`](https://github.com/go-to-k/cdkd/blob/m
 The scan is not delegated to the exports index. The index does not store the
 consumer-side reverse mapping (a `ListImports` equivalent), and trusting a
 stale index here could let a destructive destroy through. Destroy is not the
-performance-critical path, so the O(N) scan is accepted.
+performance-critical path, so the O(N) scan is accepted. A record the scan
+cannot read is skipped at destroy.
 
 CloudFormation offers no force flag for this refusal and cdkd matches that.
 A producer that must be destroyable independently uses `Fn::GetStackOutput`
 at template-authoring time.
 
+## Strong-reference check at deploy
+
+`cdkd deploy '<producer>'` refuses with `ExportInUseError`
+([#6088](https://github.com/go-to-k/cdkd/issues/6088)) when its plan would
+change or remove an export a consumer outside the run imports. The check runs
+in the plan checks, after the diff and before any provider call, in two halves:
+
+1. `findAffectedExports` in
+   [`src/deployment/export-change-guard.ts`](https://github.com/go-to-k/cdkd/blob/main/src/deployment/export-change-guard.ts)
+   reads no state bucket. It compares the published exports (`exportNames`)
+   with the template's outputs and the plan: a removed name, an output
+   reading a created, deleted or replaced resource, an attribute an in-place
+   update may move (the diff's promotion rule), or a resolved value that
+   differs. A stack that exports nothing returns at once. An output reading a
+   custom resource updated in place is `deferred`
+   ([#6865](https://github.com/go-to-k/cdkd/issues/6865)), unless its
+   published value is a `***` mask, it holds a dynamic reference, or it already
+   resolves differently. It is deferred only when `deferralIsReversible`
+   holds for the whole plan: no DELETE, no replacement (a `--recreate-via-*`
+   target included, and an in-place propagation's replacement ceiling), no
+   created or updated nested stack, and neither `--replace` nor
+   `--force-stateful-recreation` (each unlocks a delete-first replacement
+   inside the create / update phase). A replacement
+   deletes its old copy inside the create / update phase, and a nested child
+   runs its own DELETE phase there, so a refusal after either would leave the
+   rollback re-creating a deleted resource (a stateful one empty). Otherwise
+   the export stays `changed` and is refused before anything is touched.
+2. Only when that list is non-empty does it call `scanActiveConsumers`, the
+   same O(N) scan destroy uses. A consumer in `DeployEngineOptions.inRunStacks`
+   (every stack this `cdkd deploy` deploys) is exempt. Unlike destroy, a
+   record the scan cannot read refuses the deploy: it may hold an importer.
+
+A deferred export is judged by `refuseDeferredExportChanges`
+(`deploy-flow/plan-checks.ts`), which `execute.ts` calls after the create /
+update phase and before any DELETE. It resolves the output against the
+updated records. Only a value that moved (or no longer resolves) triggers the
+consumer scan. The refusal is thrown inside the deploy's failure path, so the
+automatic rollback re-sends each custom resource's previous properties and
+`--no-rollback` journals the update. This is CloudFormation's order, measured:
+update the custom resource, compare the export, roll back on a change.
+
+Not seen: a replacement decided only while provisioning (an update AWS
+refuses, replaced instead), and a change inside a dynamic reference's text,
+which the check never resolves.
+
 ## Source map
 
-- Schema: [`src/types/state.ts`](https://github.com/go-to-k/cdkd/blob/main/src/types/state.ts)
+- Schema: [`src/types/state.ts`](https://github.com/go-to-k/cdkd/blob/main/src/types/state.ts) (version constants) and [`src/types/state/`](https://github.com/go-to-k/cdkd/tree/main/src/types/state) (the state-shape interfaces)
 - Index store: [`src/state/export-index-store.ts`](https://github.com/go-to-k/cdkd/blob/main/src/state/export-index-store.ts)
-- Resolver: [`src/deployment/intrinsic-function-resolver.ts`](https://github.com/go-to-k/cdkd/blob/main/src/deployment/intrinsic-function-resolver.ts); `Fn::ImportValue` in [`src/deployment/intrinsic-resolver/cross-stack.ts`](https://github.com/go-to-k/cdkd/blob/main/src/deployment/intrinsic-resolver/cross-stack.ts), `Fn::GetStackOutput` in [`stack-output.ts`](https://github.com/go-to-k/cdkd/blob/main/src/deployment/intrinsic-resolver/stack-output.ts), the CloudFormation fallback in [`cfn-fallback.ts`](https://github.com/go-to-k/cdkd/blob/main/src/deployment/intrinsic-resolver/cfn-fallback.ts)
-- Destroy scan: [`src/cli/commands/destroy-runner.ts`](https://github.com/go-to-k/cdkd/blob/main/src/cli/commands/destroy-runner.ts)
+- Resolver: [`src/deployment/intrinsic-function-resolver.ts`](https://github.com/go-to-k/cdkd/blob/main/src/deployment/intrinsic-function-resolver.ts); `Fn::ImportValue` in [`src/deployment/intrinsic-resolver/cross-stack/import-value.ts`](https://github.com/go-to-k/cdkd/blob/main/src/deployment/intrinsic-resolver/cross-stack/import-value.ts), `Fn::GetStackOutput` in [`stack-output.ts`](https://github.com/go-to-k/cdkd/blob/main/src/deployment/intrinsic-resolver/stack-output.ts), the CloudFormation fallback in [`cfn-fallback.ts`](https://github.com/go-to-k/cdkd/blob/main/src/deployment/intrinsic-resolver/cfn-fallback.ts)
+- Consumer scan (destroy and deploy): [`src/state/active-import-consumers.ts`](https://github.com/go-to-k/cdkd/blob/main/src/state/active-import-consumers.ts)
+- Deploy check: [`src/deployment/export-change-guard.ts`](https://github.com/go-to-k/cdkd/blob/main/src/deployment/export-change-guard.ts)
 - Error class: [`src/utils/error-handler.ts`](https://github.com/go-to-k/cdkd/blob/main/src/utils/error-handler.ts)
 
 ---

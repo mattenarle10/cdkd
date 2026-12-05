@@ -1,4 +1,11 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vite-plus/test';
+
+// go-to-k/cdkd#7025 step 6: this file's fake AWS keeps answering the drifted
+// read after an update, so the post-revert re-read is stubbed out here; it is
+// covered by `tests/unit/cli/drift-revert-verify-7025.test.ts`.
+vi.mock('../../../src/cli/commands/drift/revert-verify.js', () => ({
+  verifyRevertedStack: vi.fn(async () => ({ notApplied: 0, unverified: 0 })),
+}));
 import type { ResourceState, StackState } from '../../../src/types/state.js';
 import { resetAccountInfoCache } from '../../../src/deployment/intrinsic-function-resolver.js';
 import { SECRET_MASK } from '../../../src/deployment/secret-redaction.js';
@@ -34,7 +41,7 @@ vi.mock('../../../src/cli/config-loader.js', () => ({
 
 const mockSecretsManagerSend = vi.hoisted(() => vi.fn());
 vi.mock('../../../src/utils/aws-clients.js', () => ({
-  AwsClients: vi.fn().mockImplementation(() => ({
+  AwsClients: vi.fn(() => ({
     get s3() {
       return {};
     },
@@ -57,7 +64,7 @@ const mockListStacks = vi.fn<() => Promise<Array<{ stackName: string; region?: s
 const mockSaveState =
   vi.fn<(stackName: string, region: string, state: StackState, options?: unknown) => Promise<string>>();
 vi.mock('../../../src/state/s3-state-backend.js', () => ({
-  S3StateBackend: vi.fn().mockImplementation(() => ({
+  S3StateBackend: vi.fn(() => ({
     destroyClient: vi.fn(),
     getState: mockGetState,
     listStacks: mockListStacks,
@@ -67,7 +74,7 @@ vi.mock('../../../src/state/s3-state-backend.js', () => ({
 }));
 
 vi.mock('../../../src/state/lock-manager.js', () => ({
-  LockManager: vi.fn().mockImplementation(() => ({
+  LockManager: vi.fn(() => ({
     acquireLock: vi.fn(async () => true),
     releaseLock: vi.fn(async () => undefined),
   })),
@@ -75,7 +82,7 @@ vi.mock('../../../src/state/lock-manager.js', () => ({
 
 const mockRegistryGetProvider = vi.fn<(resourceType: string) => unknown>();
 vi.mock('../../../src/provisioning/provider-registry.js', () => ({
-  ProviderRegistry: vi.fn().mockImplementation(() => ({
+  ProviderRegistry: vi.fn(() => ({
     getProvider: mockRegistryGetProvider,
     getProviderFor: (input: { resourceType: string }) => ({
       provider: mockRegistryGetProvider(input.resourceType),
@@ -92,7 +99,7 @@ vi.mock('../../../src/provisioning/register-providers.js', () => ({
 }));
 
 vi.mock('../../../src/provisioning/cloud-control-provider.js', () => ({
-  CloudControlProvider: vi.fn().mockImplementation(() => ({
+  CloudControlProvider: vi.fn(() => ({
     readCurrentState: vi.fn(async () => undefined),
   })),
 }));
@@ -100,7 +107,6 @@ vi.mock('../../../src/provisioning/cloud-control-provider.js', () => ({
 import {
   createDriftCommand,
   maskMarkedNoEchoBaseline,
-  maskMarkedNoEchoBaselineWithLeaves,
 } from '../../../src/cli/commands/drift.js';
 
 async function runDrift(args: string[]): Promise<{ output: string; error: unknown }> {
@@ -428,7 +434,7 @@ describe('cdkd drift — a NoEcho parameter position (schema v11, go-to-k/cdkd#4
     });
   });
 
-  it('--accept into a record with NO observed baseline masks its properties at the marked coordinate', async () => {
+  it('--accept into a record with NO observed baseline masks the baseline it captures at the marked coordinate', async () => {
     mockGetState.mockResolvedValue(
       makeState({
         Token: {
@@ -445,10 +451,13 @@ describe('cdkd drift — a NoEcho parameter position (schema v11, go-to-k/cdkd#4
 
     expect(mockSaveState).toHaveBeenCalledTimes(1);
     const saved = (mockSaveState.mock.calls[0]![2] as StackState).resources['Token']!;
-    expect(saved.properties).toEqual({ Name: '/app/token', Value: SECRET_MASK, Description: 'edited' });
+    // go-to-k/cdkd#6125: the baseline is captured from the readback and
+    // written to `observedProperties`; `properties` is not rewritten.
+    expect(saved.observedProperties).toEqual({ Name: '/app/token', Value: SECRET_MASK, Description: 'edited' });
+    expect(saved.properties).toEqual({ Name: '/app/token', Value: 'q7z', Description: 'a' });
   });
 
-  it('--accept of another path masks an unchanged plain-string list in properties by index, not whole', async () => {
+  it('--accept of another path masks a marked plain-string list in the captured baseline WHOLE, as a readback capture does', async () => {
     mockGetState.mockResolvedValue(
       makeState({
         Token: {
@@ -464,7 +473,13 @@ describe('cdkd drift — a NoEcho parameter position (schema v11, go-to-k/cdkd#4
     await runDrift(['TestStack', '--accept', '--yes']);
 
     const saved = (mockSaveState.mock.calls[0]![2] as StackState).resources['Token']!;
-    expect(saved.properties['L']).toEqual(['a', SECRET_MASK]);
+    // go-to-k/cdkd#6125: the baseline is the readback, so the readback arm
+    // pairs a list by its identity field; plain strings have none, so the
+    // whole list is masked (over-masking, the fail-closed direction). The
+    // trade, shared with `cdkd state refresh-observed`: a later edit to the
+    // PUBLIC element compares equal modulo the mask, so it is not reported.
+    expect(saved.observedProperties!['L']).toEqual([SECRET_MASK, SECRET_MASK]);
+    expect(saved.properties['L']).toEqual(['a', 'q7z']);
   });
 
   // Review B1 (#4763): a v11 list holding `***` at a marked element is never
@@ -487,8 +502,13 @@ describe('cdkd drift — a NoEcho parameter position (schema v11, go-to-k/cdkd#4
 
     expect(warnSpy.mock.calls.some((c) => String(c[0]).includes("not accepting 'L'"))).toBe(true);
     for (const call of mockSaveState.mock.calls) {
-      expect((call[2] as StackState).resources['Token']!.properties['L']).toEqual(['a', SECRET_MASK]);
+      const saved = (call[2] as StackState).resources['Token']!;
+      expect(saved.properties['L']).toEqual(['a', SECRET_MASK]);
+      // go-to-k/cdkd#6125: the baseline captured for this record masks the
+      // marked list as a readback capture does (whole: no identity field).
+      expect(saved.observedProperties!['L']).toEqual([SECRET_MASK, SECRET_MASK]);
     }
+    expect(mockSaveState).toHaveBeenCalledTimes(1);
     expect(JSON.stringify(mockSaveState.mock.calls)).not.toContain('secret-live-value');
   });
 
@@ -521,11 +541,11 @@ describe('cdkd drift — a NoEcho parameter position (schema v11, go-to-k/cdkd#4
 
     expect(mockSaveState).toHaveBeenCalledTimes(1);
     const saved = (mockSaveState.mock.calls[0]![2] as StackState).resources['Token']!;
-    expect(saved.properties['Tags']).toEqual([
+    expect(saved.observedProperties!['Tags']).toEqual([
       { Key: 'a', Value: 'y' },
       { Key: 's', Value: SECRET_MASK },
     ]);
-    expect(JSON.stringify(saved)).not.toContain('q7z');
+    expect(JSON.stringify(saved.observedProperties)).not.toContain('q7z');
   });
 
   it('--revert never re-records a value the stored baseline or the provider echo holds at a marked coordinate', async () => {
@@ -597,6 +617,132 @@ describe('cdkd drift — a NoEcho parameter position (schema v11, go-to-k/cdkd#4
     expect(exitSpy).toHaveBeenCalledWith(1);
   });
 
+  // The record an OLDER binary wrote for a leaf that EMBEDS a NoEcho
+  // custom-resource attribute (`Fn::Join` around the `Fn::GetAtt`,
+  // go-to-k/cdkd#2453): masked whole by the value arm's containment rule, with
+  // NO `noEchoLeaves` coordinate. Until a deploy re-saves it (which positions
+  // it, go-to-k/cdkd#7189) it keeps the #2274 disposition above: drifted at
+  // `Value` alone, both sides masked, and `--revert` re-sends the live value.
+  describe('a leaf EMBEDDING a NoEcho custom-resource value (unmarked)', () => {
+    const LIVE_EMBEDDED = `postgres://integ-user:${LIVE_SECRET}@db.example.invalid/app`;
+    const embedded = (): ResourceState =>
+      param({
+        physicalId: '/app/url',
+        properties: { Name: '/app/url', Type: 'String', Value: SECRET_MASK },
+        observedProperties: { Name: '/app/url', Type: 'String', Value: SECRET_MASK },
+        noEchoLeaves: undefined,
+      });
+
+    it('reads drifted at Value only, both sides masked, exit 1', async () => {
+      mockGetState.mockResolvedValueOnce(makeState({ Url: embedded() }));
+      readsBack({ Name: '/app/url', Type: 'String', Value: LIVE_EMBEDDED });
+
+      const { output } = await runDrift(['TestStack', '--json']);
+
+      expect(output).not.toContain(LIVE_SECRET);
+      const payload = JSON.parse(output) as DriftJson[];
+      expect(payload[0]!.drifted).toEqual([
+        expect.objectContaining({
+          logicalId: 'Url',
+          changes: [{ path: 'Value', stateValue: SECRET_MASK, awsValue: SECRET_MASK }],
+        }),
+      ]);
+      expect(payload[0]!.notCompared).toEqual([]);
+      expect(exitSpy).toHaveBeenCalledWith(1);
+    });
+
+    it('--revert re-sends the live value, never the mask', async () => {
+      const update = vi.fn().mockResolvedValue({ physicalId: '/app/url' });
+      mockGetState.mockResolvedValueOnce(makeState({ Url: embedded() }));
+      mockRegistryGetProvider.mockReturnValue({
+        readCurrentState: async () => ({ Name: '/app/url', Type: 'String', Value: LIVE_EMBEDDED }),
+        update,
+      });
+
+      await runDrift(['TestStack', '--revert', '--yes']);
+
+      expect(update).toHaveBeenCalledTimes(1);
+      const sent = update.mock.calls[0]![3] as Record<string, unknown>;
+      expect(sent['Value']).toBe(LIVE_EMBEDDED);
+      expect(JSON.stringify(sent)).not.toContain(SECRET_MASK);
+      // Whatever the revert saves keeps the token out of state.
+      const written = mockSaveState.mock.calls.map((c) => JSON.stringify(c[2])).join('');
+      expect(written).not.toContain(LIVE_SECRET);
+      expect(exitSpy).not.toHaveBeenCalledWith(1);
+      expect(exitSpy).not.toHaveBeenCalledWith(2);
+    });
+  });
+
+  // go-to-k/cdkd#7189: the record THIS binary writes for that leaf names its
+  // coordinate, so drift reports it as not compared, as a bare GetAtt's.
+  describe('a leaf EMBEDDING a NoEcho custom-resource value (marked)', () => {
+    const LIVE_EMBEDDED = `postgres://integ-user:${LIVE_SECRET}@db.example.invalid/app`;
+    const embedded = (): ResourceState =>
+      param({
+        physicalId: '/app/url',
+        properties: { Name: '/app/url', Type: 'String', Value: SECRET_MASK, Description: 'd' },
+        observedProperties: {
+          Name: '/app/url',
+          Type: 'String',
+          Value: SECRET_MASK,
+          Description: 'd',
+        },
+        noEchoLeaves: [['Value']],
+      });
+
+    it('reports Value as not compared (noEchoParameter), exit 0', async () => {
+      mockGetState.mockResolvedValueOnce(makeState({ Url: embedded() }));
+      readsBack({ Name: '/app/url', Type: 'String', Value: LIVE_EMBEDDED, Description: 'd' });
+
+      const { output } = await runDrift(['TestStack', '--json']);
+
+      expect(output).not.toContain(LIVE_SECRET);
+      const payload = JSON.parse(output) as DriftJson[];
+      expect(payload[0]!.drifted).toEqual([]);
+      expect(payload[0]!.notCompared).toEqual([
+        expect.objectContaining({ logicalId: 'Url', cause: 'noEchoParameter' }),
+      ]);
+      expect(exitSpy).not.toHaveBeenCalledWith(1);
+    });
+
+    it('names the cause for a custom-resource attribute too, never a value, in the human report', async () => {
+      mockGetState.mockResolvedValueOnce(makeState({ Url: embedded() }));
+      readsBack({ Name: '/app/url', Type: 'String', Value: LIVE_EMBEDDED, Description: 'd' });
+
+      const { output } = await runDrift(['TestStack']);
+
+      const everything = [output, ...warnSpy.mock.calls.map((c) => String(c[0]))].join('\n');
+      expect(everything).not.toContain(LIVE_SECRET);
+      expect(output).toContain("a custom resource's attribute declared NoEcho");
+      expect(output).toContain('at Value');
+    });
+
+    it('--revert of another drifted key sends the live value at Value, never the mask', async () => {
+      const update = vi.fn().mockResolvedValue({ physicalId: '/app/url' });
+      mockGetState.mockResolvedValueOnce(makeState({ Url: embedded() }));
+      mockRegistryGetProvider.mockReturnValue({
+        readCurrentState: async () => ({
+          Name: '/app/url',
+          Type: 'String',
+          Value: LIVE_EMBEDDED,
+          Description: 'edited',
+        }),
+        update,
+      });
+
+      await runDrift(['TestStack', '--revert', '--yes']);
+
+      expect(update).toHaveBeenCalledTimes(1);
+      const sent = update.mock.calls[0]![3] as Record<string, unknown>;
+      expect(sent['Description']).toBe('d');
+      expect(sent['Value']).toBe(LIVE_EMBEDDED);
+      expect(JSON.stringify(sent)).not.toContain(SECRET_MASK);
+      const written = mockSaveState.mock.calls.map((c) => JSON.stringify(c[2])).join('');
+      expect(written).not.toContain(LIVE_SECRET);
+      expect(exitSpy).not.toHaveBeenCalledWith(2);
+    });
+  });
+
   it('does not bucket a marked position when the live side is ABSENT', async () => {
     mockGetState.mockResolvedValueOnce(makeState({ Token: param() }));
     readsBack({ Name: '/app/token', Type: 'String' });
@@ -633,24 +779,22 @@ describe('maskMarkedNoEchoBaseline (go-to-k/cdkd#4043 Phase C, review of #4763)'
     expect(out).toEqual({ Value: SECRET_MASK, Other: SECRET_MASK, Description: 'a' });
   });
 
-  it('N3: a replaced list masked WHOLE is named in noEchoLeaves, as the rollback replay names it', () => {
-    const out = maskMarkedNoEchoBaselineWithLeaves(
+  it('N3: a replaced list is masked WHOLE where nothing pairs', () => {
+    const out = maskMarkedNoEchoBaseline(
       { L: ['live-a', 'live-b'] },
       record({ L: ['secretA', 'x'] }, [['L', 0]]),
       false
     );
-    expect(out.baseline).toEqual({ L: [SECRET_MASK, SECRET_MASK] });
-    expect(out.noEchoLeaves).toEqual([['L']]);
+    expect(out).toEqual({ L: [SECRET_MASK, SECRET_MASK] });
   });
 
-  it('N3: an unreplaced list keeps the record\'s noEchoLeaves (nothing widened)', () => {
-    const out = maskMarkedNoEchoBaselineWithLeaves(
+  it('N3: an unreplaced list is masked by index', () => {
+    const out = maskMarkedNoEchoBaseline(
       { L: ['secretA', 'x'] },
       record({ L: ['secretA', 'x'] }, [['L', 0]]),
       false
     );
-    expect(out.baseline).toEqual({ L: [SECRET_MASK, 'x'] });
-    expect(out.noEchoLeaves).toBeUndefined();
+    expect(out).toEqual({ L: [SECRET_MASK, 'x'] });
   });
 
   it('N1: two marked elements of one list do not read as a replaced list (no public element masked)', () => {

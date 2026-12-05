@@ -18,9 +18,15 @@ import { stringifyValue } from '../../utils/stringify.js';
 import { derivePartitionAndUrlSuffix } from '../../utils/aws-partition.js';
 import { assertRegionMatch, type DeleteContext } from '../region-check.js';
 import { generatedNameFor } from '../resource-name.js';
+import { coerceCfnBoolean } from '../config-shape.js';
 import { lookupEachName } from '../name-lookup.js';
 import { normalizeAwsTagsToCfn, resolveExplicitPhysicalId } from '../import-helpers.js';
-import { planTagDiff, tagPlanWarning, refuseMalformedDesiredTags } from '../tag-list.js';
+import {
+  planTagDiff,
+  tagPlanWarning,
+  refuseMalformedDesiredTags,
+  type CfnTagEntry,
+} from '../tag-list.js';
 import type {
   ResourceProvider,
   ResourceCreateResult,
@@ -212,14 +218,31 @@ export class SQSQueueProvider implements ResourceProvider {
   /**
    * Create an SQS queue
    */
-  /** go-to-k/cdkd#4705: the name `create()` sends when the template names none. */
+  /**
+   * go-to-k/cdkd#4705: the name `create()` sends when the template names none.
+   * The properties go to the rule: a FIFO queue's name ends with `.fifo`
+   * (go-to-k/cdkd#6100).
+   */
   generatedCreateName(
     _resourceType: string,
     logicalId: string,
     properties: Record<string, unknown>
   ): string | undefined {
     if (properties['QueueName']) return undefined;
-    return generatedNameFor('AWS::SQS::Queue', logicalId);
+    return generatedNameFor('AWS::SQS::Queue', logicalId, { properties });
+  }
+
+  /**
+   * go-to-k/cdkd#6100: a `FifoQueue` the plan cannot read (an intrinsic still
+   * unresolved) decides whether the name ends with `.fifo`, so the guard
+   * looks the name up at the create, with the resolved properties.
+   */
+  lookupNeedsResolvedProperties(
+    _resourceType: string,
+    properties: Record<string, unknown>
+  ): boolean {
+    const fifo = properties['FifoQueue'];
+    return fifo !== undefined && fifo !== null && coerceCfnBoolean(fifo) === undefined;
   }
 
   /**
@@ -253,6 +276,32 @@ export class SQSQueueProvider implements ResourceProvider {
     });
   }
 
+  /** `create()`'s pre-flight, run before a destroy-then-create replacement's delete (go-to-k/cdkd#7627). */
+  refuseCreate(
+    logicalId: string,
+    resourceType: string,
+    properties: Record<string, unknown>,
+    context?: CreateContext
+  ): void {
+    this.createPreflight(logicalId, resourceType, properties, context);
+  }
+
+  /**
+   * `create()`'s pre-flight: every check it makes on the bag before any AWS
+   * call. It makes no call, so a destroy-then-create replacement runs it
+   * before deleting the old queue (`refuseCreate`, go-to-k/cdkd#7627).
+   */
+  private createPreflight(
+    logicalId: string,
+    resourceType: string,
+    properties: Record<string, unknown>,
+    _context?: CreateContext
+  ): { desiredTags: CfnTagEntry[] } {
+    // go-to-k/cdkd#3994: a malformed Tags is refused before any call.
+    const desiredTags = refuseMalformedDesiredTags(properties['Tags'], resourceType, logicalId);
+    return { desiredTags };
+  }
+
   async create(
     logicalId: string,
     resourceType: string,
@@ -260,8 +309,7 @@ export class SQSQueueProvider implements ResourceProvider {
     context?: CreateContext
   ): Promise<ResourceCreateResult> {
     this.logger.debug(`Creating SQS queue ${logicalId}`);
-    // go-to-k/cdkd#3994: a malformed Tags is refused before any call.
-    const desiredTags = refuseMalformedDesiredTags(properties['Tags'], resourceType, logicalId);
+    const { desiredTags } = this.createPreflight(logicalId, resourceType, properties, context);
 
     const queueName =
       (properties['QueueName'] as string | undefined) ||
@@ -277,6 +325,10 @@ export class SQSQueueProvider implements ResourceProvider {
             attributes[sqsKey] = serializeRedrivePolicy(value);
           } else if (cdkKey === 'RedriveAllowPolicy') {
             attributes[sqsKey] = serializeRedriveAllowPolicy(value);
+          } else if (cdkKey === 'FifoQueue' && coerceCfnBoolean(value) !== undefined) {
+            // go-to-k/cdkd#6100: read as the name's `.fifo` rule reads it, so
+            // a `'TRUE'` that names the queue `.fifo` also makes it FIFO.
+            attributes[sqsKey] = String(coerceCfnBoolean(value));
           } else {
             attributes[sqsKey] = stringifyValue(value);
           }
@@ -422,7 +474,7 @@ export class SQSQueueProvider implements ResourceProvider {
       const queueName =
         (properties['QueueName'] as string | undefined) ||
         physicalId.split('/').pop() ||
-        generatedNameFor('AWS::SQS::Queue', logicalId);
+        generatedNameFor('AWS::SQS::Queue', logicalId, { properties });
 
       return {
         physicalId,

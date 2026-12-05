@@ -8,7 +8,16 @@
  * BOTH directions so neither half of the wiring can silently disappear.
  */
 import { spawnSync } from 'node:child_process';
-import { cpSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  cpSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vite-plus/test';
@@ -27,6 +36,8 @@ const REPO_ROOT = resolve(import.meta.dirname, '../../..');
 const SCRIPT = join(REPO_ROOT, 'scripts/check-provider-secret-mask.ts');
 const PROVIDERS_DIR = join(REPO_ROOT, 'src/provisioning/providers');
 const COMPOSITE_ID = join(REPO_ROOT, 'src/provisioning/composite-id.ts');
+const CLOUD_CONTROL_FILE = join(REPO_ROOT, 'src/provisioning/cloud-control-provider.ts');
+const CLOUD_CONTROL_DIR = join(REPO_ROOT, 'src/provisioning/cloud-control');
 const SPAWN_TIMEOUT_MS = 120_000;
 
 const scratchDirs: string[] = [];
@@ -45,13 +56,16 @@ function scratch(prefix: string): string {
 }
 
 /**
- * A throwaway COPY of the real providers tree plus its `composite-id.ts`
- * sibling, laid out the way `buildReport` resolves the extra file.
+ * A throwaway COPY of the real providers tree plus its `composite-id.ts` and
+ * Cloud Control family siblings (the class file AND its `cloud-control/`
+ * directory, both required), laid out the way `buildReport` resolves them.
  */
 function copyTree(): string {
   const root = join(scratch('cdkd-mask-probe-'), 'provisioning');
   cpSync(PROVIDERS_DIR, join(root, 'providers'), { recursive: true });
   cpSync(COMPOSITE_ID, join(root, 'composite-id.ts'));
+  cpSync(CLOUD_CONTROL_FILE, join(root, 'cloud-control-provider.ts'));
+  cpSync(CLOUD_CONTROL_DIR, join(root, 'cloud-control'), { recursive: true });
   return join(root, 'providers');
 }
 
@@ -60,6 +74,11 @@ function emptyTree(padFiles: number): string {
   const root = join(scratch('cdkd-mask-empty-'), 'provisioning');
   const providers = join(root, 'providers');
   cpSync(COMPOSITE_ID, join(root, 'composite-id.ts'));
+  // A site-free Cloud Control stand-in, both halves: either one ABSENT is a
+  // scan failure that returns before any floor is evaluated.
+  writeFileSync(join(root, 'cloud-control-provider.ts'), 'export const cc = 0;\n');
+  mkdirSync(join(root, 'cloud-control'));
+  writeFileSync(join(root, 'cloud-control', 'stand-in.ts'), 'export const ccDir = 0;\n');
   writeFileSync(join(root, '.keep'), '');
   rmSync(join(root, '.keep'));
   // `providers/` has to exist before anything is written into it.
@@ -69,6 +88,22 @@ function emptyTree(padFiles: number): string {
     writeFileSync(join(providers, `pad-${i}.ts`), `export const pad${i} = ${i};\n`);
   }
   return providers;
+}
+
+/**
+ * The Kinesis probes ride `kinesis/shared.ts`, the companion holding the
+ * provider's masked sites since the split (go-to-k/cdkd#5835). It imports
+ * `maskDeep` but not `maskerOrIdentity`, which the unsplit provider file
+ * imported too; a probe whose identity masker is that import's call needs it,
+ * or the call is not the import's and the probe proves nothing.
+ */
+function addMaskerOrIdentityImport(dir: string): void {
+  mutate(
+    dir,
+    'kinesis/shared.ts',
+    `import { maskDeep, type MaskerFn } from '../../masked-retry-logger.js';`,
+    `import { maskDeep, maskerOrIdentity, type MaskerFn } from '../../masked-retry-logger.js';`
+  );
 }
 
 function mutate(dir: string, file: string, from: string, to: string): void {
@@ -525,9 +560,11 @@ describe('provider secret-mask critic — classifier', () => {
     // silencing a site now takes a deliberate mis-declaration rather than any
     // of the unbounded ways to spell a no-op. If either of these ever goes
     // `raw`, the bound closed and the header's KNOWN BOUND (4) must change.
+    // NARROWED: an IDENTITY function declaration is refused at the root, so
+    // the bound is pinned with a no-op the syntax cannot see through.
     expect(
       verdicts(`${MASK_IMPORT}
-        function noMask(value: unknown): unknown { return value; }
+        function noMask(value: unknown): unknown { return structuredClone(value); }
         const FAKE: MaskerFn = noMask;
         function f(p: Record<string, unknown>) {
           return \`got \${JSON.stringify(maskDeep(p, FAKE))}\`;
@@ -540,6 +577,42 @@ describe('provider secret-mask critic — classifier', () => {
           return \`got \${JSON.stringify(maskDeep(p, bag.maskSecrets))}\`;
         }`)
     ).toEqual(['masked']);
+  });
+
+  it('refuses an IDENTITY function declaration (module-scope or nested) a masker-typed parameter shares a name with', () => {
+    // In-file ONE-HOP shape: the parameter puts the NAME `maskSecrets` in the
+    // pool; without the root refusal, a wrapper calling the identity function
+    // would be credited as a masker.
+    expect(
+      verdicts(`${MASK_IMPORT}
+        function maskSecrets(v: unknown): unknown { return v; }
+        function maskLeafValue(value: unknown, _m: SecretMasker): unknown { return maskSecrets(value); }
+        function other(x: unknown, maskSecrets: SecretMasker): unknown { return maskSecrets(String(x)); }
+        function f(raw: unknown, mask: SecretMasker) {
+          return \`got \${JSON.stringify(maskLeafValue(raw, mask))}\`;
+        }`)
+    ).toEqual(['raw']);
+    // NESTED in the wrapper: refused inside its enclosing function too.
+    expect(
+      verdicts(`${MASK_IMPORT}
+        function maskLeafValue(value: unknown, _m: SecretMasker): unknown {
+          function maskSecrets(v: unknown): unknown { return v; }
+          return maskSecrets(value);
+        }
+        function other(x: unknown, maskSecrets: SecretMasker): unknown { return maskSecrets(String(x)); }
+        function f(raw: unknown, mask: SecretMasker) {
+          return \`got \${JSON.stringify(maskLeafValue(raw, mask))}\`;
+        }`)
+    ).toEqual(['raw']);
+    // Direct use is refused too.
+    expect(
+      verdicts(`${MASK_IMPORT}
+        function maskSecrets(v: unknown): unknown { return v; }
+        function other(x: unknown, maskSecrets: SecretMasker): unknown { return maskSecrets(String(x)); }
+        function f(raw: unknown) {
+          return \`got \${JSON.stringify(maskSecrets(raw))}\`;
+        }`)
+    ).toEqual(['raw']);
   });
 
   it('still accepts the shared walk handed a REAL capability', () => {
@@ -657,6 +730,30 @@ describe('provider secret-mask critic — the real tree', () => {
     expect(report.masked + report.exempt).toBe(report.sites);
   });
 
+  it('scans the Cloud Control provider family (issue #5880)', () => {
+    // The family sits outside `providers/**`, so the walk alone never reached
+    // it. Dropping it from the input list zeroes both counts. Measured 2 sites:
+    // the CREATE keys and UPDATE op/path debug lines, both routed through the
+    // caller's masker before the stringify (issue #5894).
+    expect(report.cloudControlFiles).toBeGreaterThanOrEqual(2);
+    expect(report.cloudControlSites).toBeGreaterThanOrEqual(2);
+    const ccSites = report.siteList.filter(
+      (site) =>
+        site.file === 'src/provisioning/cloud-control-provider.ts' ||
+        site.file.startsWith('src/provisioning/cloud-control/')
+    );
+    expect(ccSites.length).toBe(report.cloudControlSites);
+    expect(ccSites.filter((site) => site.verdict !== 'masked')).toEqual([]);
+    const debugLines = ccSites.filter(
+      (site) =>
+        (site.file === 'src/provisioning/cloud-control/create.ts' &&
+          site.expression === 'maskDeep(Object.keys(ccProperties), mask)') ||
+        (site.file === 'src/provisioning/cloud-control/update.ts' &&
+          /^maskDeep\( ?patch\.map\(/.test(site.expression))
+    );
+    expect(debugLines.map((site) => site.verdict)).toEqual(['masked', 'masked']);
+  });
+
   it('keeps the two known FALSE POSITIVES of the naive rule masked', () => {
     // These are the sites a "wrap it inside the stringify" rule reds. If either
     // ever reports raw, the dataflow walk has regressed to the naive rule and
@@ -664,7 +761,8 @@ describe('provider secret-mask critic — the real tree', () => {
     const upstream = report.siteList.filter(
       (site) =>
         (site.file.endsWith('asg-provider.ts') && site.expression.endsWith('Sorted')) ||
-        (site.file.endsWith('cloudfront-distribution-provider.ts') &&
+        // `orphanSearchHint`, moved to the provider's companion directory.
+        (site.file === 'src/provisioning/providers/cloudfront-distribution/core.ts' &&
           site.expression === 'comment')
     );
     expect(upstream.length).toBe(3);
@@ -692,7 +790,7 @@ describe('provider secret-mask critic — the real tree', () => {
     expect(exempt).toEqual([
       // Delete path: the arm for a direct caller passing no
       // `DeleteContext.maskSecrets` (go-to-k/cdkd#2007).
-      'custom-resource-provider.ts parsed',
+      'custom-resource/lambda-payload.ts parsed',
       // Import path: `resolvePhysicalId` reads an UNRESOLVED template.
       's3-bucket-policy-provider.ts bucket',
       'sns-topic-policy-provider.ts topics',
@@ -723,9 +821,9 @@ describe('provider secret-mask critic — failure probes on REAL code', () => {
     // the file STILL contains two `maskLeaf(` wraps, so a whole-file predicate
     // would stay green while four handlers lost their only mask.
     const dir = copyTree();
-    mutateAll(dir, 'sns-topic-provider.ts', 'JSON.stringify(maskLeaf(logging))', 'JSON.stringify(logging)', 2);
-    mutateAll(dir, 'sns-topic-provider.ts', 'JSON.stringify(maskLeaf(entry))', 'JSON.stringify(entry)', 2);
-    expect(readFileSync(join(dir, 'sns-topic-provider.ts'), 'utf8')).toContain('maskLeaf(config[');
+    mutateAll(dir, 'sns-topic/shared.ts', 'JSON.stringify(maskLeaf(logging))', 'JSON.stringify(logging)', 2);
+    mutateAll(dir, 'sns-topic/shared.ts', 'JSON.stringify(maskLeaf(entry))', 'JSON.stringify(entry)', 2);
+    expect(readFileSync(join(dir, 'sns-topic/shared.ts'), 'utf8')).toContain('maskLeaf(config[');
 
     const { status, stderr } = runCheck(dir);
     expect(status).toBe(1);
@@ -740,16 +838,20 @@ describe('provider secret-mask critic — failure probes on REAL code', () => {
     // The site text is UNCHANGED — `maskLeafValue(...)` still reads as a mask.
     // Only the dataflow behind it broke, which is what makes this a check of
     // the effect rather than of the spelling.
+    //
+    // The wrapper lives in the split provider's companion module and its
+    // callers IMPORT it (scripts/provider-companion-files.ts), so this also
+    // proves the cross-file credit is judged from the wrapper's own body.
     const dir = copyTree();
     mutate(
       dir,
-      'dynamodb-table-provider.ts',
+      'dynamodb-table/table-helpers.ts',
       '  return maskDeep(value, maskSecrets);\n}',
       '  return value;\n}'
     );
     const { status, stderr } = runCheck(dir);
     expect(status).toBe(1);
-    expect(stderr).toContain('dynamodb-table-provider.ts');
+    expect(stderr).toContain('dynamodb-table/index-throughput.ts');
     expect(stderr).toContain('maskLeafValue(coerced.spec, maskSecrets)');
   }, SPAWN_TIMEOUT_MS);
 
@@ -757,7 +859,7 @@ describe('provider secret-mask critic — failure probes on REAL code', () => {
     const dir = copyTree();
     mutate(
       dir,
-      'sns-topic-provider.ts',
+      'sns-topic/shared.ts',
       "normalizeDeliveryStatusProtocolOrThrow(config['Protocol'], logicalId, maskLeaf)",
       "normalizeDeliveryStatusProtocolOrThrow(config['Protocol'], logicalId)"
     );
@@ -770,13 +872,13 @@ describe('provider secret-mask critic — failure probes on REAL code', () => {
     const dir = copyTree();
     mutate(
       dir,
-      'kinesis-provider.ts',
+      'kinesis/shared.ts',
       '`strings, got ${JSON.stringify(maskDeep(value, mask))}`',
       '`strings, got ${JSON.stringify(value)}`'
     );
     const { status, stderr } = runCheck(dir);
     expect(status).toBe(1);
-    expect(stderr).toContain('kinesis-provider.ts');
+    expect(stderr).toContain('kinesis/shared.ts');
     expect(stderr).toContain('JSON.stringify(value)');
   }, SPAWN_TIMEOUT_MS);
 
@@ -795,14 +897,14 @@ describe('provider secret-mask critic — failure probes on REAL code', () => {
     const dir = copyTree();
     mutate(
       dir,
-      'custom-resource-provider.ts',
+      'custom-resource/lambda-payload.ts',
       'JSON.stringify(parsed)',
       'JSON.stringify(maskDeep(parsed, mask))'
     );
     const { status, stderr } = runCheck(dir);
     expect(status).toBe(1);
     expect(stderr).toContain('exempt site');
-    expect(stderr).toContain('custom-resource-provider.ts');
+    expect(stderr).toContain('custom-resource/lambda-payload.ts');
     expect(stderr).toContain('no longer exists');
   }, SPAWN_TIMEOUT_MS);
 
@@ -818,18 +920,26 @@ describe('provider secret-mask critic — failure probes on REAL code', () => {
     const dir = copyTree();
     mutate(
       dir,
-      'custom-resource-provider.ts',
+      'custom-resource/lambda-payload.ts',
       'const parsed: unknown = JSON.parse(payloadString);',
       'const parsed: unknown = maskDeep(JSON.parse(payloadString), maskerOrIdentity(mask));'
     );
+    // The split file imports only `maskDeep`; the upstream mask needs its
+    // `maskerOrIdentity` import too, as it had in the unsplit provider file.
+    mutate(
+      dir,
+      'custom-resource/lambda-payload.ts',
+      `import { maskDeep, type MaskerFn } from '../../masked-retry-logger.js';`,
+      `import { maskDeep, maskerOrIdentity, type MaskerFn } from '../../masked-retry-logger.js';`
+    );
     // RECEIPT: the site text the entry keys on is untouched by the mutation.
-    expect(readFileSync(join(dir, 'custom-resource-provider.ts'), 'utf8')).toContain(
+    expect(readFileSync(join(dir, 'custom-resource/lambda-payload.ts'), 'utf8')).toContain(
       'JSON.stringify(parsed)'
     );
     const { status, stderr } = runCheck(dir);
     expect(status).toBe(1);
     expect(stderr).toContain('exempt site');
-    expect(stderr).toContain('custom-resource-provider.ts');
+    expect(stderr).toContain('custom-resource/lambda-payload.ts');
     expect(stderr).toContain('is now MASKED');
     expect(stderr).toContain('drop the entry');
   }, SPAWN_TIMEOUT_MS);
@@ -840,7 +950,8 @@ describe('provider secret-mask critic — failure probes on REAL code', () => {
     // from 40 sites / 28 masked to 41 / 29 at exit 0, with the site counting
     // toward MIN_MASKED_SITES on top.
     const dir = copyTree();
-    const path = join(dir, 'kinesis-provider.ts');
+    addMaskerOrIdentityImport(dir);
+    const path = join(dir, 'kinesis/shared.ts');
     const text = readFileSync(path, 'utf8');
     writeFileSync(
       path,
@@ -850,7 +961,7 @@ describe('provider secret-mask critic — failure probes on REAL code', () => {
     );
     const { status, stderr } = runCheck(dir);
     expect(status).toBe(1);
-    expect(stderr).toContain('kinesis-provider.ts');
+    expect(stderr).toContain('kinesis/shared.ts');
     expect(stderr).toContain('JSON.stringify(PROBE_IDENTITY(secret))');
   }, SPAWN_TIMEOUT_MS);
 
@@ -863,9 +974,10 @@ describe('provider secret-mask critic — failure probes on REAL code', () => {
     // refused the name as a derivation ROOT and the callee `maskDeep` is a root
     // on its own.
     const dir = copyTree();
-    const path = join(dir, 'kinesis-provider.ts');
+    addMaskerOrIdentityImport(dir);
+    const path = join(dir, 'kinesis/shared.ts');
     const text = readFileSync(path, 'utf8');
-    const anchor = 'export class KinesisStreamProvider implements ResourceProvider {';
+    const anchor = 'export function isKmsEncryption(';
     expect(text.split(anchor).length - 1, 'probe anchor is not unique').toBe(1);
     writeFileSync(
       path,
@@ -879,7 +991,7 @@ describe('provider secret-mask critic — failure probes on REAL code', () => {
     );
     const { status, stderr } = runCheck(dir);
     expect(status).toBe(1);
-    expect(stderr).toContain('kinesis-provider.ts');
+    expect(stderr).toContain('kinesis/shared.ts');
     expect(stderr).toContain('JSON.stringify(maskDeep(properties, __PROBE_IDENTITY))');
   }, SPAWN_TIMEOUT_MS);
 
@@ -888,7 +1000,7 @@ describe('provider secret-mask critic — failure probes on REAL code', () => {
     // run: the `+` spelling reaches the same sinks and is NOT classified, so
     // anything above zero fails instead of quietly leaving the site unfenced.
     const dir = copyTree();
-    const path = join(dir, 'kinesis-provider.ts');
+    const path = join(dir, 'kinesis/shared.ts');
     const text = readFileSync(path, 'utf8');
     writeFileSync(
       path,
@@ -907,7 +1019,7 @@ describe('provider secret-mask critic — failure probes on REAL code', () => {
     // suite green, which is a recorded value with no consumer -- inert by
     // construction, and the same gap the self-probe channel itself had.
     const dir = copyTree();
-    const path = join(dir, 'kinesis-provider.ts');
+    const path = join(dir, 'kinesis/shared.ts');
     const text = readFileSync(path, 'utf8');
     writeFileSync(
       path,
@@ -920,7 +1032,7 @@ describe('provider secret-mask critic — failure probes on REAL code', () => {
     // The failure must LOCATE the site and name the FORM. A bare count over an
     // 83-file corpus points at nothing, and after the factory arm landed it
     // could point at a spelling the author never wrote.
-    expect(stderr).toContain('kinesis-provider.ts');
+    expect(stderr).toContain('kinesis/shared.ts');
     expect(stderr).toContain('(logger call)');
   }, SPAWN_TIMEOUT_MS);
 
@@ -928,7 +1040,7 @@ describe('provider secret-mask critic — failure probes on REAL code', () => {
     // The counter-direction of the same widening: correct code must stay green,
     // or the remedy the next author reaches for is to work AROUND the fence.
     const dir = copyTree();
-    const path = join(dir, 'kinesis-provider.ts');
+    const path = join(dir, 'kinesis/shared.ts');
     const text = readFileSync(path, 'utf8');
     writeFileSync(
       path,
@@ -948,7 +1060,7 @@ describe('provider secret-mask critic — failure probes on REAL code', () => {
     // than a synthetic source, since the point is that the corpus spells it
     // this way 33 times.
     const dir = copyTree();
-    const path = join(dir, 'kinesis-provider.ts');
+    const path = join(dir, 'kinesis/shared.ts');
     const text = readFileSync(path, 'utf8');
     writeFileSync(
       path,
@@ -968,7 +1080,7 @@ describe('provider secret-mask critic — failure probes on REAL code', () => {
     // rather than a bare count -- a truncated file's sites can still read
     // `masked`, so nothing else in the run points at it.
     const dir = copyTree();
-    const path = join(dir, 'kinesis-provider.ts');
+    const path = join(dir, 'kinesis/shared.ts');
     const text = readFileSync(path, 'utf8');
     const links = Array.from(
       { length: 10 },
@@ -992,7 +1104,7 @@ describe('provider secret-mask critic — failure probes on REAL code', () => {
       .split('\n')
       .find((line) => line.includes('masker-set') && line.includes('growth cap'));
     expect(truncationLine, 'no truncation failure line in stderr').toBeDefined();
-    expect(truncationLine).toContain('kinesis-provider.ts');
+    expect(truncationLine).toContain('kinesis/shared.ts');
   }, SPAWN_TIMEOUT_MS);
 
   it('FAILS when a SECOND site appears with an exempt expression', () => {
@@ -1024,6 +1136,69 @@ describe('provider secret-mask critic — failure probes on REAL code', () => {
     const { status, stderr } = runCheck(dir);
     expect(status).toBe(1);
     expect(stderr).toContain('composite-id.ts is missing');
+  }, SPAWN_TIMEOUT_MS);
+
+  // Each half is REQUIRED (issue #5894): with either one renamed away the other
+  // still clears every floor, so only the scan failure turns the run red.
+  it('FAILS when the Cloud Control class file is renamed away (issue #5894)', () => {
+    const dir = copyTree();
+    const root = join(dir, '..');
+    renameSync(join(root, 'cloud-control-provider.ts'), join(root, 'cc-provider-renamed.ts'));
+    const { status, stderr } = runCheck(dir);
+    expect(status).toBe(1);
+    expect(stderr).toContain(
+      "Cloud Control provider family's class file cloud-control-provider.ts is missing"
+    );
+  }, SPAWN_TIMEOUT_MS);
+
+  it('FAILS when the Cloud Control directory is renamed away (issue #5894)', () => {
+    const dir = copyTree();
+    const root = join(dir, '..');
+    renameSync(join(root, 'cloud-control'), join(root, 'cc-renamed'));
+    const { status, stderr } = runCheck(dir);
+    expect(status).toBe(1);
+    expect(stderr).toContain("Cloud Control provider family's directory cloud-control/ is missing");
+  }, SPAWN_TIMEOUT_MS);
+
+  it('FAILS on a Cloud Control stat error other than ENOENT rather than skipping that half', () => {
+    // A self-referencing symlink stats as ELOOP: a broken tree, not an absent layout.
+    const dir = copyTree();
+    const root = join(dir, '..');
+    rmSync(join(root, 'cloud-control'), { recursive: true, force: true });
+    symlinkSync(join(root, 'cloud-control'), join(root, 'cloud-control'));
+    const { status, stderr } = runCheck(dir);
+    expect(status).toBe(1);
+    expect(stderr).toContain(`cannot stat ${join(root, 'cloud-control')}`);
+  }, SPAWN_TIMEOUT_MS);
+
+  it('FAILS a raw site injected into the REAL Cloud Control provider (issue #5880)', () => {
+    // Real-code probe: the site must be found AND classified raw, naming the
+    // file — the shape an unmasked properties-derived message would take.
+    const dir = copyTree();
+    const cc = join(dir, '..', 'cloud-control', 'create.ts');
+    writeFileSync(
+      cc,
+      `${readFileSync(cc, 'utf8')}\nexport function probeRaw5880(properties: unknown, logger: { warn(m: string): void }) {\n` +
+        '  logger.warn(`bad ${JSON.stringify(properties)}`);\n}\n'
+    );
+    const { status, stderr } = runCheck(dir);
+    expect(status).toBe(1);
+    expect(stderr).toContain('src/provisioning/cloud-control/create.ts:');
+    expect(stderr).toContain('`JSON.stringify(properties)` is interpolated');
+  }, SPAWN_TIMEOUT_MS);
+
+  it('scans a NEW module under cloud-control/** (issue #5880)', () => {
+    const dir = copyTree();
+    const root = join(dir, '..');
+    writeFileSync(
+      join(root, 'cloud-control', 'probe-5880.ts'),
+      'export function probeRaw5880(properties: unknown, logger: { warn(m: string): void }) {\n' +
+        '  logger.warn(`bad ${JSON.stringify(properties)}`);\n}\n'
+    );
+    const { status, stderr } = runCheck(dir);
+    expect(status).toBe(1);
+    expect(stderr).not.toContain('Cloud Control provider family');
+    expect(stderr).toContain('src/provisioning/cloud-control/probe-5880.ts:');
   }, SPAWN_TIMEOUT_MS);
 });
 
@@ -1058,6 +1233,9 @@ describe('provider secret-mask critic — floors', () => {
     expect(stderr).toContain('pre-stringify masked sites');
     expect(stderr).toContain('files carrying a site');
     expect(stderr).toContain('derived masker names');
+    // emptyTree's Cloud Control stand-in carries no site (issue #5880).
+    expect(stderr).toContain('sites in the Cloud Control family');
+    expect(stderr).not.toContain('Cloud Control family files scanned');
   }, SPAWN_TIMEOUT_MS);
 });
 
@@ -1219,8 +1397,16 @@ describe('provider secret-mask critic — CI wiring', () => {
       'needs a local AWS CLI source checkout (`--aws-root`), which no CI runner has',
     ],
     [
+      'audit:credential-attributes:check',
+      'a pure staleness check: CI already regenerates the table through `gen:all-matrices` and fails on the diff',
+    ],
+    [
       'audit:getatt-attributes:check',
       'a pure staleness check: CI already regenerates the table through `gen:all-matrices` and fails on the diff',
+    ],
+    [
+      'audit:module-scope-mock-defaults:check',
+      'CI already enforces it through `module-scope-mock-defaults.test.ts` in the unit shards; the task is the same verdict from the command line',
     ],
   ]);
 

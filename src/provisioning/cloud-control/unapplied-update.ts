@@ -1,0 +1,271 @@
+import {
+  mentionsMaskedIdSegment,
+  valueMentionsDynamicReference,
+} from '../../deployment/secret-redaction/recorded-secrecy.js';
+import { accountKey } from '../policy-document-content.js';
+/**
+ * Cloud Control can answer an update with SUCCESS while the live value stays
+ * what it was (go-to-k/cdkd#7099). Measured in us-east-1 on 2026-11-27:
+ * an `AWS::EC2::NetworkInterface` `PrivateIpAddresses` change adding a
+ * secondary address, and an `AWS::EKS::Cluster`
+ * `KubernetesNetworkConfig.ElasticLoadBalancing` toggle sent on its own. Both
+ * reported SUCCESS, and the read model still held the old value. cdkd then
+ * recorded the new value, so the deploy said success over a resource that
+ * never changed.
+ *
+ * Each named path is a warning that keeps the previous value in the record, or,
+ * for a whole top-level key in {@link FAILS_ON_UNAPPLIED}, a failed update. This names the
+ * top-level keys whose update did not apply, or, when only some members of an
+ * object applied, the members that did not (go-to-k/cdkd#7504), judged
+ * conservatively so an update that did apply can never be named:
+ *
+ *  - the key changed (previous and desired differ after normalization),
+ *    and both sides declare it: a removal is left out, since some removals
+ *    are kept by design, as CloudFormation keeps them;
+ *  - the read model returns the key;
+ *  - the key is not write-only, and neither side holds a secret reference or
+ *    a mask (the read model never shows the sent value for those);
+ *  - the live value equals the PREVIOUS value, and differs from the desired
+ *    one, after normalization.
+ *
+ * Normalization is deliberately loose, so a value AWS only re-spells is
+ * never named (a missed no-op costs a warning nobody sees; a false one
+ * re-sends the change on every deploy, and fails it for an allow-listed
+ * pair). Object keys are sorted and null members dropped; every array is
+ * compared as a multiset, so a reorder is no change (an interface's
+ * secondary addresses compare as a set) and a one-element list as its element,
+ * so `[[a, b]]` is `[a, b]` too (go-to-k/cdkd#7311); a string holding JSON
+ * compares as the parsed value, an account's root ARN as its bare id
+ * (go-to-k/cdkd#7311), a numeric string or number as its `Number` form
+ * (`"1.0"` is `1`), and any other scalar case-insensitively. Each side is
+ * also cut to the object members both the desired side and the read model
+ * hold (for a list, the members every element holds), so a member the
+ * template adds that AWS never returns (a default the read model omits) is no
+ * change either.
+ */
+/** The stable, greppable prefix of every report this module drives. */
+export const CC_SILENT_NOOP_TAG = '[cc-silent-noop]';
+
+/**
+ * The (type, top-level property) pairs a LIVE probe measured silently not
+ * applying (go-to-k/cdkd#7099). Only these fail the resource; anything else
+ * the detector names is a warning, since a handler that applies after
+ * reporting success (eventual consistency) would otherwise break a deploy.
+ * A pair joins only after its own live probe.
+ */
+const FAILS_ON_UNAPPLIED: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ['AWS::EC2::NetworkInterface', new Set(['PrivateIpAddresses'])],
+  ['AWS::EKS::Cluster', new Set(['KubernetesNetworkConfig'])],
+  // Measured in us-east-1 (go-to-k/cdkd#7083): SUCCESS, and the live session
+  // kept its old interface (EC2's ModifyTrafficMirrorSession has no member
+  // for it), while CloudFormation updates it in place.
+  ['AWS::EC2::TrafficMirrorSession', new Set(['NetworkInterfaceId'])],
+]);
+
+export function failsOnUnappliedUpdate(resourceType: string, key: string): boolean {
+  return FAILS_ON_UNAPPLIED.get(resourceType)?.has(key) ?? false;
+}
+
+/**
+ * A property path the detector names: the top-level key first, then the
+ * object members under it. A member is named on its own only when its
+ * top-level key as a whole was not (go-to-k/cdkd#7504: an applied sibling
+ * member makes the whole object match neither side).
+ */
+export type UnappliedPath = readonly string[];
+
+/** `SamplingRule.RuleName`, for a report line. */
+export function formatUnappliedPath(path: UnappliedPath): string {
+  return path.join('.');
+}
+
+export function unappliedUpdatePaths(input: {
+  previous: Readonly<Record<string, unknown>>;
+  desired: Readonly<Record<string, unknown>>;
+  live: Readonly<Record<string, unknown>> | undefined;
+  writeOnly: ReadonlySet<string>;
+}): UnappliedPath[] {
+  const { previous, desired, live, writeOnly } = input;
+  if (live === undefined) return [];
+  const out: UnappliedPath[] = [];
+  for (const key of Object.keys(desired)) {
+    if (writeOnly.has(key)) continue;
+    collectUnapplied([key], previous[key], desired[key], live[key], out);
+  }
+  return out.sort((x, y) => (formatUnappliedPath(x) < formatUnappliedPath(y) ? -1 : 1));
+}
+
+function collectUnapplied(
+  path: UnappliedPath,
+  before: unknown,
+  after: unknown,
+  now: unknown,
+  out: UnappliedPath[]
+): void {
+  if (before === undefined || after === undefined || now === undefined) return;
+  if (holdsStandIn(before) || holdsStandIn(after)) return;
+  if (normalized(before) === normalized(after)) return;
+  // Compare in the space the desired side declares AND the read model
+  // returns: a read model also returns members the template never declares
+  // (an EKS cluster's defaulted `ServiceIpv4Cidr`), a nested member the
+  // template REMOVED may be kept by AWS by design, as a top-level removal
+  // is, and a member the read model omits cannot be judged at all.
+  const p = normalized(cut(before, after, now));
+  const a = normalized(cut(after, after, now));
+  if (p === a) return;
+  const n = normalized(cut(now, after, now));
+  if (n === p) {
+    out.push(path);
+    return;
+  }
+  // The value as a whole matches neither side: some members applied. Judge
+  // each object member by the same rules, so one left at its previous value
+  // is still named (go-to-k/cdkd#7504). Lists are not descended into: their
+  // elements have no stable address once AWS reorders them.
+  if (!isObject(before) || !isObject(after) || !isObject(now)) return;
+  for (const member of Object.keys(after)) {
+    collectUnapplied([...path, member], before[member], after[member], now[member], out);
+  }
+}
+
+/**
+ * `properties` with the PREVIOUS value put back at each named path, copying
+ * only the objects on the way, so the record holds what AWS holds and the
+ * next diff plans the change again. The paths come from the cleaned bags the
+ * detector compared; the cleaning (null stripping, JSON stringifying, the
+ * secret-name substitution) never changes an object the detector descended
+ * into, so each path addresses the same member here.
+ */
+export function withPreviousAtPaths(
+  properties: Readonly<Record<string, unknown>>,
+  previous: Readonly<Record<string, unknown>>,
+  paths: readonly UnappliedPath[]
+): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...properties };
+  for (const path of paths) {
+    let target: Plain = out;
+    let source: unknown = previous;
+    for (const [index, segment] of path.entries()) {
+      source = isObject(source) ? source[segment] : undefined;
+      if (index === path.length - 1) {
+        target[segment] = source;
+        break;
+      }
+      const next = target[segment];
+      if (!isObject(next)) break;
+      const copy: Plain = { ...next };
+      target[segment] = copy;
+      target = copy;
+    }
+  }
+  return out;
+}
+
+/** A secret reference or a mask: the read model never shows what was sent. */
+function holdsStandIn(value: unknown): boolean {
+  return valueMentionsDynamicReference(value) || mentionsMaskedIdSegment(value);
+}
+
+type Plain = Record<string, unknown>;
+const isObject = (v: unknown): v is Plain =>
+  typeof v === 'object' && v !== null && !Array.isArray(v);
+
+/**
+ * `value` cut down to the object members BOTH `a` and `b` hold, recursively.
+ * An array's elements are cut by the union of the members the other side's
+ * elements hold, so a reordered list is cut the same way.
+ */
+function cut(value: unknown, a: unknown, b: unknown): unknown {
+  const sa = elementShape(a);
+  const sb = elementShape(b);
+  if (Array.isArray(value)) return value.map((item) => cut(item, sa, sb));
+  // A side holding the object as a one-element list (a policy `Statement`
+  // the template declares as an object and the service returns as a list,
+  // go-to-k/cdkd#7311) cuts it by that list's elements.
+  if (!isObject(value) || !isObject(sa) || !isObject(sb)) return value;
+  const out: Plain = {};
+  for (const key of Object.keys(value)) {
+    if (sa[key] === undefined || sb[key] === undefined) continue;
+    out[key] = cut(value[key], sa[key], sb[key]);
+  }
+  return out;
+}
+
+/**
+ * The members EVERY object element of `list` holds, recursively; `list`
+ * itself when it is no array. An intersection, not a union: a read model may
+ * omit a defaulted member on one element and return it on another, and a
+ * member any element lacks cannot be judged on that element.
+ */
+function elementShape(list: unknown): unknown {
+  if (!Array.isArray(list)) return list;
+  return commonShape(list);
+}
+
+function commonShape(values: readonly unknown[]): unknown {
+  const objects = values.filter(isObject);
+  if (objects.length === 0) {
+    const arrays = values.filter(Array.isArray);
+    return arrays.length > 0 && arrays.length === values.length ? arrays.flat() : values[0];
+  }
+  const out: Plain = {};
+  for (const key of Object.keys(objects[0]!)) {
+    const members = objects.map((item) => item[key]);
+    if (members.some((member) => member === undefined || member === null)) continue;
+    out[key] = commonShape(members);
+  }
+  return out;
+}
+
+function normalized(value: unknown): string {
+  return JSON.stringify(canonical(value));
+}
+
+const ACCOUNT_KEY_PREFIX = 'account:';
+const NUMERIC = /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/;
+
+function canonical(value: unknown): unknown {
+  if (value === null || value === undefined) return null;
+  if (Array.isArray(value)) {
+    // A one-element list is its element: services return a single value
+    // the template spells bare as a list of one (a policy `Statement`
+    // object, go-to-k/cdkd#7311), and the reverse.
+    if (value.length === 1) return canonical(value[0]);
+    return value
+      .map(canonical)
+      .map((item) => JSON.stringify(item))
+      .sort()
+      .map((item) => JSON.parse(item) as unknown);
+  }
+  if (typeof value === 'object') {
+    const out: Plain = {};
+    for (const key of Object.keys(value as Plain).sort()) {
+      const member = (value as Plain)[key];
+      if (member === null || member === undefined) continue;
+      out[key] = canonical(member);
+    }
+    return out;
+  }
+  if (typeof value === 'string') {
+    const text = value.trim();
+    if (text.startsWith('{') || text.startsWith('[')) {
+      try {
+        return canonical(JSON.parse(text) as unknown);
+      } catch {
+        // Not JSON: compared as text below.
+      }
+    }
+    // An account's root ARN is its bare id: Secrets Manager stores a
+    // `Principal.AWS` the template spells as `"<id>"` as
+    // `arn:aws:iam::<id>:root` (measured us-east-1, go-to-k/cdkd#7311).
+    const account = accountKey(text);
+    if (typeof account === 'string' && account.startsWith(ACCOUNT_KEY_PREFIX)) {
+      return account.slice(ACCOUNT_KEY_PREFIX.length);
+    }
+    if (NUMERIC.test(text)) return String(Number(text));
+    return text.toLowerCase();
+  }
+  if (typeof value === 'number' || typeof value === 'bigint') return String(Number(value));
+  if (typeof value === 'boolean') return String(value);
+  return null;
+}

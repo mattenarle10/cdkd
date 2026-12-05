@@ -2,12 +2,15 @@
 description: The per-container REFUSE / REPAIR guards over a state record whose resources or outputs bag, or orphans list, a hand edit left unreadable
 paths:
   - 'src/state/malformed-resources-bag.ts'
+  - 'src/state/malformed-resources-bag/**'
 ---
 
 # Malformed state containers (`src/state/malformed-resources-bag.ts`)
 
 Index of every area: [code-layout.md](code-layout.md). Each function's own JSDoc
 is the authority for WHY; what follows is what a later edit must not undo.
+The code lives in `src/state/malformed-resources-bag/*.ts`; the top file only
+re-exports, so importers name it and nothing else.
 
 ## What the module owns
 
@@ -27,7 +30,7 @@ so no two can disagree about whether a record is damaged. A destroy CLEARS the
 outputs bag rather than rebuilding it, and a nested child's damage is written
 into the PARENT's record, so a shared sentence would state a mechanism that does
 not happen at either site. Enumerate them with
-`grep -n "^export function refuseMalformed" src/state/malformed-resources-bag.ts`;
+`grep -rn "^export function refuseMalformed" src/state/malformed-resources-bag/`;
 `tests/unit/state/malformed-resources-bag.test.ts` derives the same list.
 
 Three sets live with their READERS: the `resources` gate-scoped pair in
@@ -160,7 +163,7 @@ module would have to spell the sanitize + cap + `UNRENDERABLE` triple again.
   AND offers a destructive remedy needs both halves: the template, and the gate
   on the clause above it.**
 - **`cdkd rollback` refuses the same record with its OWN message**
-  (`refuseDivergentRecordRegionForRollback` in `rollback.ts`,
+  (`refuseDivergentRecordRegionForRollback` in `cli/commands/rollback/guards.ts`,
   go-to-k/cdkd#3370), not this builder — whose opening, consequence and remedy
   speak about a DESTROY. Same conjunction, same code, kind-only; it offers no
   command, so it needs no exactness gate. ONE command-level refusal covers every
@@ -246,7 +249,7 @@ comes from, and an S3 key segment cannot carry a NUL while an exports-index
 string can (go-to-k/cdkd#3323, `docs/design/3323-composite-record-keys.md`).
 Derive the call sites with `grep -rn "producerRecordKey(\|producerCoordinateKey(" src/`.
 
-## `isReadableBag` is defined in `src/types/state.ts`, not here
+## `isReadableBag` is defined in `src/types/state/helpers.ts`, not here
 
 It is only RE-EXPORTED, so no importer moved. It came down when
 `importableOutputKeys` needed it: `src/types/**` imports nothing and is imported

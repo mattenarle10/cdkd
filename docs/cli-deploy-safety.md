@@ -44,6 +44,8 @@ these refusals, the resource the message names has not been deleted.
 | `STATEFUL_REPLACE_BLOCKED`, or `requires replacement ... but it is a stateful resource` | A template change replaces a resource that holds data | [Property-driven replacement](#property-driven-replacement-and-stateful-replace-blocked) |
 | `cannot be updated in place by the provisioning layer` | A rejected update would replace a resource that holds data | [An update the route cannot apply in place](#an-update-the-route-cannot-apply-in-place) |
 | `ResourceUpdateNotSupportedError` | AWS has no update call for the type | [`--replace`](cli-deploy-safety-replacement.md#replace-deploy) |
+| `Cloud Control cannot update ... in place (NotUpdatable)` | AWS refuses to update a property in place that cdkd does not know replaces | [`--replace-resource`](#replace-resource-deploy) |
+| `REPLACE_RESOURCE_REFUSED`, `REPLACE_RESOURCE_INVALID` | A `--replace-resource` target has no update to replace, is a nested stack, or does not name one resource of the deploy | [`--replace-resource`](#replace-resource-deploy) |
 | `NAMED_REPLACEMENT_COLLISION`, `NAMED_REPLACEMENT_IDEMPOTENT_CREATE` | The old resource still holds the name the new one needs | [Same-name replacement](cli-deploy-safety-replacement.md#same-name-replacement-delete-first-ordering) |
 | `NAMED_CREATE_COLLISION` | A resource with that explicit name already exists | [A create under a taken name](cli-deploy-safety-replacement.md#a-create-under-a-name-that-is-already-taken) |
 | `CREATE_ONLY_DROP_NEEDS_REPLACEMENT` | A property that was kept off AWS now needs a replacement | [`CREATE_ONLY_DROP_NEEDS_REPLACEMENT`](cli-deploy-safety-recreate.md#create-only-drop-needs-replacement) |
@@ -77,6 +79,7 @@ resource and create a new one, and that can cost you something:
 | [`--recreate-via-cc-api <LogicalId>`](cli-deploy-safety-recreate.md#recreate-via-cc-api-deploy) | deploy | Destroy and recreate one resource through Cloud Control API. |
 | [`--recreate-via-sdk-provider <LogicalId>`](cli-deploy-safety-recreate.md#recreate-via-sdk-provider-deploy) | deploy | Destroy and recreate one resource through cdkd's SDK provider. |
 | [`--replace`](cli-deploy-safety-replacement.md#replace-deploy) | deploy | Replace (delete and create) a resource that AWS has no update call for. |
+| [`--replace-resource <LogicalId>`](#replace-resource-deploy) | deploy, diff | Plan one resource's update as a replacement, as a create-only property change is. |
 | [`--force-stateful-recreation`](#force-stateful-recreation) | deploy | Confirm the data loss when any replacement in the run targets a [stateful resource](#stateful-resource-guard). |
 | [`--strict-getatt`](cli-deploy-safety-ci-flags.md#strict-getatt-deploy) | deploy | Fail on any `Fn::GetAtt` that falls back to a physical ID, and on any unresolvable Output. |
 | [`--allow-unaddressed`](cli-deploy-safety-ci-flags.md#allow-unaddressed-deploy) | deploy | Exit 0 instead of 2 when the deploy left a resource alive that it no longer tracks. |
@@ -177,6 +180,7 @@ them. Every path that consults this guard:
 | `--recreate-via-cc-api` | Before anything is touched |
 | `--recreate-via-sdk-provider` | Before anything is touched |
 | A resource that reads a recreated resource through create-only properties | Before anything is touched |
+| [`--replace-resource`](#replace-resource-deploy), and a resource that reads its target through create-only properties | Before anything is touched |
 | `--replace`, after an update AWS has no call for | Mid-deploy |
 | The Cloud Control fallback, after an update it cannot perform | Mid-deploy |
 | A create-only property changed in the template | Mid-deploy |
@@ -242,6 +246,66 @@ stateful, the replacement goes ahead.
 
 [`--replace`](cli-deploy-safety-replacement.md#replace-deploy) is refused on
 the same terms when the resource it would replace is stateful.
+
+### `--replace-resource` (deploy)
+
+Some properties AWS refuses to update in place are not listed as create-only
+anywhere cdkd reads. cdkd sends such a change as an update, and Cloud Control
+refuses it with `NotUpdatable`. CloudFormation replaces the resource for the
+same change. The refusal names the resource and the property, gives the
+command that replaces it, and links a prefilled issue so a replacement rule
+can be added:
+
+```text
+MyResource (<Type>): Cloud Control refused this update in place
+(NotUpdatable), which changes <Property>; CloudFormation replaces the resource
+for such a change. To replace it in this deploy, as CloudFormation does: cdkd
+deploy MyStack --replace-resource MyResource.
+```
+
+For a stateful resource it adds that replacing it deletes its data; the
+deploy then asks for `--force-stateful-recreation`. The link carries only the
+resource type, the property and the error code, and is printed only for an
+`AWS::` or `Alexa::` type: a private or third-party registry type gets none.
+
+`--replace-resource <LogicalId>` (repeatable, one logical id per flag) plans
+that resource's update as a replacement, exactly as a template change to a
+create-only property is planned:
+
+- the plan and `--require-approval` show it as a replacement;
+- its same-stack readers are updated, or replaced when a create-only property
+  holds the reference;
+- the new resource is created first when its name changes; when it keeps a
+  name the old one holds, the replacement is refused as any
+  [same-name replacement](cli-deploy-safety-replacement.md#same-name-replacement-delete-first-ordering)
+  is, and that refusal names the way through;
+- a [stateful](#stateful-resource-guard) target, or a stateful reader it
+  would replace, is refused before anything is changed unless
+  `--force-stateful-recreation` is also passed (`UpdateReplacePolicy: Retain`
+  needs no confirmation, since the old resource is kept).
+
+The flag applies only to a resource this deploy updates. It refuses
+(`REPLACE_RESOURCE_REFUSED`) a resource with no change, which is what
+[`--recreate-via-*`](cli-deploy-safety-recreate.md) is for, and a nested stack.
+It warns and does nothing for a resource this deploy creates (one it deletes
+is no longer in a template, so it is refused as undeclared, below). A
+changed property whose value comes from a `NoEcho` source is refused too,
+since cdkd never replaces on such a value. Each id must name a resource of
+exactly one stack of the deploy: an id no stack declares, one two stacks
+declare (deploy that stack alone), or one `--recreate-via-*` also names is
+refused (`REPLACE_RESOURCE_INVALID`). It names a top-level stack's resources
+only.
+
+`cdkd diff --replace-resource <LogicalId>` previews this plan. The target
+shows as a replacement and its readers are promoted, as in
+`cdkd deploy --dry-run`. An id the deploy refuses as invalid fails the diff
+too, checked over the stacks that deploy runs without `-e`: the selection
+plus its dependency stacks. An id only such a dependency declares is named in a
+warning, since the diff does not diff that stack. `cdkd diff` has no `-e`, so
+it cannot preview `cdkd deploy -e ... --replace-resource`: there an id a
+dependency also declares is refused by the diff and accepted by the deploy. A `REPLACE_RESOURCE_REFUSED` target is a blocking reason (exit `3`).
+`cdkd diff` has no `--force-stateful-recreation`, so a stateful target or
+reader the deploy would refuse without that flag is only a warning.
 
 ### Under `UpdateReplacePolicy: Retain`
 
@@ -342,14 +406,31 @@ The outcome depends on whether the replacement deletes first or creates first.
   it retries after a name collision, or after a create that returned the
   existing resource.
 - **Create first: the deploy completes with a warning** that the old resource
-  could not be deleted. cdkd retries a failed delete once, after the rest of
-  the deploy. That clears a refusal from a dependent that still used the old
-  resource, but not protection. This order is used by a property-driven replacement.
+  could not be deleted. cdkd deletes the old resource after the rest of the
+  deploy succeeds; in a nested stack, after the whole stack tree's deploy
+  succeeds. The resources the template removed are deleted in the same
+  pass, so an old resource that still uses one is deleted right before it.
+  An IAM inline policy is
+  deleted right after the new one is created. A failed
+  delete of one is retried once, after the rest of the deploy (in a nested
+  stack, after the whole stack tree's deploy succeeds). That clears a
+  refusal from a dependent that still used the old resource, but not
+  protection. This order is used by a property-driven replacement.
   The delete-first cases above also use it when the template renames the
   resource, and, on a stack with a `stackInstanceId`, for a resource the
   template does not name, whose replacement gets a new generated name. The
   old resource and its data stay in AWS, no longer tracked by
   cdkd. Delete it yourself once protection is off.
+
+#### Removing a protected resource from the template
+
+A deploy that removes a protected resource from the template completes, keeps
+the resource and its state record, and exits 2. The warning says AWS refused
+the delete because deletion protection is on. Every later deploy retries the
+delete and fails the same way until protection is off, so turn it off with the
+service's own API (the `aws logs put-log-group-deletion-protection` command
+above, for a log group) and deploy again. CloudFormation's cleanup phase fails
+the same delete.
 
 #### Turning protection off in the template takes two deploys
 
@@ -391,22 +472,22 @@ Deleting one of these loses all data in it, whatever its state.
 | Database | `AWS::RDS::DBInstance`, `AWS::RDS::DBCluster`, `AWS::RDS::DBSnapshot`, `AWS::RDS::ClusterSnapshot`, `AWS::DocDB::DBInstance`, `AWS::DocDB::DBCluster`, `AWS::DocDBElastic::Cluster`, `AWS::Neptune::DBInstance`, `AWS::Neptune::DBCluster`, `AWS::NeptuneGraph::Graph`, `AWS::NeptuneGraph::GraphSnapshot`, `AWS::DynamoDB::Table`, `AWS::DynamoDB::GlobalTable`, `AWS::DynamoDB::Backup`, `AWS::Cassandra::Table`, `AWS::Lightsail::Database`, `AWS::Timestream::Database`, `AWS::Timestream::Table`, `AWS::Timestream::InfluxDBCluster`, `AWS::Timestream::InfluxDBInstance`, `AWS::ODB::CloudVmCluster`, `AWS::ODB::CloudAutonomousVmCluster`, `AWS::DocDBElastic::ClusterSnapshot`, `AWS::Timestream::InfluxDBBackup` |
 | Data warehouse | `AWS::Redshift::Cluster`, `AWS::RedshiftServerless::Namespace`, `AWS::RedshiftServerless::Snapshot`, `AWS::Redshift::Snapshot` |
 | In-memory data store | `AWS::ElastiCache::CacheCluster`, `AWS::ElastiCache::ReplicationGroup`, `AWS::ElastiCache::ServerlessCache`, `AWS::MemoryDB::Cluster`, `AWS::MemoryDB::MultiRegionCluster`, `AWS::ElastiCache::Snapshot`, `AWS::MemoryDB::Snapshot` |
-| Filesystem / blob | `AWS::EFS::FileSystem`, `AWS::FSx::FileSystem`, `AWS::FSx::Volume`, `AWS::ECR::Repository`, `AWS::ECR::PublicRepository`, `AWS::EC2::Volume`, `AWS::EC2::Snapshot`, `AWS::WorkspacesInstances::Volume`, `AWS::S3Express::DirectoryBucket`, `AWS::Lightsail::Bucket`, `AWS::S3Outposts::Bucket`, `AWS::HealthImaging::Datastore`, `AWS::HealthLake::FHIRDatastore`, `AWS::FSx::Backup`, `AWS::FSx::FileCache`, `AWS::StorageGateway::Volume`, `AWS::FSx::Snapshot` |
+| Filesystem / blob | `AWS::EFS::FileSystem`, `AWS::FSx::FileSystem`, `AWS::FSx::Volume`, `AWS::ECR::Repository`, `AWS::ECR::PublicRepository`, `AWS::ECR::PublicPremiumRepository`, `AWS::EC2::Volume`, `AWS::EC2::Snapshot`, `AWS::WorkspacesInstances::Volume`, `AWS::S3Express::DirectoryBucket`, `AWS::Lightsail::Bucket`, `AWS::S3Outposts::Bucket`, `AWS::HealthImaging::Datastore`, `AWS::HealthLake::FHIRDatastore`, `AWS::FSx::Backup`, `AWS::FSx::FileCache`, `AWS::StorageGateway::Volume`, `AWS::FSx::Snapshot` |
 | Table / vector storage | `AWS::S3Tables::TableBucket`, `AWS::S3Tables::Table`, `AWS::S3Vectors::VectorBucket`, `AWS::S3Vectors::Index` |
 | Managed compute with local storage | `AWS::EMR::Cluster`, `AWS::EKS::Cluster`, `AWS::SageMaker::Cluster`, `AWS::SageMaker::NotebookInstance`, `AWS::Cloud9::EnvironmentEC2` |
-| Streaming / messaging | `AWS::Kinesis::Stream`, `AWS::KinesisVideo::Stream`, `AWS::MSK::Cluster`, `AWS::MSK::ServerlessCluster`, `AWS::MSK::Channel`, `AWS::AmazonMQ::Broker`, `AWS::OSIS::Pipeline`, `AWS::Events::Archive`, `AWS::Kinesis::Channel`, `AWS::EventsV2::EventBus` |
-| Search / index / collection | `AWS::Elasticsearch::Domain`, `AWS::OpenSearchService::Domain`, `AWS::OpenSearchServerless::Collection`, `AWS::OpenSearchServerless::Index`, `AWS::OpenSearchServerless::CollectionIndex`, `AWS::Kendra::Index`, `AWS::QBusiness::Index`, `AWS::QBusiness::Application`, `AWS::Rekognition::Collection`, `AWS::Location::GeofenceCollection`, `AWS::Bedrock::KnowledgeBase`, `AWS::Bedrock::DataAutomationLibrary` |
+| Streaming / messaging | `AWS::Kinesis::Stream`, `AWS::KinesisVideo::Stream`, `AWS::MSK::Cluster`, `AWS::MSK::ServerlessCluster`, `AWS::MSK::Channel`, `AWS::AmazonMQ::Broker`, `AWS::OSIS::Pipeline`, `AWS::Events::Archive`, `AWS::Kinesis::Channel`, `AWS::EventsV2::EventBus`, `AWS::KinesisAnalyticsV2::Snapshot` |
+| Search / index / collection | `AWS::Elasticsearch::Domain`, `AWS::OpenSearchService::Domain`, `AWS::OpenSearchServerless::Collection`, `AWS::OpenSearchServerless::Index`, `AWS::OpenSearchServerless::CollectionIndex`, `AWS::Kendra::Index`, `AWS::QBusiness::Index`, `AWS::QBusiness::Application`, `AWS::Rekognition::Collection`, `AWS::Location::GeofenceCollection`, `AWS::Bedrock::KnowledgeBase`, `AWS::Bedrock::DataAutomationLibrary`, `AWS::OpenSearchMemory::Space` |
 | Analytics pipelines | `AWS::IoTAnalytics::Channel`, `AWS::IoTAnalytics::Datastore`, `AWS::IoTAnalytics::Dataset`, `AWS::CleanRooms::IdMappingTable`, `AWS::CleanRooms::IntermediateTable` |
 | Identity / config | `AWS::Cognito::UserPool`, `AWS::SecretsManager::Secret`, `AWS::SSM::Parameter`, `AWS::AppConfig::ConfigurationProfile`, `AWS::DirectoryService::MicrosoftAD` |
 | Runtime-written stores | `AWS::CloudFront::KeyValueStore`, `AWS::Connect::DataTable` |
 | Backup vaults | `AWS::Backup::BackupVault`, `AWS::Backup::LogicallyAirGappedBackupVault` |
-| Service domains holding records | `AWS::Cases::Domain`, `AWS::CustomerProfiles::Domain`, `AWS::DataZone::Domain`, `AWS::SageMaker::Domain`, `AWS::AgentRegistry::Registry`, `AWS::HealthAgent::Domain`, `AWS::SMSVOICE::NotifyConfiguration`, `AWS::WellArchitected::AgentProfile` |
+| Service domains holding records | `AWS::Cases::Domain`, `AWS::CustomerProfiles::Domain`, `AWS::DataZone::Domain`, `AWS::SageMaker::Domain`, `AWS::AgentRegistry::Registry`, `AWS::HealthAgent::Domain`, `AWS::SMSVOICE::NotifyConfiguration`, `AWS::WellArchitected::AgentProfile`, `AWS::WellArchitected::AgentOrganizationalProfile`, `AWS::Connect::Instance` |
 | Encryption keys | `AWS::CloudHSM::Cluster`, `AWS::KMS::Key`, `AWS::KMS::ReplicaKey`, `AWS::Transfer::HostKey` |
 | Source control / artifacts | `AWS::CodeCommit::Repository`, `AWS::CodeArtifact::Repository`, `AWS::CodeArtifact::Domain` |
 | Metadata catalog | `AWS::Glue::Database`, `AWS::Glue::Table` |
 | Retained records | `AWS::IoTSiteWise::Workspace`, `AWS::CloudWatch::Space`, `AWS::AIOps::InvestigationGroup`, `AWS::SES::MailManagerArchive`, `AWS::Rbin::Rule` |
 | Nested stacks | `AWS::CloudFormation::Stack` |
-| Edge / identifier immutability | `AWS::CloudFront::Distribution`, `AWS::SMSVOICE::PhoneNumber`, `AWS::SMSVOICE::SenderId` |
+| Edge / identifier immutability | `AWS::CloudFront::Distribution`, `AWS::SMSVOICE::PhoneNumber`, `AWS::SMSVOICE::SenderId`, `AWS::Connect::PhoneNumber` |
 
 Some entries are less obvious than a database:
 
@@ -424,8 +505,10 @@ Some entries are less obvious than a database:
   and the replacement gets a different one.
 - **An EKS or EMR cluster.** The replacement comes back empty: the Kubernetes
   objects you created, or the HDFS volumes on the core nodes, are gone.
-- **A table bucket or a vector bucket.** Deleting one empties it first,
-  whether or not you opted in.
+- **A table bucket or a vector bucket.** A replacement under
+  `--force-stateful-recreation` deletes every table, namespace or vector index
+  it holds. Without that flag, a delete of a bucket that still holds any is
+  refused, as CloudFormation refuses it.
 
 The list only grows, and [the changelog](changelog-cdkd.md) records when each
 type joined. When cdkd cannot know from outside whether a delete destroys
@@ -443,8 +526,8 @@ cdkd replaces these without asking, as CloudFormation does:
   stays.
 - `AWS::S3Tables::Namespace`. AWS refuses to delete a namespace that still
   holds a table, so a replacement cannot take a table with it. A create-first
-  replacement warns `Failed to delete old resource` and leaves the old
-  namespace and its tables in AWS, untracked. A delete-first replacement fails
+  replacement warns `Failed to delete old resource` in its cleanup phase and
+  leaves the old namespace and its tables in AWS, untracked. A delete-first replacement fails
   at the delete.
 
 ### Conditionally stateful types

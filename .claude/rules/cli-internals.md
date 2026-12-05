@@ -25,26 +25,30 @@ Implemented in `src/cli/config-loader.ts`; option parsing in
   boolean, default `false`; there is no `--no-` negation form.
 - **`--region`** — on `cdkd bootstrap` it picks the region of the new state
   bucket AND of the cdkd-owned asset storage, and under `bootstrap --destroy`
-  which region's asset storage to tear down. On every other command it is
-  DEPRECATED but still honored: a hidden `deprecatedRegionOption` that warns
-  once and IS the highest-precedence region source
+  which region's asset storage to tear down. Every other command but
+  `state info` takes the shared `regionOption` (CDK CLI parity, #6504),
+  the highest-precedence region source
   (`resolveEffectiveRegion`; #2100), copied into `process.env.AWS_REGION`
   for the synth subprocess. **It is NOT a no-op** — do not "clean up" a
-  fixture's `--region`. The state-bucket S3 client still auto-detects the
-  bucket's region via `GetBucketLocation`, independent of the flag.
+  fixture's `--region`. The state-bucket client still finds the bucket's
+  region via `GetBucketLocation`, whatever the flag.
 - **`--context` / `-c`** — repeatable `key=value`, merged over cdk.json context.
-- **`-y` / `--yes`** is global; `cdkd destroy` also takes `-f` / `--force` with
-  the same effect there.
+- **`--tags` / `-t`** (deploy/diff/import/export) REPLACES stack tags, else
+  cdk.json `tags`.
+- **`--lookups` / `--no-lookups`** ride in `contextOptions`; unset means on. Do
+  not read cdk.json `"lookups"`: the `cdk` CLI ignores it too (#6883).
+- **`-y` / `--yes`** is global; `cdkd destroy` also takes `-f` / `--force`.
 
 ## Stack selection
 
-Stack names are POSITIONAL (`cdkd deploy MyStack`), a single stack is
-auto-detected, `--all` targets all stacks (for `destroy`, only those the current
-app synthesizes), and wildcards work (`cdkd deploy 'My*'`). Both forms are
-accepted, CDK-CLI parity: a pattern containing `/` matches the hierarchical
+Stack names are POSITIONAL, a single stack is auto-detected, `--all` targets
+all stacks (for `destroy`, only those the app synthesizes), and wildcards work.
+CDK-CLI parity: a pattern containing `/` matches the hierarchical
 DISPLAY PATH, one without matches the PHYSICAL name — so `'MyStage/*'` works.
 For `destroy`, display-path matching needs synth to succeed, because state alone
-carries physical names. Implemented in `src/cli/stack-matcher.ts`.
+carries physical names. Implemented in `src/cli/stack-matcher.ts`. Unless
+`-e`, deploy adds manifest dependencies and destroy adds deployed dependents
+(CDK parity, #6115).
 
 ## stdout is a PAYLOAD on some commands
 
@@ -56,9 +60,8 @@ RECORD SET versus a formatted human VIEW: `state resources` / `state show` /
 `state info` keep their `--json` gate, while `state list --long` / `--tree` are
 views swept along by a reservation taken before the mode is known. `cdkd deploy`
 and the long-running `local start-*` servers deliberately keep human stdout. On
-the two `local invoke*` commands the reservation covers cdkd's logger and the
-container's log pipe; cdk-local's separate logger still reaches stdout, so their
-payload is the LAST stdout line, not the whole stream. Contract in
+`local invoke*` the container pipe is reserved but cdk-local's own logger still
+reaches stdout, so the payload is the LAST stdout line. Contract in
 `docs/cli-reference-output.md`.
 
 ## Concurrency and per-resource deadlines
@@ -67,8 +70,7 @@ payload is the LAST stdout line, not the whole stream. Contract in
   `--asset-publish-concurrency` (8), `--image-build-concurrency` (4).
 - `--resource-warn-after` (default `5m`) and `--resource-timeout` (default
   `30m`) on deploy / destroy / state destroy. Both are REPEATABLE and take
-  either form: a bare `<duration>` sets the global default, `<TYPE>=<duration>`
-  adds a per-type override. Resolution per call:
+  a bare `<duration>` (global) or `<TYPE>=<duration>` (per-type). Resolution:
   `perTypeMs[resourceType] ?? max(provider.getMinResourceTimeoutMs?.(), slowCcOperationTimeoutMs(type, op), globalMs) ?? compileTimeDefault`
   — a per-type CLI override always wins; otherwise the deadline is lifted for
   that type by whichever is larger of the provider's self-reported minimum (the
@@ -77,8 +79,8 @@ payload is the LAST stdout line, not the whole stream. Contract in
   `CloudControlProvider`'s internal poll cap so a CC-routed slow DELETE is not
   aborted mid-delete.
   The warn timer mutates the live renderer's task label in place; the hard timer
-  throws `ResourceTimeoutError`, wrapped as `ProvisioningError` at the same site
-  as any other provider failure, so rollback and state preservation run
+  throws `ResourceTimeoutError`, wrapped as `ProvisioningError` like any other
+  provider failure, so rollback and state preservation are
   unchanged. Rejected at parse time: zero, negative, missing or unknown unit, a
   malformed `TYPE`, and `warn >= timeout` (globally and per type). Cancellation
   is `Promise.race`-style — the provider call keeps running after the timer
@@ -95,8 +97,9 @@ which throws `CdkdError` with code `NON_INTERACTIVE_CONFIRM` (exit 1) BEFORE
 `readline.createInterface`. Each call site sits INSIDE its command's `--yes` /
 `--force` short-circuit, so a flagged run never consults stdin, and supplies its
 own refusal message naming that command's flag. `promptYesNo` in the same module
-is the deliberate default-YES carve-out (`deploy.ts` short-circuits on a non-TTY
-before reaching it); `destroy-runner.ts` keeps its own inline guard.
+is the deliberate default-YES carve-out (`cli/commands/deploy/command.ts`
+short-circuits on a non-TTY before reaching it); `destroy-runner.ts` keeps its
+own inline guard.
 `tests/unit/cli/readline-prompt-population.test.ts` fences the POPULATION:
 every `readline.createInterface` in `src/` must be listed with a reason, so a
 new unguarded copy cannot be written.
@@ -106,22 +109,22 @@ new unguarded copy cannot be written.
 - **`--allow-unsupported-types <types>`** (deploy + destroy) — cdkd rejects Tier
   3 (`ProvisioningType: NON_PROVISIONABLE`) types in a pre-flight, from the
   generated `src/provisioning/unsupported-types.generated.ts`. The flag is
-  comma-separated and repeatable, PER TYPE so each is named explicitly; listed
-  types join `ProviderRegistry.allowedUnsupportedTypes` and are routed through
-  Cloud Control optimistically. It exists for a cached-Tier-3 type AWS has since
-  made provisionable. Destroy threads it through
-  `DestroyRunnerContext.allowUnsupportedTypes`, so a stack deployed with the flag
+  comma-separated, repeatable, PER TYPE; listed types join `ProviderRegistry.allowedUnsupportedTypes` and are routed through
+  Cloud Control optimistically (for a cached-Tier-3 type AWS has since made
+  provisionable). Destroy threads it through
+  `DestroyRunnerContext.allowUnsupportedTypes`, so a stack deployed with it
   stays destroyable.
 - **`--allow-unsupported-properties <entries>`** (deploy only) — the
   property-level analogue over the generated
   `src/provisioning/property-coverage.generated.ts`. An SDK-unwired property
-  ([#614](https://github.com/go-to-k/cdkd/issues/614)) REPORTS rather than rejects and auto-routes that resource through Cloud
+  (#614) REPORTS rather than rejects and auto-routes that resource through Cloud
   Control; each `<ResourceType>:<PropertyName>` token opts back INTO the drop,
   keeping it on the SDK route — and the property is then not written to
-  the STATE record either, so removing the flag lets the auto-route deliver it
-  (a create-only one needs a replacement, which the deploy refuses until
-  `--replace` / `--recreate-via-cc-api` opts in, #2790). The check runs AFTER `validateResourceTypes`, and
-  is a no-op for a Tier 2 / Custom / unknown type. A property absent from the CFn
+  the STATE record, so dropping the flag lets the auto-route deliver it
+  (a create-only one needs a replacement, refused until
+  `--replace` / `--recreate-via-cc-api` opts in, #2790). It runs AFTER `validateResourceTypes`, a
+  no-op for a Tier 2 / Custom / unknown type. A property absent from the CFn
   schema snapshot routes like a drop unless read-only, on a type with no CC
   route, or held unchanged by the record
-  ([design](../../docs/design/3713-route-unrecognized-properties.md)).
+  ([design](../../docs/design/3713-route-unrecognized-properties.md)), unless
+  `undeclared-properties.ts` refuses it first (#7573) or CFn ignores it (#7587).

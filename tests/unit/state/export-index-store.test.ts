@@ -7,6 +7,9 @@ import {
   type ExportIndexFile,
 } from '../../../src/state/export-index-store.js';
 import type { S3StateBackend } from '../../../src/state/s3-state-backend.js';
+import { readScrubSource } from '../cli/_scrub-source.js';
+import { readDeploySource } from '../cli/_deploy-source.js';
+import { readDestroySource } from '../cli/_destroy-source.js';
 
 // Mock the S3Client constructor so the region-rebuild suite can assert that a
 // replacement client is constructed for the bucket's actual region. The
@@ -33,18 +36,18 @@ vi.mock('../../../src/utils/logger.js', () => {
 });
 
 vi.mock('@aws-sdk/client-sts', () => ({
-  STSClient: vi.fn().mockImplementation(() => ({
+  STSClient: vi.fn(() => ({
     send: vi.fn().mockResolvedValue({ Account: '111111111111' }),
     destroy: vi.fn(),
   })),
-  GetCallerIdentityCommand: vi.fn().mockImplementation((input) => ({ ...input })),
+  GetCallerIdentityCommand: vi.fn((input) => ({ ...input })),
 }));
 
 vi.mock('@aws-sdk/client-s3', async () => {
   const actual = await vi.importActual<typeof import('@aws-sdk/client-s3')>('@aws-sdk/client-s3');
   return {
     ...actual,
-    S3Client: vi.fn().mockImplementation(() => ({ send: vi.fn() })),
+    S3Client: vi.fn(() => ({ send: vi.fn() })),
   };
 });
 
@@ -200,6 +203,9 @@ describe('ExportIndexStore', () => {
       expect(parsed.exports['Topic']).toBeDefined();
       // Different region excluded
       expect(parsed.exports['Should']).toBeUndefined();
+      // The rebuild reads each record read-only (older-reader tolerance, #6440).
+      expect(backend.getState).toHaveBeenCalledWith('Producer', 'us-east-1', { readOnly: true });
+      expect(backend.getState).toHaveBeenCalledWith('Other', 'us-east-1', { readOnly: true });
     });
 
     it('rebuild ingests the EXPORTS only from a v9 record, and every key from a pre-v9 one (#2193)', async () => {
@@ -363,15 +369,38 @@ describe('ExportIndexStore', () => {
 
     it('every command constructing a store hands it the run\'s --profile (go-to-k/cdkd#4159)', async () => {
       const { readFileSync } = await import('node:fs');
+      const { readStateSource } = await import('../cli/_state-source.js');
+      const STATE_FAMILY = 'src/cli/commands/state.ts + state/**';
+      const DEPLOY_FAMILY = 'src/cli/commands/deploy.ts + deploy/**';
+      const DESTROY_FAMILY = 'src/cli/commands/destroy.ts + destroy/**';
       const sites: Array<[string, string]> = [
-        ['src/cli/commands/deploy.ts', 'options.profile'],
-        ['src/cli/commands/destroy.ts', 'options.profile'],
-        ['src/cli/commands/scrub.ts', 'options.profile'],
-        ['src/cli/commands/state.ts', 'options.profile'],
+        // `cdkd deploy` is `deploy.ts` plus every module under `deploy/`
+        // (go-to-k/cdkd#5835), read as ONE source for the same reason.
+        [DEPLOY_FAMILY, 'options.profile'],
+        // `cdkd destroy` is `destroy.ts` plus every module under `destroy/`
+        // (go-to-k/cdkd#5835), read as ONE source for the same reason.
+        [DESTROY_FAMILY, 'options.profile'],
+        // `cdkd scrub` is `scrub.ts` plus `scrub/**`: the whole set is read, so a
+        // second store built in any module counts.
+        ['src/cli/commands/scrub{,/**}.ts', 'options.profile'],
+        // `cdkd state` is `state.ts` plus every module under `state/`
+        // (go-to-k/cdkd#5835), read as ONE source so a second store built in
+        // any sibling module counts against the family's single site
+        // (`setupStateBackend`).
+        [STATE_FAMILY, 'options.profile'],
         ['src/cli/commands/local-state-loader.ts', 'opts.profile'],
       ];
       for (const [file, profile] of sites) {
-        const source = readFileSync(new URL(`../../../${file}`, import.meta.url), 'utf8');
+        const source =
+          file === STATE_FAMILY
+            ? readStateSource()
+            : file === DEPLOY_FAMILY
+              ? readDeploySource()
+              : file === DESTROY_FAMILY
+                ? readDestroySource()
+              : file === 'src/cli/commands/scrub{,/**}.ts'
+                ? readScrubSource()
+                : readFileSync(new URL(`../../../${file}`, import.meta.url), 'utf8');
         const calls = source.split('new ExportIndexStore(').slice(1);
         expect(calls, file).toHaveLength(1);
         const args = calls[0]!.slice(0, calls[0]!.indexOf(');'));

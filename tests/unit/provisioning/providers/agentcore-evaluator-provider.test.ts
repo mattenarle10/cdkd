@@ -19,7 +19,7 @@ vi.mock('../../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -108,7 +108,10 @@ describe('AgentCoreEvaluatorProvider', () => {
         Status: 'ACTIVE',
         CreatedAt: '2026-07-17T00:00:00.000Z',
       });
-      expect(mockSend).toHaveBeenCalledTimes(1);
+      // go-to-k/cdkd#6242: the create reads the evaluator back once (here
+      // the mock answers nothing, so the create's own answer is recorded).
+      expect(mockSend).toHaveBeenCalledTimes(2);
+      expect(mockSend.mock.calls[1][0].constructor.name).toBe('GetEvaluatorCommand');
 
       const createCall = mockSend.mock.calls[0][0];
       expect(createCall.constructor.name).toBe('CreateEvaluatorCommand');
@@ -312,6 +315,40 @@ describe('AgentCoreEvaluatorProvider', () => {
       expect(tagCall.constructor.name).toBe('TagResourceCommand');
       expect(tagCall.input.resourceArn).toBe(EVALUATOR_ARN);
       expect(tagCall.input.tags).toEqual({ env: 'prod', new: 'yes' });
+    });
+
+    // go-to-k/cdkd#7051: `description` has a minimum length of 1, and the
+    // read-back spells "no description" as `''`.
+    it('a drift revert sends no empty description; a template update sends what it declares', async () => {
+      mockSend.mockResolvedValue({
+        evaluatorArn: EVALUATOR_ARN,
+        evaluatorId: EVALUATOR_ID,
+        status: 'ACTIVE',
+        updatedAt: new Date('2026-07-17T01:00:00Z'),
+      });
+      const live = { Description: '', EvaluatorConfig: CODE_BASED_CONFIG, Level: 'TRACE' };
+      await provider.update(
+        'MyEvaluator',
+        EVALUATOR_ARN,
+        'AWS::BedrockAgentCore::Evaluator',
+        { ...live, Level: 'SESSION' },
+        live,
+        { desiredFromAwsReadback: true }
+      );
+      const revert = mockSend.mock.calls[0][0];
+      expect(revert.constructor.name).toBe('UpdateEvaluatorCommand');
+      expect(revert.input).not.toHaveProperty('description');
+      expect(revert.input.level).toBe('SESSION');
+
+      mockSend.mockClear();
+      await provider.update(
+        'MyEvaluator',
+        EVALUATOR_ARN,
+        'AWS::BedrockAgentCore::Evaluator',
+        { ...live, Description: 'judge' },
+        live
+      );
+      expect(mockSend.mock.calls[0][0].input.description).toBe('judge');
     });
 
     it('should untag everything (and never call TagResource) when Tags is removed entirely', async () => {

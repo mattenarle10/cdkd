@@ -22,6 +22,7 @@ import {
 } from '../../deployment/retryable-errors.js';
 import { assertRegionMatch, type DeleteContext } from '../region-check.js';
 import { markNotGone } from '../not-gone.js';
+import { assertRecordedIdentity, RecordedIdentityError } from '../recorded-identity.js';
 import { generateResourceNameWithFallback } from '../resource-name.js';
 import { resolveExplicitPhysicalId } from '../import-helpers.js';
 import {
@@ -38,14 +39,12 @@ import {
 } from '../auxiliary-failure.js';
 import { reportCreatedResource, retractCreatedResource } from '../created-resource-sink.js';
 import { iamEntityLeftByThisCreate } from './iam-replay-adopt.js';
-import {
-  onlySecretDerived,
-  readPrincipalLists,
-  recordedPrincipalsRepair,
-  SECRET_DERIVED_READ_LIVE,
-} from '../iam-policy-targets.js';
+import { verifyOwnIdentityBeforeUpdate } from './iam-policy/principal-identity.js';
+import { compareProfileRoleWrites, planProfileRoleChanges } from './iam-instance-profile-roles.js';
+import { readPrincipalLists } from '../iam-policy-targets.js';
 import type {
   CreateContext,
+  RefuseCreateAfterReadsContext,
   UpdateContext,
   ResourceProvider,
   ResourceCreateResult,
@@ -54,9 +53,22 @@ import type {
   ResourceImportResult,
   ResourceNotFound,
   ResourceIdentityVerdict,
+  ReadCurrentStateContext,
 } from '../../types/resource.js';
 import { RESOURCE_NOT_FOUND } from '../../types/resource.js';
 import { safeMsg } from '../../utils/display-safe.js';
+import { OWN_WRITE_REREAD_DELAYS_MS, warnUnsettledMember } from '../settle-after-own-write.js';
+import {
+  declaredStringList,
+  settleOwnWriteMembers,
+  stringListMember,
+} from '../settle-own-write-members.js';
+
+import {
+  clearOwnWriteRemovals,
+  recordOwnWriteRemoval,
+  takeOwnWriteRemovals,
+} from '../own-write-removals.js';
 
 const INSTANCE_PROFILE_TYPE = 'AWS::IAM::InstanceProfile';
 
@@ -94,6 +106,8 @@ export class IAMInstanceProfileProvider implements ResourceProvider {
   /** `CreateInstanceProfile` goes through this client, which refuses the SDK retry of a 5xx (issue #4639). */
   private readonly createClient = new IamCreateClientCache(() => this.iamClient);
   private logger = getLogger().child('IAMInstanceProfileProvider');
+  /** Re-read schedule of the post-write baseline capture; tests set it to zeros. */
+  protected ownWriteRereadDelaysMs: readonly number[] = OWN_WRITE_REREAD_DELAYS_MS;
 
   /**
    * A failure wrap that never quotes AWS's own text (issue #2319). The thrown
@@ -135,18 +149,56 @@ export class IAMInstanceProfileProvider implements ResourceProvider {
     this.iamClient = awsClients.iam;
   }
 
-  /**
-   * Create an IAM instance profile
-   */
-  async create(
+  /** `create()`'s pre-flight, run before a destroy-then-create replacement's delete (go-to-k/cdkd#7627). */
+  refuseCreate(
     logicalId: string,
     resourceType: string,
     properties: Record<string, unknown>,
     context?: CreateContext
-  ): Promise<ResourceCreateResult> {
-    // Issue #2177: ONE masked sink per operation (the `ssm-parameter-provider.ts`
-    // shape), and every bag-derived value masked RAW as well. Absent context
-    // means identity.
+  ): void {
+    this.createPreflight(logicalId, resourceType, properties, context);
+  }
+
+  /** Every check `create()` makes on the bag before any AWS call: the role names it attaches. */
+  private createPreflight(
+    logicalId: string,
+    resourceType: string,
+    properties: Record<string, unknown>,
+    _context?: CreateContext
+  ): string[] | undefined {
+    // Read before any call (go-to-k/cdkd#3906): a string `Roles` was skipped
+    // here but walked by character in `update()`, and a rollback's
+    // reverse-replacement create passes a recorded bag.
+    const principals = readPrincipalLists({ Roles: properties['Roles'] });
+    if ('malformed' in principals) {
+      throw new ProvisioningError(
+        `Roles of IAM instance profile ${logicalId} is not a list of IAM role names — no ` +
+          `instance profile was created`,
+        resourceType,
+        logicalId
+      );
+    }
+    return principals.lists.Roles;
+  }
+
+  /** `create()`'s role compare, before a replacement's delete (go-to-k/cdkd#7632); reads only. */
+  async refuseCreateAfterReads(
+    logicalId: string,
+    resourceType: string,
+    properties: Record<string, unknown>,
+    context?: RefuseCreateAfterReadsContext
+  ): Promise<void> {
+    const { instanceProfileName, log } = this.createSinks(logicalId, properties, context);
+    const roles = this.createPreflight(logicalId, resourceType, properties, context);
+    await this.compareCreateRoles(logicalId, resourceType, instanceProfileName, roles, log);
+  }
+
+  /** The profile name `create()` sends, and its masked sinks (issue #2177: one per operation). */
+  private createSinks(
+    logicalId: string,
+    properties: Record<string, unknown>,
+    context: CreateContext | undefined
+  ): { instanceProfileName: string; log: MaskedLogSinks } {
     const instanceProfileName = generateResourceNameWithFallback(
       properties['InstanceProfileName'] as string | undefined,
       logicalId,
@@ -160,22 +212,59 @@ export class IAMInstanceProfileProvider implements ResourceProvider {
       createMaskedLogSinks(this.logger, context?.maskSecrets),
       [[properties['InstanceProfileName'], instanceProfileName]]
     );
+    return { instanceProfileName, log };
+  }
+
+  /** go-to-k/cdkd#6722: each in-stack role compared; another holder refuses, nothing created. */
+  private async compareCreateRoles(
+    logicalId: string,
+    resourceType: string,
+    instanceProfileName: string,
+    roles: string[] | undefined,
+    log: MaskedLogSinks
+  ): Promise<void> {
+    try {
+      await compareProfileRoleWrites({
+        client: this.iamClient,
+        logicalId,
+        physicalId: instanceProfileName,
+        added: roles ?? [],
+        removed: [],
+        warn: (message) => log.warn(message),
+      });
+    } catch (error) {
+      if (error instanceof RecordedIdentityError) throw error; // worded, marked
+      const cause = error instanceof Error ? error : undefined;
+      throw this.wrapMaskedError(
+        log.mask,
+        error,
+        (text) =>
+          new ProvisioningError(
+            `Failed to create IAM instance profile ${logicalId}: ${text}`,
+            resourceType,
+            logicalId,
+            instanceProfileName,
+            cause
+          )
+      );
+    }
+  }
+
+  /**
+   * Create an IAM instance profile
+   */
+  async create(
+    logicalId: string,
+    resourceType: string,
+    properties: Record<string, unknown>,
+    context?: CreateContext
+  ): Promise<ResourceCreateResult> {
+    const { instanceProfileName, log } = this.createSinks(logicalId, properties, context);
     const { value: v } = log;
     log.debug(`Creating IAM instance profile ${logicalId}`);
     const path = (properties['Path'] as string | undefined) || '/';
-    // Read before any call (go-to-k/cdkd#3906): a string `Roles` was skipped
-    // here but walked by character in `update()`, and a rollback's
-    // reverse-replacement create passes a recorded bag.
-    const principals = readPrincipalLists({ Roles: properties['Roles'] });
-    if ('malformed' in principals) {
-      throw new ProvisioningError(
-        `Roles of IAM instance profile ${logicalId} is not a list of IAM role names — no ` +
-          `instance profile was created`,
-        resourceType,
-        logicalId
-      );
-    }
-    const roles = principals.lists.Roles;
+    const roles = this.createPreflight(logicalId, resourceType, properties, context);
+    await this.compareCreateRoles(logicalId, resourceType, instanceProfileName, roles, log);
 
     // go-to-k/cdkd#4583: set once CreateInstanceProfile returns, or a replay adopts
     // its own profile (#5660); cleared when the partial-create cleanup deleted the
@@ -229,17 +318,12 @@ export class IAMInstanceProfileProvider implements ResourceProvider {
         log.debug(`Created IAM instance profile: ${v(instanceProfileName)}`);
       }
 
-      // CreateInstanceProfileCommand has succeeded — AWS has now
-      // committed the InstanceProfile. The subsequent
-      // `AddRoleToInstanceProfileCommand` loop wires role attachments
-      // onto it; if any fail, the instance profile exists on AWS but
-      // cdkd state will NOT (the throw aborts before the success-return).
-      // The next redeploy would then re-try CREATE and AWS would reject
-      // with `EntityAlreadyExists: Instance Profile <X> already exists`.
-      // Wrap the role-attach loop in an inner try/catch that issues
-      // `RemoveRoleFromInstanceProfile` per attached role + then
-      // `DeleteInstanceProfileCommand` before re-throwing the original
-      // error; an adopted profile skips this cleanup (see the catch).
+      // CreateInstanceProfileCommand has succeeded — AWS has committed the
+      // InstanceProfile. If the role-attach loop below fails, the profile
+      // exists on AWS but not in cdkd state, and the next redeploy's CREATE
+      // would answer `EntityAlreadyExists`. So the loop's inner try/catch
+      // removes each attached role, then deletes the profile, before
+      // re-throwing; an adopted profile skips this cleanup (see the catch).
       const attachedRoles: string[] = [];
       // go-to-k/cdkd#5660: `AddRoleToInstanceProfile` is not repeatable (the same
       // role added twice answered `LimitExceeded`, measured on real IAM
@@ -319,8 +403,12 @@ export class IAMInstanceProfileProvider implements ResourceProvider {
 
       return {
         physicalId: instanceProfileName,
+        // go-to-k/cdkd#6655: the InstanceProfileId CreateInstanceProfile
+        // answered with (an adopted profile's, read from it), which a later
+        // delete compares.
         attributes: {
           Arn: profile?.Arn,
+          ...definedAttributes({ InstanceProfileId: createdProfileIdentity }),
         },
       };
     } catch (error) {
@@ -378,121 +466,119 @@ export class IAMInstanceProfileProvider implements ResourceProvider {
     );
     const { value: v } = log;
     log.debug(`Updating IAM instance profile ${logicalId}: ${v(physicalId)}`);
+    // go-to-k/cdkd#6609: a note an earlier update that threw left behind.
+    clearOwnWriteRemovals(INSTANCE_PROFILE_TYPE, physicalId);
 
-    // BOTH sides before any call (go-to-k/cdkd#3906). A recorded string was
-    // walked by character: the real role was removed (`.includes` on a string
-    // is a substring test) and a one-letter role ADDED, swapping the
-    // credentials every instance using the profile receives. A rollback revert
-    // or `drift --revert` replays this with a recorded bag as the desired side.
-    const newPrincipals = readPrincipalLists({ Roles: properties['Roles'] });
-    let oldPrincipals = readPrincipalLists({ Roles: previousProperties['Roles'] });
-    // A recorded list cdkd redacted (a dynamic reference or its mask) cannot be
-    // repaired in state, so with a well-formed desired side the old side is
-    // read from IAM, where `delete()` reads it too (go-to-k/cdkd#3906).
-    if (!('malformed' in newPrincipals) && onlySecretDerived(oldPrincipals)) {
-      try {
-        const response = await this.iamClient.send(
-          new GetInstanceProfileCommand({ InstanceProfileName: physicalId })
-        );
-        const live = (response.InstanceProfile?.Roles ?? [])
-          .map((r) => r.RoleName)
-          .filter((n): n is string => !!n);
-        oldPrincipals = { lists: { Roles: live } };
-      } catch (error) {
-        throw new ProvisioningError(
-          `the recorded Roles of IAM instance profile ${logicalId} is secret-derived and the ` +
-            `profile's roles could not be read from IAM — no role was added or removed`,
-          resourceType,
-          logicalId,
-          physicalId,
-          error instanceof Error ? error : undefined
-        );
-      }
-    }
-    if ('malformed' in newPrincipals || 'malformed' in oldPrincipals) {
-      const which = [
-        ...('malformed' in newPrincipals ? ['desired Roles'] : []),
-        ...('malformed' in oldPrincipals ? ['recorded Roles'] : []),
-      ];
-      throw new ProvisioningError(
-        `${which.join(' / ')} of IAM instance profile ${logicalId} is not a list of IAM role ` +
-          `names — no role was added or removed` +
-          ('malformed' in oldPrincipals
-            ? `: ${recordedPrincipalsRepair(
-                oldPrincipals.malformed,
-                oldPrincipals.secretDerived,
-                'role names',
-                SECRET_DERIVED_READ_LIVE
-              )}`
-            : ''),
-        resourceType,
-        logicalId,
-        physicalId
-      );
-    }
-    const newRoles = newPrincipals.lists.Roles ?? [];
-    const oldRoles = oldPrincipals.lists.Roles ?? [];
+    // go-to-k/cdkd#3906 / #7580: both sides read before any write.
+    const roles = await planProfileRoleChanges({
+      client: this.iamClient,
+      properties,
+      previousProperties,
+      context,
+      logicalId,
+      resourceType,
+      physicalId,
+      warn: (message) => log.warn(message),
+    });
 
     try {
+      // go-to-k/cdkd#6722: the role writes below name the profile, so its
+      // recorded InstanceProfileId is compared first, on the read this update
+      // makes for its attributes (moved before the writes, not added).
+      const ownRead = await verifyOwnIdentityBeforeUpdate({
+        label: 'IAM instance profile',
+        resourceType,
+        permission: 'iam:GetInstanceProfile',
+        logicalId,
+        physicalId,
+        recordedAttributes: context?.recordedAttributes,
+        read: () =>
+          this.iamClient.send(new GetInstanceProfileCommand({ InstanceProfileName: physicalId })),
+        // A response naming another profile carries no id of this one (see `delete()`).
+        idOf: (response) =>
+          response.InstanceProfile?.InstanceProfileName?.toLowerCase() === physicalId.toLowerCase()
+            ? response.InstanceProfile.InstanceProfileId
+            : undefined,
+      });
+      // go-to-k/cdkd#6722: each in-stack role gained or lost is compared
+      // before any role write (a lost one held by another id is sent no removal).
+      const skipRemoval = await compareProfileRoleWrites({
+        client: this.iamClient,
+        logicalId,
+        physicalId,
+        added: roles.added,
+        removed: roles.removed,
+        warn: (message) => log.warn(message),
+      });
       // Remove old roles that are no longer in the list
-      for (const roleName of oldRoles) {
-        if (!newRoles.includes(roleName)) {
-          try {
-            await this.iamClient.send(
-              new RemoveRoleFromInstanceProfileCommand({
-                InstanceProfileName: physicalId,
-                RoleName: roleName,
-              })
-            );
-            log.debug(`Removed role ${v(roleName)} from instance profile ${v(physicalId)}`);
-          } catch (error) {
-            if (!(error instanceof NoSuchEntityException)) {
-              throw error;
-            }
-            log.debug(`Role ${v(roleName)} already removed from instance profile ${v(physicalId)}`);
+      for (const roleName of roles.removed) {
+        if (skipRemoval(roleName)) continue;
+        try {
+          await this.iamClient.send(
+            new RemoveRoleFromInstanceProfileCommand({
+              InstanceProfileName: physicalId,
+              RoleName: roleName,
+            })
+          );
+          log.debug(`Removed role ${v(roleName)} from instance profile ${v(physicalId)}`);
+        } catch (error) {
+          if (!(error instanceof NoSuchEntityException)) {
+            throw error;
           }
+          log.debug(`Role ${v(roleName)} already removed from instance profile ${v(physicalId)}`);
         }
+        // go-to-k/cdkd#6609: noted so the capture right after waits for it
+        // to be gone (`own-write-removals.ts`).
+        recordOwnWriteRemoval(INSTANCE_PROFILE_TYPE, physicalId, 'Roles', roleName);
       }
 
       // Add new roles that were not previously attached
-      for (const roleName of newRoles) {
-        if (!oldRoles.includes(roleName)) {
-          try {
-            await this.iamClient.send(
-              new AddRoleToInstanceProfileCommand({
-                InstanceProfileName: physicalId,
-                RoleName: roleName,
-              })
-            );
-          } catch (error) {
-            // Idempotent (go-to-k/cdkd#4461): a profile already holding THIS
-            // role is the outcome asked for. A failed deploy keeps a re-attach
-            // record without the role even when its add landed, and IAM
-            // refuses a second role with `LimitExceeded`, so every later
-            // deploy would fail. Any other holder still fails loudly.
-            if (!(await this.holdsRole(physicalId, roleName, error))) throw error;
-            log.debug(`Instance profile ${v(physicalId)} already holds role ${v(roleName)}`);
-            continue;
-          }
-          log.debug(`Added role ${v(roleName)} to instance profile ${v(physicalId)}`);
+      for (const roleName of roles.added) {
+        try {
+          await this.iamClient.send(
+            new AddRoleToInstanceProfileCommand({
+              InstanceProfileName: physicalId,
+              RoleName: roleName,
+            })
+          );
+        } catch (error) {
+          // Idempotent (go-to-k/cdkd#4461): a profile already holding THIS
+          // role is the outcome asked for. A failed deploy keeps a re-attach
+          // record without the role even when its add landed, and IAM
+          // refuses a second role with `LimitExceeded`, so every later
+          // deploy would fail. Any other holder still fails loudly.
+          if (!(await this.holdsRole(physicalId, roleName, error))) throw error;
+          log.debug(`Instance profile ${v(physicalId)} already holds role ${v(roleName)}`);
+          continue;
         }
+        log.debug(`Added role ${v(roleName)} to instance profile ${v(physicalId)}`);
       }
 
       log.debug(`Successfully updated IAM instance profile ${logicalId}`);
 
-      // Get updated instance profile info for attributes
-      const getResponse = await this.iamClient.send(
-        new GetInstanceProfileCommand({ InstanceProfileName: physicalId })
-      );
+      // Get updated instance profile info for attributes (unchanged by a role write)
+      const getResponse =
+        ownRead ??
+        (await this.iamClient.send(
+          new GetInstanceProfileCommand({ InstanceProfileName: physicalId })
+        ));
 
       return {
         physicalId,
         wasReplaced: false,
+        // go-to-k/cdkd#6655: the InstanceProfileId too, which a record without
+        // one acquires (a recorded one is kept by the engine).
         attributes: {
           Arn: getResponse.InstanceProfile?.Arn,
+          ...definedAttributes({
+            InstanceProfileId: instanceProfileIdentityToken(
+              getResponse.InstanceProfile?.InstanceProfileId
+            ),
+          }),
         },
       };
     } catch (error) {
+      if (error instanceof RecordedIdentityError) throw error;
       const cause = error instanceof Error ? error : undefined;
       throw this.wrapMaskedError(
         log.mask,
@@ -521,7 +607,9 @@ export class IAMInstanceProfileProvider implements ResourceProvider {
       const response = await this.iamClient.send(
         new GetInstanceProfileCommand({ InstanceProfileName: profileName })
       );
-      return (response.InstanceProfile?.Roles ?? []).some((r) => r.RoleName === roleName);
+      return (response.InstanceProfile?.Roles ?? []).some(
+        (r) => r.RoleName?.toLowerCase() === roleName.toLowerCase()
+      );
     } catch {
       return false;
     }
@@ -548,16 +636,41 @@ export class IAMInstanceProfileProvider implements ResourceProvider {
     let stripped = false;
 
     try {
-      // Get current instance profile to find attached roles
+      // Get current instance profile to find attached roles, and
+      // (go-to-k/cdkd#6655) confirm it is the profile cdkd created: a record
+      // holding an `InstanceProfileId` refuses a holder of the name with
+      // another one before any role is removed. No `InstanceProfileId`
+      // recorded: the by-name delete as before.
       let roles: string[] = [];
       try {
-        const response = await this.iamClient.send(
-          new GetInstanceProfileCommand({ InstanceProfileName: physicalId })
-        );
-        roles =
-          response.InstanceProfile?.Roles?.map((r) => r.RoleName).filter(
-            (name): name is string => !!name
-          ) || [];
+        const readProfile = async () => {
+          const response = await this.iamClient.send(
+            new GetInstanceProfileCommand({ InstanceProfileName: physicalId })
+          );
+          // The last read's: after a re-read, the profile it answered for.
+          roles =
+            response.InstanceProfile?.Roles?.map((r) => r.RoleName).filter(
+              (name): name is string => !!name
+            ) || [];
+          // A response naming another profile carries no id of this one:
+          // with an id recorded, that refuses rather than compares. Compared
+          // ignoring case: profile names are unique regardless of case and
+          // `GetInstanceProfile` answers the stored spelling, so a record
+          // holding another case (an import) names this very profile.
+          return response.InstanceProfile?.InstanceProfileName?.toLowerCase() ===
+            physicalId.toLowerCase()
+            ? response.InstanceProfile.InstanceProfileId
+            : undefined;
+        };
+        await assertRecordedIdentity({
+          label: 'IAM instance profile',
+          resourceType,
+          logicalId,
+          physicalId,
+          liveId: await readProfile(),
+          reread: readProfile,
+          context,
+        });
       } catch (error) {
         if (error instanceof NoSuchEntityException) {
           const clientRegion = await this.iamClient.config.region();
@@ -574,7 +687,7 @@ export class IAMInstanceProfileProvider implements ResourceProvider {
         throw error;
       }
 
-      // Remove all roles from instance profile
+      // Remove all roles (read live; not compared, see `compareProfileRoleWrites`)
       for (const roleName of roles) {
         try {
           await this.iamClient.send(
@@ -611,6 +724,8 @@ export class IAMInstanceProfileProvider implements ResourceProvider {
         this.logGoneOnDelete(logicalId, physicalId, context, log);
         return;
       }
+      // The identity refusals: already worded (no AWS text) and marked.
+      if (error instanceof RecordedIdentityError) throw error;
       const cause = error instanceof Error ? error : undefined;
       // Named by its class when AWS-authored (`wrapMaskedError`, issue #2319).
       const { mask } = log;
@@ -764,12 +879,26 @@ export class IAMInstanceProfileProvider implements ResourceProvider {
    * `string[]` of role names that CFn / cdkd state holds.
    *
    * Returns `RESOURCE_NOT_FOUND` when the profile is gone (`NoSuchEntityException`).
+   *
+   * On the capture right after cdkd's own write (`context.afterOwnWrite`,
+   * go-to-k/cdkd#6609) a declared `Roles` list the read does not show yet
+   * (`AddRoleToInstanceProfile` / `RemoveRoleFromInstanceProfile` are
+   * separate calls, and IAM is eventually consistent) is re-read
+   * (`settle-own-write-members.ts`); every other read takes the first answer.
    */
   async readCurrentState(
     physicalId: string,
-    _logicalId: string,
-    _resourceType: string
+    logicalId: string,
+    _resourceType: string,
+    properties?: Record<string, unknown>,
+    context?: ReadCurrentStateContext
   ): Promise<Record<string, unknown> | ResourceNotFound | undefined> {
+    // go-to-k/cdkd#6609: what the write removed, taken before the first await
+    // (`own-write-removals.ts`).
+    const removed =
+      context?.afterOwnWrite === true
+        ? takeOwnWriteRemovals(INSTANCE_PROFILE_TYPE, physicalId)?.get('Roles')
+        : undefined;
     let profile;
     try {
       const resp = await this.iamClient.send(
@@ -787,10 +916,33 @@ export class IAMInstanceProfileProvider implements ResourceProvider {
       result['InstanceProfileName'] = profile.InstanceProfileName;
     }
     if (profile.Path !== undefined) result['Path'] = profile.Path;
+    result['Roles'] = profileRoleNames(profile);
 
-    const roleNames = (profile.Roles ?? []).map((r) => r.RoleName).filter((n): n is string => !!n);
-    result['Roles'] = roleNames;
-
+    const declared =
+      context?.afterOwnWrite === true ? declaredStringList(properties?.['Roles']) : undefined;
+    if (declared !== undefined || (removed?.size ?? 0) > 0) {
+      await settleOwnWriteMembers(
+        result,
+        [
+          stringListMember(
+            'Roles',
+            declared ?? [],
+            async () => {
+              const resp = await this.iamClient.send(
+                new GetInstanceProfileCommand({ InstanceProfileName: physicalId })
+              );
+              return resp.InstanceProfile
+                ? { value: profileRoleNames(resp.InstanceProfile) }
+                : 'failed';
+            },
+            removed,
+            (entry) => entry.toLowerCase() // IAM names ignore case (go-to-k/cdkd#6774)
+          ),
+        ],
+        this.ownWriteRereadDelaysMs,
+        (key) => warnUnsettledMember(this.logger, logicalId, 'AWS::IAM::InstanceProfile', key)
+      );
+    }
     return result;
   }
 
@@ -810,9 +962,16 @@ export class IAMInstanceProfileProvider implements ResourceProvider {
         );
         // Issue #3627: the `Arn` `create()` records. The resolver's arm builds
         // `instance-profile/<name>` and drops a non-`/` `Path`, silently.
+        // The `InstanceProfileId` too (go-to-k/cdkd#6655): an adopted record
+        // compares it on delete.
         return {
           physicalId: explicit,
-          attributes: definedAttributes({ Arn: resp.InstanceProfile?.Arn }),
+          attributes: definedAttributes({
+            Arn: resp.InstanceProfile?.Arn,
+            InstanceProfileId: instanceProfileIdentityToken(
+              resp.InstanceProfile?.InstanceProfileId
+            ),
+          }),
         };
       } catch (err) {
         if (err instanceof NoSuchEntityException) return null;
@@ -827,4 +986,11 @@ export class IAMInstanceProfileProvider implements ResourceProvider {
     // instance profile reaching here needs an explicit `--resource` override.
     return null;
   }
+}
+
+/** The inline `Role[]` of a `GetInstanceProfile` answer as the role names CFn / cdkd state holds. */
+function profileRoleNames(profile: {
+  Roles?: Array<{ RoleName?: string | undefined }> | undefined;
+}): string[] {
+  return (profile.Roles ?? []).map((r) => r.RoleName).filter((n): n is string => !!n);
 }

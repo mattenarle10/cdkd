@@ -63,7 +63,11 @@ instead.
 ### What a replacement costs
 
 - **A new physical ID.** Stacks that consume the resource need a redeploy.
-  `--replace` neither prompts nor lists those stacks.
+  `--replace` neither prompts nor lists those stacks. Resources in the same
+  stack that read it follow it in the same deploy, as they do for a
+  replacement the diff plans: one whose referencing property can change is
+  updated, and one whose referencing property is create-only is replaced
+  too (a stateful one only with `--force-stateful-recreation`).
 - **Data loss on a stateful type.** cdkd refuses unless you also pass
   `--force-stateful-recreation`, and that flag covers every replacement in the
   run. See
@@ -82,8 +86,34 @@ Examples are an `AWS::EFS::FileSystem` `PerformanceMode` change, an
 `AWS::EC2::Volume` `AvailabilityZone` move, an S3 `BucketName` rename, and
 new `AWS::Lambda::LayerVersion` content.
 
-cdkd creates the new resource first and then deletes the old one, which is
-CloudFormation's order.
+cdkd creates the new resource first and deletes the old one after the rest of
+the deploy succeeds, which is CloudFormation's order. Under
+`UpdateReplacePolicy: Snapshot`, that later delete takes the final snapshot,
+for an EBS volume, a Redshift cluster or an ElastiCache replication group
+too: cdkd snapshots the old copy right before it deletes it, never before the
+create. An IAM inline policy is the one case deleted right after the new one
+is created. An `AWS::EC2::VPCGatewayAttachment`,
+`AWS::EC2::SubnetRouteTableAssociation` or `AWS::EC2::EIPAssociation` is
+deleted before its replacement is created, as CloudFormation does: AWS refuses
+a second gateway on a VPC, a second route table on a subnet, or a second
+association of an Elastic IP. Such a replacement happens when a VPC's CIDR
+changes, a subnet moves to another route table, or an instance holding an
+Elastic IP is replaced (a new AMI, or changed user data with
+`userDataCausesReplacement`); until the new association exists, the Elastic IP
+is attached to nothing. A CIDR change deploys while
+the old VPC holds no public address; with a NAT gateway, an Elastic IP or an
+instance with a public IP in it, AWS refuses to detach the gateway, and the
+deploy fails after its retries, as CloudFormation's does, with the old
+attachment kept. Until the new one exists,
+the VPC has no internet gateway, or the subnet uses the VPC's main route table. Why these cases delete early, and what a
+rollback then does, is
+on [cdkd rollback: limitations](cli-rollback-limitations.md#reversing-a-replacement).
+
+Until that delete, the old resource still holds its name. A deploy that gives
+the same name to another resource, such as two resources swapping names, is
+refused because the name is taken, as CloudFormation refuses it. Split
+it into two deploys: rename one resource away, then give its old name to the
+other.
 
 A type that is not stateful is replaced with no further flag. A stateful
 type is refused with `STATEFUL_REPLACE_BLOCKED`. See
@@ -187,7 +217,9 @@ They return or overwrite the resource that already holds it. Without the
 check, cdkd would record someone else's resource as the stack's own, and a
 later `cdkd destroy` would delete it. The types are SQS queues, SNS topics,
 Step Functions state machines, ECS clusters, ELBv2 load balancers and target
-groups, EventBridge rules, CloudWatch alarms, log groups and S3 buckets.
+groups, EventBridge rules, CloudWatch alarms, log groups and S3 buckets. A log
+group's create itself fails on a taken name, as CloudFormation's does; the
+check refuses first, with the command to adopt the log group.
 
 For those types on cdkd's SDK providers, cdkd looks an explicit name up before
 it creates anything. What it does when the name is taken, or when the lookup

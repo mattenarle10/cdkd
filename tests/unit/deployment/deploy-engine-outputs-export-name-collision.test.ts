@@ -212,7 +212,7 @@ function resolveWithSecrets(
 const conditionValues: { value: Record<string, boolean> } = { value: {} };
 
 vi.mock('../../../src/deployment/intrinsic-function-resolver.js', () => ({
-  IntrinsicFunctionResolver: vi.fn().mockImplementation(() => ({
+  IntrinsicFunctionResolver: vi.fn(() => ({
     getPhysicalIdFallbackCount: vi.fn().mockReturnValue(0),
     resetPhysicalIdFallbackCount: vi.fn(),
     resolve: vi
@@ -303,6 +303,7 @@ describe('DeployEngine - Export.Name key-space guards (issue #1919)', () => {
       validateResourceProperties: vi.fn(),
     };
     mockStateBackend = {
+      listStacks: vi.fn().mockResolvedValue([]),
       getState: vi.fn().mockResolvedValue({ state: null, etag: undefined }),
       saveState: vi.fn().mockResolvedValue('etag-new'),
       // go-to-k/cdkd#4438: a successful deploy reads the create-token ledger.
@@ -635,7 +636,7 @@ describe('DeployEngine - Export.Name key-space guards (issue #1919)', () => {
     // The sibling call already had this fence in `analyzer/outputs-diff.test.ts`;
     // the identical one was not written here.
     const engineSource = readFileSync(
-      path.join(path.dirname(fileURLToPath(import.meta.url)), '../../../src/deployment/deploy-engine/outputs.ts'),
+      path.join(path.dirname(fileURLToPath(import.meta.url)), '../../../src/deployment/deploy-engine/outputs/resolve.ts'),
       'utf8'
     );
     const args = /exportAliasCollisionWarning\(([\s\S]*?)\)\s*\);/.exec(engineSource)?.[1] ?? '';

@@ -49,10 +49,18 @@ const mocks = vi.hoisted(() => ({
   destroy: vi.fn(),
   /** The `profile` each site handed the caller-identity helper. */
   profiles: [] as Array<string | undefined>,
+  workloads: [] as unknown[],
 }));
 
 // Only the caller-identity helper is doubled: a site that bypassed it would
 // build real SDK clients and trip the AWS fence.
+// cdk-local's state-source hint (go-to-k/cdkd#6150) is gated once per PROCESS;
+// answer every ask here, so each case reads its own call site.
+vi.mock('cdk-local/internal', async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  takeAwsEmulatorStateSourceHint: () => 'AWS-EMULATOR-STATE-SOURCE-HINT',
+}));
+
 vi.mock('../../../src/local/dynamic-reference.js', async () =>
   (await import('../_caller-resolver-double.js')).callerResolverModule(mocks)
 );
@@ -76,7 +84,7 @@ vi.mock('../../../src/synthesis/synthesizer.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../../src/synthesis/synthesizer.js')>();
   return {
     ...actual,
-    Synthesizer: vi.fn().mockImplementation(() => ({ synthesize: mocks.synthesize })),
+    Synthesizer: vi.fn(() => ({ synthesize: mocks.synthesize })),
   };
 });
 
@@ -126,11 +134,11 @@ const PRODUCER_REF = '{{resolve:secretsmanager:producer-secret:SecretString:pass
 let workDir: string;
 let env: Record<string, unknown>;
 
-function makeStack(): StackInfo {
+function makeStack(name = 'ConsumerStack'): StackInfo {
   return {
-    artifactId: 'ConsumerStack',
-    stackName: 'ConsumerStack',
-    displayName: 'ConsumerStack',
+    artifactId: name,
+    stackName: name,
+    displayName: name,
     template: { Resources: {} },
     dependencyNames: [],
     region: SYNTH_REGION,
@@ -138,10 +146,10 @@ function makeStack(): StackInfo {
   } as unknown as StackInfo;
 }
 
-function makeZipLambda(): ResolvedZipLambda {
+function makeZipLambda(stack: StackInfo = makeStack()): ResolvedZipLambda {
   return {
     kind: 'zip',
-    stack: makeStack(),
+    stack,
     logicalId: 'Consumer',
     resource: {
       Type: 'AWS::Lambda::Function',
@@ -245,6 +253,7 @@ describe('local invoke resolves CloudFormation dynamic references (#2056)', () =
       if (typeof m === 'function') m.mockReset();
     }
     mocks.profiles.length = 0;
+    mocks.workloads.length = 0;
     env = {};
     mocks.resolveApp.mockReturnValue('node app.js');
     mocks.synthesize.mockResolvedValue({ stacks: [makeStack()], assemblyDir: 'cdk.out' });
@@ -267,6 +276,19 @@ describe('local invoke resolves CloudFormation dynamic references (#2056)', () =
   afterEach(() => {
     rmSync(workDir, { recursive: true, force: true });
     releaseStdoutForPayload();
+  });
+
+  it('mixed mode: the lookup and the state provider are routed for THIS function (go-to-k/cdkd#6150)', async () => {
+    env = { DB_PASSWORD: SAME_STACK_REF };
+    mocks.resolveLambdaTarget.mockImplementation(() => {
+      const l = makeZipLambda();
+      return { ...l, resource: { ...l.resource, Metadata: { 'aws:cdk:path': 'Producer/Consumer/Resource' } } };
+    });
+    await invoke(['--from-state']);
+    const workload = { logicalId: 'Consumer', cdkPath: 'Producer/Consumer/Resource' };
+    expect(mocks.workloads).toEqual([workload]);
+    // The state provider is built for the same workload.
+    expect(mocks.createLocalStateProvider.mock.calls[0]?.[3]).toEqual({ workload });
   });
 
   it('same stack: the container gets the resolved value, off the docker argv', async () => {
@@ -294,6 +316,18 @@ describe('local invoke resolves CloudFormation dynamic references (#2056)', () =
     env = { DB_PASSWORD: SAME_STACK_REF };
     await invoke(['--stack-region', 'sa-east-1']);
     expect(mocks.smSend.mock.calls.map((c) => c[0])).toEqual(['sa-east-1']);
+  });
+
+  it('an env-agnostic stack under --from-state runs in the state record region (go-to-k/cdkd#6200)', async () => {
+    // The command path end to end: `resolveInvokeTemplateEnv` hands the loaded
+    // record's region to `applyLambdaCredentialEnv`, which puts it in the
+    // container. No `--region`, no host region variables (tests/setup.ts).
+    const agnostic = { ...makeStack(), region: undefined } as unknown as StackInfo;
+    mocks.resolveLambdaTarget.mockImplementation(() => makeZipLambda(agnostic));
+    mocks.createLocalStateProvider.mockReturnValue(fakeStateProvider('unused').provider);
+    const r = await invoke(['--from-state']);
+    expect(r.env?.['AWS_REGION']).toBe(STATE_REGION);
+    expect(r.env?.['AWS_DEFAULT_REGION']).toBe(STATE_REGION);
   });
 
   it('bare --assume-role with --from-state still sees the loaded state (no "no state" fallback)', async () => {
@@ -404,6 +438,27 @@ describe('local invoke resolves CloudFormation dynamic references (#2056)', () =
     expect(mocks.smSend).not.toHaveBeenCalled();
   });
 
+  it('--aws-emulator with no state source: ONE hint after the dropped-variable warnings (go-to-k/cdkd#6150)', async () => {
+    env = { TABLE: { Ref: 'Table' }, QUEUE: { Ref: 'Queue' } };
+    const { setActiveWorkloadAwsWiring } = await import('cdk-local/internal');
+    const { getLogger } = await import('../../../src/utils/logger.js');
+    setActiveWorkloadAwsWiring({ mode: 'emulator', env: {}, scrubEnvKeys: [], mounts: [], loopbackPorts: [], probeHealth: true, dispose: () => {} } as never);
+    const warn = vi.spyOn(getLogger(), 'warn').mockImplementation(() => {});
+    try {
+      const { resolveInvokeTemplateEnv } = await import('../../../src/cli/commands/local-invoke.js');
+      await resolveInvokeTemplateEnv(makeZipLambda(), { output: 'cdk.out', verbose: false } as never);
+      const lines = warn.mock.calls.map((c) => String(c[0]));
+      const hints = lines.filter((l) => l === 'AWS-EMULATOR-STATE-SOURCE-HINT');
+      expect(hints).toHaveLength(1);
+      // After the per-variable warnings.
+      expect(lines.indexOf(hints[0]!)).toBe(lines.length - 1);
+      expect(lines.filter((l) => l.includes('was dropped. Override it with --env-vars'))).toHaveLength(2);
+    } finally {
+      warn.mockRestore();
+      setActiveWorkloadAwsWiring(undefined);
+    }
+  });
+
   it('--profile reaches the resolver, which is built once per invoke', async () => {
     env = { DB_PASSWORD: SAME_STACK_REF };
     // `--profile` resolves credentials through STS before synth; that path is
@@ -458,5 +513,43 @@ describe('local invoke resolves CloudFormation dynamic references (#2056)', () =
     // The debug channel did run (so the absence below is not a muted logger).
     expect(r.output).toContain('substituted env var IMPORTED');
     expect(r.output).not.toContain(PLAINTEXT);
+  });
+
+  // go-to-k/cdkd#5807: a failed context lookup blocks only the stack the Lambda is in.
+  describe('a failed context lookup (go-to-k/cdkd#5807)', () => {
+    const failedLookups = [{ key: 'ssm:k', error: 'AccessDenied' }];
+    const annotation = [{ level: 'error', path: '/OtherStack', message: 'AccessDenied' }];
+
+    it('refuses a Lambda in the stack that asked, before the container starts', async () => {
+      const asking = { ...makeStack(), messages: annotation } as StackInfo;
+      mocks.synthesize.mockResolvedValue({ stacks: [asking], assemblyDir: 'cdk.out', failedLookups });
+      mocks.resolveLambdaTarget.mockImplementation(() => makeZipLambda(asking));
+      const r = await invoke([]);
+
+      expect(r.exitCode).toBe(1);
+      expect(r.output).toContain('Context lookup failed: ssm:k: AccessDenied');
+      expect(r.output).not.toContain('Target:');
+      expect(mocks.synthesize.mock.calls[0]![0]).toMatchObject({
+        failedLookupsCheckedByCaller: true,
+      });
+      expect(mocks.pickFreePort).not.toHaveBeenCalled();
+      expect(mocks.runDetached).not.toHaveBeenCalled();
+    });
+
+    it('invokes a Lambda in a stack that did not ask', async () => {
+      const consumer = makeStack();
+      const asking = { ...makeStack('OtherStack'), messages: annotation } as StackInfo;
+      mocks.synthesize.mockResolvedValue({
+        stacks: [consumer, asking],
+        assemblyDir: 'cdk.out',
+        failedLookups,
+      });
+      mocks.resolveLambdaTarget.mockImplementation(() => makeZipLambda(consumer));
+      const r = await invoke([]);
+
+      expect(r.exitCode).toBeUndefined();
+      expect(r.output).not.toContain('Context lookup failed');
+      expect(mocks.runDetached).toHaveBeenCalledTimes(1);
+    });
   });
 });

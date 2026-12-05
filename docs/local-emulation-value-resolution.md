@@ -50,6 +50,17 @@ apply to every resource.
 
 A `null` value removes the variable from the container environment.
 
+Under `--aws-emulator`, the value `"real-aws"` on an
+`AWS_ENDPOINT_URL_<SERVICE>` variable keeps that service on real AWS while
+everything else goes to the emulator; without the flag it is a no-op, so one
+file serves both runs. See [AWS Emulator mixed mode](local-emulation.md#aws-emulator-mixed-mode).
+
+On `local run-task`, `local start-service` and `local start-alb`, an ECS
+`Secrets` entry whose key the file gives for that container, or under
+`Parameters`, is not fetched from AWS. The run then needs no access to that
+secret, and the value from the file is still passed to the container the way a
+secret is, off the `docker run` command line.
+
 What you write as the top-level key depends on the command:
 
 | Command | The top-level key is |
@@ -59,11 +70,13 @@ What you write as the top-level key depends on the command:
 | `local invoke-agentcore`, `local start-agentcore` | The runtime's logical ID, or its CDK display path |
 | `local start-web-function` | The revision's logical ID |
 | `local start-microvm` | The MicroVM image's logical ID, or its CDK display path |
+| `local start-cloudfront` | A Function URL origin's function, or a Web Function origin's revision: its logical ID or CDK display path |
 
 For a Lambda, one file can use both key forms. When both set the same
 variable, the entry that comes later in the file wins.
 
-`local start-cloudfront` does not accept `--env-vars`.
+`local start-cloudfront` does not apply `--env-vars` to Lambda@Edge functions,
+which cannot carry environment variables in AWS.
 
 ## `--from-state` and `--from-cfn-stack`: resolving deployed values
 
@@ -100,14 +113,30 @@ Both flags are off by default, and you cannot combine them.
 | `Fn::GetAtt` | The attribute recorded at deploy time | Only where the command can read it back |
 | `Fn::Sub`, `Fn::Join` | Resolved piece by piece | Resolved piece by piece |
 | `AWS::AccountId`, `AWS::Region`, `AWS::Partition`, `AWS::URLSuffix` | STS `GetCallerIdentity` and the resolved region | Same |
+| `AWS::StackName` | The deployed stack name (an explicit `--from-cfn-stack <name>`, else the stack's) | Same |
 | `Fn::ImportValue` | The producing stack's state, same account and region | `ListExports` |
 | `Fn::GetStackOutput` | The named stack's outputs, same account | Not resolved |
+| `Ref` to an SSM-typed parameter | SSM `GetParameters` | Same |
 
 `Fn::GetAtt` is where `--from-cfn-stack` falls short. A CloudFormation
 resource listing carries physical IDs but no attribute values, so cdkd can
 resolve an attribute only when the command has another way to read it back.
 Each command page says which attributes it recovers. The same limit applies to
 an `Fn::GetAtt` inside an `Fn::Sub` or `Fn::Join`.
+
+An SSM-typed parameter is a template parameter of type
+`AWS::SSM::Parameter::Value<String>` or
+`AWS::SSM::Parameter::Value<List<String>>`, which
+`ssm.StringParameter.valueForStringParameter` synthesizes. cdkd state records
+no parameter values, so both flags read the parameter named by its `Default`
+from SSM Parameter Store, in the stack's region, so the value is the current
+one, not necessarily the one the last deploy read. Under `--from-state`, only
+parameters that `Resources`, `Outputs` or `Conditions` reference are read, so
+CDK's `BootstrapVersion` parameter is skipped; `--from-cfn-stack` reads every
+SSM-typed parameter. The read
+uses your own credentials, never the `--role-arn` role, as a dynamic reference
+does. Under `--aws-emulator` it goes to the emulator, and in mixed mode it goes
+to real AWS only when the workload excepts `SSM`.
 
 ### When a value cannot be resolved
 
@@ -118,9 +147,24 @@ continues. cdkd never substitutes a guess. This happens for:
 - a missing state record,
 - an attribute that was not recorded,
 - an intrinsic the flag does not support,
-- a failed CloudFormation call.
+- a failed CloudFormation call,
+- an SSM-typed parameter that SSM does not return.
 
 To supply a dropped variable yourself, add it to an `--env-vars` file.
+
+An element of an ECS `Command`, `EntryPoint` or health-check command is the
+exception: `cdkd local run-task` refuses the run when one cannot be resolved,
+since running without it would run a different command
+([details](local-run-task.md)).
+
+Under `--aws-emulator` with neither state flag, a variable that references a
+resource is dropped the same way, and after those warnings cdkd prints one
+hint: add `--from-state` if the stack was deployed with
+`cdkd deploy --aws-emulator`, or `--from-cfn-stack` if it was deployed with
+`cdk deploy`, to read the values from AWS Emulator; or supply them with
+`--env-vars`. Which name each combination of `--aws-emulator` and a state flag
+produces, and where the call then goes, is tabled in
+[Where a value comes from, and where a call goes](local-emulation.md#where-a-value-comes-from-and-where-a-call-goes).
 
 ### Edge cases for the state flags
 
@@ -171,7 +215,9 @@ cdkd resolves three kinds: `{{resolve:secretsmanager:...}}`,
 ### Whose credentials and which region
 
 The lookup is made with your own credentials, honouring `--profile`. It never
-uses the `--role-arn` role, because the value ends up in the container.
+uses the `--role-arn` role, because the value ends up in the container. Under
+[`--aws-emulator`](local-emulation.md#aws-emulator) it goes to the emulator,
+signed with the emulator's keys.
 
 A reference written as an ARN uses the region in the ARN. Any other reference
 uses the region of the stack that owns it. cdkd takes that region from the

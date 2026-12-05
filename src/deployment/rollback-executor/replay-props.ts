@@ -1,3 +1,10 @@
+import { holdsMaskLeaf, mentionsDynamicReference } from '../secret-redaction/recorded-secrecy.js';
+import {
+  cdkdRemedy,
+  commandHole,
+  pasteableCommand,
+  proseQuoted,
+} from '../../utils/pasteable-command.js';
 import { CdkdError } from '../../utils/error-handler.js';
 import { recordedReferenceRegions, referenceProvenanceOf } from '../reference-provenance-record.js';
 import { type ResolverContext } from '../intrinsic-function-resolver.js';
@@ -7,7 +14,6 @@ import { classifyRecordedSecretRegion } from '../secret-region-classification.js
 import { getLogger } from '../../utils/logger.js';
 import { safeMsg } from '../../utils/display-safe.js';
 import {
-  carriesSecretMask,
   dynamicReferenceTokens,
   MIN_NEEDLE_LENGTH,
   SECRET_MASK,
@@ -23,6 +29,8 @@ import {
 import { type RollbackExecutorContext } from './types.js';
 import { shownLogicalId } from './messages.js';
 import { masksOnlyAt } from './replay-noecho.js';
+import { leafReadsSecret, secretsManagerTokenSecretId } from './regenerated-secrets.js';
+import { canonicalizeRegion } from '../../utils/aws-partition.js';
 
 /**
  * `provider.update()` for a rollback arm, retried unless the provider opts out.
@@ -47,7 +55,7 @@ import { masksOnlyAt } from './replay-noecho.js';
  *
  * A FOURTH thing since issue
  * [#2086](https://github.com/go-to-k/cdkd/issues/2086): the call is bound in
- * {@link withCurrentResourceSecrets} (`resource-secrets-scope.ts`).
+ * `withCurrentResourceSecrets` (`resource-secrets-scope.ts`).
  * `resolveReplayProps` has just re-resolved the journal's `{{resolve:...}}`
  * expressions back to PLAINTEXT into `secrets`, so the bag in hand here is
  * exactly the one the deploy engine would have bound, and a reader of that
@@ -144,9 +152,9 @@ export async function resolveReplayProps(
   const pins = new ReplayPins(record, resolvers, execCtx, logicalId);
   const walk = async (v: unknown, path: string): Promise<unknown> => {
     if (typeof v === 'string') {
-      if (!v.includes('{{resolve:')) return v;
+      if (!mentionsDynamicReference(v)) return v;
       // Issue #2057: decide the REGION of every reference in this leaf before
-      // any of them is fetched. See {@link classifyReplaySecretRegion}.
+      // any of them is fetched. See `classifyReplaySecretRegion`.
       refuseUnprovenReplaySecret(v, path, logicalId, execCtx, recordedRegions);
       const leafPins = await pins.forLeaf(v, recordedRegions);
       return await resolveLeafByRegion(
@@ -231,6 +239,19 @@ class ReplayPins {
     for (const token of dynamicReferenceTokens(leaf)) {
       const pin = this.recorded.get(token);
       if (pin === undefined) continue;
+      // go-to-k/cdkd#6591: this replay regenerated the secret, so the pinned
+      // version is a value AWS no longer serves as current. A region-less
+      // token whose record names another region is another secret that only
+      // shares the name, and keeps its pin.
+      const foreign = recordedRegions?.get(token);
+      if (
+        leafReadsSecret(token, this.resolvers.regeneratedSecrets) &&
+        (secretsManagerTokenSecretId(token)?.startsWith('arn:') === true ||
+          foreign === undefined ||
+          canonicalizeRegion(foreign) === canonicalizeRegion(this.execCtx.region))
+      ) {
+        continue;
+      }
       if (!(await this.usable(token, pin, recordedRegions))) continue;
       (out ??= new Map()).set(token, pin);
     }
@@ -283,7 +304,7 @@ class ReplayPins {
         provenanceSuppressed: true,
         referencePins: new Map([[token, pin]]),
       });
-      ok = served.includes('{{resolve:') || served.length >= MIN_NEEDLE_LENGTH;
+      ok = mentionsDynamicReference(served) || served.length >= MIN_NEEDLE_LENGTH;
       if (!ok) {
         getLogger().warn(
           safeMsg`Rollback of ${this.logicalId} restores a secret reference at its current version, not the version its record names: that value is shorter than four characters, so cdkd could not keep it out of state.`
@@ -333,7 +354,7 @@ export function refuseMaskedReplayBaseline(
   logicalId: string,
   inert: readonly NoEchoCoordinate[] = []
 ): void {
-  if (props === undefined || !carriesSecretMask(props)) return;
+  if (props === undefined || !holdsMaskLeaf(props)) return;
   // go-to-k/cdkd#4043 Phase C: a marked NoEcho leaf no call sends (see
   // `NoEchoReplaySubstitution.inert`) is no reason to refuse.
   if (inert.length > 0 && masksOnlyAt(props, inert)) return;
@@ -382,12 +403,12 @@ export function refuseMaskedReplayBaseline(
     `Cannot roll ${shownLogicalId(logicalId)} back: its recorded baseline holds the redaction mask ` +
       `('${SECRET_MASK}'), so cdkd would write that literal to the live resource. There are ` +
       `five ways a baseline comes to hold it. (1) A NoEcho custom-resource value was resolved ` +
-      `there: restore the property with 'cdkd deploy' AFTER forcing that custom resource to ` +
+      `there: restore the property with ${proseQuoted(cdkdRemedy('cdkd deploy'))} AFTER forcing that custom resource to ` +
       `update (change one of its properties, e.g. a nonce), so its handler runs again and ` +
       `supplies the real value — an ordinary re-deploy leaves the resource unchanged, so the ` +
       `handler does not run and the mask stays. (2) The Fn::Base64 encoding of a secret value ` +
       `(a {{resolve:...}} dynamic reference under Fn::Base64, such as EC2 UserData), which ` +
-      `cdkd never records: restore the property with a 'cdkd deploy' that changes this ` +
+      `cdkd never records: restore the property with a ${proseQuoted(cdkdRemedy('cdkd deploy'))} that changes this ` +
       `resource, which sends it the encoded value again — a re-deploy that leaves this ` +
       `resource unchanged sends it nothing. Every rollback to such a baseline refuses, so to ` +
       `end this, stop encoding the secret into the property (have the resource read the ` +
@@ -395,14 +416,21 @@ export function refuseMaskedReplayBaseline(
       `which cdkd would then record in state in the clear). (3) The value was SPLICED from a masked ` +
       `record of ANOTHER resource — by 'cdkd orphan --force', or by 'cdkd import' resolving ` +
       `an Fn::GetAtt or a Ref over a value the Cloud Control fallback had masked. Repair the ` +
-      `record that HOLDS the mask ('cdkd import <stack> ` +
-      `--resource <logicalId>=<physicalId> --force', granting cloudformation:DescribeType ` +
+      `record that HOLDS the mask (${
+        pasteableCommand('cdkd import', [
+          { hole: 'stack' },
+          // Each placeholder quoted on its own, as `importRemedyCommand` does: a
+          // bare `<` / `>` would be a redirection that swallows the run's flags.
+          { literal: `--resource ${commandHole('logicalId')}=${commandHole('physicalId')}` },
+          { literal: '--force' },
+        ]).command
+      }, granting cloudformation:DescribeType ` +
       `first if the import warned that it could not read the schema), then re-run whichever ` +
       `command wrote this property. (4) A NoEcho template parameter's value, which cdkd ` +
-      `stores only as the mask: restore the property with 'cdkd deploy', which sends the ` +
+      `stores only as the mask: restore the property with ${proseQuoted(cdkdRemedy('cdkd deploy'))}, which sends the ` +
       `parameter's value again. (5) Two secret values cdkd resolved overlap inside the value, ` +
       `so no single {{resolve:...}} reference renders it and cdkd stored the mask rather than ` +
-      `part of a secret: restore the property with a 'cdkd deploy' that changes this resource, ` +
+      `part of a secret: restore the property with a ${proseQuoted(cdkdRemedy('cdkd deploy'))} that changes this resource, ` +
       `which sends it the value again. Every rollback to such a baseline refuses while the two ` +
       `values still overlap there, so to end this, change the property (or rotate one of the ` +
       `secrets) so that they no longer overlap. See https://github.com/go-to-k/cdkd/issues/2449.`,

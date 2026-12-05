@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vite-plus/test';
 import {
   CreateEventSourceMappingCommand,
+  GetEventSourceMappingCommand,
   UpdateEventSourceMappingCommand,
 } from '@aws-sdk/client-lambda';
 
@@ -22,7 +23,7 @@ vi.mock('../../../src/utils/aws-clients.js', () => ({
 // it to the same mock.
 vi.mock('@aws-sdk/client-lambda', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@aws-sdk/client-lambda')>()),
-  LambdaClient: vi.fn().mockImplementation(() => ({
+  LambdaClient: vi.fn(() => ({
     send: (command: unknown) => mockSend(command),
     config: {},
   })),
@@ -34,7 +35,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn,
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return { getLogger: () => ({ child: () => childLogger }) };
 });
@@ -68,7 +69,9 @@ describe('LambdaEventSourceMappingProvider (issue #5356)', () => {
     mockSend.mockImplementation(async (cmd: unknown) =>
       cmd instanceof UpdateEventSourceMappingCommand || cmd instanceof CreateEventSourceMappingCommand
         ? { UUID, EventSourceMappingArn: ARN }
-        : {}
+        : cmd instanceof GetEventSourceMappingCommand
+          ? { State: 'Enabled' }
+          : {}
     );
     provider = new LambdaEventSourceMappingProvider();
   });

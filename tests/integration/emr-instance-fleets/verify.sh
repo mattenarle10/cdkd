@@ -15,7 +15,8 @@
 # Phases:
 #   1. Deploy the fleet-based cluster (master + core inline fleets) + the
 #      standalone TASK fleet. Assert the cluster is WAITING/RUNNING, the TASK
-#      fleet's Ref/Fn::GetAtt Id outputs match the AWS fleet id, state routes the
+#      fleet's Ref / Fn::GetAtt Id / Fn::GetAtt InstanceFleetId outputs match the
+#      AWS fleet id (deployed with --strict-getatt), state routes the
 #      fleet via the SDK provider (provisionedBy=sdk), the TASK fleet's
 #      provisioned On-Demand capacity is 1, and — the issue #1383 assertion —
 #      that ALL THREE fleets' per-instance-type `Configurations` markers reached
@@ -31,6 +32,19 @@
 #      naming the removed property and saying CloudFormation keeps it too, the
 #      live On-Demand resize timeout stays 25 (cdkd sends no reset), and the
 #      companion resize landed.
+#   2c. Drift compares the fleet, reports an out-of-band ResizeSpecifications
+#      change, and `drift --revert` restores it in place.
+#   2d. Re-deploy with CDKD_TEST_CAPACITY_REMOVAL=true (go-to-k/cdkd#7506): the
+#      TASK fleet's TargetOnDemandCapacity is DROPPED while TargetSpotCapacity
+#      is declared 0 and ResizeSpecifications comes back at 35 minutes. Assert
+#      the live On-Demand target and provisioned capacity stay 1 (CloudFormation
+#      keeps a removed capacity; cdkd used to send 0), the deploy warns naming
+#      the kept capacity, and the 35-minute timeout landed (Modify fired).
+#   2e. Re-deploy with CDKD_TEST_CAPACITY_ROLLBACK=true too: TargetOnDemandCapacity
+#      comes back at 2 beside a queue SQS refuses (created after the fleet), so
+#      the deploy fails and rolls back. The restored record no longer names the
+#      capacity, so the rollback must put back 1 from its observed snapshot (a
+#      blind reset sends 0, a keep leaves 2).
 #   3. Destroy + assert the cluster is TERMINATED (it bills per instance-hour,
 #      so a leftover is never acceptable) with no ACTIVE cluster carrying the
 #      fixture tag, and the cdkd state file is removed. The standalone fleet is
@@ -83,6 +97,8 @@ assert_gone() { # usage: assert_gone "<leak description>" aws <service> <read-ve
 export AWS_PAGER=""
 
 cd "$(dirname "$0")"
+# shellcheck source=../revert-identity.sh
+. ../revert-identity.sh
 
 STACK="CdkdEmrInstanceFleetsExample"
 REGION="${AWS_REGION:-us-east-1}"
@@ -106,6 +122,12 @@ SHARED_REMOVAL_CLAIM="(CloudFormation would reset it to its default)"
 # cleanup on every exit path.
 PHASE2_LOG=""
 PHASE2B_LOG=""
+PHASE2D_LOG=""
+PHASE2E_LOG=""
+# Phase 2d (go-to-k/cdkd#7506): the kept-capacity warning, and the timeout the
+# companion change sends.
+CAPACITY_NEEDLE="(AWS::EMR::InstanceFleetConfig): property TargetOnDemandCapacity was removed from the template and keeps its current AWS value, as CloudFormation leaves it"
+CAPACITY_RESIZE_TIMEOUT="35"
 
 LOCAL_DIST="${PWD}/../../../dist/cli.js"
 
@@ -213,7 +235,11 @@ cleanup() {
   echo "==> Cleanup: dropping any leftover state + AWS resources"
   set +eu
   [ -n "${PHASE2_LOG:-}" ] && rm -f "${PHASE2_LOG}"
+  [ -n "${REVERT_WORK:-}" ] && rm -rf "${REVERT_WORK}"
+  [ -n "${DRIFT_JSON:-}" ] && rm -f "${DRIFT_JSON}"
   [ -n "${PHASE2B_LOG:-}" ] && rm -f "${PHASE2B_LOG}"
+  [ -n "${PHASE2D_LOG:-}" ] && rm -f "${PHASE2D_LOG}"
+  [ -n "${PHASE2E_LOG:-}" ] && rm -f "${PHASE2E_LOG}"
   # Drop a stale lock BEFORE `state destroy`: an interrupted run leaves
   # lock.json behind, `state destroy` then refuses to acquire it and exits
   # without deleting anything. The tag sweep below still catches the cluster,
@@ -349,12 +375,19 @@ fleet_ondemand_resize_timeout() { # $1 = fleets json, $2 = fleet id
 
 # --- Phase 1: deploy baseline ------------------------------------------
 echo "==> Phase 1: deploy fleet-based cluster + standalone TASK fleet (this takes ~10-20 min)"
-env -u CDKD_TEST_UPDATE -u CDKD_TEST_REMOVAL node "${LOCAL_DIST}" deploy "${STACK}" \
-  --state-bucket "${STATE_BUCKET}" --region "${REGION}" --yes
+# `--strict-getatt` makes the two GetAtt-vs-Ref assertions below DISCRIMINATING:
+# this type's attribute value IS its physical id, so without the flag an
+# unrecorded `Id` / `InstanceFleetId` would resolve through the physical-id
+# fallback and still equal the Ref. Safe for this stack: the only other
+# GetAtts are `IAM::Role.Arn` (cached) and `EC2::SecurityGroup.GroupId`
+# (explicit in the ec2 provider's getAttribute).
+env -u CDKD_TEST_UPDATE -u CDKD_TEST_REMOVAL -u CDKD_TEST_CAPACITY_REMOVAL -u CDKD_TEST_CAPACITY_ROLLBACK node "${LOCAL_DIST}" deploy "${STACK}" \
+  --state-bucket "${STATE_BUCKET}" --region "${REGION}" --strict-getatt --yes
 
 CID_P1="$(output_value ClusterId)"
 FID_P1="$(output_value TaskFleetId)"
 FID_ATTR_P1="$(output_value TaskFleetAttrId)"
+FID_ATTR2_P1="$(output_value TaskFleetAttrInstanceFleetId)"
 if [ -z "${CID_P1}" ] || [ -z "${FID_P1}" ]; then
   echo "FAIL: ClusterId / TaskFleetId output missing from cdkd state after Phase 1" >&2
   exit 1
@@ -364,6 +397,11 @@ echo "    cluster id: ${CID_P1}, task fleet id: ${FID_P1}"
 # Ref and Fn::GetAtt Id must both equal the AWS instance fleet id.
 if [ "${FID_P1}" != "${FID_ATTR_P1}" ]; then
   echo "FAIL: TaskFleet Ref '${FID_P1}' != Fn::GetAtt Id '${FID_ATTR_P1}'" >&2
+  exit 1
+fi
+# ... and so must the renamed spelling, Fn::GetAtt InstanceFleetId (#5814).
+if [ "${FID_P1}" != "${FID_ATTR2_P1}" ]; then
+  echo "FAIL: TaskFleet Ref '${FID_P1}' != Fn::GetAtt InstanceFleetId '${FID_ATTR2_P1}'" >&2
   exit 1
 fi
 
@@ -425,7 +463,7 @@ echo "    all three InstanceTypeConfigs conversion sites verified against AWS (i
 echo "==> Phase 2: re-deploy with CDKD_TEST_UPDATE=true (resize TASK fleet 1 -> 2)"
 PHASE2_LOG="$(mktemp)"
 set +e
-env -u CDKD_TEST_REMOVAL CDKD_TEST_UPDATE=true node "${LOCAL_DIST}" deploy "${STACK}" \
+env -u CDKD_TEST_REMOVAL -u CDKD_TEST_CAPACITY_REMOVAL -u CDKD_TEST_CAPACITY_ROLLBACK CDKD_TEST_UPDATE=true node "${LOCAL_DIST}" deploy "${STACK}" \
   --state-bucket "${STATE_BUCKET}" --region "${REGION}" --yes 2>&1 | tee "${PHASE2_LOG}"
 PHASE2_RC=${PIPESTATUS[0]}
 set -e
@@ -470,7 +508,7 @@ echo "    resize reached AWS (ProvisionedOnDemandCapacity 2)"
 echo "==> Phase 2b: re-deploy with CDKD_TEST_REMOVAL=true (ResizeSpecifications dropped, TASK fleet 2 -> 1)"
 PHASE2B_LOG="$(mktemp)"
 set +e
-CDKD_TEST_UPDATE=true CDKD_TEST_REMOVAL=true node "${LOCAL_DIST}" deploy "${STACK}" \
+env -u CDKD_TEST_CAPACITY_REMOVAL -u CDKD_TEST_CAPACITY_ROLLBACK CDKD_TEST_UPDATE=true CDKD_TEST_REMOVAL=true node "${LOCAL_DIST}" deploy "${STACK}" \
   --state-bucket "${STATE_BUCKET}" --region "${REGION}" --yes 2>&1 | tee "${PHASE2B_LOG}"
 PHASE2B_RC=${PIPESTATUS[0]}
 set -e
@@ -518,25 +556,27 @@ if [ "${CAP_P2B}" != "1" ]; then
 fi
 echo "    removal left in place (timeout ${TIMEOUT_P2B} min) beside an applied resize (capacity 1)"
 
-# --- Phase 2c: drift over the deny-listed instance fleet (issue #5179) ----
-# AWS gave `AWS::EMR::InstanceFleetConfig` Cloud Control handlers keyed by a COMPOSITE
-# primaryIdentifier (`ClusterId` + `InstanceFleetId`). The SDK provider has no `readCurrentState` and
-# records the bare fleet id as the physicalId, so drift's Cloud Control
-# fallback had `GetResource` refuse it with a ValidationException on every run:
-# the row landed in `notCompared` (readFailed) and drift exited 2. The type is
-# now on `CC_API_FALLBACK_DENY_LIST`, so the row must be in `notSupported`
-# (drift unknown) and in no `notCompared` entry. One drift call over the stack
-# as deployed; no extra deploy. The exit code is not asserted: other rows in
-# this stack are not this phase's subject.
-echo "==> Phase 2c: drift reports the instance fleet as drift unknown, not a read failure"
+# --- Phase 2c: drift reads the instance fleet back (issue #6769) -------
+# Cloud Control cannot address the bare fleet id (its primaryIdentifier is the
+# composite `ClusterId` + `InstanceFleetId`, #5179), so the type was deny-listed
+# and drift unknown. The SDK provider now reads it back itself through
+# `ListInstanceFleets` on the recorded cluster: the TaskFleet row must be CLEAN
+# (not in notSupported, not in notCompared) on the stack as deployed; an
+# out-of-band `ResizeSpecifications` change (no capacity change, so no
+# instance churn) is drift on that property; `drift --revert` puts it back in
+# place (same fleet id, go-to-k/cdkd#6638), and the row
+# is clean again. Only the drifted run's exit (1) is asserted: other rows in
+# this stack are not this phase's subject, and may keep a clean run off 0.
+echo "==> Phase 2c: drift compares the instance fleet (clean -> out-of-band change -> restored)"
 DRIFT_JSON="$(mktemp)"
-set +e
-node "${LOCAL_DIST}" drift "${STACK}" \
-  --state-bucket "${STATE_BUCKET}" --region "${REGION}" --json > "${DRIFT_JSON}"
-DRIFT_RC=$?
-set -e
-echo "    drift exited ${DRIFT_RC}"
-DRIFT_VERDICT="$(node -e '
+fleet_drift_verdict() { # sets VERDICT (OK:clean / OK:drifted:<paths> / the failure shape) and DRIFT_RC
+  set +e
+  node "${LOCAL_DIST}" drift "${STACK}" \
+    --state-bucket "${STATE_BUCKET}" --region "${REGION}" --json > "${DRIFT_JSON}"
+  DRIFT_RC=$?
+  set -e
+  echo "    drift exited ${DRIFT_RC}"
+  VERDICT="$(node -e '
 const t = process.argv[1];
 let r;
 try { r = JSON.parse(require("fs").readFileSync(process.argv[2], "utf8")); }
@@ -545,17 +585,176 @@ try {
   const rows = (k) => r.flatMap((s) => s[k] || []).filter((x) => x.type === t);
   const nc = rows("notCompared");
   if (nc.length) { process.stdout.write("NOTCOMPARED:" + nc.map((x) => x.cause).join(",")); process.exit(0); }
-  const ns = rows("notSupported").length;
-  const other = ["drifted", "deleted", "clean", "skipped"].map((k) => k + "=" + rows(k).length).join(",");
-  process.stdout.write(ns === 1 ? "OK" : "NOTSUPPORTED=" + ns + "," + other);
+  if (rows("notSupported").length) { process.stdout.write("NOTSUPPORTED"); process.exit(0); }
+  const drifted = rows("drifted");
+  if (drifted.length === 1) {
+    process.stdout.write("OK:drifted:" + drifted[0].changes.map((c) => c.path).sort().join(","));
+    process.exit(0);
+  }
+  const counts = ["drifted", "deleted", "clean", "skipped"].map((k) => k + "=" + rows(k).length).join(",");
+  process.stdout.write(rows("clean").length === 1 && drifted.length === 0 ? "OK:clean" : counts);
 } catch (e) { process.stdout.write("UNEXPECTED_SHAPE"); }
 ' "AWS::EMR::InstanceFleetConfig" "${DRIFT_JSON}")"
-rm -f "${DRIFT_JSON}"
-if [ "${DRIFT_VERDICT}" != "OK" ]; then
-  echo "FAIL [phase 2c]: expected exactly one AWS::EMR::InstanceFleetConfig row in notSupported and none in notCompared, got '${DRIFT_VERDICT}' (drift rc ${DRIFT_RC}; pre-fix this read NOTCOMPARED:readFailed, go-to-k/cdkd#5179)" >&2
+}
+modify_resize_timeout() { # $1 = minutes; waits until ListInstanceFleets shows it
+  local i got
+  aws emr modify-instance-fleet --cluster-id "${CID_P1}" --region "${REGION}" \
+    --instance-fleet "{\"InstanceFleetId\":\"${FID_P2B}\",\"ResizeSpecifications\":{\"OnDemandResizeSpecification\":{\"TimeoutDurationMinutes\":$1}}}"
+  for i in $(seq 1 40); do
+    got="$(fleet_ondemand_resize_timeout "$(list_instance_fleets_json "${CID_P1}")" "${FID_P2B}")"
+    [ "${got}" = "$1" ] && return 0
+    sleep 15
+  done
+  echo "FAIL [phase 2c]: the fleet's On-Demand resize timeout never read back as $1 (last '${got}')" >&2
+  exit 1
+}
+
+fleet_drift_verdict
+if [ "${VERDICT}" != "OK:clean" ]; then
+  rm -f "${DRIFT_JSON}"
+  echo "FAIL [phase 2c]: expected the TaskFleet row clean (compared, no drift) as deployed, got '${VERDICT}' (drift rc ${DRIFT_RC}; before go-to-k/cdkd#6769 it was NOTSUPPORTED)" >&2
   exit 1
 fi
-echo "    instance fleet reported as drift unknown (notSupported), not as a read failure"
+echo "    instance fleet compared and clean as deployed"
+
+OOB_TIMEOUT="$((RESIZE_TIMEOUT + 5))"
+modify_resize_timeout "${OOB_TIMEOUT}"
+fleet_drift_verdict
+case "${VERDICT}" in
+  OK:drifted:*ResizeSpecifications*) ;;
+  *)
+    rm -f "${DRIFT_JSON}"
+    echo "FAIL [phase 2c]: expected TaskFleet drifted on ResizeSpecifications after the out-of-band timeout ${OOB_TIMEOUT}, got '${VERDICT}' (go-to-k/cdkd#6769)" >&2
+    exit 1
+    ;;
+esac
+if [ "${DRIFT_RC}" -ne 1 ]; then
+  rm -f "${DRIFT_JSON}"
+  echo "FAIL [phase 2c]: drift exited ${DRIFT_RC} over a drifted fleet, expected 1 (go-to-k/cdkd#6769)" >&2
+  exit 1
+fi
+echo "    out-of-band ResizeSpecifications change reported (${VERDICT#OK:drifted:})"
+
+REVERT_WORK="$(mktemp -d)"
+revert_identity_snapshot "${REVERT_WORK}/revert-ids-before" "${STACK}" TaskFleet || exit 1
+REVERT_RC=0
+node "${LOCAL_DIST}" drift "${STACK}" --state-bucket "${STATE_BUCKET}" --region "${REGION}" \
+  --revert --yes > "${REVERT_WORK}/revert.log" 2>&1 || REVERT_RC=$?
+cat "${REVERT_WORK}/revert.log"
+revert_identity_verify "${REVERT_WORK}/revert-ids-before" "${REVERT_WORK}/revert-ids-after" 1 "${REVERT_WORK}/revert.log" || exit 1
+rm -rf "${REVERT_WORK}"
+[ "${REVERT_RC}" -eq 0 ] || { echo "FAIL [phase 2c]: drift --revert exited ${REVERT_RC} (go-to-k/cdkd#6769)" >&2; exit 1; }
+for _ in $(seq 1 40); do
+  [ "$(fleet_ondemand_resize_timeout "$(list_instance_fleets_json "${CID_P1}")" "${FID_P2B}")" = "${RESIZE_TIMEOUT}" ] && break
+  sleep 15
+done
+GOT_TIMEOUT="$(fleet_ondemand_resize_timeout "$(list_instance_fleets_json "${CID_P1}")" "${FID_P2B}")"
+[ "${GOT_TIMEOUT}" = "${RESIZE_TIMEOUT}" ] || { echo "FAIL [phase 2c]: drift --revert did not restore the resize timeout ${RESIZE_TIMEOUT} (got '${GOT_TIMEOUT}')" >&2; exit 1; }
+echo "    drift --revert restored the resize timeout in place"
+fleet_drift_verdict
+rm -f "${DRIFT_JSON}"
+if [ "${VERDICT}" != "OK:clean" ]; then
+  echo "FAIL [phase 2c]: expected the TaskFleet row clean after restoring the timeout, got '${VERDICT}' (go-to-k/cdkd#6769)" >&2
+  exit 1
+fi
+echo "    instance fleet clean again after the revert"
+
+# --- Phase 2d: removal of TargetOnDemandCapacity (go-to-k/cdkd#7506) ---
+# CloudFormation keeps a removed capacity at its live target (CFn A/B on
+# #7506); cdkd used to send 0 for it, scaling the On-Demand side to zero.
+# TargetSpotCapacity is declared 0 (its live value), so the deploy sends a
+# ModifyInstanceFleet that needs the On-Demand side too: cdkd reads the live
+# target for it. The 35-minute resize timeout proves the Modify landed.
+echo "==> Phase 2d: re-deploy with CDKD_TEST_CAPACITY_REMOVAL=true (TargetOnDemandCapacity dropped, resize timeout ${CAPACITY_RESIZE_TIMEOUT})"
+PHASE2D_LOG="$(mktemp)"
+set +e
+env -u CDKD_TEST_UPDATE -u CDKD_TEST_REMOVAL -u CDKD_TEST_CAPACITY_ROLLBACK CDKD_TEST_CAPACITY_REMOVAL=true node "${LOCAL_DIST}" deploy "${STACK}" \
+  --state-bucket "${STATE_BUCKET}" --region "${REGION}" --yes 2>&1 | tee "${PHASE2D_LOG}"
+PHASE2D_RC=${PIPESTATUS[0]}
+set -e
+if [ "${PHASE2D_RC}" -ne 0 ]; then
+  echo "FAIL [phase 2d]: removing TargetOnDemandCapacity failed the deploy (exit ${PHASE2D_RC}); cdkd must keep the live target" >&2
+  exit 1
+fi
+PHASE2D_PLAIN="$(sed 's/\x1b\[[0-9;]*m//g' "${PHASE2D_LOG}")"
+if ! grep -qF "${CAPACITY_NEEDLE}" <<<"${PHASE2D_PLAIN}"; then
+  echo "FAIL [phase 2d]: the deploy did not warn '${CAPACITY_NEEDLE}' (go-to-k/cdkd#7506)" >&2
+  exit 1
+fi
+if awk -v a="(AWS::EMR::InstanceFleetConfig)" -v b="${SHARED_REMOVAL_CLAIM}" 'index($0, a) && index($0, b) { f = 1 } END { exit !f }' <<<"${PHASE2D_PLAIN}"; then
+  echo "FAIL [phase 2d]: the shared removal warning claimed a CloudFormation reset for the fleet's capacity" >&2
+  exit 1
+fi
+echo "    deploy warned that TargetOnDemandCapacity keeps its live target"
+FID_P2D="$(output_value TaskFleetId)"
+if [ "${FID_P2B}" != "${FID_P2D}" ]; then
+  echo "FAIL: TASK fleet was REPLACED in Phase 2d (${FID_P2B} -> ${FID_P2D})" >&2
+  exit 1
+fi
+# The timeout is the companion change: poll for it (EMR applies it async).
+GOT_P2D=""
+for _ in $(seq 1 40); do
+  FLEETS_P2D="$(list_instance_fleets_json "${CID_P1}")"
+  GOT_P2D="$(fleet_ondemand_resize_timeout "${FLEETS_P2D}" "${FID_P2D}")"
+  [ "${GOT_P2D}" = "${CAPACITY_RESIZE_TIMEOUT}" ] && break
+  sleep 15
+done
+if [ "${GOT_P2D}" != "${CAPACITY_RESIZE_TIMEOUT}" ]; then
+  echo "FAIL [phase 2d]: expected the companion resize timeout ${CAPACITY_RESIZE_TIMEOUT} (ModifyInstanceFleet did not apply), got '${GOT_P2D}'" >&2
+  echo "      raw fleets: ${FLEETS_P2D}" >&2
+  exit 1
+fi
+TARGET_P2D="$(printf '%s' "${FLEETS_P2D}" | jq -r --arg fid "${FID_P2D}" \
+  '[ .[] | select(.Id == $fid) | .TargetOnDemandCapacity ] | first // empty')"
+if [ "${TARGET_P2D}" != "1" ]; then
+  echo "FAIL [phase 2d]: the removed TargetOnDemandCapacity did not keep its live target 1, got '${TARGET_P2D}' (go-to-k/cdkd#7506: cdkd sent a reset)" >&2
+  echo "      raw fleets: ${FLEETS_P2D}" >&2
+  exit 1
+fi
+CAP_P2D="$(fleet_provisioned_ondemand "${FLEETS_P2D}" "${FID_P2D}")"
+if [ "${CAP_P2D}" != "1" ]; then
+  echo "FAIL [phase 2d]: expected ProvisionedOnDemandCapacity to stay 1, got '${CAP_P2D}' (go-to-k/cdkd#7506)" >&2
+  echo "      raw fleets: ${FLEETS_P2D}" >&2
+  exit 1
+fi
+echo "    TargetOnDemandCapacity kept at 1 beside an applied resize timeout (${GOT_P2D} min)"
+
+# --- Phase 2e: a rollback puts back the kept capacity (go-to-k/cdkd#7506) ---
+# The record Phase 2d wrote no longer names TargetOnDemandCapacity, so only its
+# observed snapshot says the target was 1 before this failing deploy. Premise
+# first: without that reading the rollback keeps the failed deploy's 2.
+OBS_P2D="$(state_json | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const rs=JSON.parse(s).state.resources;const r=rs[Object.keys(rs).find(x=>rs[x].resourceType==="AWS::EMR::InstanceFleetConfig")]||{};process.stdout.write(String((r.observedProperties||{}).TargetOnDemandCapacity??"")+"|"+String((r.properties||{}).TargetOnDemandCapacity??""))})')"
+if [ "${OBS_P2D}" != "1|" ]; then
+  echo "FAIL [phase 2e premise]: expected the TaskFleet record to observe TargetOnDemandCapacity 1 and declare none (observed|declared), got '${OBS_P2D}'" >&2
+  exit 1
+fi
+echo "==> Phase 2e: TargetOnDemandCapacity back at 2 beside a queue SQS refuses (expect a rollback)"
+PHASE2E_LOG="$(mktemp)"
+if env -u CDKD_TEST_UPDATE -u CDKD_TEST_REMOVAL CDKD_TEST_CAPACITY_REMOVAL=true CDKD_TEST_CAPACITY_ROLLBACK=true \
+  node "${LOCAL_DIST}" deploy "${STACK}" --state-bucket "${STATE_BUCKET}" --region "${REGION}" --yes \
+  >"${PHASE2E_LOG}" 2>&1; then
+  echo "FAIL [phase 2e]: the deploy with the refused queue succeeded. Tail:" >&2
+  tail -30 "${PHASE2E_LOG}" >&2
+  exit 1
+fi
+grep -iE "DoomedQueue.*(fail|error)|(fail|error).*DoomedQueue" "${PHASE2E_LOG}" >/dev/null ||
+  { echo "FAIL [phase 2e]: no failure line names DoomedQueue. Tail:" >&2; tail -30 "${PHASE2E_LOG}" >&2; exit 1; }
+grep -qiF "rollback completed" "${PHASE2E_LOG}" ||
+  { echo "FAIL [phase 2e]: the failed deploy did not report a completed rollback. Tail:" >&2; tail -30 "${PHASE2E_LOG}" >&2; exit 1; }
+# "Rollback completed." prints even when a rollback op failed; that case names
+# its failures, so refuse it here. The live read below is the proof.
+if grep -qiE "Rollback completed with [0-9]+ failed|Rollback failed" "${PHASE2E_LOG}"; then
+  echo "FAIL [phase 2e]: the rollback reported failed operations. Tail:" >&2; tail -30 "${PHASE2E_LOG}" >&2; exit 1
+fi
+FLEETS_P2E="$(list_instance_fleets_json "${CID_P1}")"
+TARGET_P2E="$(printf '%s' "${FLEETS_P2E}" | jq -r --arg fid "${FID_P2D}" \
+  '[ .[] | select(.Id == $fid) | .TargetOnDemandCapacity ] | first // empty')"
+if [ "${TARGET_P2E}" != "1" ]; then
+  echo "FAIL [phase 2e]: the rollback must put back the pre-deploy On-Demand target 1 from the observed snapshot, got '${TARGET_P2E}' (0 = a blind reset, 2 = kept the failed deploy's value; go-to-k/cdkd#7506)" >&2
+  echo "      raw fleets: ${FLEETS_P2E}" >&2
+  exit 1
+fi
+echo "    rolled back to TargetOnDemandCapacity 1 from the observed snapshot"
 
 # --- Phase 3: destroy ----------------------------------------------------
 echo "==> Phase 3: destroy (EMR termination takes a few minutes)"
@@ -600,4 +799,4 @@ echo "    no active cluster with the fixture tag remains (verified, not inferred
 assert_gone "state file ${STATE_KEY} still exists after destroy" aws s3api head-object --bucket "${STATE_BUCKET}" --key "${STATE_KEY}"
 echo "    cdkd state removed"
 
-echo "[verify] PASS — AWS::EMR::InstanceFleetConfig SDK provider: deploy + in-place resize + ResizeSpecifications removal warning + destroy, with all three InstanceTypeConfigs conversion sites verified against AWS"
+echo "[verify] PASS — AWS::EMR::InstanceFleetConfig SDK provider: deploy + in-place resize + ResizeSpecifications removal warning + kept TargetOnDemandCapacity on removal + destroy, with all three InstanceTypeConfigs conversion sites verified against AWS"

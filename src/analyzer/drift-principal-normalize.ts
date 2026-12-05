@@ -53,7 +53,9 @@
  * not walked. Re-serializing a parsed string would risk changing its formatting
  * and manufacturing a different phantom drift, so the pass is scoped to the
  * object shape — which is what `AWS::S3::BucketPolicy` and the other
- * `PolicyDocument`-typed properties carry in cdkd state.
+ * `PolicyDocument`-typed properties carry in cdkd state. (The ORDER of a string
+ * policy's unordered lists is compared on parsed copies, never re-serialized,
+ * on every policy document, `drift-unordered-policy-normalize.ts`, go-to-k/cdkd#7264, #7761.)
  *
  * The two rewrite walks rebuild onto a NULL-prototype record and return a
  * non-plain object by identity, for the reason `drift-normalize.ts`'s header
@@ -165,6 +167,38 @@ export function collectPrincipalForms(value: unknown): {
     else if (IAM_PRINCIPAL_ARN_RE.test(s)) arns.add(s);
   }
   return { uniqueIds, arns };
+}
+
+/**
+ * Whether a `Principal` / `NotPrincipal` position anywhere in the value holds
+ * an IAM unique id (`uniqueIds`) or an IAM role / user ARN (`arns`), a policy
+ * document carried as a JSON string included (go-to-k/cdkd#6680).
+ */
+export function holdsPrincipalForm(value: unknown, form: 'uniqueIds' | 'arns'): boolean {
+  // One collect per document: the value itself, then each JSON-string
+  // document embedded in it (parsed, and searched the same way).
+  if (typeof value !== 'string' && collectPrincipalForms(value)[form].size > 0) return true;
+  return embeddedJsonDocuments(value).some((document) => holdsPrincipalForm(document, form));
+}
+
+/** Every JSON-object string in the value (the value itself included), parsed. */
+function embeddedJsonDocuments(value: unknown): unknown[] {
+  const out: unknown[] = [];
+  const walk = (node: unknown): void => {
+    if (typeof node === 'string') {
+      if (!node.trimStart().startsWith('{')) return;
+      try {
+        out.push(JSON.parse(node) as unknown);
+      } catch {
+        // Not JSON: no document to search.
+      }
+      return;
+    }
+    if (!node || typeof node !== 'object') return;
+    for (const member of Array.isArray(node) ? node : Object.values(node)) walk(member);
+  };
+  walk(value);
+  return out;
 }
 
 /**

@@ -4,8 +4,9 @@ Integration test for the `AWS::EMR::InstanceFleetConfig` SDK provider and for
 every `InstanceTypeConfigs` CFn -> SDK conversion site (issue #1400,
 closing the coverage gap #1383 left behind).
 
-`AWS::EMR::InstanceGroupConfig` and `AWS::EMR::InstanceFleetConfig` are both
-`ProvisioningType: NON_PROVISIONABLE`, so no Cloud Control fallback exists.
+`AWS::EMR::InstanceGroupConfig` and `AWS::EMR::InstanceFleetConfig` were both
+`ProvisioningType: NON_PROVISIONABLE` when the providers landed (AWS has since
+given them Cloud Control handlers).
 A cluster's instance-collection type is fixed at create (groups XOR fleets),
 so ONE cluster can exercise only ONE of the two. The sibling
 `emr-instance-configs` fixture covers the GROUP half; this one covers the
@@ -50,7 +51,8 @@ Every fleet carries a per-`InstanceTypeConfig` `Configurations` block with a
 ## Phases (verify.sh)
 
 1. **Deploy** the cluster + standalone `TASK` fleet. Asserts the cluster is
-   `WAITING`/`RUNNING`, the fleet's `Ref` / `Fn::GetAtt Id` outputs both equal
+   `WAITING`/`RUNNING`, the fleet's `Ref` / `Fn::GetAtt Id` / `Fn::GetAtt InstanceFleetId` outputs
+   (deployed with `--strict-getatt`) all equal
    the AWS fleet id (`if-XXXX`), state routes the fleet via the SDK provider
    (`provisionedBy=sdk`), the fleet's `ProvisionedOnDemandCapacity` is `1`, and
    all three fleets' `Configurations` markers reached AWS. (The fleets are read
@@ -76,11 +78,18 @@ Every fleet carries a per-`InstanceTypeConfig` `Configurations` block with a
    CloudFormation keeps it too, the live timeout stays `25`, and the
    companion resize landed. Phase 2 is the negative control: it removes
    nothing and must not warn.
-2c. **Drift** (issue #5179): one `cdkd drift --json` over the deployed stack.
-   Cloud Control addresses the type by `ClusterId` + `InstanceFleetId` and
-   refuses the bare fleet id cdkd records, so the type is deny-listed off the
-   drift fallback. Asserts the fleet is in `notSupported` and in no
-   `notCompared` entry (before the fix: `readFailed`, exit 2).
+2c. **Drift** (issues #5179, #6769): the SDK provider reads the fleet back
+   through `ListInstanceFleets`, so the `TaskFleet` row is compared and clean as
+   deployed, an out-of-band `ResizeSpecifications` change is drift on that
+   property (exit 1), `cdkd drift --revert` restores it in place (same fleet
+   id), and the row is clean again.
+2d. **Capacity removal** (`CDKD_TEST_CAPACITY_REMOVAL=true`, go-to-k/cdkd#7506):
+   the `TASK` fleet's `TargetOnDemandCapacity` is dropped while
+   `TargetSpotCapacity` is declared `0` and `ResizeSpecifications` comes back at
+   `35` minutes. CloudFormation keeps a removed capacity at its live target, so
+   the phase asserts the live On-Demand target and provisioned capacity stay
+   `1` (cdkd used to send `0`), the deploy warns naming the kept capacity, and
+   the `35`-minute timeout landed (the `ModifyInstanceFleet` fired).
 3. **Destroy** and assert the cluster is `TERMINATED`, that no `ACTIVE` cluster
    carrying the fixture tag remains, and that the cdkd state file is gone. (The
    VPC is torn down by `cdkd destroy` and swept best-effort by the cleanup trap,

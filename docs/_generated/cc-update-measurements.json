@@ -1,0 +1,1588 @@
+{
+  "summary": {
+    "types": 216,
+    "clean": 157,
+    "refuses": 17,
+    "no-mutable-property": 42,
+    "not-measured": 0
+  },
+  "rows": [
+    {
+      "type": "AWS::ApiGateway::ApiKey",
+      "probe": "Description (UpdateApiKey)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::ApiGateway::BasePathMapping",
+      "probe": "Stage (UpdateBasePathMapping)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29",
+      "note": "regional domain on a self-signed certificate imported into ACM"
+    },
+    {
+      "type": "AWS::ApiGateway::ClientCertificate",
+      "probe": "Description (UpdateClientCertificate)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::ApiGateway::DomainName",
+      "probe": "SecurityPolicy (UpdateDomainName)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29",
+      "note": "regional, self-signed certificate imported into ACM; the revert must wait for the domain to leave UPDATING"
+    },
+    {
+      "type": "AWS::ApiGateway::GatewayResponse",
+      "probe": "StatusCode (UpdateGatewayResponse)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::ApiGateway::Model",
+      "probe": "Description (UpdateModel)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::ApiGateway::RequestValidator",
+      "probe": "ValidateRequestBody false->true (UpdateRequestValidator)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::ApiGateway::UsagePlan",
+      "probe": "Description (UpdateUsagePlan)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::ApiGateway::UsagePlanKey",
+      "probe": "none: KeyId/KeyType/UsagePlanId all createOnly",
+      "result": "no-mutable-property",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::ApiGateway::VpcLink",
+      "probe": "Description (UpdateVpcLink)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::ApiGatewayV2::ApiMapping",
+      "probe": "ApiMappingKey (UpdateApiMapping)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::ApiGatewayV2::DomainName",
+      "probe": "DomainNameConfigurations[0].CertificateName (UpdateDomainName)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::ApiGatewayV2::RouteResponse",
+      "probe": "ModelSelectionExpression (UpdateRouteResponse)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::ApiGatewayV2::VpcLink",
+      "probe": "Name (UpdateVpcLink)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29",
+      "note": "Name is its only mutable non-Tags property"
+    },
+    {
+      "type": "AWS::AppConfig::Application",
+      "probe": "Description (UpdateApplication)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::AppConfig::ConfigurationProfile",
+      "probe": "Description (UpdateConfigurationProfile)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::AppConfig::Deployment",
+      "probe": "none: every writable property createOnly",
+      "result": "no-mutable-property",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::AppConfig::DeploymentStrategy",
+      "probe": "Description (UpdateDeploymentStrategy)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::AppConfig::Extension",
+      "probe": "Description (UpdateExtension)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::AppConfig::ExtensionAssociation",
+      "probe": "Parameters (UpdateExtensionAssociation)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::AppConfig::HostedConfigurationVersion",
+      "probe": "none: all properties createOnly",
+      "result": "no-mutable-property",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::AppSync::Api",
+      "probe": "OwnerContact (UpdateApi)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::AppSync::ChannelNamespace",
+      "probe": "CodeHandlers (UpdateChannelNamespace)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::AppSync::FunctionConfiguration",
+      "probe": "Description (UpdateFunction)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::AppSync::SourceApiAssociation",
+      "probe": "Description (UpdateSourceApiAssociation)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::ApplicationAutoScaling::ScalableTarget",
+      "probe": "MaxCapacity (RegisterScalableTarget)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::ApplicationAutoScaling::ScalingPolicy",
+      "probe": "TargetTrackingScalingPolicyConfiguration.TargetValue (PutScalingPolicy)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::Athena::NamedQuery",
+      "probe": "none: all properties createOnly",
+      "result": "no-mutable-property",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::Athena::WorkGroup",
+      "probe": "Description (UpdateWorkGroup); WorkGroupConfiguration.BytesScannedCutoffPerQuery (UpdateWorkGroup ConfigurationUpdates)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::AutoScaling::LifecycleHook",
+      "probe": "HeartbeatTimeout (PutLifecycleHook)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::AutoScaling::ScalingPolicy",
+      "probe": "TargetTrackingConfiguration.TargetValue (PutScalingPolicy)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::AutoScaling::ScheduledAction",
+      "probe": "Recurrence / MaxSize (PutScheduledUpdateGroupAction), deploy and drift --revert",
+      "result": "refuses",
+      "fix": "cc-read-back-default-paths",
+      "issue": 7212,
+      "measured": "2026-11-28",
+      "note": "read-back EndTime is the string \"null\" (\"Text 'null' could not be parsed\"); the read-back StartTime is the computed next run, refused once past"
+    },
+    {
+      "type": "AWS::AutoScaling::WarmPool",
+      "probe": "MinSize (PutWarmPool)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::Backup::BackupPlan",
+      "probe": "Rule Lifecycle.DeleteAfterDays (UpdateBackupPlan)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::Backup::BackupSelection",
+      "probe": "none: BackupSelection and BackupPlanId createOnly",
+      "result": "no-mutable-property",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::Backup::BackupVault",
+      "probe": "AccessPolicy statement Action (PutBackupVaultAccessPolicy)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::Batch::ComputeEnvironment",
+      "probe": "ComputeResources.MaxvCpus on the FARGATE shape only, EC2 not measured (deploy and drift --revert) (UpdateComputeEnvironment)",
+      "result": "refuses",
+      "exemption": "not a read-model value: drift --revert re-sent the write-only ReplaceComputeEnvironment, which a Fargate environment refuses; the revert now omits it by the rule a deploy follows (write-only-properties.ts, getWriteOnlyKeysKeptWhenOmittedOnRevert; #6822)",
+      "issue": 7239,
+      "measured": "2026-11-29",
+      "note": "update-resource bisection: read-back InstanceTypes [] / Ec2Configuration [] and UpdatePolicy {} were accepted"
+    },
+    {
+      "type": "AWS::Batch::ConsumableResource",
+      "probe": "TotalQuantity (UpdateConsumableResource)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::Batch::JobDefinition",
+      "probe": "RetryStrategy.Attempts (RegisterJobDefinition, a new revision)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::Batch::JobQueue",
+      "probe": "State (UpdateJobQueue)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::Batch::SchedulingPolicy",
+      "probe": "FairsharePolicy.ComputeReservation (UpdateSchedulingPolicy)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::Bedrock::Flow",
+      "probe": "DefinitionString / DefinitionSubstitutions / DefinitionS3Location (UpdateFlow)",
+      "result": "refuses",
+      "fix": "cc-read-back-exclusive-keys",
+      "issue": 6819,
+      "measured": "2026-11-22",
+      "note": "read-back Definition sent beside the declared DefinitionString or DefinitionS3Location"
+    },
+    {
+      "type": "AWS::BedrockAgentCore::ApiKeyCredentialProvider",
+      "probe": "ApiKey (UpdateApiKeyCredentialProvider)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29",
+      "note": "ApiKey is write-only, so the revert is vacuous. A user-given Name with \"_\" makes every update fail model validation on the read-only CredentialProviderArn pattern; CloudFormation fails the same way, and the L2's generated name has no \"_\""
+    },
+    {
+      "type": "AWS::BedrockAgentCore::BrowserCustom",
+      "probe": "none: every non-Tags property is createOnly",
+      "result": "no-mutable-property",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::BedrockAgentCore::CodeInterpreterCustom",
+      "probe": "none: every non-Tags property is createOnly",
+      "result": "no-mutable-property",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::BedrockAgentCore::Gateway",
+      "probe": "Description (UpdateGateway)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::BedrockAgentCore::GatewayTarget",
+      "probe": "Description (UpdateGatewayTarget)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::BedrockAgentCore::Memory",
+      "probe": "Description (UpdateMemory)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::BedrockAgentCore::OAuth2CredentialProvider",
+      "probe": "Oauth2ProviderConfigInput.ClientSecret (UpdateOauth2CredentialProvider)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29",
+      "note": "write-only, so the revert is vacuous; the \"_\" Name case of ApiKeyCredentialProvider applies too"
+    },
+    {
+      "type": "AWS::BedrockAgentCore::OnlineEvaluationConfig",
+      "probe": "Description (UpdateOnlineEvaluationConfig)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::BedrockAgentCore::Policy",
+      "probe": "Description (UpdatePolicy)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::BedrockAgentCore::PolicyEngine",
+      "probe": "Description (UpdatePolicyEngine)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::BedrockAgentCore::RuntimeEndpoint",
+      "probe": "Description (UpdateAgentRuntimeEndpoint)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::BedrockAgentCore::WorkloadIdentity",
+      "probe": "AllowedResourceOauth2ReturnUrls (UpdateWorkloadIdentity)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::Chatbot::SlackChannelConfiguration",
+      "probe": "LoggingLevel (UpdateSlackChannelConfiguration)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::CloudFront::CachePolicy",
+      "probe": "Comment (deploy) and DefaultTTL / HeadersConfig (drift --revert) (UpdateCachePolicy)",
+      "result": "clean",
+      "issue": 7212,
+      "measured": "2026-11-28"
+    },
+    {
+      "type": "AWS::CloudFront::Function",
+      "probe": "FunctionConfig.Comment (UpdateFunction + PublishFunction)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::CloudFront::KeyGroup",
+      "probe": "KeyGroupConfig.Comment (UpdateKeyGroup)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::CloudFront::KeyValueStore",
+      "probe": "Comment (UpdateKeyValueStore)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::CloudFront::MonitoringSubscription",
+      "probe": "none: the schema has no update handler, so every change replaces it (DELETE then CREATE on the distribution id), as in CloudFormation",
+      "result": "no-mutable-property",
+      "issue": 7213,
+      "measured": "2026-11-29",
+      "note": "a subscription created Disabled reads back as absent (NoSuchMonitoringSubscription)"
+    },
+    {
+      "type": "AWS::CloudFront::OriginRequestPolicy",
+      "probe": "Comment / QueryStringsConfig (drift --revert) (UpdateOriginRequestPolicy)",
+      "result": "clean",
+      "issue": 7212,
+      "measured": "2026-11-28"
+    },
+    {
+      "type": "AWS::CloudFront::PublicKey",
+      "probe": "PublicKeyConfig.Comment (UpdatePublicKey)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::CloudFront::RealtimeLogConfig",
+      "probe": "SamplingRate (UpdateRealtimeLogConfig)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::CloudFront::ResponseHeadersPolicy",
+      "probe": "CustomHeadersConfig value (deploy: clean; drift --revert: refused) (UpdateResponseHeadersPolicy)",
+      "result": "refuses",
+      "fix": "cc-read-back-default-paths",
+      "issue": 7212,
+      "measured": "2026-11-28",
+      "note": "read-back {} for each undeclared SecurityHeadersConfig member; model validation refuses them in the revert's whole-config replace"
+    },
+    {
+      "type": "AWS::CloudFront::VpcOrigin",
+      "probe": "VpcOriginEndpointConfig.HTTPPort (UpdateVpcOrigin)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29",
+      "note": "AWS refuses an update while the origin is Deploying"
+    },
+    {
+      "type": "AWS::CloudWatch::AlarmMuteRule",
+      "probe": "Description (PutAlarmMuteRule)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29",
+      "note": "measured with one alarm: the handler fails the create of a rule with no MuteTargets (NullPointerException)"
+    },
+    {
+      "type": "AWS::CloudWatch::CompositeAlarm",
+      "probe": "AlarmDescription (PutCompositeAlarm)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::CloudWatch::Dashboard",
+      "probe": "DashboardBody (PutDashboard)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::CodeBuild::Fleet",
+      "probe": "OverflowBehavior (UpdateFleet)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::CodeBuild::ReportGroup",
+      "probe": "ExportConfig (UpdateReportGroup)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::CodeBuild::SourceCredential",
+      "probe": "Token (ImportSourceCredentials)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29",
+      "note": "the token is write-only, so the revert is vacuous"
+    },
+    {
+      "type": "AWS::CodeDeploy::Application",
+      "probe": "none: ApplicationName and ComputePlatform createOnly, only Tags mutable",
+      "result": "no-mutable-property",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::CodeDeploy::DeploymentConfig",
+      "probe": "none: every non-Tags property is createOnly",
+      "result": "no-mutable-property",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::CodeDeploy::DeploymentGroup",
+      "probe": "DeploymentConfigName (UpdateDeploymentGroup)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::CodeGuruProfiler::ProfilingGroup",
+      "probe": "AgentPermissions.Principals (PutPermission)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::CodePipeline::CustomActionType",
+      "probe": "none: everything except Tags createOnly",
+      "result": "no-mutable-property",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::CodePipeline::Pipeline",
+      "probe": "Stages[1] ManualApproval CustomData (UpdatePipeline)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::CodePipeline::Webhook",
+      "probe": "Filters (PutWebhook)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29",
+      "note": "measured on an UNAUTHENTICATED webhook with RegisterWithThirdParty false; the L2's GitHub-registered shape needs a real GitHub token"
+    },
+    {
+      "type": "AWS::CodeStarNotifications::NotificationRule",
+      "probe": "DetailType (UpdateNotificationRule)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::Cognito::IdentityPool",
+      "probe": "AllowUnauthenticatedIdentities true->false (UpdateIdentityPool)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::Cognito::IdentityPoolRoleAttachment",
+      "probe": "Roles.unauthenticated added out of band (drift --revert) (SetIdentityPoolRoles)",
+      "result": "clean",
+      "issue": 7212,
+      "measured": "2026-11-28"
+    },
+    {
+      "type": "AWS::Cognito::UserPoolClient",
+      "probe": "RefreshTokenValidity (UpdateUserPoolClient)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::Cognito::UserPoolDomain",
+      "probe": "ManagedLoginVersion 1->2 (UpdateUserPoolDomain)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20",
+      "note": "Update measured only: ManagedLoginVersion is schema write-only so drift cannot see it, and the other mutable keys (CustomDomainConfig) need a custom domain plus an ACM certificate, not measured"
+    },
+    {
+      "type": "AWS::Cognito::UserPoolGroup",
+      "probe": "Description (UpdateGroup)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::Cognito::UserPoolIdentityProvider",
+      "probe": "ProviderDetails.authorize_scopes (UpdateIdentityProvider)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29",
+      "note": "Facebook provider"
+    },
+    {
+      "type": "AWS::Cognito::UserPoolResourceServer",
+      "probe": "Scopes (drift --revert) (UpdateResourceServer)",
+      "result": "clean",
+      "issue": 7212,
+      "measured": "2026-11-28"
+    },
+    {
+      "type": "AWS::Cognito::UserPoolUser",
+      "probe": "none: every property createOnly",
+      "result": "no-mutable-property",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::Cognito::UserPoolUserToGroupAttachment",
+      "probe": "none: all properties createOnly",
+      "result": "no-mutable-property",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::Config::ConfigRule",
+      "probe": "Description (PutConfigRule)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::Connect::User",
+      "probe": "IdentityInfo.FirstName (UpdateUserIdentityInfo)",
+      "result": "refuses",
+      "fix": "cc-read-back-default-paths",
+      "issue": 6820,
+      "measured": "2026-11-22",
+      "note": "read-back VoiceEnhancementConfigs [{ Channel: VOICE }] lacks the required VoiceEnhancementMode; Cloud Control model validation refuses it"
+    },
+    {
+      "type": "AWS::DSQL::Cluster",
+      "probe": "DeletionProtectionEnabled (UpdateCluster); PolicyDocument (PutClusterPolicy)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::DataSync::LocationS3",
+      "probe": "S3StorageClass (UpdateLocationS3)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::DataSync::Task",
+      "probe": "Options.VerifyMode (UpdateTask)",
+      "result": "refuses",
+      "fix": "cc-read-back-empty-keys",
+      "issue": 6676,
+      "measured": "2026-11-20",
+      "note": "Read-back `Schedule: {}` is sent as a null schedule.scheduleExpression and refused; an unnamed task reads back `Name: \"\"`, refused by Cloud Control model validation (minLength 1)"
+    },
+    {
+      "type": "AWS::DocDB::DBClusterParameterGroup",
+      "probe": "Parameters.audit_logs (ModifyDBClusterParameterGroup)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::EC2::ClientVpnAuthorizationRule",
+      "probe": "none: every property is createOnly",
+      "result": "no-mutable-property",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::EC2::ClientVpnRoute",
+      "probe": "none: every property is createOnly",
+      "result": "no-mutable-property",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::EC2::ClientVpnTargetNetworkAssociation",
+      "probe": "none: every property is createOnly",
+      "result": "no-mutable-property",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::EC2::CustomerGateway",
+      "probe": "none: only Tags are mutable",
+      "result": "no-mutable-property",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::EC2::EgressOnlyInternetGateway",
+      "probe": "none: only Tags are mutable",
+      "result": "no-mutable-property",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::EC2::FlowLog",
+      "probe": "none: every property createOnly except Tags",
+      "result": "no-mutable-property",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::EC2::KeyPair",
+      "probe": "none: every property is createOnly",
+      "result": "no-mutable-property",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::EC2::LaunchTemplate",
+      "probe": "LaunchTemplateData.InstanceType (CreateLaunchTemplateVersion)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20",
+      "note": "update only: LaunchTemplateData is write-only, so drift cannot see it"
+    },
+    {
+      "type": "AWS::EC2::PlacementGroup",
+      "probe": "none: every property is createOnly",
+      "result": "no-mutable-property",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::EC2::PrefixList",
+      "probe": "Entries[0].Description (ModifyManagedPrefixList)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::EC2::SecurityGroupEgress",
+      "probe": "Description (UpdateSecurityGroupRuleDescriptionsEgress)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::EC2::TransitGateway",
+      "probe": "Description (ModifyTransitGateway)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::EC2::TransitGatewayAttachment",
+      "probe": "Options.ApplianceModeSupport (ModifyTransitGatewayVpcAttachment)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::EC2::VPCCidrBlock",
+      "probe": "none: every property is createOnly",
+      "result": "no-mutable-property",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::EC2::VPCEndpointService",
+      "probe": "AcceptanceRequired (ModifyVpcEndpointServiceConfiguration)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::EC2::VPCEndpointServicePermissions",
+      "probe": "AllowedPrincipals (ModifyVpcEndpointServicePermissions)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::EC2::VPNConnection",
+      "probe": "VpnTunnelOptionsSpecifications[1].PreSharedKey (ModifyVpnTunnelOptions)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29",
+      "note": "the key is write-only, so drift cannot see it and the revert is vacuous; the read model's empty tunnel-option arrays were not refused"
+    },
+    {
+      "type": "AWS::EC2::VPNConnectionRoute",
+      "probe": "none: every property is createOnly",
+      "result": "no-mutable-property",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::EC2::VPNGateway",
+      "probe": "none: AmazonSideAsn and Type createOnly, only Tags mutable",
+      "result": "no-mutable-property",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::EC2::Volume",
+      "probe": "Size / AutoEnableIO / VolumeType gp2<->gp3 / io1 Iops (deploy); AutoEnableIO and an out-of-band gp2->gp3 (drift --revert) (ModifyVolume, ModifyVolumeAttribute)",
+      "result": "refuses",
+      "fix": "cc-read-back-default-paths",
+      "issue": 7237,
+      "measured": "2026-11-29",
+      "note": "read-back Iops (gp2 baseline, gp3 3000) and gp3 Throughput (125) the template omits; ModifyVolume refuses them beside gp2 (\"The parameter iops is not supported for gp2 volumes\")"
+    },
+    {
+      "type": "AWS::ECS::CapacityProvider",
+      "probe": "AutoScalingGroupProvider.ManagedScaling.TargetCapacity (UpdateCapacityProvider)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::ECS::ClusterCapacityProviderAssociations",
+      "probe": "DefaultCapacityProviderStrategy (PutClusterCapacityProviders)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::ECS::Gateway",
+      "probe": "Configuration.HostSharedAlb.HttpDesync (UpdateGateway)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::ECS::GatewayClusterAssociations",
+      "probe": "none: Gateway and Cluster createOnly, the rest read-only",
+      "result": "no-mutable-property",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::EKS::AccessEntry",
+      "probe": "KubernetesGroups (UpdateAccessEntry)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::EKS::Addon",
+      "probe": "ResolveConflicts (UpdateAddon); revert probed on ConfigurationValues",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::EKS::Cluster",
+      "probe": "Logging.ClusterLogging.EnabledTypes (UpdateClusterConfig)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::EKS::FargateProfile",
+      "probe": "none: every non-Tags property is createOnly",
+      "result": "no-mutable-property",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::EKS::Nodegroup",
+      "probe": "Labels (UpdateNodegroupConfig)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::EKS::PodIdentityAssociation",
+      "probe": "DisableSessionTags (UpdatePodIdentityAssociation)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::ElastiCache::ParameterGroup",
+      "probe": "Properties.maxmemory-policy (ModifyCacheParameterGroup)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::ElastiCache::ReplicationGroup",
+      "probe": "ReplicationGroupDescription (ModifyReplicationGroup)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::ElasticLoadBalancing::LoadBalancer",
+      "probe": "CrossZone (ModifyLoadBalancerAttributes)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::ElasticLoadBalancingV2::ListenerRule",
+      "probe": "Actions with path / host Conditions untouched (ModifyRule)",
+      "result": "refuses",
+      "fix": "elbv2-listener-rule-patch",
+      "issue": 6663,
+      "measured": "2026-11-20",
+      "note": "Read model carries Values and PathPatternConfig for the same condition"
+    },
+    {
+      "type": "AWS::ElasticLoadBalancingV2::TrustStore",
+      "probe": "CaCertificatesBundleS3Key (ModifyTrustStore)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29",
+      "note": "the key is write-only, so the revert is vacuous"
+    },
+    {
+      "type": "AWS::ElasticLoadBalancingV2::TrustStoreRevocation",
+      "probe": "none: every property is createOnly or readOnly",
+      "result": "no-mutable-property",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::EventSchemas::Discoverer",
+      "probe": "Description (UpdateDiscoverer)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::Events::ApiDestination",
+      "probe": "Description (UpdateApiDestination)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::Events::Connection",
+      "probe": "Description (UpdateConnection)",
+      "result": "clean",
+      "issue": 7240,
+      "measured": "2026-11-29",
+      "note": "BASIC (literal and Secrets Manager password) and API_KEY, deploy and drift --revert; a revert whose write-only lookup fails is now refused before the update (#7240)"
+    },
+    {
+      "type": "AWS::Events::EventBusPolicy",
+      "probe": "Statement.Action (PutPermission)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::GlobalAccelerator::Accelerator",
+      "probe": "Enabled (UpdateAccelerator)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::GlobalAccelerator::EndpointGroup",
+      "probe": "HealthCheckIntervalSeconds (UpdateEndpointGroup)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::GlobalAccelerator::Listener",
+      "probe": "ClientAffinity (UpdateListener)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::Glue::DataCatalogEncryptionSettings",
+      "probe": "EncryptionAtRest.CatalogEncryptionMode SSE-KMS -> DISABLED and ConnectionPasswordEncryption.ReturnConnectionPasswordEncrypted true -> false (drift --revert, raw Cloud Control patch) (PutDataCatalogEncryptionSettings)",
+      "result": "refuses",
+      "fix": "cc-read-back-default-paths",
+      "issue": 7241,
+      "measured": "2026-11-29",
+      "note": "read-back SseAwsKmsKeyId beside DISABLED (\"EncryptionMode is NONE but KmsKeyId is specified\") and ConnectionPasswordEncryption.KmsKeyId beside false (InvalidInputException) are refused"
+    },
+    {
+      "type": "AWS::Glue::DataQualityRuleset",
+      "probe": "Description (UpdateDataQualityRuleset)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::GuardDuty::Detector",
+      "probe": "any change of a detector declaring Features (UpdateDetector)",
+      "result": "refuses",
+      "fix": "guardduty-detector-patch",
+      "issue": 4910,
+      "measured": "2026-10-14"
+    },
+    {
+      "type": "AWS::HealthImaging::Datastore",
+      "probe": "none: DatastoreName, KmsKeyArn and Tags createOnly, the rest read-only, no update handler (not deployed)",
+      "result": "no-mutable-property",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::IAM::OIDCProvider",
+      "probe": "ClientIdList (AddClientIDToOpenIDConnectProvider)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::IAM::SAMLProvider",
+      "probe": "SamlMetadataDocument (UpdateSAMLProvider)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::ImageBuilder::InfrastructureConfiguration",
+      "probe": "Description (UpdateInfrastructureConfiguration)",
+      "result": "refuses",
+      "fix": "cc-read-back-empty-keys",
+      "issue": 6569,
+      "measured": "2026-11-18",
+      "note": "Read-back empty ResourceTags"
+    },
+    {
+      "type": "AWS::IoT::TopicRule",
+      "probe": "TopicRulePayload.Description (ReplaceTopicRule)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::Kinesis::ResourcePolicy",
+      "probe": "ResourcePolicy (PutResourcePolicy)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::Lambda::Alias",
+      "probe": "Description (UpdateAlias)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::Lambda::CapacityProvider",
+      "probe": "CapacityProviderScalingConfig.MaxVCpuCount (UpdateCapacityProvider)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::Lambda::CodeSigningConfig",
+      "probe": "Description (UpdateCodeSigningConfig)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::Lambda::LayerVersionPermission",
+      "probe": "none: every property is createOnly",
+      "result": "no-mutable-property",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::Lambda::ResourcePolicy",
+      "probe": "PolicyDocument (PutResourcePolicy)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::Lambda::Runtime",
+      "probe": "Description (UpdateRuntime)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::Lambda::Version",
+      "probe": "FunctionScalingConfig.MaxExecutionEnvironments (PutFunctionScalingConfig)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::Lambda::WebFunction",
+      "probe": "none: FunctionName createOnly, only Tags mutable",
+      "result": "no-mutable-property",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::Logs::Destination",
+      "probe": "DestinationPolicy (PutDestinationPolicy)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::Logs::LogStream",
+      "probe": "none: every property is createOnly",
+      "result": "no-mutable-property",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::Logs::MetricFilter",
+      "probe": "FilterPattern (PutMetricFilter)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::Logs::QueryDefinition",
+      "probe": "QueryString (PutQueryDefinition)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::Logs::ResourcePolicy",
+      "probe": "PolicyDocument (PutResourcePolicy)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::Logs::SubscriptionFilter",
+      "probe": "FilterPattern (PutSubscriptionFilter)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::Logs::Transformer",
+      "probe": "TransformerConfig (PutTransformer)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::MSK::ClusterPolicy",
+      "probe": "Policy (PutClusterPolicy)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::MSK::ServerlessCluster",
+      "probe": "none: every property createOnly, no update handler",
+      "result": "no-mutable-property",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::Neptune::DBClusterParameterGroup",
+      "probe": "Parameters.neptune_enable_audit_log (ModifyDBClusterParameterGroup)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::Neptune::DBParameterGroup",
+      "probe": "Parameters.neptune_query_timeout (ModifyDBParameterGroup)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::NeptuneGraph::Graph",
+      "probe": "PublicConnectivity (UpdateGraph)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::OpenSearchService::Domain",
+      "probe": "AccessPolicies (UpdateDomainConfig)",
+      "result": "refuses",
+      "fix": "cc-read-back-default-paths",
+      "issue": 6676,
+      "measured": "2026-11-20",
+      "note": "read-back AdvancedOptions.override_main_response_version \"false\" and AIMLOptions defaults"
+    },
+    {
+      "type": "AWS::RDS::DBClusterParameterGroup",
+      "probe": "Parameters.log_min_duration_statement (ModifyDBClusterParameterGroup)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::RDS::DBParameterGroup",
+      "probe": "Parameters.log_min_duration_statement (ModifyDBParameterGroup)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::RDS::OptionGroup",
+      "probe": "OptionConfigurations SERVER_AUDIT_EVENTS (ModifyOptionGroup)",
+      "result": "refuses",
+      "fix": "rds-option-group-patch",
+      "issue": 7238,
+      "measured": "2026-11-29",
+      "note": "drift --revert sent read-back settings RDS refuses: non-modifiable (SERVER_AUDIT_LOGGING) and valueless ones"
+    },
+    {
+      "type": "AWS::Redshift::Cluster",
+      "probe": "AutomatedSnapshotRetentionPeriod (ModifyCluster)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::ResourceGroups::Group",
+      "probe": "Description (UpdateGroup); ResourceQuery tag value (UpdateGroupQuery)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::Route53::DNSSEC",
+      "probe": "none: HostedZoneId is its only property and createOnly",
+      "result": "no-mutable-property",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::Route53::HealthCheck",
+      "probe": "HealthCheckConfig.ResourcePath (UpdateHealthCheck)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::Route53::KeySigningKey",
+      "probe": "Status (ActivateKeySigningKey / DeactivateKeySigningKey)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::S3::AccessPoint",
+      "probe": "Policy action list (PutAccessPointPolicy)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::SES::ConfigurationSet",
+      "probe": "SendingOptions.SendingEnabled (PutConfigurationSetSendingOptions)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20",
+      "note": "Drift revert also covered ReputationOptions (PutConfigurationSetReputationOptions)"
+    },
+    {
+      "type": "AWS::SES::ConfigurationSetEventDestination",
+      "probe": "EventDestination.Enabled (UpdateConfigurationSetEventDestination)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::SES::DedicatedIpPool",
+      "probe": "ScalingMode (PutDedicatedIpPoolScalingAttributes)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29",
+      "note": "STANDARD to MANAGED; AWS refuses MANAGED to STANDARD whatever sends it, so the revert of that direction fails on the template's own value"
+    },
+    {
+      "type": "AWS::SES::EmailIdentity",
+      "probe": "MailFromAttributes (PutEmailIdentityMailFromAttributes)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::SES::ReceiptFilter",
+      "probe": "none: every property is createOnly",
+      "result": "no-mutable-property",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::SES::ReceiptRule",
+      "probe": "Rule.Enabled (UpdateReceiptRule)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::SES::ReceiptRuleSet",
+      "probe": "none: RuleSetName is its only property and createOnly",
+      "result": "no-mutable-property",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::SES::VdmAttributes",
+      "probe": "DashboardAttributes.EngagementMetrics (PutAccountVdmAttributes)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::SMSVOICE::ProtectConfiguration",
+      "probe": "CountryRuleSet.SMS (UpdateProtectConfigurationCountryRuleSet)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20",
+      "note": "UpdateProtectConfiguration (DeletionProtectionEnabled) not probed"
+    },
+    {
+      "type": "AWS::SSM::Document",
+      "probe": "Content (drift --revert) (UpdateDocument, UpdateMethod NewVersion)",
+      "result": "clean",
+      "issue": 7212,
+      "measured": "2026-11-28"
+    },
+    {
+      "type": "AWS::SSM::MaintenanceWindow",
+      "probe": "Duration (UpdateMaintenanceWindow)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::SSM::MaintenanceWindowTarget",
+      "probe": "Targets values (UpdateMaintenanceWindowTarget)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::SSM::MaintenanceWindowTask",
+      "probe": "MaxConcurrency (UpdateMaintenanceWindowTask)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::Scheduler::ScheduleGroup",
+      "probe": "none: Name createOnly, only Tags mutable",
+      "result": "no-mutable-property",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::SecretsManager::ResourcePolicy",
+      "probe": "ResourcePolicy (PutResourcePolicy)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::SecretsManager::RotationSchedule",
+      "probe": "RotationRules.ScheduleExpression (RotateSecret)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29",
+      "note": "with RotateImmediatelyOnUpdate false"
+    },
+    {
+      "type": "AWS::SecretsManager::SecretTargetAttachment",
+      "probe": "TargetId (UpdateSecret)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::ServiceCatalog::CloudFormationProduct",
+      "probe": "Description (UpdateProduct)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::ServiceCatalog::LaunchNotificationConstraint",
+      "probe": "NotificationArns (UpdateConstraint)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::ServiceCatalog::LaunchRoleConstraint",
+      "probe": "Description (UpdateConstraint)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::ServiceCatalog::LaunchTemplateConstraint",
+      "probe": "Description (UpdateConstraint)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::ServiceCatalog::Portfolio",
+      "probe": "Description (UpdatePortfolio)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::ServiceCatalog::PortfolioPrincipalAssociation",
+      "probe": "none: every property is createOnly",
+      "result": "no-mutable-property",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::ServiceCatalog::PortfolioProductAssociation",
+      "probe": "none: every property is createOnly",
+      "result": "no-mutable-property",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::ServiceCatalog::ResourceUpdateConstraint",
+      "probe": "TagUpdateOnProvisionedProduct (UpdateConstraint); revert probed on Description",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::ServiceCatalog::StackSetConstraint",
+      "probe": "Description (UpdateConstraint)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::ServiceCatalog::TagOption",
+      "probe": "Active (UpdateTagOption)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::ServiceCatalog::TagOptionAssociation",
+      "probe": "none: every property is createOnly",
+      "result": "no-mutable-property",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::ServiceDiscovery::Instance",
+      "probe": "InstanceAttributes (RegisterInstance)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::Signer::SigningProfile",
+      "probe": "none: PlatformId/ProfileName/SignatureValidityPeriod createOnly, only Tags mutable",
+      "result": "no-mutable-property",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::StepFunctions::Activity",
+      "probe": "none: Name and EncryptionConfiguration are createOnly",
+      "result": "no-mutable-property",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::StepFunctions::StateMachineAlias",
+      "probe": "DeploymentPreference ALL_AT_ONCE and CANARY (UpdateStateMachineAlias)",
+      "result": "refuses",
+      "fix": "cc-read-back-exclusive-keys",
+      "issue": 6818,
+      "measured": "2026-11-22",
+      "note": "read-back RoutingConfiguration sent beside the declared DeploymentPreference"
+    },
+    {
+      "type": "AWS::Synthetics::Canary",
+      "probe": "Schedule.Expression (UpdateCanary)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::Synthetics::Group",
+      "probe": "ResourceArns (AssociateResource)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    },
+    {
+      "type": "AWS::VerifiedPermissions::PolicyStore",
+      "probe": "Description (UpdatePolicyStore)",
+      "result": "clean",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::WAFv2::IPSet",
+      "probe": "Addresses (UpdateIPSet)",
+      "result": "refuses",
+      "fix": "cc-read-back-empty-keys",
+      "issue": 7262,
+      "measured": "2026-11-29",
+      "note": "A set created without a Description reads back `Description: \"\"`, refused by Cloud Control model validation (schema pattern); the 2026-11-20 clean probe (#6676) declared a description"
+    },
+    {
+      "type": "AWS::WAFv2::RegexPatternSet",
+      "probe": "RegularExpressionList (UpdateRegexPatternSet)",
+      "result": "refuses",
+      "fix": "cc-read-back-empty-keys",
+      "issue": 7262,
+      "measured": "2026-11-29",
+      "note": "A set created without a Description reads back `Description: \"\"`, refused by Cloud Control model validation (schema pattern)"
+    },
+    {
+      "type": "AWS::WAFv2::RuleGroup",
+      "probe": "Rules[0].Statement.GeoMatchStatement.CountryCodes (UpdateRuleGroup)",
+      "result": "refuses",
+      "fix": "cc-read-back-empty-keys",
+      "issue": 7262,
+      "measured": "2026-11-29",
+      "note": "A rule group created without a Description reads back `Description: \"\"`, refused by Cloud Control model validation (schema pattern)"
+    },
+    {
+      "type": "AWS::WAFv2::WebACLAssociation",
+      "probe": "none: both properties createOnly",
+      "result": "no-mutable-property",
+      "issue": 6676,
+      "measured": "2026-11-20"
+    },
+    {
+      "type": "AWS::XRay::ResourcePolicy",
+      "probe": "PolicyDocument (PutResourcePolicy)",
+      "result": "clean",
+      "issue": 7213,
+      "measured": "2026-11-29"
+    }
+  ],
+  "population": {
+    "types": 181,
+    "measured": 175,
+    "notYetMeasured": [
+      "AWS::AppSync::DomainName",
+      "AWS::AppSync::DomainNameApiAssociation",
+      "AWS::AutoScaling::LaunchConfiguration",
+      "AWS::EC2::ClientVpnEndpoint",
+      "AWS::Glue::Catalog",
+      "AWS::ServiceCatalog::PortfolioShare"
+    ]
+  }
+}

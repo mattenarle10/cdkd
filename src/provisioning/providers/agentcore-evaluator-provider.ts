@@ -38,10 +38,18 @@ import {
   TagResourceCommand,
   UntagResourceCommand,
   ResourceNotFoundException,
+  type GetEvaluatorCommandOutput,
 } from '@aws-sdk/client-bedrock-agentcore-control';
 import { getLogger } from '../../utils/logger.js';
 import { describeAwsFailure } from '../../utils/aws-failure-text.js';
-import { maskerOrIdentity, type MaskerFn } from '../masked-retry-logger.js';
+import { safeMsg } from '../../utils/display-safe.js';
+import {
+  createMaskedRetryLogger,
+  maskerOrIdentity,
+  type MaskerFn,
+} from '../masked-retry-logger.js';
+import { startInterruptWatch } from '../interrupt-watch.js';
+import { withRetry } from '../../deployment/retry.js';
 import { markNotGone } from '../not-gone.js';
 import {
   markRedactedCause,
@@ -83,6 +91,79 @@ export function evaluatorIdFromArn(arnOrId: string): string {
   const idx = arnOrId.indexOf(marker);
   return idx >= 0 ? arnOrId.slice(idx + marker.length) : arnOrId;
 }
+
+/**
+ * go-to-k/cdkd#6242: the attribute map every path records, built from ONE
+ * evaluator read-back. `EvaluatorType` / `Provider` come only from
+ * `GetEvaluator` (`CreateEvaluator` / `UpdateEvaluator` answer neither), so
+ * create and update read the evaluator back once; a member AWS did not return
+ * stays ABSENT. Measured on real CloudFormation (us-east-1, 2026-11-14): a
+ * code-based evaluator answers `EvaluatorType: "CustomCode"`,
+ * `Provider: "Custom"`, AWS's own strings, served verbatim.
+ */
+export function evaluatorAttributes(
+  evaluatorArn: string,
+  read: {
+    evaluatorId?: string | undefined;
+    status?: string | undefined;
+    createdAt?: Date | undefined;
+    updatedAt?: Date | undefined;
+    evaluatorType?: string | undefined;
+    provider?: string | undefined;
+  }
+): Record<string, unknown> {
+  return definedAttributes({
+    EvaluatorArn: evaluatorArn,
+    EvaluatorId: read.evaluatorId ?? evaluatorIdFromArn(evaluatorArn),
+    Status: read.status,
+    CreatedAt: read.createdAt?.toISOString(),
+    UpdatedAt: read.updatedAt?.toISOString(),
+    EvaluatorType: nonEmptyString(read.evaluatorType),
+    Provider: nonEmptyString(read.provider),
+  });
+}
+
+const nonEmptyString = (value: unknown): string | undefined =>
+  typeof value === 'string' && value !== '' ? value : undefined;
+
+/** A recorded `CreatedAt` back as a `Date`, or `undefined` for anything else (a mask, a non-string). */
+function recordedDate(value: unknown): Date | undefined {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T[\d:.]+Z$/.test(value)) return undefined;
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? undefined : date;
+}
+
+/**
+ * go-to-k/cdkd#7653: `DeleteEvaluator` refuses a delete that lands while
+ * ANOTHER evaluator's delete in the same account is in flight, with
+ * `ConflictException: Concurrent Modification of Evaluator, please wait and
+ * try again`; the refused evaluator is left ACTIVE. Measured (us-east-1,
+ * 2026-12-03) to 30-way: 4 to 10 parallel deletes refused 8 to 30% of calls,
+ * every one accepted on a re-send within 2.7 s; at 30-way 3 to 4 evaluators per
+ * round were refused, each once, and accepted within 13.4 s, a window
+ * stretched by AWS throttling the same burst. Parallel creates and updates
+ * were never refused. CloudFormation deletes the same stack (8 evaluators) by retrying
+ * the refused deletes. An evaluator a live online evaluation configuration
+ * still uses is refused with `ValidationException` ("Cannot delete a locked
+ * evaluator"), never this, so retrying this one class masks no reference.
+ */
+export function isConcurrentEvaluatorDelete(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    error.name === 'ConflictException' &&
+    /concurrent modification/i.test(error.message)
+  );
+}
+
+/**
+ * The re-send schedule after a concurrent-modification refusal (#7653): 1, 2,
+ * 4, then 5 s waits, 32 s in all, above the measured 13.4 s at 30-way.
+ */
+export const CONCURRENT_DELETE_RETRY = {
+  initialDelayMs: 1_000,
+  maxDelayMs: 5_000,
+  maxRetries: 8,
+} as const;
 
 /** SDK `Record<string, string>` tag map → CFn `[{Key, Value}]` list. */
 function tagMapToCfnList(tags: Record<string, string>): Array<{ Key: string; Value: string }> {
@@ -174,16 +255,23 @@ export class AgentCoreEvaluatorProvider implements ResourceProvider {
     this.client = awsClients.bedrockAgentCoreControl;
   }
 
-  /**
-   * Create a BedrockAgentCore Evaluator
-   */
-  async create(
+  /** `create()`'s pre-flight, run before a destroy-then-create replacement's delete (go-to-k/cdkd#7627). */
+  refuseCreate(
     logicalId: string,
     resourceType: string,
     properties: Record<string, unknown>,
     context?: CreateContext
-  ): Promise<ResourceCreateResult> {
-    this.logger.debug(`Creating BedrockAgentCore Evaluator ${logicalId}`);
+  ): void {
+    this.createPreflight(logicalId, resourceType, properties, context);
+  }
+
+  /** Every check `create()` makes on the bag before its first AWS call. */
+  private createPreflight(
+    logicalId: string,
+    resourceType: string,
+    properties: Record<string, unknown>,
+    _context?: CreateContext
+  ): { desiredTags: ReturnType<typeof refuseMalformedDesiredTags>; evaluatorName: string } {
     // go-to-k/cdkd#3994: a malformed Tags is refused before any call.
     const desiredTags = refuseMalformedDesiredTags(properties['Tags'], resourceType, logicalId);
 
@@ -205,6 +293,25 @@ export class AgentCoreEvaluatorProvider implements ResourceProvider {
     if (properties['Level'] === undefined) {
       throw new ProvisioningError(`Level is required for ${logicalId}`, resourceType, logicalId);
     }
+    return { desiredTags, evaluatorName };
+  }
+
+  /**
+   * Create a BedrockAgentCore Evaluator
+   */
+  async create(
+    logicalId: string,
+    resourceType: string,
+    properties: Record<string, unknown>,
+    context?: CreateContext
+  ): Promise<ResourceCreateResult> {
+    this.logger.debug(`Creating BedrockAgentCore Evaluator ${logicalId}`);
+    const { desiredTags, evaluatorName } = this.createPreflight(
+      logicalId,
+      resourceType,
+      properties,
+      context
+    );
 
     try {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -231,14 +338,14 @@ export class AgentCoreEvaluatorProvider implements ResourceProvider {
 
       this.logger.debug(`Created BedrockAgentCore Evaluator: ${evaluatorId} (${evaluatorArn})`);
 
+      // go-to-k/cdkd#6242: one read-back for the members the create
+      // response lacks; the create's own answer when that read fails.
+      const read =
+        (await this.readBackEvaluator(evaluatorId, maskerOrIdentity(context?.maskSecrets))) ??
+        response;
       return {
         physicalId: evaluatorArn,
-        attributes: definedAttributes({
-          EvaluatorArn: evaluatorArn,
-          EvaluatorId: evaluatorId,
-          Status: response.status,
-          CreatedAt: response.createdAt?.toISOString(),
-        }),
+        attributes: evaluatorAttributes(evaluatorArn, { ...read, evaluatorId }),
       };
     } catch (error) {
       const cause = error instanceof Error ? error : undefined;
@@ -297,7 +404,11 @@ export class AgentCoreEvaluatorProvider implements ResourceProvider {
       };
       // An absent field is KEPT by UpdateEvaluator, and CloudFormation keeps a
       // removed Description / KmsKeyArn too (issue #1160 A/B): no clear here.
-      if (properties['Description'] !== undefined) {
+      // go-to-k/cdkd#7051: so a revert's read-back `''` (no description) has
+      // nothing to send, and `description` has a minimum length of 1.
+      const revertNoDescription =
+        context?.desiredFromAwsReadback === true && properties['Description'] === '';
+      if (properties['Description'] !== undefined && !revertNoDescription) {
         input['description'] = properties['Description'];
       }
       if (properties['EvaluatorConfig'] !== undefined) {
@@ -328,15 +439,43 @@ export class AgentCoreEvaluatorProvider implements ResourceProvider {
 
       this.logger.debug(`Successfully updated BedrockAgentCore Evaluator ${logicalId}`);
 
+      // go-to-k/cdkd#6242: `attributes` REPLACES the record, so it carries the
+      // full set. The update answers `Status` / `UpdatedAt`; `CreatedAt` never
+      // changes and `EvaluatorType` / `Provider` follow the `EvaluatorConfig`,
+      // so the record's are carried, and the evaluator is read back once only
+      // when the config changed or the record lacks one (written before they
+      // were recorded — a record updated before this also lost `CreatedAt`).
+      const recorded = context?.recordedAttributes;
+      const carried = {
+        ...response,
+        createdAt: recordedDate(recorded?.['CreatedAt']),
+        evaluatorType: nonEmptyString(recorded?.['EvaluatorType']),
+        provider: nonEmptyString(recorded?.['Provider']),
+      };
+      const configChanged =
+        JSON.stringify(properties['EvaluatorConfig']) !==
+        JSON.stringify(previousProperties['EvaluatorConfig']);
+      // A caller handing no record at all reads only on a config change. The
+      // gap test uses the members AWS always answers: `provider` is optional
+      // in `GetEvaluator`, so keying on it would re-read on every update of an
+      // evaluator AWS reports none for.
+      const reRead =
+        configChanged ||
+        (recorded !== undefined &&
+          (carried.createdAt === undefined || carried.evaluatorType === undefined));
+      // A failed read after a config change drops the carried type / provider,
+      // which may be stale; the resolver's heal re-reads them later.
+      const read = reRead
+        ? ((await this.readBackEvaluator(
+            evaluatorIdFromArn(evaluatorArn),
+            maskerOrIdentity(context?.maskSecrets)
+          )) ??
+          (configChanged ? { ...carried, evaluatorType: undefined, provider: undefined } : carried))
+        : carried;
       return {
         physicalId: evaluatorArn,
         wasReplaced: false,
-        attributes: definedAttributes({
-          EvaluatorArn: evaluatorArn,
-          EvaluatorId: response.evaluatorId ?? evaluatorIdFromArn(evaluatorArn),
-          Status: response.status,
-          UpdatedAt: response.updatedAt?.toISOString(),
-        }),
+        attributes: evaluatorAttributes(evaluatorArn, read),
       };
     } catch (error) {
       const cause = error instanceof Error ? error : undefined;
@@ -398,9 +537,7 @@ export class AgentCoreEvaluatorProvider implements ResourceProvider {
     this.logger.debug(`Deleting BedrockAgentCore Evaluator ${logicalId}: ${physicalId}`);
 
     try {
-      await this.client.send(
-        new DeleteEvaluatorCommand({ evaluatorId: evaluatorIdFromArn(physicalId) })
-      );
+      await this.sendDelete(evaluatorIdFromArn(physicalId), logicalId, context?.maskSecrets);
 
       this.logger.debug(`Successfully deleted BedrockAgentCore Evaluator ${logicalId}`);
     } catch (error) {
@@ -417,12 +554,20 @@ export class AgentCoreEvaluatorProvider implements ResourceProvider {
         return;
       }
       const cause = error instanceof Error ? error : undefined;
+      // go-to-k/cdkd#7653: a real in-use reference is never retried; the wrap
+      // withholds AWS's text, so name the holder here.
+      const lockedHint =
+        error instanceof Error &&
+        error.name === 'ValidationException' &&
+        /locked evaluator/i.test(error.message)
+          ? ' (the evaluator is locked: an active online evaluation configuration still uses it; remove it from that configuration, or delete the configuration, then re-run)'
+          : '';
       const thrown = this.wrapCaughtError(
         maskerOrIdentity(context?.maskSecrets),
         error,
         (text) =>
           new ProvisioningError(
-            `Failed to delete BedrockAgentCore Evaluator ${logicalId}: ${text}`,
+            `Failed to delete BedrockAgentCore Evaluator ${logicalId}: ${text}${lockedHint}`,
             resourceType,
             logicalId,
             physicalId,
@@ -438,10 +583,66 @@ export class AgentCoreEvaluatorProvider implements ResourceProvider {
     }
   }
 
+  /** The retry wait; a field so a test can skip real waits. */
+  protected concurrentDeleteSleep: ((ms: number) => Promise<void>) | undefined = undefined;
+
+  /**
+   * `DeleteEvaluator`, re-sent while AWS refuses it for another evaluator's
+   * in-flight delete ({@link isConcurrentEvaluatorDelete}, go-to-k/cdkd#7653),
+   * on {@link CONCURRENT_DELETE_RETRY}'s schedule; Ctrl-C ends the wait. Any
+   * other failure, and the last refusal, is thrown to `delete()`'s catch, so
+   * the engine's own classifiers decide on it as before.
+   */
+  private async sendDelete(
+    evaluatorId: string,
+    logicalId: string,
+    maskSecrets: MaskerFn | undefined
+  ): Promise<void> {
+    const watch = startInterruptWatch(`BedrockAgentCore Evaluator ${logicalId} delete`);
+    try {
+      await withRetry(
+        () => this.client.send(new DeleteEvaluatorCommand({ evaluatorId })),
+        logicalId,
+        {
+          ...CONCURRENT_DELETE_RETRY,
+          isRetryable: (_text, error) => isConcurrentEvaluatorDelete(error),
+          logger: createMaskedRetryLogger(this.logger, maskSecrets),
+          isInterrupted: watch.isInterrupted,
+          onInterrupted: watch.onInterrupted,
+          ...(this.concurrentDeleteSleep !== undefined && { sleep: this.concurrentDeleteSleep }),
+        }
+      );
+    } finally {
+      watch.dispose();
+    }
+  }
+
+  /**
+   * go-to-k/cdkd#6242: `GetEvaluator` after a create / update, or `undefined`
+   * when it fails: the operation itself succeeded, so a failed read omits the
+   * members only it supplies rather than failing the deploy (the resolver's
+   * heal re-reads them on a later one).
+   */
+  private async readBackEvaluator(
+    evaluatorId: string,
+    mask: MaskerFn
+  ): Promise<GetEvaluatorCommandOutput | undefined> {
+    try {
+      return await this.client.send(new GetEvaluatorCommand({ evaluatorId }));
+    } catch (error) {
+      this.logger.debug(
+        mask(
+          safeMsg`Could not read the evaluator back after the operation: ${describeAwsFailure(error).detail}`
+        )
+      );
+      return undefined;
+    }
+  }
+
   /**
    * Get resource attribute (for Fn::GetAtt resolution). The CFn read-only
    * attribute set is EvaluatorArn / EvaluatorId / Status / CreatedAt /
-   * UpdatedAt.
+   * UpdatedAt / EvaluatorType / Provider.
    */
   async getAttribute(
     physicalId: string,
@@ -465,6 +666,12 @@ export class AgentCoreEvaluatorProvider implements ResourceProvider {
       if (attributeName === 'Status') return response.status;
       if (attributeName === 'CreatedAt') return response.createdAt?.toISOString();
       return response.updatedAt?.toISOString();
+    }
+    if (attributeName === 'EvaluatorType' || attributeName === 'Provider') {
+      const response = await this.client.send(
+        new GetEvaluatorCommand({ evaluatorId: evaluatorIdFromArn(physicalId) })
+      );
+      return evaluatorAttributes(physicalId, response)[attributeName];
     }
 
     throw new Error(`Unsupported attribute: ${attributeName} for AWS::BedrockAgentCore::Evaluator`);
@@ -509,8 +716,10 @@ export class AgentCoreEvaluatorProvider implements ResourceProvider {
       );
       result['Tags'] = tagMapToCfnList(tagsResp.tags ?? {});
     } catch (err) {
-      // Tags are best-effort for drift purposes; a tagging read failure
-      // should not fail the whole drift snapshot.
+      // go-to-k/cdkd#6759: only a gone evaluator omits the key; any other
+      // failure (AccessDenied, throttling) throws, so `cdkd drift` reports
+      // the resource not compared instead of never comparing its Tags.
+      if (!(err instanceof ResourceNotFoundException)) throw err;
       this.logger.debug(
         `Failed to read tags for evaluator ${physicalId}: ${describeAwsFailure(err).detail}`
       );
@@ -548,11 +757,9 @@ export class AgentCoreEvaluatorProvider implements ResourceProvider {
     if (!evaluatorArn) return null;
     return {
       physicalId: evaluatorArn,
-      attributes: definedAttributes({
-        EvaluatorArn: evaluatorArn,
-        EvaluatorId: response.evaluatorId ?? evaluatorIdFromArn(input.knownPhysicalId),
-        Status: response.status,
-        CreatedAt: response.createdAt?.toISOString(),
+      attributes: evaluatorAttributes(evaluatorArn, {
+        ...response,
+        evaluatorId: response.evaluatorId ?? evaluatorIdFromArn(input.knownPhysicalId),
       }),
     };
   }

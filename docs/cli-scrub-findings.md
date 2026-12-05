@@ -116,6 +116,59 @@ contains a secret's value from before the secret was rotated, which scrub
 cannot match. See
 [A name built around a secret that has since been rotated](cli-scrub-multi-stack.md#a-name-built-around-a-secret-that-has-since-been-rotated).
 
+### A leftover record has no known NoEcho positions
+
+The message contains this text:
+
+```text
+N orphan or superseded record(s) in <stack> name no NoEcho positions scrub can verify
+```
+
+State keeps a record of a resource a rollback left behind (an orphan) or a
+replacement has not deleted yet (a superseded record). Scrub masks a `NoEcho`
+value in such a record at the positions the record itself names, or that
+today's template names for its logical id, or that the live record of that id
+names. This record matches none of them: its logical id has left the template
+or has another type there, and it names no positions of its own. A cdkd older
+than state schema v11 wrote no positions, so a `NoEcho` value may sit in its
+properties in plaintext, and scrub does not guess which value it is. Scrub
+reports this only for a stack whose template declares a `NoEcho` parameter, or
+whose records name `NoEcho` positions or attributes. A record whose logical id
+today's template still declares as the same type, but no longer fills from a
+`NoEcho` source, is read by that definition: a value an older definition
+filled from one is neither masked nor reported.
+
+A current cdkd records an empty `noEchoLeaves` on a record it positioned and
+found no `NoEcho` value in, so a record with no `noEchoLeaves` at all is one
+no such writer positioned. A deploy writes it on a live record, and on an
+orphan or superseded record whose properties that same deploy wrote from its
+template; a record carried over from an earlier save keeps what it had.
+This finding makes `--fail` exit `1`, and the stack is not reported clean. A cdkd release before that change also wrote no
+positions for a record that has none, so such a record may well be clean, but
+nothing in state says which.
+
+To clear it, run scrub with `--mask-unpositioned`:
+
+```sh
+cdkd scrub MyStack --mask-unpositioned
+```
+
+For each such record, it replaces every string value in `properties`,
+`observedProperties` and `attributes` with `***`, at any depth, and records
+those positions as `NoEcho` positions. It does not change keys, numbers,
+booleans, empty strings, a whole `{{resolve:...}}` reference, the resource
+type, the physical id, the logical id, or the AWS-minted id attribute (such as
+an IAM role's `RoleId`) that cdkd checks before it deletes a resource by
+name. It touches no live record and no
+record scrub could position. It also masks an attempted item name the record
+built from one of those values. The cost: those values are gone from state,
+so a later adoption of the record compares and re-sends without them. A
+delete that reads its address or payload from the record's properties (a
+custom resource's `Delete` handler, a Route 53 record set, a Lambda
+permission, and others) is skipped with a warning, and the record is kept
+while the resource stays in AWS. With `--dry-run`, it prints how many values it would mask in
+each record, never a value or a key, and writes nothing.
+
 ### A leftover output key was kept
 
 The message ends with `were LEFT as they are`.

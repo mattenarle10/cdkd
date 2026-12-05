@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vite-plus/test';
-import { UpdateTrailCommand } from '@aws-sdk/client-cloudtrail';
+import { CreateTrailCommand, UpdateTrailCommand } from '@aws-sdk/client-cloudtrail';
 
 const mockSend = vi.fn();
 // Hoisted with the logger factory: it builds its child logger EAGERLY, so an
@@ -10,7 +10,7 @@ vi.mock('@aws-sdk/client-cloudtrail', async () => {
   const actual = await vi.importActual('@aws-sdk/client-cloudtrail');
   return {
     ...actual,
-    CloudTrailClient: vi.fn().mockImplementation(() => ({
+    CloudTrailClient: vi.fn(() => ({
       send: mockSend,
       config: { region: () => Promise.resolve('us-east-1') },
     })),
@@ -23,7 +23,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: warnSpy,
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -109,13 +109,16 @@ describe('CloudTrailProvider removals kept while CloudFormation is unmeasured (#
       expect(warnings()).toEqual([]);
     });
 
-    it('a removed FALSE is not named: either CloudFormation answer leaves it false', async () => {
-      const unhandled = await deployUpdate(BASE, { ...BASE, IsOrganizationTrail: false });
+    it.each([false, 'false', 'False'])(
+      'a removed %s is not named: either CloudFormation answer leaves it false',
+      async (prev) => {
+        const unhandled = await deployUpdate(BASE, { ...BASE, IsOrganizationTrail: prev });
 
-      expect(updateTrailInput()['IsOrganizationTrail']).toBeUndefined();
-      expect(unhandled).toEqual([]);
-      expect(warnings()).toEqual([]);
-    });
+        expect(updateTrailInput()['IsOrganizationTrail']).toBeUndefined();
+        expect(unhandled).toEqual([]);
+        expect(warnings()).toEqual([]);
+      }
+    );
 
     it('a direct call (no caller context) warns from the two bags', async () => {
       await new CloudTrailProvider().update('Trail', TRAIL_ARN, TYPE, BASE, {
@@ -173,7 +176,7 @@ describe('CloudTrailProvider removals kept while CloudFormation is unmeasured (#
       expect(warnings()).toEqual([]);
     });
 
-    it.each([false, 'false'])(
+    it.each([false, 'false', 'False'])(
       'a removed previous %s is not named: the trail was single-region, live already equals the reset',
       async (prev) => {
         for (const desired of [BASE, { ...BASE, IsMultiRegionTrail: true }]) {
@@ -208,15 +211,64 @@ describe('CloudTrailProvider removals kept while CloudFormation is unmeasured (#
     });
   });
 
-  it('the audit covers every writable schema Trail property: the shared caller line never fires', () => {
+  describe('RecursiveLogging (#6166)', () => {
+    it('created: CreateTrail carries the declared value', async () => {
+      mockSend.mockResolvedValueOnce({ TrailARN: TRAIL_ARN });
+      await new CloudTrailProvider().create('Trail', TYPE, {
+        ...BASE,
+        TrailName: 'my-trail',
+        IsLogging: false,
+        RecursiveLogging: false,
+      });
+
+      const creates = mockSend.mock.calls.filter((c) => c[0] instanceof CreateTrailCommand);
+      expect(creates).toHaveLength(1);
+      expect((creates[0]![0].input as Record<string, unknown>)['RecursiveLogging']).toBe(false);
+    });
+
+    it('present: UpdateTrail carries the declared value, with no warning', async () => {
+      await deployUpdate(
+        { ...BASE, RecursiveLogging: false },
+        { ...BASE, RecursiveLogging: true }
+      );
+
+      expect(updateTrailInput()['RecursiveLogging']).toBe(false);
+      expect(warnings()).toEqual([]);
+    });
+
+    it('removed false: sends nothing for it and names it in the kept-removal warning', async () => {
+      const unhandled = await deployUpdate(BASE, { ...BASE, RecursiveLogging: false });
+
+      expect(updateTrailInput()['RecursiveLogging']).toBeUndefined();
+      expect(unhandled).toEqual([]);
+      expect(warnings()).toHaveLength(1);
+      expect(warnings()[0]).toContain('property RecursiveLogging was removed');
+      expect(warnings()[0]).toContain('whether CloudFormation resets it is unmeasured');
+    });
+
+    it.each([true, 'true', 'True'])(
+      'a removed %s is not named: it is the AWS default either answer leaves',
+      async (prev) => {
+        const unhandled = await deployUpdate(BASE, { ...BASE, RecursiveLogging: prev });
+
+        expect(updateTrailInput()['RecursiveLogging']).toBeUndefined();
+        expect(unhandled).toEqual([]);
+        expect(warnings()).toEqual([]);
+      }
+    );
+  });
+
+  it('the audit covers every writable schema Trail property the provider wires: the shared caller line names only the SDK-unwired ones', () => {
     const provider = new CloudTrailProvider();
     const schema = loadSchemaFixture(TYPE)!;
     const readOnly = new Set(schema.readOnlyProperties);
-    const handled = schema.properties.filter((key) => !readOnly.has(key));
-    const previous = Object.fromEntries(handled.map((key) => [key, 'x']));
+    const writable = schema.properties.filter((key) => !readOnly.has(key));
+    const previous = Object.fromEntries(writable.map((key) => [key, 'x']));
     const prep = prepareRemovalForUpdate(provider, TYPE, {}, previous);
 
-    expect(handled.length).toBeGreaterThan(10);
+    expect(writable.length).toBeGreaterThan(10);
+    // Every writable property is wired and its removal handled in update(),
+    // so a newly published one shows up here first.
     expect(prep.unhandled).toEqual([]);
   });
 });

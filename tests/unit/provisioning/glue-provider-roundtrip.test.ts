@@ -17,7 +17,7 @@ vi.mock('@aws-sdk/client-glue', async () => {
     await vi.importActual<typeof import('@aws-sdk/client-glue')>('@aws-sdk/client-glue');
   return {
     ...actual,
-    GlueClient: vi.fn().mockImplementation(() => ({
+    GlueClient: vi.fn(() => ({
       send: mockSend,
       config: { region: () => Promise.resolve('us-east-1') },
     })),
@@ -30,7 +30,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -178,7 +178,7 @@ describe('GlueProvider read-update round-trip', () => {
     expect(input.TableInput.Parameters).toEqual({});
     expect(input.TableInput.PartitionKeys).toEqual([]);
     // Description: '' must reach the API (truthy-gate guard — see
-    // iam-role-provider.ts:270-276 for the canonical pattern).
+    // iam-role/update.ts, `descriptionInput`, for the canonical pattern).
     expect(input.TableInput.Description).toBe('');
     // ViewOriginalText / ViewExpandedText / StorageDescriptor were not
     // in the snapshot (Class 1 — only emitted by readCurrentState when

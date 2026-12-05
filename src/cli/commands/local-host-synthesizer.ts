@@ -1,4 +1,6 @@
 import type { CdkAppSynthesizer } from 'cdk-local';
+import { expandNestedStacks } from 'cdk-local/internal';
+import { refuseFailedLookups } from '../../synthesis/failed-lookups.js';
 import { Synthesizer } from '../../synthesis/synthesizer.js';
 import {
   getAssumedRoleCredentials,
@@ -47,11 +49,26 @@ export function cdkdHostSynthesizer(
       if ((roleArn || process.env['CDKD_ROLE_ARN']) && getAssumedRoleCredentials() === undefined) {
         publishAssumedRoleFromEnv();
       }
-      return new Synthesizer().synthesize({
+      const { stacks, failedLookups } = await new Synthesizer().synthesize({
         ...opts,
         ...(stateBucket !== undefined && { stateBucket }),
         ...(opts.profile !== undefined && { macroExpandS3ClientOpts: { profile: opts.profile } }),
+        failedLookupsCheckedByCaller: true,
       });
+      return {
+        stacks,
+        // cdk-local picks the served stacks after synthesis and calls this
+        // before it reads state or starts anything: a failed context lookup
+        // blocks only the stacks that asked for it (go-to-k/cdkd#5812). The
+        // contract passes names, so two stacks sharing a name in different
+        // regions are both checked: a refusal too many, never a miss.
+        checkSelectedStacks: (stackNames) =>
+          refuseFailedLookups(
+            stacks.filter((stack) => stackNames.includes(stack.stackName)),
+            stacks,
+            failedLookups
+          ),
+      };
     },
   };
 }
@@ -70,4 +87,22 @@ function publishAssumedRoleFromEnv(): void {
     );
   }
   setAssumedRoleCredentials({ accessKeyId, secretAccessKey, sessionToken });
+}
+
+/**
+ * cdkd's synthesizer for a `cdkd local` command that synthesizes on its own
+ * (`local invoke`, `start-api`, `run-task`, `invoke-agentcore`): each
+ * synthesis also lists the app's CDK nested stacks, so a target inside one
+ * resolves and its state source reads the nested stack's own record
+ * (go-to-k/cdk-local#986). The commands that take {@link cdkdHostSynthesizer}
+ * get the same from cdk-local itself.
+ */
+export function localCommandSynthesizer(): Pick<Synthesizer, 'synthesize'> {
+  const synthesizer = new Synthesizer();
+  return {
+    synthesize: async (options) => {
+      const result = await synthesizer.synthesize(options);
+      return { ...result, stacks: expandNestedStacks(result.stacks) };
+    },
+  };
 }

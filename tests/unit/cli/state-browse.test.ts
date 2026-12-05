@@ -24,7 +24,7 @@ vi.mock('../../../src/cli/config-loader.js', () => ({
   resolveStateBucketWithDefault: vi.fn(async () => 'test-bucket'),
 }));
 vi.mock('../../../src/utils/aws-clients.ts', () => ({
-  AwsClients: vi.fn().mockImplementation(() => ({
+  AwsClients: vi.fn(() => ({
     get s3() {
       return {};
     },
@@ -39,7 +39,7 @@ const mockGetState = vi.fn<(stackName: string, region: string) => Promise<{ stat
 const mockListStacks = vi.fn<() => Promise<Array<{ stackName: string; region?: string }>>>();
 const mockVerifyBucketExists = vi.fn<() => Promise<void>>();
 vi.mock('../../../src/state/s3-state-backend.js', () => ({
-  S3StateBackend: vi.fn().mockImplementation(() => ({
+  S3StateBackend: vi.fn(() => ({
     destroyClient: vi.fn(),
     getState: mockGetState,
     listStacks: mockListStacks,
@@ -47,7 +47,7 @@ vi.mock('../../../src/state/s3-state-backend.js', () => ({
   })),
 }));
 vi.mock('../../../src/state/lock-manager.js', () => ({
-  LockManager: vi.fn().mockImplementation(() => ({
+  LockManager: vi.fn(() => ({
     isLocked: vi.fn(),
     getLockInfo: vi.fn(async () => null),
   })),
@@ -187,7 +187,7 @@ describe('each browse view prints what its command prints (go-to-k/cdkd#5199)', 
       setup.dispose();
     }
     expect(cap.text()).toContain('bucket-in-eu-west-1');
-    expect(mockGetState).toHaveBeenCalledWith('Alpha', 'eu-west-1');
+    expect(mockGetState).toHaveBeenCalledWith('Alpha', 'eu-west-1', { readOnly: true });
   });
 
   it('lists the stacks sorted, as cdkd state list does', async () => {

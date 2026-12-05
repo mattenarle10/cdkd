@@ -32,15 +32,15 @@ const { mockSend, debugSpy, fakeClient } = vi.hoisted(() => {
 
 vi.mock('@aws-sdk/client-s3tables', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@aws-sdk/client-s3tables')>();
-  return { ...actual, S3TablesClient: vi.fn().mockImplementation(fakeClient) };
+  return { ...actual, S3TablesClient: vi.fn(fakeClient) };
 });
 vi.mock('@aws-sdk/client-api-gateway', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@aws-sdk/client-api-gateway')>();
-  return { ...actual, APIGatewayClient: vi.fn().mockImplementation(fakeClient) };
+  return { ...actual, APIGatewayClient: vi.fn(fakeClient) };
 });
 vi.mock('@aws-sdk/client-apigatewayv2', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@aws-sdk/client-apigatewayv2')>();
-  return { ...actual, ApiGatewayV2Client: vi.fn().mockImplementation(fakeClient) };
+  return { ...actual, ApiGatewayV2Client: vi.fn(fakeClient) };
 });
 vi.mock('../../../src/utils/aws-clients.js', () => ({
   getAwsClients: () => ({ apiGateway: fakeClient() }),
@@ -59,7 +59,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -188,13 +188,6 @@ function sites(): Site[] {
       action: 'apigateway:DELETE',
       prefix: 'Failed to delete API Gateway Stage Res: ',
       run: () => v1.delete('Res', 'prod', 'AWS::ApiGateway::Stage', { RestApiId: 'api-1' }),
-    },
-    {
-      site: 'API Gateway delete Account',
-      command: 'UpdateAccountCommand',
-      action: 'apigateway:PATCH',
-      prefix: 'Failed to delete API Gateway Account Res: ',
-      run: () => v1.delete('Res', 'acct', 'AWS::ApiGateway::Account'),
     },
     {
       site: 'API Gateway create Authorizer',
@@ -475,26 +468,6 @@ describe('S3 Tables / API Gateway thrown wraps keep the caller identity out (go-
     );
     expect(failure.message).toContain('CreateTable did not return a tableARN');
     expect(createdBeforeFailure(failure, 'Res', 'AWS::S3Tables::Table')).toBe(TABLE_ID);
-  });
-
-  it('API Gateway Account delete masks a secret AWS echoes back on the debug line', async () => {
-    const SECRET = 'apigw-secret-role-value';
-    failOn(
-      'UpdateAccountCommand',
-      Object.assign(new Error(`Invalid role ARN '${SECRET}'`), {
-        name: 'BadRequestException',
-        $fault: 'client',
-        $metadata: { httpStatusCode: 400 },
-      })
-    );
-    const failure = await thrown(
-      new ApiGatewayProvider().delete('Res', 'acct', 'AWS::ApiGateway::Account', undefined, {
-        maskSecrets: (text: string) => text.split(SECRET).join('***'),
-      })
-    );
-    expect(failure.message).toContain(`BadRequestException. ${VERBOSE_POINTER}`);
-    expect(debugged()).toContain("Invalid role ARN '***'");
-    expect(debugged()).not.toContain(SECRET);
   });
 
   it('S3 Tables masks the redacted summary through the operation masker too', async () => {

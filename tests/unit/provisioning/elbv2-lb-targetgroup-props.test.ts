@@ -17,7 +17,7 @@ vi.mock('@aws-sdk/client-elastic-load-balancing-v2', async () => {
   const actual = await vi.importActual('@aws-sdk/client-elastic-load-balancing-v2');
   return {
     ...actual,
-    ElasticLoadBalancingV2Client: vi.fn().mockImplementation(() => ({
+    ElasticLoadBalancingV2Client: vi.fn(() => ({
       send: (command: { constructor: { name: string }; input?: { Names?: unknown } }) =>
         // The by-name lookup before a create (go-to-k/cdkd#4403): the name is free.
         command.input?.Names !== undefined
@@ -32,7 +32,7 @@ vi.mock('@aws-sdk/client-elastic-load-balancing-v2', async () => {
           : mockSend(command),
       config: { region: () => Promise.resolve('us-east-1') },
     })),
-    waitUntilLoadBalancerAvailable: vi.fn().mockResolvedValue({ state: 'SUCCESS' }),
+    waitUntilLoadBalancerAvailable: vi.fn(async () => ({ state: 'SUCCESS' })),
   };
 });
 
@@ -42,7 +42,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -515,6 +515,55 @@ describe('ELBv2 LoadBalancer + TargetGroup SDK-unwired props (#609)', () => {
         SubnetMappings: [{ SubnetId: 'subnet-111' }, { SubnetId: 'subnet-222' }],
       });
       expect(subnetCall[0].input).not.toHaveProperty('EnablePrefixForIpv6SourceNat');
+    });
+
+    // go-to-k/cdkd#6756: the drift readback carries a declared SubnetMappings
+    // beside Subnets, so a `drift --revert` of a Subnets change alone holds the
+    // LIVE mappings on both sides; sending them would put the out-of-band
+    // subnet back. Subnets goes out then; changed mappings still win.
+    it('sends Subnets when only Subnets changed, even beside unchanged SubnetMappings', async () => {
+      const live = [{ SubnetId: 'subnet-111' }, { SubnetId: 'subnet-222' }, { SubnetId: 'subnet-333' }];
+      await provider.update(
+        'MyNlb',
+        LB_ARN,
+        LB_TYPE,
+        { Subnets: ['subnet-111', 'subnet-222'], SubnetMappings: live },
+        { Subnets: ['subnet-111', 'subnet-222', 'subnet-333'], SubnetMappings: live }
+      );
+      const [subnetCall] = callsOf('SetSubnetsCommand');
+      expect(subnetCall[0].input).toEqual({
+        LoadBalancerArn: LB_ARN,
+        Subnets: ['subnet-111', 'subnet-222'],
+      });
+
+      vi.clearAllMocks();
+      await provider.update(
+        'MyNlb',
+        LB_ARN,
+        LB_TYPE,
+        { Subnets: ['subnet-111', 'subnet-222'], SubnetMappings: live.slice(0, 2) },
+        { Subnets: ['subnet-111', 'subnet-222', 'subnet-333'], SubnetMappings: live }
+      );
+      const [mappingsCall] = callsOf('SetSubnetsCommand');
+      expect(mappingsCall[0].input).toEqual({
+        LoadBalancerArn: LB_ARN,
+        SubnetMappings: live.slice(0, 2),
+      });
+
+      // Both changed: the mappings carry what Subnets cannot, so they win.
+      vi.clearAllMocks();
+      await provider.update(
+        'MyNlb',
+        LB_ARN,
+        LB_TYPE,
+        { Subnets: ['subnet-111'], SubnetMappings: live.slice(0, 1) },
+        { Subnets: ['subnet-111', 'subnet-222'], SubnetMappings: live.slice(0, 2) }
+      );
+      const [bothCall] = callsOf('SetSubnetsCommand');
+      expect(bothCall[0].input).toEqual({
+        LoadBalancerArn: LB_ARN,
+        SubnetMappings: live.slice(0, 1),
+      });
     });
 
     it('sets the IPAM pool via ModifyIpPools and removes it via RemoveIpamPools', async () => {
@@ -1156,7 +1205,7 @@ describe('ELBv2 LoadBalancer + TargetGroup SDK-unwired props (#609)', () => {
       expect(await provider.readCurrentState!(LB_ARN, 'MyNlb', LB_TYPE)).toBe(RESOURCE_NOT_FOUND);
     });
 
-    it('leaves MinimumLoadBalancerCapacity absent when DescribeCapacityReservation is denied', async () => {
+    it('rejects when DescribeCapacityReservation is denied (#6759)', async () => {
       mockSend.mockImplementation((cmd: { constructor: { name: string } }) => {
         switch (cmd.constructor.name) {
           case 'DescribeLoadBalancersCommand':
@@ -1177,15 +1226,11 @@ describe('ELBv2 LoadBalancer + TargetGroup SDK-unwired props (#609)', () => {
         }
       });
 
-      const state = await provider.readCurrentState!(LB_ARN, 'MyNlb', LB_TYPE);
-      expect(state).toBeDefined();
-      expect(state).not.toHaveProperty('MinimumLoadBalancerCapacity');
-      // The read continues past the denied call — a permission gap on one
-      // attribute must not blank the whole snapshot.
-      expect(state).toMatchObject({
-        Name: 'my-nlb',
-        LoadBalancerAttributes: [{ Key: 'idle_timeout.timeout_seconds', Value: '60' }],
-      });
+      // An omitted key is never compared, so the run reports the resource
+      // not compared rather than no drift.
+      await expect(provider.readCurrentState!(LB_ARN, 'MyNlb', LB_TYPE)).rejects.toThrow(
+        'not authorized'
+      );
     });
 
     it('returns RESOURCE_NOT_FOUND when DescribeTargetGroupAttributes reports the TG is gone', async () => {
@@ -1206,7 +1251,7 @@ describe('ELBv2 LoadBalancer + TargetGroup SDK-unwired props (#609)', () => {
       expect(await provider.readCurrentState!(TG_ARN, 'MyTg', TG_TYPE)).toBe(RESOURCE_NOT_FOUND);
     });
 
-    it('leaves TargetGroupAttributes absent when DescribeTargetGroupAttributes is denied', async () => {
+    it('rejects when DescribeTargetGroupAttributes is denied (#6759)', async () => {
       mockSend.mockImplementation((cmd: { constructor: { name: string } }) => {
         switch (cmd.constructor.name) {
           case 'DescribeTargetGroupsCommand':
@@ -1227,10 +1272,9 @@ describe('ELBv2 LoadBalancer + TargetGroup SDK-unwired props (#609)', () => {
         }
       });
 
-      const state = await provider.readCurrentState!(TG_ARN, 'MyTg', TG_TYPE);
-      expect(state).toBeDefined();
-      expect(state).not.toHaveProperty('TargetGroupAttributes');
-      expect(state).toMatchObject({ Name: 'my-tg', IpAddressType: 'ipv4' });
+      await expect(provider.readCurrentState!(TG_ARN, 'MyTg', TG_TYPE)).rejects.toThrow(
+        'not authorized'
+      );
     });
   });
 

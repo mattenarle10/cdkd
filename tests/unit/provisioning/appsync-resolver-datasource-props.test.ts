@@ -14,7 +14,7 @@ vi.mock('@aws-sdk/client-appsync', async () => {
   );
   return {
     ...actual,
-    AppSyncClient: vi.fn().mockImplementation(() => ({
+    AppSyncClient: vi.fn(() => ({
       send: mockSend,
       config: { region: () => Promise.resolve('us-east-1') },
     })),
@@ -25,7 +25,7 @@ vi.mock('@aws-sdk/client-s3', async () => {
   const actual = await vi.importActual<typeof import('@aws-sdk/client-s3')>('@aws-sdk/client-s3');
   return {
     ...actual,
-    S3Client: vi.fn().mockImplementation(() => ({
+    S3Client: vi.fn(() => ({
       send: mockS3Send,
       config: { region: () => Promise.resolve('us-east-1') },
     })),
@@ -38,7 +38,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: warnSpy,
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -612,6 +612,7 @@ describe('AppSync Resolver + DataSource properties (#609)', () => {
     it('create fetches the S3 body and submits it via StartSchemaCreation', async () => {
       mockS3Send.mockResolvedValueOnce(s3Body('type Query { hello: String }'));
       mockSend.mockResolvedValueOnce({});
+      mockSend.mockResolvedValueOnce({ status: 'SUCCESS' }); // GetSchemaCreationStatus (#7127)
 
       await provider.create('L', SCHEMA_TYPE, {
         ApiId: 'api-1',
@@ -629,6 +630,7 @@ describe('AppSync Resolver + DataSource properties (#609)', () => {
 
     it('create prefers the inline Definition over DefinitionS3Location (warn, no S3 call)', async () => {
       mockSend.mockResolvedValueOnce({});
+      mockSend.mockResolvedValueOnce({ status: 'SUCCESS' }); // GetSchemaCreationStatus (#7127)
 
       await provider.create('L', SCHEMA_TYPE, {
         ApiId: 'api-1',
@@ -663,6 +665,7 @@ describe('AppSync Resolver + DataSource properties (#609)', () => {
       // Changed URL — fetch + StartSchemaCreation with the new body.
       mockS3Send.mockResolvedValueOnce(s3Body('type Query { v2: String }'));
       mockSend.mockResolvedValueOnce({});
+      mockSend.mockResolvedValueOnce({ status: 'SUCCESS' }); // GetSchemaCreationStatus (#7127)
       await provider.update(
         'L',
         'api-1',

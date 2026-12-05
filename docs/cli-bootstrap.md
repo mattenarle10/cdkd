@@ -75,7 +75,11 @@ cdkd configures them as follows:
   leaves behind is deleted one day later. S3 rounds each step up to the next
   midnight UTC.
 - The asset bucket is encrypted with AES-256 and has the same account-only
-  policy. It is not versioned.
+  policy. It is not versioned. It aborts incomplete multipart uploads one day
+  after they start, as the CDK bootstrap bucket does, so the parts of an
+  interrupted upload of a file asset over 5 MiB do not accumulate. On an
+  existing bucket `cdkd bootstrap` adds the rule and keeps every rule already
+  there; without the lifecycle permissions it warns and carries on.
 - The ECR repository has immutable tags.
 
 The **bootstrap marker** is a small file in the state bucket that records the
@@ -180,6 +184,31 @@ To set it for an app, put this in `cdk.json`:
 }
 ```
 
+### Stacks that use `LegacyStackSynthesizer`
+
+A stack synthesized with `LegacyStackSynthesizer` has no asset manifest. Its
+assets are described in the stack's metadata, and the template declares
+`AssetParameters...` parameters with no default. cdkd publishes those assets
+and supplies the parameters, as the AWS CDK CLI does.
+
+| Asset | Where cdkd publishes it |
+| --- | --- |
+| File or directory, cdkd-assets mode | The cdkd-owned asset bucket, keyed by content hash like any other asset |
+| File or directory, legacy mode | The `BucketName` output of the `CDKToolkit` stack, under `assets/` |
+| Docker image | The repository the synthesizer names (`aws-cdk/assets` by default), created when missing |
+
+A repository other than the default `aws-cdk/assets` prints the same warning
+as an unrecognized destination in an asset manifest. A stack whose legacy
+assets are all images reads no asset storage and needs no bucket. Under
+`--dry-run`, a region whose asset storage the real deploy would create shows
+the cdkd bucket that deploy will use.
+
+In legacy mode the asset bucket comes from the `CDKToolkit` stack, so a custom
+qualifier or bucket name is found. A toolkit stack under another name is not:
+run `cdkd bootstrap` to publish to cdkd-owned storage instead. `deploy`,
+`diff`, `import`, `export`, `refactor` and `publish-assets` all supply the same
+parameter values, and `--skip-assets` still supplies them.
+
 ### Why cdkd owns its asset storage
 
 `cdk gc` decides which assets are in use by scanning CloudFormation stack
@@ -202,6 +231,7 @@ the asset bucket, the ECR repository and the marker, the same way
 | --- | --- |
 | Interactive run | One prompt per region (`[Y/n]`, default yes). |
 | `--yes`, or no terminal | Created at once, with an info line. |
+| `--aws-emulator` | Created at once, with an info line. No prompt. |
 | Prompt declined, or creation failed | The deploy continues in legacy mode with a warning. |
 | `--dry-run` | Nothing is created. |
 | `--use-cdk-bootstrap-assets` | Nothing is created, and the marker is not read. |
@@ -210,8 +240,28 @@ To opt out, pass `--no-auto-asset-storage`, or set
 `context.cdkd.autoAssetStorage: false` in `cdk.json`.
 
 Only `deploy` creates storage. `diff`, `import` and `publish-assets` never
-create resources. Auto-create always uses the default names, so custom names
-need an explicit `cdkd bootstrap`.
+create asset storage. Auto-create always uses the default names, so custom
+names need an explicit `cdkd bootstrap`.
+
+## Bootstrap in AWS Emulator
+
+The AWS Emulator target is experimental; see
+[Develop Locally with AWS Emulator](aws-emulator.md).
+
+AWS Emulator keeps everything in memory, so each emulator start begins with
+no state bucket. Under `--aws-emulator`, `cdkd deploy` and `cdkd import`
+create the state bucket themselves when the emulator has none, configured the
+same way `cdkd bootstrap` configures it, and print one info line. `deploy`
+then creates the asset storage for each stack's region without a prompt (see
+the table above). So after starting the emulator, `cdkd deploy
+--aws-emulator` is enough. `--dry-run` creates nothing, so on an emulator with
+no state bucket it stops and says that a deploy without `--dry-run` creates
+it; so do the commands that only read state, such as `cdkd state list`.
+`cdkd bootstrap --aws-emulator` still works, and is needed for custom
+asset-storage names.
+
+Against real AWS nothing changes: a missing state bucket still stops the
+command with a pointer to `cdkd bootstrap`.
 
 ## Custom asset-storage names
 
@@ -260,6 +310,47 @@ from the marker afterwards. Three things follow from that:
   cdkd treats such a marker as malformed. Running `cdkd bootstrap` again
   warns, says what the marker recorded, and rewrites it with the default
   names. Every other command refuses the marker.
+
+## The `NoEcho` value MAC key
+
+Bootstrap does not create a KMS key. A deploy creates the `NoEcho` value MAC
+key, `alias/cdkd-noecho-mac`, the first time it needs one in an account and
+region: when it creates or updates a resource that reads a `NoEcho` parameter
+([Comparing a value AWS does not report](state-management-secrets.md#how-a-deploy-compares-a-masked-value)).
+An app with no `NoEcho` parameter never creates one, so it costs nothing.
+
+| Key property | Value |
+| --- | --- |
+| Spec | `HMAC_256`, tagged `cdkd:purpose=noecho-value-mac` |
+| Key policy | The account's IAM policies may grant `kms:GenerateMac` and administration; no `kms:VerifyMac`, no grants |
+| Permissions to create it | `kms:DescribeKey`, `kms:CreateKey`, `kms:PutKeyPolicy`, `kms:CreateAlias` (`kms:UpdateAlias` to replace a key pending deletion) |
+| Without them, or against an AWS Emulator | The deploy logs one line and re-sends such values |
+
+A deploy that publishes assets to a region's cdkd asset storage also checks
+that region for a key no stack of the state bucket uses:
+
+| Region state | What the deploy does |
+| --- | --- |
+| Unused key | Ends by naming it with the command below. The full check runs at most once a day, cached under `~/.cache/cdkd` (or `$XDG_CACHE_HOME/cdkd`). A deploy that prints the notice first confirms the key still exists, so deleting it stops the notice at once |
+| No key, or a key a stack uses | Records `noEchoMacKeyChecked` on the region's bootstrap marker. Later deploys make no call for the check |
+| No bootstrap marker | Checks nothing |
+
+When the region already has the key, `cdkd bootstrap` reports whether any
+stack of the state bucket uses it. When none does, it prints the command that
+retires it. `cdkd destroy` prints the same when it destroys the last stack of
+the state bucket that used the key:
+
+```bash
+aws kms schedule-key-deletion --key-id <key ARN> --pending-window-in-days 7 --region <region>
+```
+
+Neither command deletes the key itself: stacks of other state buckets or
+prefixes in the account may share it. A stack that still used a deleted key
+re-sends the property once, and its next deploy creates a new key, pointing
+the alias at it when the old key is still pending deletion.
+
+Changed in v0.374.0: `cdkd bootstrap` no longer creates the key; earlier releases created it in every
+region it bootstrapped.
 
 ## Re-running bootstrap
 

@@ -24,7 +24,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vite-plus/test';
 import type { CloudFormationTemplate } from '../../../src/types/resource.js';
 import {
-  inheritNestedStackParameterAssociations,
   MIN_NEEDLE_LENGTH,
   recordIntrinsicLeafResolution,
   recordNestedStackParameterExpressions,
@@ -33,7 +32,16 @@ import {
   type RecordedSecretValues,
 } from '../../../src/deployment/secret-redaction.js';
 import { redactSecretsForState } from '../../../src/deployment/secret-redaction/redact-state.js';
-import { TEMPLATE_DERIVED_RULES } from '../../../src/deployment/secret-redaction/rules.js';
+import { hasMaskableValues } from '../../../src/deployment/secret-redaction/log-only.js';
+import { carriesInheritedRedaction } from '../../../src/deployment/secret-redaction/nested-stack/inherited-parameters.js';
+import {
+  NESTED,
+  TEMPLATE_URL,
+  childPersist,
+  contextFor,
+  deployRow,
+  grandchildPersist,
+} from './nested-hand-down-harness.js';
 
 /** The sub-floor secret every reference below resolves to. */
 const PIN = 'q7';
@@ -76,6 +84,8 @@ vi.mock('../../../src/utils/aws-clients.js', () => ({
           return { Parameter: { Value: 'q7', Type: 'SecureString' } };
         }
         if (name === '/other') return { Parameter: { Value: 'q7', Type: 'SecureString' } };
+        // A SecureString above the scan's floor (issue #7284's own-token case).
+        if (name === '/app/long') return { Parameter: { Value: 'l0ng-s3cret-7284', Type: 'SecureString' } };
         // A parameter NAMED by an inherited secret (the #4130 review's M0): its
         // name reaches the token only after that secret is substituted in.
         if (name === '/app/pinname-long') return { Parameter: { Value: 'q7', Type: 'SecureString' } };
@@ -123,9 +133,6 @@ const { IntrinsicFunctionResolver, resetAccountInfoCache } = await import(
   '../../../src/deployment/intrinsic-function-resolver.js'
 );
 
-const NESTED = 'AWS::CloudFormation::Stack';
-const TEMPLATE_URL = 'https://s3.amazonaws.com/bucket/child.json';
-
 beforeEach(() => {
   logSpies.debug.mockClear();
   logSpies.info.mockClear();
@@ -135,78 +142,6 @@ beforeEach(() => {
   flipReads.flop = 0;
   resetAccountInfoCache();
 });
-
-/**
- * A template declaring `values`' keys as String parameters, the values bound,
- * and two conditions.
- */
-function contextFor(
-  values: Record<string, string>,
-  bag: RecordedSecretValues,
-  inheritedSecrets?: RecordedSecretValues
-) {
-  return {
-    template: {
-      Parameters: Object.fromEntries(Object.keys(values).map((k) => [k, { Type: 'String' }])),
-      Resources: {},
-    } as CloudFormationTemplate,
-    resources: {},
-    parameters: values,
-    // For the `Fn::If` cases (issue #3306); no other case names a condition.
-    conditions: { On: true, Off: false },
-    recordedSecretValues: bag,
-    ...(inheritedSecrets ? { inheritedSecrets } : {}),
-  };
-}
-
-/**
- * One `AWS::CloudFormation::Stack` row through the engine's sequence: resolve
- * `parameters` into a fresh bag, run the carry over the same source object,
- * and persist the row. `inheritedSecrets` makes it a nested engine's row.
- */
-async function deployRow(
-  parameters: Record<string, unknown>,
-  bound: Record<string, string> = {},
-  inheritedSecrets?: RecordedSecretValues,
-  // A resolver and a bag to reuse, and resolutions of the same row source to
-  // run into that bag first (the cache and conflict cases).
-  reuse: {
-    resolver?: InstanceType<typeof IntrinsicFunctionResolver>;
-    earlier?: ReadonlyArray<InstanceType<typeof IntrinsicFunctionResolver>>;
-  } = {}
-) {
-  const bag: RecordedSecretValues = new Map();
-  if (inheritedSecrets) inheritNestedStackParameterAssociations(bag, inheritedSecrets);
-  const source = { TemplateURL: TEMPLATE_URL, Parameters: parameters };
-  for (const earlier of reuse.earlier ?? []) {
-    await earlier.resolve(source, contextFor(bound, bag, inheritedSecrets) as never);
-  }
-  const resolver = reuse.resolver ?? new IntrinsicFunctionResolver('us-east-1');
-  const resolved = (await resolver.resolve(source, contextFor(bound, bag, inheritedSecrets) as never)) as {
-    Parameters: Record<string, unknown>;
-  };
-  recordNestedStackParameterExpressions(bag, NESTED, resolved, source);
-  const record = redactSecretsForState(structuredClone(resolved), bag, source, TEMPLATE_DERIVED_RULES, true) as {
-    Parameters: Record<string, unknown>;
-  };
-  return { bag, resolved, record };
-}
-
-/** A child resource consuming `name` through `{ Ref }`, persisted by the child engine's walk. */
-async function childPersist(parentRowBag: RecordedSecretValues, name: string, value: string): Promise<unknown> {
-  const bag: RecordedSecretValues = new Map();
-  inheritNestedStackParameterAssociations(bag, parentRowBag);
-  const source = { Value: { Ref: name } };
-  const resolver = new IntrinsicFunctionResolver('us-east-1');
-  const resolved = (await resolver.resolve(
-    source,
-    contextFor({ [name]: value }, bag, parentRowBag) as never
-  )) as Record<string, unknown>;
-  const record = redactSecretsForState(structuredClone(resolved), bag, source, TEMPLATE_DERIVED_RULES, true) as {
-    Value: unknown;
-  };
-  return record.Value;
-}
 
 describe('issue #3156 point 1: the carry certifies a refused spelling on the leaf\'s own resolution', () => {
   const SPELLINGS: ReadonlyArray<
@@ -280,8 +215,11 @@ describe('issue #3156: what the provenance arm refuses', () => {
     );
     // Premise: the frame arm's residual -- it wrote the sibling's reference.
     expect(record.Parameters['Pub']).toBe('port:{{resolve:ssm:/app/dev}}');
-    expect(bag.has(`port:${PIN}`)).toBe(false);
-    expect(await childPersist(bag, 'Pub', `port:${PIN}`)).toBe(`port:${PIN}`);
+    // No EXPRESSION is carried for it; since #7050 a masked row value is a
+    // mask-only needle there, which certifies nothing.
+    expect(bag.get(`port:${PIN}`) ?? '***').toBe('***');
+    // #7050: the child never keeps the sub-floor secret's text.
+    expect(await childPersist(bag, 'Pub', `port:${PIN}`)).toBe('***');
   });
 
   it('a token whose own substitution was PUBLIC, though an unused variable resolved it as a secret first', async () => {
@@ -293,7 +231,9 @@ describe('issue #3156: what the provenance arm refuses', () => {
     expect(flipReads.count).toBe(2);
     expect(resolved.Parameters['Pin']).toBe(`port:${PIN}`);
     expect(bag.get(PIN)).toBe('{{resolve:ssm:/app/flip}}');
-    expect(bag.has(`port:${PIN}`)).toBe(false);
+    // No EXPRESSION is carried for it; since #7050 a masked row value is a
+    // mask-only needle there, which certifies nothing.
+    expect(bag.get(`port:${PIN}`) ?? '***').toBe('***');
   });
 
   it('two non-literal frames of one value through DIFFERENT tokens, which the parent row could not keep apart', async () => {
@@ -304,9 +244,15 @@ describe('issue #3156: what the provenance arm refuses', () => {
       },
       { Tail: '' }
     );
-    expect(bag.has(`port:${PIN}`)).toBe(false);
-    // Neither parent leaf takes the other's reference.
-    expect(record.Parameters).toEqual({ A: `port:${PIN}`, B: `port:${PIN}` });
+    // No EXPRESSION is carried for it; since #7050 a masked row value is a
+    // mask-only needle there, which certifies nothing.
+    expect(bag.get(`port:${PIN}`) ?? '***').toBe('***');
+    // Neither parent leaf takes the other's reference: each token sits at the
+    // span the resolver substituted it (#7050).
+    expect(record.Parameters).toEqual({
+      A: 'port:{{resolve:ssm-secure:/app/a}}',
+      B: 'port:{{resolve:ssm-secure:/app/b}}',
+    });
   });
 
   it('carries two non-literal frames of one value through the SAME token', async () => {
@@ -354,7 +300,9 @@ describe('issue #3156: what the provenance arm refuses', () => {
       });
       expect(flipReads.count).toBe(2);
       expect(bag.get(PIN)).toBe('{{resolve:ssm:/app/flip}}');
-      expect(bag.has(`port:${PIN}`)).toBe(false);
+      // No EXPRESSION is carried for it; since #7050 a masked row value is a
+    // mask-only needle there, which certifies nothing.
+    expect(bag.get(`port:${PIN}`) ?? '***').toBe('***');
     });
 
     it('keeps certifying a leaf resolved twice, identically, into one bag', async () => {
@@ -376,7 +324,9 @@ describe('issue #3156: what the provenance arm refuses', () => {
         expect(reads()).toBe(2);
         // Premise: the unclassifiable read left the pair either way.
         expect(bag.get(PIN)).toBe(`{{resolve:ssm:${parameter}}}`);
-        expect(bag.has(`port:${PIN}`)).toBe(false);
+        // No EXPRESSION is carried for it; since #7050 a masked row value is a
+    // mask-only needle there, which certifies nothing.
+    expect(bag.get(`port:${PIN}`) ?? '***').toBe('***');
       });
     }
   });
@@ -420,8 +370,12 @@ describe('issue #3156: what the provenance arm refuses', () => {
       // replacements and the count refuses it before the affix test is asked;
       // the affix cases below keep a part with no record of its own.
       expect(bag.get(PIN)).toMatch(/^\{\{resolve:ssm-secure:\/app\/[ab]\}\}$/);
-      expect(bag.has(`${PIN}/${PIN}`)).toBe(false);
-      expect(record.Parameters['Pin']).toBe(`${PIN}/${PIN}`);
+      expect(bag.get(`${PIN}/${PIN}`) ?? '***').toBe('***');
+      // #7050: both parts lend records, so each token sits at the span the
+      // resolver substituted it.
+      expect(record.Parameters['Pin']).toBe(
+        '{{resolve:ssm-secure:/app/a}}/{{resolve:ssm-secure:/app/b}}'
+      );
     });
   }
 
@@ -540,7 +494,9 @@ describe('issue #3306: the carry certifies a token a nested part, a Sub variable
       // above), and both seeded tokens hold a pair for the pin.
       expect(resolved.Parameters['Pin']).toBe(`port:${PIN}`);
       expect(resolved.Parameters['Other']).toBe(PIN);
-      expect(bag.has(`port:${PIN}`)).toBe(false);
+      // No EXPRESSION is carried for it; since #7050 a masked row value is a
+    // mask-only needle there, which certifies nothing.
+    expect(bag.get(`port:${PIN}`) ?? '***').toBe('***');
     });
   }
 
@@ -551,7 +507,9 @@ describe('issue #3306: the carry certifies a token a nested part, a Sub variable
     expect(resolved.Parameters['Pin']).toBe(`port:${PIN}`);
     // Premise: the token resolved into the bag.
     expect(bag.get(PIN)).toBe('{{resolve:ssm:/app/pin}}');
-    expect(bag.has(`port:${PIN}`)).toBe(false);
+    // No EXPRESSION is carried for it; since #7050 a masked row value is a
+    // mask-only needle there, which certifies nothing.
+    expect(bag.get(`port:${PIN}`) ?? '***').toBe('***');
   });
 
   for (const [label, otherBranch] of [
@@ -576,7 +534,9 @@ describe('issue #3306: the carry certifies a token a nested part, a Sub variable
         // Premise: the certified branch alone is carried (the `On` rows
         // above); the other resolution selected a branch that says otherwise.
         expect(resolved.Parameters['Pin']).toBe(`port:${PIN}`);
-        expect(bag.has(`port:${PIN}`)).toBe(false);
+        // No EXPRESSION is carried for it; since #7050 a masked row value is a
+    // mask-only needle there, which certifies nothing.
+    expect(bag.get(`port:${PIN}`) ?? '***').toBe('***');
       });
     }
   }
@@ -616,8 +576,10 @@ describe('issue #3306: the carry certifies a token a nested part, a Sub variable
       expect(resolved.Parameters['Pin']).toBe(`${PIN}/${PIN}`);
       // Premise: both secrets resolved into the bag.
       expect(bag.get(PIN)).toMatch(/^\{\{resolve:ssm-secure:\/app\/[ab]\}\}$/);
-      expect(bag.has(`${PIN}/${PIN}`)).toBe(false);
-      expect(record.Parameters['Pin']).toBe(`${PIN}/${PIN}`);
+      expect(bag.get(`${PIN}/${PIN}`) ?? '***').toBe('***');
+      // #7050: `a` reaches the value through a part with no record, so no span
+      // proves where it sits: the leaf is masked, never the plaintext.
+      expect(record.Parameters['Pin']).toBe('***');
     });
   }
 });
@@ -685,9 +647,16 @@ describe('issue #3306 review M2: a frame whose own value occurs in its token tex
     it(`refuses a frame whose own value also sits in ${label}`, async () => {
       const { bag, resolved, record } = await deployRow({ Pin: pin }, bound);
       expect(resolved.Parameters['Pin']).toBe('in:in');
-      expect(bag.has('in:in')).toBe(false);
-      expect(await childPersist(bag, 'Pin', 'in:in')).toBe('in:in');
-      expect(String(record.Parameters['Pin'])).not.toContain('{{resolve:');
+      expect(bag.get('in:in') ?? '***').toBe('***');
+      // #7050: the token is placed by its recorded span, and the parameter's
+      // coinciding `in` is redacted too: no plaintext of the secret remains
+      // in the parent's record or the child's.
+      // The parameter's `in` is the leaf's own secret's text, so it is written
+      // as that token too (a gap never keeps an own secret's text).
+      // A parameter holding the leaf's own secret's text: no token is written
+      // into it, the leaf is masked (#7050).
+      expect(String(record.Parameters['Pin'])).toBe('***');
+      expect(await childPersist(bag, 'Pin', 'in:in')).toBe(record.Parameters['Pin']);
     });
   }
 });
@@ -778,7 +747,9 @@ describe('issue #3156: a record the resolver would not write is refused, not cer
         [name, '{{resolve:secretsmanager:cdkd-name-probe:SecretString:name}}'],
       ])
     );
-    expect(bag.has(`port:${PIN}`)).toBe(false);
+    // No EXPRESSION is carried for it; since #7050 a masked row value is a
+    // mask-only needle there, which certifies nothing.
+    expect(bag.get(`port:${PIN}`) ?? '***').toBe('***');
   });
 });
 
@@ -853,4 +824,152 @@ describe('issue #3156 point 2: a grandchild no longer prints the value', () => {
       ]);
     });
   }
+});
+
+const TOP_FRAMES = [
+  [
+    'an ssm token with a Ref inside it',
+    { 'Fn::Join': ['', ['port:{{resolve:ssm:/app/', { Ref: 'Env' }, '}}']] },
+    { Env: 'pin' },
+    'port:{{resolve:ssm:/app/pin}}',
+  ],
+  [
+    'a secretsmanager token with a Ref OUTSIDE it',
+    { 'Fn::Join': ['', [`port:{{resolve:secretsmanager:${SECRET_ID}:SecretString:pin}}`, { Ref: 'Tail' }]] },
+    { Tail: '-tail' },
+    `port:{{resolve:secretsmanager:${SECRET_ID}:SecretString:pin}}-tail`,
+  ],
+  [
+    'a token in a used Fn::Sub variable',
+    { 'Fn::Sub': ['port:${V}', { V: '{{resolve:ssm:/app/pin}}' }] },
+    {},
+    'port:{{resolve:ssm:/app/pin}}',
+  ],
+  [
+    'a token in a nested Fn::Sub part',
+    { 'Fn::Join': ['', ['port:', { 'Fn::Sub': '{{resolve:ssm:/app/${Env}}}' }]] },
+    { Env: 'pin' },
+    'port:{{resolve:ssm:/app/pin}}',
+  ],
+] as const;
+
+/** The root row and the middle's row handing `Pin` down as `Deep`, for each spelling of the middle. */
+async function middleRows(topPin: unknown, bound: Record<string, string>, expression: string) {
+  const top = await deployRow({ Pin: topPin }, bound);
+  const pinValue = top.resolved.Parameters['Pin'] as string;
+  const out = [];
+  for (const [spelling, deep, middleRecord] of [
+    ['PASS-THROUGH', { Ref: 'Pin' }, expression],
+    ['RE-WRAP', { 'Fn::Join': ['', ['m-', { Ref: 'Pin' }]] }, `m-${expression}`],
+  ] as const) {
+    const middle = await deployRow({ Deep: deep }, { Pin: pinValue }, top.bag);
+    expect(middle.record.Parameters['Deep']).toBe(middleRecord);
+    const deepValue = middle.resolved.Parameters['Deep'] as string;
+    // Premise: the grandchild's value holds the sub-floor pin.
+    expect(deepValue).toContain(PIN);
+    out.push({ spelling, middle, deepValue, middleRecord });
+  }
+  return out;
+}
+
+describe('issue #7230: a grandchild leaf embedding a pass-through of a framed secret persists its expression', () => {
+  // The `nested-stack-3level` fixture's Step 3c: `gc-` + `{Ref}` over the
+  // middle's pass-through or re-wrap of the root row's framed parameter. The
+  // middle records no spelling for a value it only hands on, so no certified
+  // arm places the leaf; the #7059 rule masked it whole, though the carried
+  // whole value sits above the scan's floor and the scan places it.
+  for (const [label, topPin, bound, expression] of TOP_FRAMES) {
+    it(`${label}, through the PASS-THROUGH and RE-WRAP spellings of the middle stack`, async () => {
+      for (const { spelling, middle, deepValue, middleRecord } of await middleRows(topPin, bound, expression)) {
+        const node = { 'Fn::Join': ['', ['gc-', { Ref: 'Deep' }]] };
+        expect([spelling, await grandchildPersist(middle.bag, deepValue, node)]).toEqual([
+          spelling,
+          `gc-${middleRecord}`,
+        ]);
+        // ...and one level further down, through a pass-through row.
+        const row = await deployRow({ Deep: { Ref: 'Deep' } }, { Deep: deepValue }, middle.bag);
+        expect([spelling, await grandchildPersist(row.bag, deepValue, node)]).toEqual([
+          spelling,
+          `gc-${middleRecord}`,
+        ]);
+      }
+    });
+  }
+});
+
+describe('issue #7284: a grandchild leaf keeping a short secret\'s text is masked, whichever arm answers', () => {
+  // The template-text rendering arm checked its gaps against the GRANDCHILD's
+  // bag, which carries only the whole `port:<pin>` value: a `Fn::Select`
+  // piece equal to the pin passed as plain text and was stored as `gc-<pin>`.
+  const PIECE = { 'Fn::Select': [1, { 'Fn::Split': [':', { Ref: 'Deep' }] }] };
+  const SHAPES: ReadonlyArray<readonly [string, unknown]> = [
+    ['a Join embedding the piece', { 'Fn::Join': ['', ['gc-', PIECE]] }],
+    ['an Fn::Sub variable holding the piece', { 'Fn::Sub': ['gc-${X}', { X: PIECE }] }],
+    ['the bare piece', PIECE],
+    ['a Join embedding the piece beside its own token', { 'Fn::Join': ['', ['gc-', PIECE, '-{{resolve:ssm:/app/dev}}']] }],
+    // A token of the leaf's own, ANOTHER secret, so the substitution-span arm
+    // answers and the pin is in no bag its gap check reads.
+    ['a Join embedding the piece beside its own token of another secret', { 'Fn::Join': ['', ['gc-', PIECE, '-{{resolve:ssm:/app/long}}']] }],
+    ['a Join over the Split', { 'Fn::Join': ['=', { 'Fn::Split': [':', { Ref: 'Deep' }] }] }],
+  ];
+  const [label, topPin, bound, expression] = TOP_FRAMES[0];
+  for (const [shape, node] of SHAPES) {
+    it(`${shape} (${label})`, async () => {
+      for (const { spelling, middle, deepValue } of await middleRows(topPin, bound, expression)) {
+        const value = await grandchildPersist(middle.bag, deepValue, node);
+        expect([spelling, JSON.stringify(value).includes(PIN)]).toEqual([spelling, false]);
+        expect([spelling, value]).toEqual([spelling, '***']);
+      }
+    });
+  }
+  // The security review of the #7230 fix: one level further down, where no
+  // bag the readers check holds the pin -- only the plaintexts carried with
+  // the mark.
+  for (const [shape, node] of SHAPES) {
+    it(`${shape}, one level further down (${label})`, async () => {
+      for (const { spelling, middle, deepValue } of await middleRows(topPin, bound, expression)) {
+        const row = await deployRow({ Deep: { Ref: 'Deep' } }, { Deep: deepValue }, middle.bag);
+        expect(row.bag.has(PIN)).toBe(false);
+        const value = await grandchildPersist(row.bag, row.resolved.Parameters['Deep'] as string, node);
+        expect([spelling, JSON.stringify(value).includes(PIN)]).toEqual([spelling, false]);
+        expect([spelling, value]).toEqual([spelling, '***']);
+      }
+    });
+  }
+  // A row whose own value holds nothing above the floor (`z` + the bare pin)
+  // records no entry, so a hand-down gate on the bag's values alone gave its
+  // child nothing to mask with.
+  it("a row holding only the pin's piece still hands its child the evidence", async () => {
+    for (const { spelling, middle, deepValue } of await middleRows(topPin, bound, expression)) {
+      const piece = await deployRow({ Deep: PIECE }, { Deep: deepValue }, middle.bag);
+      const pieceValue = piece.resolved.Parameters['Deep'] as string;
+      expect(pieceValue).toBe(PIN);
+      const row = await deployRow(
+        { Deep: { 'Fn::Join': ['', ['z', { Ref: 'Deep' }]] } },
+        { Deep: pieceValue },
+        piece.bag
+      );
+      const rowValue = row.resolved.Parameters['Deep'] as string;
+      // Premise: nothing maskable in the row's bag...
+      expect([spelling, hasMaskableValues(row.bag)]).toEqual([spelling, false]);
+      // ...yet the engine's gate (`child-deploy.ts`) hands it down.
+      expect([spelling, carriesInheritedRedaction(row.bag)]).toEqual([spelling, true]);
+      for (const node of [
+        { Ref: 'Deep' },
+        { 'Fn::Join': ['', ['gc-', { Ref: 'Deep' }]] },
+        { 'Fn::Join': ['-', { 'Fn::Split': ['z', { Ref: 'Deep' }] }] },
+      ]) {
+        const value = await grandchildPersist(row.bag, rowValue, node);
+        expect([spelling, JSON.stringify(value).includes(PIN)]).toEqual([spelling, false]);
+      }
+    }
+  });
+  // A read through an Fn::Split stays masked whole: the diff side splits the
+  // bound spelling, so a placed piece would plan an UPDATE on every deploy.
+  it('a list leaf reading through the Split is masked whole', async () => {
+    for (const { spelling, middle, deepValue } of await middleRows(topPin, bound, expression)) {
+      const list = { 'Fn::Split': [',', { 'Fn::Join': ['', ['a,', { Ref: 'Deep' }]] }] };
+      expect([spelling, await grandchildPersist(middle.bag, deepValue, list)]).toEqual([spelling, '***']);
+    }
+  });
 });

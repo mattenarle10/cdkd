@@ -39,6 +39,10 @@
 #      phase clears the placement group, keeps the policy (CloudFormation A/B)
 #      and adds AvailabilityZoneIds (the subnets' zone ids, live and recorded);
 #      the Asg record is provisionedBy=sdk after phases 1 and 3.
+#   5. Issue #6437: a MaxSize raised out of band before Phase 2 survives the
+#      Phase 2 update under --update-policy (the template declares
+#      IgnoreUnmodifiedGroupSizeProperties), and Phase 3, without the flag,
+#      resets it to the template's 0.
 # Then destroys and confirms a clean teardown.
 #
 # desiredCapacity is 0 so no EC2 instances launch (cheap deploy, fast destroy).
@@ -83,6 +87,10 @@ assert_gone() { # usage: assert_gone "<leak description>" aws <service> <read-ve
 
 cd "$(dirname "$0")"
 
+# revert_identity_* : prove a drift --revert kept every resource it touched (#6639).
+. ../revert-identity.sh
+REVERT_DIR=""
+
 STACK="LaunchTemplateAsgInplaceStack"
 REGION="${AWS_REGION:-us-east-1}"
 STATE_KEY="cdkd/${STACK}/${REGION}/state.json"
@@ -104,6 +112,7 @@ cleanup() {
   for tmp in "${STATE_ORIG:-}" "${STATE_LEGACY:-}" "${DRIFT_JSON:-}" "${DRIFT_ERR:-}"; do
     [ -n "${tmp}" ] && rm -f "${tmp}"
   done
+  rm -rf "${REVERT_DIR:-}"
   destroy_rc=0
   if [ -x "${LOCAL_DIST}" ]; then
     node "${LOCAL_DIST}" state destroy "${STACK}" --state-bucket "${STATE_BUCKET:-}" \
@@ -140,6 +149,13 @@ fi
 
 echo "==> Pre-run cleanup"
 cleanup
+
+# The ASG's live MaxSize (issue #6437 leg).
+asg_max_size() {
+  aws autoscaling describe-auto-scaling-groups \
+    --auto-scaling-group-names "$1" --region "${REGION}" \
+    --query 'AutoScalingGroups[0].MaxSize' --output text
+}
 
 # Read the ASG's live LaunchTemplate.Version. CDK auto-names the ASG, so resolve
 # it from state by type. The physical id IS the ASG name.
@@ -244,7 +260,7 @@ enabled_metrics() {
 # `cdkd drift --json` for this stack into ${DRIFT_JSON}, refusing a report that
 # would make the assertions below vacuous (no parseable JSON, no stack). The
 # exit status is not the assertion: drift exits 1 on ANY drifted resource, and
-# a "drift unknown" resource exits 0.
+# a "drift unknown" resource exits 2 (go-to-k/cdkd#6696).
 run_drift_json() { # $1 = label
   node "${LOCAL_DIST}" drift "${STACK}" --state-bucket "${STATE_BUCKET}" \
     --region "${REGION}" --json >"${DRIFT_JSON}" 2>"${DRIFT_ERR}" || true
@@ -359,11 +375,22 @@ if [ "$(printf '%s' "${ASG_AZ_IDS}" | tr ',' '\n' | grep -c .)" != "2" ]; then
 fi
 echo "    resolved ASG zone ids: ${ASG_AZ_IDS}"
 
+# Issue #6437 leg: raise MaxSize out of band (a scheduled action's job; desired
+# stays 0, so no instance launches). The template keeps MaxSize 0 and declares
+# UpdatePolicy.AutoScalingScheduledAction.IgnoreUnmodifiedGroupSizeProperties.
+aws autoscaling update-auto-scaling-group --auto-scaling-group-name "${ASG_NAME}" \
+  --max-size 1 --region "${REGION}"
+if [ "$(asg_max_size "${ASG_NAME}")" != "1" ]; then
+  echo "FAIL: could not raise the ASG's MaxSize to 1 out of band (issue #6437 leg)" >&2
+  exit 1
+fi
+
 # --- Phase 2: UPDATE (change only instanceType -> LT v2) --------------
-echo "==> Phase 2: UPDATE (instanceType t3.micro -> t3.small; LT v1 -> v2)"
+echo "==> Phase 2: UPDATE (instanceType t3.micro -> t3.small; LT v1 -> v2) with --update-policy"
 CDKD_TEST_UPDATE=true node "${LOCAL_DIST}" deploy "${STACK}" \
   --state-bucket "${STATE_BUCKET}" \
   --region "${REGION}" \
+  --update-policy \
   --yes
 
 LT_V2=$(lt_latest_version)
@@ -388,6 +415,14 @@ echo "    OK: ASG LaunchTemplate.Version == 2 in the SAME deploy (issue #985 fix
 # The four non-default properties are still templated in Phase 2 — they must
 # pass through unchanged (kept fields are never spuriously reset).
 assert_nondefault_props "Phase 2 (props kept)" "${ASG_NAME}"
+# Issue #6437: under --update-policy the group update sent no unchanged size,
+# so the out-of-band MaxSize survives.
+MAX_2=$(asg_max_size "${ASG_NAME}")
+if [ "${MAX_2}" != "1" ]; then
+  echo "FAIL: Phase 2: MaxSize is '${MAX_2}', expected the out-of-band 1 kept (--update-policy, IgnoreUnmodifiedGroupSizeProperties, issue #6437)" >&2
+  exit 1
+fi
+echo "    OK: Phase 2: MaxSize 1 kept under --update-policy (issue #6437)"
 assert_2762_props_live "Phase 2 (props kept)"
 
 # --- Phase 3: REMOVAL (drop the four ASG props) ------
@@ -448,6 +483,14 @@ if [ "${ENABLED_METRICS_R}" != "GroupDesiredCapacity GroupMinSize" ]; then
   exit 1
 fi
 echo "    OK: Phase 3: EnabledMetrics == GroupDesiredCapacity GroupMinSize (issue #4013)"
+# Issue #6437: Phase 3 passes no --update-policy (the default skips the
+# policy), so the update re-sends the template's MaxSize 0.
+MAX_3=$(asg_max_size "${ASG_NAME}")
+if [ "${MAX_3}" != "0" ]; then
+  echo "FAIL: Phase 3: MaxSize is '${MAX_3}', expected the template's 0 re-sent (UpdatePolicy skipped by default, issue #6437)" >&2
+  exit 1
+fi
+echo "    OK: Phase 3: MaxSize reset to 0 without --update-policy (issue #6437)"
 
 # Issue #2762 (real CloudFormation A/B): a removed PlacementGroup is cleared
 # (CloudFormation sends PlacementGroup ""), a removed InstanceLifecyclePolicy is
@@ -540,8 +583,15 @@ if [ "${OOB_CHANGES}" = "0" ]; then
   exit 1
 fi
 echo "    OK: Phase 3: cdkd drift reports the out-of-band MetricsCollection change"
-if ! node "${LOCAL_DIST}" drift "${STACK}" --revert -y --state-bucket "${STATE_BUCKET}" \
-  --region "${REGION}" 2>"${DRIFT_ERR}"; then
+REVERT_DIR="$(mktemp -d)"
+revert_identity_snapshot "${REVERT_DIR}/revert-ids-1-before" "${STACK}" Asg || exit 1
+REVERT_RC=0
+node "${LOCAL_DIST}" drift "${STACK}" --revert -y --state-bucket "${STATE_BUCKET}" \
+  --region "${REGION}" >"${REVERT_DIR}/revert-1.log" 2>"${DRIFT_ERR}" || REVERT_RC=$?
+cat "${DRIFT_ERR}" >>"${REVERT_DIR}/revert-1.log"
+cat "${REVERT_DIR}/revert-1.log"
+revert_identity_verify "${REVERT_DIR}/revert-ids-1-before" "${REVERT_DIR}/revert-ids-1-after" 1 "${REVERT_DIR}/revert-1.log" ignore=ReplaceUnhealthy || exit 1
+if [ "${REVERT_RC}" -ne 0 ]; then
   echo "FAIL: Phase 3: cdkd drift --revert failed:" >&2
   tail -30 "${DRIFT_ERR}" >&2
   exit 1

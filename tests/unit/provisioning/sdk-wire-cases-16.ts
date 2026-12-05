@@ -49,6 +49,7 @@ const POLICY = (sid: string): Record<string, unknown> => ({
 function armTable(_physicalId: string, bag: Bag): void {
   const kinesis = bag['KinesisStreamSpecification'] as Record<string, unknown> | undefined;
   const destinations = new Map<string, unknown>();
+  const insightsApplied = new Map<string, string>();
   if (kinesis?.['StreamArn']) {
     destinations.set(String(kinesis['StreamArn']), kinesis['ApproximateCreationDateTimePrecision']);
   }
@@ -116,8 +117,18 @@ function armTable(_physicalId: string, bag: Bag): void {
         },
       },
     }),
-    DescribeContributorInsightsCommand: () => ({
-      ContributorInsightsStatus: insights?.['Enabled'] === true ? 'ENABLED' : 'DISABLED',
+    UpdateContributorInsightsCommand: (input) => {
+      // The wait after each write reads the status that write left (#7132).
+      insightsApplied.set(
+        String(input['IndexName'] ?? ''),
+        input['ContributorInsightsAction'] === 'ENABLE' ? 'ENABLED' : 'DISABLED'
+      );
+      return {};
+    },
+    DescribeContributorInsightsCommand: (input) => ({
+      ContributorInsightsStatus:
+        insightsApplied.get(String(input['IndexName'] ?? '')) ??
+        (insights?.['Enabled'] === true ? 'ENABLED' : 'DISABLED'),
     }),
     GetResourcePolicyCommand: () =>
       policy ? { Policy: JSON.stringify(policy['PolicyDocument']) } : {},
@@ -244,6 +255,7 @@ const ON_DEMAND_BAG: Bag = {
 const S = TABLE_SRC;
 
 /** `<direction>:<path>` -> `value` for each direction. */
+const UPDATE_ADD_REMOVE_SSE = ['update-add', 'update-remove'];
 const each = <T>(directions: string[], path: string, value: T): Record<string, T> =>
   Object.fromEntries(directions.map((d) => [`${d}:${path}`, value]));
 const UPDATE = ['update-add', 'update-remove'];
@@ -405,18 +417,21 @@ const TABLE_CASE: TypeCase = {
         ...attributeDefinitionsSilent(PROVISIONED_BAG),
         ...PROVISIONED_SHAPE.silent,
         'create:TimeToLiveSpecification.Enabled': `Enabled is required by the CloudFormation schema; an absent one reads as true (dynamodb-ttl.ts:30-36), so the reduced create sends the same enable`,
-        'update-remove:TimeToLiveSpecification.AttributeName': `a TTL declared enabled with no AttributeName has nothing UpdateTimeToLive can name, so planTimeToLive sends no call whatever prev holds (dynamodb-ttl.ts:72-76); CFn unmeasured`,
+        ...each(UPDATE_ADD_REMOVE_SSE, 'SSESpecification.SSEType', `beside the declared key an absent SSEType is KMS, so adding or dropping it asks for the same encryption and sends nothing, as CloudFormation keeps KMS (measured, go-to-k/cdkd#7744)`),
         'update-remove:WarmThroughput': WARM_KEPT,
         'update-remove:GlobalSecondaryIndexes.0.WarmThroughput': WARM_KEPT,
         'update-remove:GlobalSecondaryIndexes.0.WarmThroughput.ReadUnitsPerSecond': WARM_KEPT,
         'update-remove:GlobalSecondaryIndexes.0.WarmThroughput.WriteUnitsPerSecond': WARM_KEPT,
         'update-remove:GlobalSecondaryIndexes.0.ProvisionedThroughput': `an index of a PROVISIONED table must carry ProvisionedThroughput, and UpdateTable has no unset for it, so a removed one sends no index update (applyGsiUpdates); CFn unmeasured`,
-        'update-remove:KinesisStreamSpecification.ApproximateCreationDateTimePrecision': `a removed precision leaves the live one as it is, which is what CloudFormation does (measured us-east-1 2026-10-27, ${S}:5185-5198)`,
       },
       expectedRemovalThrows: {
         ...REQUIRED_ON_CREATE,
         ...PROVISIONED_SHAPE.throws,
         ...TAG_THROWS(['create', 'update-add', 'update-remove'], 2),
+        ...each(['create', 'update-remove'], 'TimeToLiveSpecification.AttributeName', {
+          why: 'TTL enabled with no AttributeName is refused before any call, as CloudFormation fails it on a create and an update (measured, go-to-k/cdkd#7743)',
+          says: /enables TimeToLive without an AttributeName/,
+        }),
         ...each(['create', 'update-remove'], 'StreamSpecification.ResourcePolicy.PolicyDocument', {
           why: 'a StreamSpecification.ResourcePolicy without its PolicyDocument is refused before any call (dynamodb-stream-members.ts:85-90)',
           says: /PolicyDocument is required when StreamSpecification\.ResourcePolicy is declared/,

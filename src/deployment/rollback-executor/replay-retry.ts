@@ -21,6 +21,11 @@ import {
   markSameGenerationBag,
 } from '../secret-redaction.js';
 import { withRetry } from '../retry.js';
+import { isRetryableTransientError } from '../retryable-errors.js';
+import { runDeleteAttempt } from '../../provisioning/providers/deletion-protection-compensation.js';
+import { replaysAmbiguousCreate } from '../idempotent-create.js';
+import { MAX_CAUSE_CHAIN_DEPTH } from '../retryable-errors/marks.js';
+import { safeMsg } from '../../utils/display-safe.js';
 import { withoutUnsettledProperties } from '../../state/unsettled-properties.js';
 import {
   addedByFailedUpdateWarning,
@@ -28,7 +33,9 @@ import {
   splitUnhandledRemovals,
 } from '../unsettled-convergence.js';
 import { type RollbackExecutorContext } from './types.js';
+import { keepRecordedIdentity } from '../recorded-identity-attributes.js';
 import { safe } from './messages.js';
+import { withoutVersionAttestation } from '../reference-provenance-record.js';
 
 /**
  * Retry schedule for a re-create that must wait out a name-release delay:
@@ -49,7 +56,7 @@ export async function updateWithRollbackRetry(
   logger: RollbackExecutorContext['logger'],
   isInterrupted: (() => boolean) | undefined,
   secrets: RecordedSecretValues,
-  /** The op's masker ({@link createOpMasker}) for the retry lines. */
+  /** The op's masker (`createOpMasker`) for the retry lines. */
   mask: MaskerFn
 ): Promise<ResourceUpdateResult | undefined> {
   // Issue #1160, for BOTH revert arms: each hands over two state records, so
@@ -113,26 +120,141 @@ export async function updateWithRollbackRetry(
       await withCurrentResourceSecrets(secrets, () => provider.update(...revertArgs))
     );
   }
+  const maskedLogger = createMaskedRetryLogger(logger, mask);
+  // A LABEL to `withRetry` -- it names the operation in the retry / give-up
+  // lines and is used for nothing else -- so it takes the replay's rendering (`safe`)
+  // (issue #3092): `retry.ts` sanitizes its label too, but a label is not
+  // always an identifier there, so the boundary quoting and the cap are
+  // decided here, where the value is known to be a journal field.
+  // `createWithRollbackRetry` does the same for its two loops.
+  const shownId = safe(logicalId);
+  const interrupt = (message: string) =>
+    isInterrupted && { isInterrupted, onInterrupted: () => new Error(message) };
+  // go-to-k/cdkd#6843: the OUTER loop waits out a resource still settling from
+  // the forward update this revert undoes ({@link isUnsettledUpdateFailure});
+  // the INNER one passes no knobs, keeping the default transient schedule (a
+  // caller-supplied classifier replaces it, see `createWithRollbackRetry`).
+  let unsettledFailures = 0;
+  const resendDeadline = Date.now() + UNSETTLED_REVERT_RESEND_WINDOW_MS;
   const result = await withRetry(
-    // INSIDE the retry arrow, so the store is bound per ATTEMPT, exactly as the
-    // deploy engine binds its own provider calls.
-    () => withCurrentResourceSecrets(secrets, () => provider.update(...revertArgs)),
-    // A LABEL to `withRetry` -- it names the operation in the retry / give-up
-    // lines and is used for nothing else -- so it takes the replay's rendering (`safe`)
-    // (issue #3092): `retry.ts` sanitizes its label too, but a label is not
-    // always an identifier there, so the boundary quoting and the cap are
-    // decided here, where the value is known to be a journal field.
-    // `createWithRollbackRetry` does the same for its two loops.
-    safe(logicalId),
+    () =>
+      withRetry(
+        // INSIDE the retry arrow, so the store is bound per ATTEMPT, exactly as the
+        // deploy engine binds its own provider calls.
+        () => withCurrentResourceSecrets(secrets, () => provider.update(...revertArgs)),
+        shownId,
+        {
+          logger: maskedLogger,
+          ...interrupt('Rollback interrupted while retrying a resource update'),
+        }
+      ),
+    shownId,
     {
-      logger: createMaskedRetryLogger(logger, mask),
-      ...(isInterrupted && {
-        isInterrupted,
-        onInterrupted: () => new Error('Rollback interrupted while retrying a resource update'),
-      }),
+      ...UNSETTLED_REVERT_RETRY_SCHEDULE,
+      logger: maskedLogger,
+      ...interrupt('Rollback interrupted while waiting for a resource to settle'),
+      isRetryable: (_text, error) => {
+        const code = unsettledUpdateErrorCode(error);
+        if (code === undefined) return false;
+        // A type whose own Cloud Control wait runs long (up to 60 min) cannot
+        // multiply it: no re-send is scheduled past the window.
+        if (Date.now() >= resendDeadline) return false;
+        // Said at the default level: each wait can run minutes. Counted so the
+        // failure `withRetry` then gives up on announces no wait.
+        if (++unsettledFailures <= UNSETTLED_REVERT_RETRY_SCHEDULE.maxRetries) {
+          logger.info(
+            safeMsg`  Rollback: ${shownId} has not settled from the update being reverted ` +
+              safeMsg`(Cloud Control ${code}); re-sending the revert after a wait`
+          );
+        }
+        return true;
+      },
     }
   );
   return recorded(result);
+}
+
+/**
+ * The Cloud Control handler `ErrorCode`s an UPDATE fails with when the
+ * resource is still busy with an earlier operation (go-to-k/cdkd#6843): the
+ * handler waited for it to settle and gave up (`NotStabilized`, "Exceeded
+ * attempts to wait") or the service refused a concurrent change
+ * (`ResourceConflict`, "There is an operation running on the namespace").
+ * Measured on `AWS::RedshiftServerless::Namespace`, whose password change
+ * keeps it `MODIFYING` for minutes: the revert sent right after the forward
+ * update sent no `UpdateNamespace` (CloudTrail).
+ *
+ * CloudFormation parity gives way here, on the rollback path only: CFn's own
+ * rollback of the same update fails the same way (`UPDATE_ROLLBACK_FAILED`,
+ * `NotStabilized`, measured) and needs a manual `continue-update-rollback`,
+ * which then succeeds. Re-sending costs a deploy nothing and turns that manual
+ * step into the automatic rollback the user asked for.
+ */
+const UNSETTLED_UPDATE_CC_ERROR_CODES: ReadonlySet<string> = new Set([
+  'NotStabilized',
+  'ResourceConflict',
+]);
+
+/**
+ * The outer revert loop's schedule: 30 s, then 60 s, between up to
+ * {@link UNSETTLED_REVERT_RETRY_SCHEDULE.maxRetries} re-sends. A
+ * `NotStabilized` attempt itself spends the handler's own wait (about 5 min,
+ * measured), so the budget covers a resource that stays busy for well over
+ * the measured settle time and then surfaces the last error unchanged.
+ */
+const UNSETTLED_REVERT_RETRY_SCHEDULE = {
+  maxRetries: 4,
+  initialDelayMs: 30_000,
+  maxDelayMs: 60_000,
+} as const;
+
+/**
+ * No re-send is scheduled once this long has passed since the revert's first
+ * attempt. `NotStabilized` also reports a revert that itself never settles,
+ * and a slow type's Cloud Control wait is up to 60 min
+ * (`slow-cc-operation-timeouts.ts`), so the count alone would let four
+ * re-sends stretch one revert to hours; the window caps the added time at
+ * itself plus one wait (at most 60 s) and one attempt.
+ */
+const UNSETTLED_REVERT_RESEND_WINDOW_MS = 15 * 60_000;
+
+/**
+ * Whether a rollback revert failed only because the resource had not settled
+ * from an earlier operation: a Cloud Control UPDATE whose handler reported one
+ * of {@link UNSETTLED_UPDATE_CC_ERROR_CODES}. Re-sending is safe — an UPDATE
+ * replay applies the same patch (`.claude/rules/cloud-control-wait.md`) — and
+ * only this loop retries it, so the deploy path's classification is unchanged.
+ * A cdkd refusal (`markNonRetryable`) is never retried (`withRetry` reads the
+ * mark before any classifier); an abandoned wait
+ * (`CloudControlWaitAbandonedError`) carries no handler code and is not either.
+ */
+export function isUnsettledUpdateFailure(error: unknown): boolean {
+  return unsettledUpdateErrorCode(error) !== undefined;
+}
+
+/** The matched handler code of {@link isUnsettledUpdateFailure}, or `undefined`. */
+function unsettledUpdateErrorCode(error: unknown): string | undefined {
+  try {
+    let current: unknown = error;
+    for (
+      let depth = 0;
+      depth < MAX_CAUSE_CHAIN_DEPTH && typeof current === 'object' && current !== null;
+      depth++
+    ) {
+      const link = current as { ccErrorCode?: unknown; ccOperation?: unknown; cause?: unknown };
+      if (
+        link.ccOperation === 'UPDATE' &&
+        typeof link.ccErrorCode === 'string' &&
+        UNSETTLED_UPDATE_CC_ERROR_CODES.has(link.ccErrorCode)
+      ) {
+        return link.ccErrorCode;
+      }
+      current = link.cause;
+    }
+  } catch {
+    // Unreadable chain: not a known unsettled failure.
+  }
+  return undefined;
 }
 
 /**
@@ -163,10 +285,10 @@ export async function updateWithRollbackRetry(
  *
  *  - Arm 2 (post-delete-new-first) matches the delete-then-re-create sites,
  *    `deploy-engine/replacement.ts`'s `--replace` delete-first fallback and
- *    `deploy-engine/update-replace.ts`'s named replacement, which nest `this.withRetry(...)` INSIDE an outer
+ *    `deploy-engine/update-replace/recreate.ts`'s named replacement, which nest `this.withRetry(...)` INSIDE an outer
  *    `isRecreateRetryableError` retry. Same two loops as here.
  *  - Arm 1 (create-first) has NO such twin. Its deploy-engine analogue is the
- *    property-driven create-first in `updateByReplacement` (`deploy-engine/update-replace.ts`), which calls
+ *    property-driven create-first in `updateByReplacement` (`deploy-engine/update-replace/create-first.ts`), which calls
  *    `this.withRetry(...)` on its OWN — one default-schedule loop, no outer
  *    custom-classifier loop at all — and whose catch then reads
  *    `isNameCollisionErrorFrom` to reach the delete-first fallback. Arm 1 is that
@@ -224,7 +346,7 @@ export async function createWithRollbackRetry(
   logicalId: string,
   logger: RollbackExecutorContext['logger'],
   isInterrupted: (() => boolean) | undefined,
-  /** The op's masker ({@link createOpMasker}) for the retry lines. */
+  /** The op's masker (`createOpMasker`) for the retry lines. */
   mask: MaskerFn,
   outer: {
     /**
@@ -236,6 +358,12 @@ export async function createWithRollbackRetry(
      */
     isRetryable: (classificationText: string, error: unknown) => boolean;
     interruptedMessage: string;
+    /**
+     * go-to-k/cdkd#7141: the type `create` makes. A type in the provider's
+     * `idempotentCreateTypes` lets the INNER loop replay an ambiguous socket
+     * error; the outer classifier is the caller's.
+     */
+    resourceType: string;
   }
 ): Promise<ResourceCreateResult> {
   if (provider.disableOuterRetry) {
@@ -256,6 +384,9 @@ export async function createWithRollbackRetry(
     () =>
       withRetry(create, shownId, {
         logger: maskedLogger,
+        ...(replaysAmbiguousCreate(provider, outer.resourceType) && {
+          replayAmbiguousSocketError: true,
+        }),
         ...(isInterrupted && {
           isInterrupted,
           onInterrupted: () =>
@@ -276,6 +407,85 @@ export async function createWithRollbackRetry(
 }
 
 /**
+ * The deploy delete's retry budget (`deploy-engine/delete.ts`: 3 retries from
+ * 5 s, capped at `withRetry`'s default 8 s), for every replay delete
+ * (go-to-k/cdkd#7532).
+ */
+const ROLLBACK_DELETE_RETRY_SCHEDULE = { maxRetries: 3, initialDelayMs: 5_000 } as const;
+
+/**
+ * The classes `cdkd destroy`'s delete loop re-enters (`destroy-runner/delete-resource.ts`):
+ * the shared transient table (in-use / `DependencyViolation`, throttles,
+ * transient 5xx), plus the `Too Many Requests` text a wrap keeps when the 429
+ * status is lost. A cdkd refusal (`markNonRetryable`) never reaches this:
+ * `withRetry` reads the mark first. Destroy's set rather than the deploy's
+ * default classifier because a protection flip's compensation
+ * (`isTerminalDeleteFailure`) predicts re-entry with exactly this predicate,
+ * and the two must agree on which failures come back.
+ */
+function isRetryableRollbackDeleteError(classificationText: string, error: unknown): boolean {
+  return (
+    isRetryableTransientError(error, classificationText) ||
+    classificationText.includes('Too Many Requests')
+  );
+}
+
+/**
+ * Every rollback replay DELETE, retried as the deploy's delete and `cdkd
+ * destroy` retry theirs (go-to-k/cdkd#7532). A producer whose consumer the
+ * replay deleted just before refuses while that consumer is still DELETING
+ * (`ResourceInUse` / `DependencyViolation`), a refusal that clears on its own;
+ * single-shot, the rollback reported it failed and left the producer behind.
+ *
+ * `attempt` is the whole provider call, its printing scope included
+ * (`withReplayDeletePrinting`), so each attempt binds it afresh. Everything
+ * before the call — a final snapshot's preparation, the holder checks — stays
+ * outside, run once. A resolved outcome (a `skipped` one included) is
+ * returned as-is: only a thrown failure is retried.
+ *
+ * - `disableOuterRetry`: one call, as in `DeployEngine.withRetry`.
+ * - `removeProtection` (`cdkd rollback --remove-protection`): each attempt runs
+ *   in `runDeleteAttempt`, its last one marked final, so a protection flip's
+ *   compensation puts the guard back exactly when no re-entry follows — the
+ *   shape of destroy's loop. Its waits are not interruptible, as destroy's are
+ *   not: an interrupt between two attempts would end the delete after a
+ *   non-final failure, which the compensation read as "a re-entry is coming".
+ */
+export async function deleteWithRollbackRetry<T>(
+  provider: Pick<ResourceProvider, 'disableOuterRetry'>,
+  attempt: () => Promise<T>,
+  logicalId: string,
+  scope: {
+    logger: RollbackExecutorContext['logger'];
+    isInterrupted: (() => boolean) | undefined;
+    /** The op's masker (`createOpMasker`) for the retry lines. */
+    mask: MaskerFn;
+    /** The delete runs with `DeleteContext.removeProtection`. */
+    removeProtection?: boolean;
+  }
+): Promise<T> {
+  const removeProtection = scope.removeProtection === true;
+  if (provider.disableOuterRetry) {
+    return removeProtection ? await runDeleteAttempt(true, attempt) : await attempt();
+  }
+  let attempts = 0;
+  const run = removeProtection
+    ? () => runDeleteAttempt(attempts++ >= ROLLBACK_DELETE_RETRY_SCHEDULE.maxRetries, attempt)
+    : attempt;
+  const { isInterrupted } = scope;
+  return await withRetry(run, safe(logicalId), {
+    ...ROLLBACK_DELETE_RETRY_SCHEDULE,
+    logger: createMaskedRetryLogger(scope.logger, scope.mask),
+    isRetryable: isRetryableRollbackDeleteError,
+    ...(!removeProtection &&
+      isInterrupted && {
+        isInterrupted,
+        onInterrupted: () => new Error('Rollback interrupted while retrying a resource delete'),
+      }),
+  });
+}
+
+/**
  * The state record to store after a rollback UPDATE arm (issue #1644).
  *
  * The bag handed to `update()` on both arms IS `restored.properties`, so a
@@ -293,8 +503,7 @@ export async function createWithRollbackRetry(
  *   unless the update replaced under a CHANGED physical id, where they describe
  *   the resource it removed and are dropped (the deploy engine's update path
  *   likewise carries old attributes only for a resource that was not
- *   replaced). A `wasReplaced` answer under the SAME id keeps them: the S3
- *   bucket provider answers that way having replaced nothing;
+ *   replaced). A `wasReplaced` answer under the SAME id keeps them;
  * - `wasReplaced: true`: the returned set REPLACES them, as on the deploy
  *   engine's update path — they describe a resource the update removed, so a
  *   key the new set lacks must not survive from it;
@@ -316,18 +525,41 @@ export async function createWithRollbackRetry(
  *
  * Except `unsettledProperties` (go-to-k/cdkd#5380), which every caller's
  * successful `update()` settles: AWS now holds the bag the record describes,
- * so the record carries none.
+ * so the record carries none; and `noEchoValueMacs` (go-to-k/cdkd#6146),
+ * dropped by {@link withoutNoEchoValueMacs}.
  */
 export function recordAfterRollbackUpdate(
   restored: ResourceState,
-  result: ResourceUpdateResult | undefined
+  result: ResourceUpdateResult | undefined,
+  /** go-to-k/cdkd#6655: told when the update answered another identity id than the recorded one (kept). */
+  onDiffering?: (attribute: string) => void
 ): ResourceState {
-  return withoutUnsettledProperties(recordAfterRollbackUpdateUnsettled(restored, result));
+  // go-to-k/cdkd#6824: a restore whose pin is unreadable sends the current
+  // secret version, and a journal an older binary wrote may carry the send
+  // attestation: the restored record never vouches for a sent version.
+  return withoutVersionAttestation(
+    withoutNoEchoValueMacs(
+      withoutUnsettledProperties(recordAfterRollbackUpdateUnsettled(restored, result, onDiffering))
+    )
+  );
+}
+
+/**
+ * go-to-k/cdkd#6146: a revert sends AWS's value at a `NoEcho` position (or
+ * the record's), never the value the restored record's `noEchoValueMacs`
+ * describe, so they are dropped: the next deploy finds no MAC and re-sends
+ * once rather than trusting a MAC of a value AWS may no longer hold.
+ */
+function withoutNoEchoValueMacs(record: ResourceState): ResourceState {
+  if (record.noEchoValueMacs === undefined) return record;
+  const { noEchoValueMacs: _dropped, ...rest } = record;
+  return rest as ResourceState;
 }
 
 function recordAfterRollbackUpdateUnsettled(
   restored: ResourceState,
-  result: ResourceUpdateResult | undefined
+  result: ResourceUpdateResult | undefined,
+  onDiffering?: (attribute: string) => void
 ): ResourceState {
   // The optional `result` mirrors the same tolerance `drift.ts`'s capture
   // applies — a provider that resolves `undefined` must not crash a recovery
@@ -356,7 +588,18 @@ function recordAfterRollbackUpdateUnsettled(
       properties: copyClaimingProviderBag(result.effectiveProperties),
     }),
     ...(returned !== undefined && {
-      attributes: result.wasReplaced ? { ...returned } : { ...restored.attributes, ...returned },
+      // go-to-k/cdkd#6655: an in-place revert keeps the recorded identity id.
+      attributes: result.wasReplaced
+        ? { ...returned }
+        : keepRecordedIdentity(
+            restored.resourceType,
+            restored.attributes,
+            {
+              ...restored.attributes,
+              ...returned,
+            },
+            onDiffering
+          ),
     }),
   };
 }
@@ -417,4 +660,47 @@ export function recordedPropertiesAfterReplayCreate(
 function copyClaimingProviderBag(properties: Record<string, unknown>): Record<string, unknown> {
   const copy = markLeafCertifiedBag({ ...properties });
   return isSameGenerationBag(properties) ? markSameGenerationBag(copy) : copy;
+}
+
+/**
+ * go-to-k/cdkd#7632: {@link createWithRollbackRetry}'s INNER loop alone, around
+ * a replay re-create's read-side pre-flight (`refuseCreateAfterReads`), before
+ * the new resource is deleted: a throttle or a 5xx on one of its reads retries
+ * as the create's would. The outer collision loop waits for a name the delete
+ * released, which nothing has deleted yet. Single-shot for a provider that
+ * opts out of the outer retry, as the create is.
+ */
+export async function preflightWithRollbackRetry(
+  provider: ResourceProvider,
+  preflight: () => Promise<void>,
+  logicalId: string,
+  logger: RollbackExecutorContext['logger'],
+  isInterrupted: (() => boolean) | undefined,
+  /** The op's masker (`createOpMasker`) for the retry lines. */
+  mask: MaskerFn
+): Promise<void> {
+  if (provider.disableOuterRetry) return await preflight();
+  await withRetry(preflight, safe(logicalId), {
+    logger: createMaskedRetryLogger(logger, mask),
+    ...(isInterrupted && {
+      isInterrupted,
+      onInterrupted: () =>
+        new Error("Rollback interrupted while retrying the replay re-create's pre-flight"),
+    }),
+  });
+}
+
+/**
+ * go-to-k/cdkd#7726: the record a force-revert writes. The revert updated
+ * `current.physicalId` in place, so that is the id it records, never the
+ * journaled `previousState`'s when the two differ: once a rollback re-created
+ * the copy that op deleted, `prev.physicalId` names a resource AWS no longer
+ * holds, and recording it leaves the live copy named by nothing.
+ */
+export function restoredOnUpdatedId(prev: ResourceState, current: ResourceState): ResourceState {
+  // The attributes too: the old copy's (an ARN on its deleted id) describe
+  // nothing AWS holds; the updated copy's are what the revert left.
+  return prev.physicalId === current.physicalId
+    ? prev
+    : { ...prev, physicalId: current.physicalId, attributes: current.attributes ?? {} };
 }

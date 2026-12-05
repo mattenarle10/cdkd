@@ -27,7 +27,6 @@ const fresh = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
 // EFSProvider
 // =============================================================================
 
-const EFS_SRC = 'efs-provider.ts';
 const FS_ID = 'fs-12345678';
 const MT_ID = 'fsmt-12345678';
 const AP_ID = 'fsap-12345678';
@@ -39,14 +38,27 @@ const TAGS = [
 
 /**
  * The reads every EFS wait polls, answered settled so the first poll returns
- * (`waitForFileSystemAvailable`, `waitForMountTargetAvailable`).
+ * (`waitForFileSystemAvailable`, `waitForMountTargetAvailable`, and the
+ * go-to-k/cdkd#7132 `waitForAccessPointAvailable` / `waitForBackupPolicySettled`:
+ * an access point reads `available`, and a backup policy reads the status the
+ * last `PutBackupPolicy` sent, which that call answers as already reached).
  * `CreateFileSystem` answers a `CreationTime` of now: `sendCreateFileSystem`
  * refuses a file system created before its first send as one it did not make,
  * and the schema-generated answer is the epoch.
  */
-const armEfs = (): void =>
+const armEfs = (): void => {
+  let backupStatus: unknown;
+  const putBackupPolicy = (input: Record<string, unknown>): Record<string, unknown> => {
+    backupStatus = (input['BackupPolicy'] as { Status?: unknown } | undefined)?.Status;
+    return { BackupPolicy: { Status: backupStatus } };
+  };
   setOutputOverrides({
     CreateFileSystemCommand: () => ({ CreationTime: new Date() }),
+    PutBackupPolicyCommand: putBackupPolicy,
+    DescribeBackupPolicyCommand: () => ({ BackupPolicy: { Status: backupStatus } }),
+    DescribeAccessPointsCommand: (input) => ({
+      AccessPoints: [{ AccessPointId: input['AccessPointId'], LifeCycleState: 'available' }],
+    }),
     DescribeFileSystemsCommand: (input) => ({
       FileSystems: [{ FileSystemId: input['FileSystemId'], LifeCycleState: 'available' }],
     }),
@@ -54,6 +66,7 @@ const armEfs = (): void =>
       MountTargets: [{ MountTargetId: input['MountTargetId'], LifeCycleState: 'available' }],
     }),
   });
+};
 
 /**
  * A Key- or Value-less desired tag entry is refused on update before any call
@@ -61,7 +74,7 @@ const armEfs = (): void =>
  * so its create probes reach the wire.
  */
 const efsTagsRefused = (top: string): Throw => ({
-  why: `an ${top} entry without its Key or Value is refused before any call (${EFS_SRC}, refuseMalformedDesiredTags)`,
+  why: `an ${top} entry without its Key or Value is refused before any call (efs/file-system.ts and efs/access-point.ts, refuseMalformedDesiredTags)`,
   says: new RegExp(`desired ${top} of AWS::EFS::\\w+ L is not a list of tags`),
 });
 
@@ -149,8 +162,8 @@ const FILE_SYSTEM_CASE: TypeCase = {
         'FileSystemProtection.ReplicationOverwriteProtection': 'ENABLED',
       },
       expectedSilent: {
-        'update-remove:BackupPolicy.Status': `BackupPolicy.Status is required by the CloudFormation schema (nestedRequired), so no template drops it; a Status-less block is skipped before any call (${EFS_SRC}, applyBackupPolicy)`,
-        'update-remove:FileSystemProtection.ReplicationOverwriteProtection': `CloudFormation refuses an emptied FileSystemProtection block (the update fails, live CFn A/B, go-to-k/cdkd#1160), so there is no reset to send; the apply helper skips it before any call (${EFS_SRC}, applyFileSystemProtection)`,
+        'update-remove:BackupPolicy.Status': `BackupPolicy.Status is required by the CloudFormation schema (nestedRequired), so no template drops it; a Status-less block is skipped before any call (efs/file-system.ts, applyBackupPolicy)`,
+        'update-remove:FileSystemProtection.ReplicationOverwriteProtection': `CloudFormation refuses an emptied FileSystemProtection block (the update fails, live CFn A/B, go-to-k/cdkd#1160), so there is no reset to send; the apply helper skips it before any call (efs/file-system.ts, applyFileSystemProtection)`,
         'update-remove:ThroughputMode': `CFn parity: CloudFormation RETAINS a provisioned mode when only ThroughputMode is removed and ProvisionedThroughputInMibps stays (live CFn A/B, go-to-k/cdkd#5464), so nothing is sent`,
       },
       // The file system checks its desired tags only when they changed, so
@@ -158,7 +171,7 @@ const FILE_SYSTEM_CASE: TypeCase = {
       expectedRemovalThrows: {
         ...efsTagThrows('FileSystemTags', ['update-remove']),
         'update-remove:ProvisionedThroughputInMibps': {
-          why: `CloudFormation rejects ThroughputMode: provisioned without ProvisionedThroughputInMibps (live CFn A/B, go-to-k/cdkd#5547: the update fails and rolls back), so it is refused before any call (${EFS_SRC}, updateFileSystem)`,
+          why: `CloudFormation rejects ThroughputMode: provisioned without ProvisionedThroughputInMibps (live CFn A/B, go-to-k/cdkd#5547: the update fails and rolls back), so it is refused before any call (efs/file-system.ts, updateFileSystem)`,
           says: /Throughput value must be specified for provisioned throughput mode/,
         },
       },
@@ -186,7 +199,7 @@ const MOUNT_TARGET_BAG: Bag = {
 };
 
 const MT_REQUIRED = (member: string): Throw => ({
-  why: `${member} is required: create() refuses a mount target without it before any call (${EFS_SRC}, createMountTarget)`,
+  why: `${member} is required: create() refuses a mount target without it before any call (efs/mount-target.ts, createMountTarget)`,
   says: new RegExp(`${member} is required for EFS MountTarget`),
 });
 
@@ -198,7 +211,7 @@ const MOUNT_TARGET_CASE: TypeCase = {
   arm: armEfs,
   wholeFromNext: {
     keys: (key) => key === 'SecurityGroups',
-    reason: `update() sends SecurityGroups whole from the desired bag on every update (${EFS_SRC}, updateMountTarget) and never reads prev`,
+    reason: `update() sends SecurityGroups whole from the desired bag on every update (efs/mount-target.ts, updateMountTarget) and never reads prev`,
   },
   exempt: {},
   // ModifyMountTargetSecurityGroups replaces the whole list; no per-key call.
@@ -209,7 +222,7 @@ const MOUNT_TARGET_CASE: TypeCase = {
       bag: fresh(MOUNT_TARGET_BAG),
       variants: { IpAddressType: 'IPV4_ONLY' },
       expectedSilent: {
-        'update-remove:SecurityGroups': `SecurityGroups is required by the CloudFormation schema, so no template drops it; an update with none declared is a no-op (${EFS_SRC}, updateMountTarget)`,
+        'update-remove:SecurityGroups': `SecurityGroups is required by the CloudFormation schema, so no template drops it; an update with none declared is a no-op (efs/mount-target.ts, updateMountTarget)`,
       },
       expectedRemovalThrows: {
         'create:FileSystemId': MT_REQUIRED('FileSystemId'),
@@ -252,7 +265,7 @@ const ACCESS_POINT_CASE: TypeCase = {
       bag: fresh(ACCESS_POINT_BAG),
       expectedRemovalThrows: {
         'create:FileSystemId': {
-          why: `FileSystemId is required: create() refuses an access point without it before any call (${EFS_SRC}, createAccessPoint)`,
+          why: `FileSystemId is required: create() refuses an access point without it before any call (efs/access-point.ts, createAccessPoint)`,
           says: /FileSystemId is required for EFS AccessPoint/,
         },
         // The access point checks its desired tags on every update, so
@@ -267,7 +280,6 @@ const ACCESS_POINT_CASE: TypeCase = {
 // Route53Provider
 // =============================================================================
 
-const R53_SRC = 'route53-provider.ts';
 const ZONE_ID = 'Z0123456789ABCDEFGHIJ';
 const LOG_GROUP_ARN = `arn:aws:logs:us-east-1:${ACCOUNT}:log-group:/aws/route53/example.com`;
 
@@ -352,7 +364,7 @@ const PRIVATE_ZONE_BAG: Bag = {
 
 const NO_ZONE_NAME: Record<string, Throw> = {
   'create:Name': {
-    why: `create() refuses a hosted zone with no Name before any call (${R53_SRC}, createHostedZone)`,
+    why: `create() refuses a hosted zone with no Name before any call (route53/hosted-zone.ts, createHostedZone)`,
     says: /Name is required for hosted zone/,
   },
 };
@@ -363,13 +375,13 @@ const NO_ZONE_NAME: Record<string, Throw> = {
  * possibly unresolved intrinsic (issues #1471 / #1493). The reduced next is
  * that list on both sides, so neither sends a tagging call.
  */
-const LOSSY_TAGS_KEPT = `a HostedZoneTags entry without its Key or Value makes the desired list unusable, and the live tags are left untouched (${R53_SRC}, updateHostedZone; issues #1471 / #1493)`;
+const LOSSY_TAGS_KEPT = `a HostedZoneTags entry without its Key or Value makes the desired list unusable, and the live tags are left untouched (route53/hosted-zone.ts, updateHostedZone; issues #1471 / #1493)`;
 
-const COMMENT_FROM_NEXT = `UpdateHostedZoneComment is sent on every update with the desired Comment ('' when absent; ${R53_SRC}, updateHostedZone), so the removal reaches the wire through next, which update-add observes; prev is never read for it`;
+const COMMENT_FROM_NEXT = `UpdateHostedZoneComment is sent on every update with the desired Comment ('' when absent; route53/hosted-zone.ts, updateHostedZone), so the removal reaches the wire through next, which update-add observes; prev is never read for it`;
 
-const VPC_REGION_REQUIRED = `VPCRegion is required on every VPCs entry by the CloudFormation schema, so no template drops it; an association is keyed by VPCId alone (${R53_SRC}, syncVPCAssociations), and one VPC id names one VPC in one region`;
+const VPC_REGION_REQUIRED = `VPCRegion is required on every VPCs entry by the CloudFormation schema, so no template drops it; an association is keyed by VPCId alone (route53/zone-config.ts, syncVPCAssociations), and one VPC id names one VPC in one region`;
 
-const VPCS_KEPT = `a VPCs removed whole changes nothing, as in CloudFormation, and a warning names it (${R53_SRC}, VPCS_KEPT_ON_REMOVAL_NOTE; issue #1160)`;
+const VPCS_KEPT = `a VPCs removed whole changes nothing, as in CloudFormation, and a warning names it (route53/shared.ts, VPCS_KEPT_ON_REMOVAL_NOTE; issue #1160)`;
 
 const HOSTED_ZONE_CASE: TypeCase = {
   resourceType: 'AWS::Route53::HostedZone',
@@ -378,6 +390,13 @@ const HOSTED_ZONE_CASE: TypeCase = {
   createOnly: createOnlyOf('AWS::Route53::HostedZone'),
   arm: armHostedZone,
   exempt: {},
+  // The live schema lists the block in readOnlyProperties (go-to-k/cdkd#6690),
+  // so no template carries it.
+  nestedExempt: {
+    'HostedZoneFeatures.ChangeHistory': 'read-only (schema readOnlyProperties)',
+    'HostedZoneFeatures.ChangeHistory.RetentionStartsAt': 'read-only (schema readOnlyProperties)',
+    'HostedZoneFeatures.ChangeHistory.Status': 'read-only (schema readOnlyProperties)',
+  },
   // ChangeTagsForResource re-sends every kept tag in AddTags beside the
   // removed key, so no request names the removed key alone.
   targets: [],
@@ -451,12 +470,12 @@ const armRecordSet = (_physicalId: string, bag: Bag): void => {
   });
 };
 
-const NAME_TYPE_REQUIRED = `Name and Type are required by the CloudFormation schema, so no template drops them; update() writes the record from the desired bag alone (${R53_SRC}, updateRecordSet)`;
+const NAME_TYPE_REQUIRED = `Name and Type are required by the CloudFormation schema, so no template drops them; update() writes the record from the desired bag alone (route53/record-set.ts, updateRecordSet)`;
 
 const NO_ZONE_NEEDLE = /Either HostedZoneId or HostedZoneName is required/;
 const NO_ZONE: Record<string, Throw> = {
   'create:HostedZoneId': {
-    why: `create() refuses a record with neither HostedZoneId nor HostedZoneName before any write (${R53_SRC}, createRecordSet)`,
+    why: `create() refuses a record with neither HostedZoneId nor HostedZoneName before any write (route53/record-set.ts, createRecordSet)`,
     says: NO_ZONE_NEEDLE,
   },
 };
@@ -467,7 +486,7 @@ const NO_ZONE: Record<string, Throw> = {
  * hosted-zone-id normalizer throws on it before any request is serialized.
  */
 const ALIAS_ZONE_REQUIRED: Throw = {
-  why: `AliasTarget.HostedZoneId is required by the CloudFormation schema; an absent one reaches the Route 53 client's id normalizer as undefined (${R53_SRC}, buildResourceRecordSet), which throws before any request is sent; the needle is that SDK-internal TypeError, so an SDK update may reword it`,
+  why: `AliasTarget.HostedZoneId is required by the CloudFormation schema; an absent one reaches the Route 53 client's id normalizer as undefined (route53/record-set.ts, buildResourceRecordSet), which throws before any request is sent; the needle is that SDK-internal TypeError, so an SDK update may reword it`,
   says: /Cannot read properties of undefined \(reading 'replace'\)/,
 };
 
@@ -480,7 +499,12 @@ const record = (extra: Bag): Bag => ({
   ...extra,
 });
 
-const RECORD_BAGS: { name: string; bag: Bag; throws?: Record<string, Throw> }[] = [
+const RECORD_BAGS: {
+  name: string;
+  bag: Bag;
+  variants?: Record<string, unknown>;
+  throws?: Record<string, Throw>;
+}[] = [
   {
     name: 'plain',
     bag: record({ TTL: '300', ResourceRecords: ['192.0.2.1', '192.0.2.2'], Comment: 'plain record' }),
@@ -494,9 +518,12 @@ const RECORD_BAGS: { name: string; bag: Bag; throws?: Record<string, Throw> }[] 
       TTL: '60',
       ResourceRecords: ['"v=spf1 -all"'],
     },
+    // The varied zone must stay a name CloudFormation resolves (lower case with
+    // the trailing dot, #6540), or create() refuses it before any write.
+    variants: { HostedZoneName: 'other.example.org.' },
     throws: {
       'create:HostedZoneName': {
-        why: `create() refuses a record with neither HostedZoneId nor HostedZoneName before any write (${R53_SRC}, createRecordSet)`,
+        why: `create() refuses a record with neither HostedZoneId nor HostedZoneName before any write (route53/record-set.ts, createRecordSet)`,
         says: NO_ZONE_NEEDLE,
       },
     },
@@ -599,6 +626,15 @@ const RECORD_BAGS: { name: string; bag: Bag; throws?: Record<string, Throw> }[] 
     }),
   },
   {
+    name: 'az affinity',
+    bag: record({
+      TTL: '60',
+      ResourceRecords: ['192.0.2.1'],
+      SetIdentifier: 'aza-1',
+      AZAffinity: { LocationType: 'AvailabilityZone', LocationId: 'use1-az1' },
+    }),
+  },
+  {
     name: 'multivalue',
     bag: record({
       TTL: '60',
@@ -620,14 +656,15 @@ const RECORD_SET_CASE: TypeCase = {
   // so update() deletes the live old record in the same batch: prev IS read.
   wholeFromNext: {
     keys: (key) => key !== 'SetIdentifier',
-    reason: `update() UPSERTs the record built from the desired bag alone (${R53_SRC}, updateRecordSet), so a removal reaches the wire through next, which update-add observes; prev is read only for the record's identity (Name / Type / SetIdentifier)`,
+    reason: `update() UPSERTs the record built from the desired bag alone (route53/record-set.ts, updateRecordSet), so a removal reaches the wire through next, which update-add observes; prev is read only for the record's identity (Name / Type / SetIdentifier)`,
   },
   exempt: {},
   // UPSERT writes the whole record built from next; no per-key call.
   targets: [],
-  bags: RECORD_BAGS.map(({ name, bag, throws }) => ({
+  bags: RECORD_BAGS.map(({ name, bag, throws, variants }) => ({
     name,
     bag: fresh(bag),
+    ...(variants ? { variants } : {}),
     expectedSilent: Object.fromEntries(
       paths(bag)
         .map((p) => p.join('.'))
@@ -638,10 +675,124 @@ const RECORD_SET_CASE: TypeCase = {
   })),
 };
 
+// --- AWS::Route53::RecordSetGroup -------------------------------------------
+
+/**
+ * Every lookup of a record answers with a live record of the asked-for name,
+ * type and SetIdentifier, so a removed record's DELETE carries it.
+ */
+const armRecordSetGroup = (_physicalId: string, _bag: Bag): void => {
+  setOutputOverrides({
+    ListHostedZonesByNameCommand: (input) => ({
+      HostedZones: [
+        {
+          Id: `/hostedzone/Z-${String(input['DNSName'])}`,
+          Name: input['DNSName'],
+          CallerReference: 'ref',
+          Config: { PrivateZone: false },
+        },
+      ],
+      IsTruncated: false,
+    }),
+    ListResourceRecordSetsCommand: (input) => ({
+      ResourceRecordSets: [
+        {
+          Name: input['StartRecordName'],
+          Type: input['StartRecordType'],
+          ...(input['StartRecordIdentifier'] !== undefined
+            ? { SetIdentifier: input['StartRecordIdentifier'] }
+            : {}),
+          TTL: '60',
+          ResourceRecords: [{ Value: 'live' }],
+        },
+      ],
+      IsTruncated: false,
+    }),
+  });
+};
+
+const GROUP_RECORD_COUNT = RECORD_BAGS.length - 1;
+const NAME_TYPE_SAYS = /needs a plain string Name and Type|has no readable Name \/ Type/;
+/**
+ * Name and Type identify a record, are required by the CloudFormation schema,
+ * and are refused before any write when absent (route53/record-set-group.ts,
+ * desiredGroup / updateRecordSetGroup); the alias zone id is required too and
+ * reaches the Route 53 client's id normalizer as undefined.
+ */
+const GROUP_REMOVAL_THROWS: Record<string, Throw> = Object.fromEntries([
+  [
+    'create:HostedZoneId',
+    {
+      why: `a group with neither HostedZoneId nor HostedZoneName is refused before any write (route53/record-set-group.ts, refuseCfnGroupZoneShape)`,
+      says: /exactly one of HostedZoneId and HostedZoneName must be specified/,
+    } satisfies Throw,
+  ],
+  ...['create', 'update-add', 'update-remove'].map((d) => [
+    `${d}:RecordSets`,
+    {
+      why: `CloudFormation refuses an empty or absent RecordSets ("Property RecordSets cannot be empty."), so the group is refused before any write (route53/record-set-group.ts, refuseCfnGroupZoneShape)`,
+      says: /RecordSets cannot be empty/,
+    } satisfies Throw,
+  ]),
+  ...Array.from({ length: GROUP_RECORD_COUNT }, (_, i) =>
+    ['Name', 'Type'].flatMap((key) =>
+      ['create', 'update-add', 'update-remove'].map((d) => [
+        `${d}:RecordSets.${i}.${key}`,
+        {
+          why: `${key} is required by the CloudFormation schema; a record without it is refused before any write (route53/record-set-group.ts)`,
+          says: NAME_TYPE_SAYS,
+        } satisfies Throw,
+      ])
+    )
+  ).flat(),
+  ...['create', 'update-remove'].map((d) => [
+    `${d}:RecordSets.1.AliasTarget.HostedZoneId`,
+    ALIAS_ZONE_REQUIRED,
+  ]),
+]);
+
+const RECORD_SET_GROUP_CASE: TypeCase = {
+  resourceType: 'AWS::Route53::RecordSetGroup',
+  provider: () => new Route53Provider(),
+  physicalId: `${ZONE_ID}|Group`,
+  createOnly: createOnlyOf('AWS::Route53::RecordSetGroup'),
+  arm: armRecordSetGroup,
+  exempt: {
+    HostedZoneName: `a group in one zone resolves it by HostedZoneId or by name; a bag carries one, and the by-name lookup is the RecordSet case's (route53/resolve.ts, resolveHostedZoneId)`,
+  },
+  nestedExempt: {
+    'RecordSets.HostedZoneId': `CloudFormation refuses a zone key on a group's record ("Encountered unsupported property", #6540), so a bag cannot carry one (route53/record-set-group.ts, refuseCfnGroupZoneShape); the group names its zone itself`,
+    'RecordSets.HostedZoneName': `CloudFormation refuses a zone key on a group's record ("Encountered unsupported property", #6540), so a bag cannot carry one (route53/record-set-group.ts, refuseCfnGroupZoneShape); the group names its zone itself`,
+  },
+  targets: [],
+  bags: [
+    {
+      name: 'plain records',
+      bag: fresh({
+        HostedZoneId: ZONE_ID,
+        Comment: 'group comment',
+        // One identity per record: records sharing name, type and SetIdentifier
+        // are one key to the group's diff.
+        RecordSets: RECORD_BAGS.filter((b) => b.name !== 'plain, by HostedZoneName').map((b, i) => {
+          const { HostedZoneId: _zone, Comment: _comment, ...rest } = b.bag;
+          return { ...rest, Name: `r${i}.example.com` };
+        }),
+      }),
+      expectedSilent: {
+        'update-remove:Comment': `the group Comment rides on a batch only when a record changes (route53/record-set-group.ts, updateRecordSetGroup), so changing it alone sends nothing`,
+        'update-add:Comment': `the group Comment rides on a batch only when a record changes (route53/record-set-group.ts, updateRecordSetGroup), so changing it alone sends nothing`,
+        'update-vary:Comment': `the group Comment rides on a batch only when a record changes (route53/record-set-group.ts, updateRecordSetGroup), so changing it alone sends nothing`,
+      },
+      expectedRemovalThrows: GROUP_REMOVAL_THROWS,
+    },
+  ],
+};
+
 export const CASES_17: TypeCase[] = [
   FILE_SYSTEM_CASE,
   MOUNT_TARGET_CASE,
   ACCESS_POINT_CASE,
   HOSTED_ZONE_CASE,
   RECORD_SET_CASE,
+  RECORD_SET_GROUP_CASE,
 ];

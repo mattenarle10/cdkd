@@ -73,8 +73,17 @@ import { join } from 'node:path';
 
 const REPO_ROOT = join(import.meta.dirname, '..', '..', '..');
 
-/** The file that owns the type and, today, is its only constructor. */
-const OWNER_FILE = 'src/cli/commands/destroy-runner.ts';
+/**
+ * The files that own the type and, today, are its only constructor: the
+ * runner's entry and the `destroy-runner/` modules that construct the result
+ * (`run.ts`) and publish its `interrupted` (`under-lock.ts`), split out of the
+ * entry in go-to-k/cdkd#5835.
+ */
+const OWNER_FILES = [
+  'src/cli/commands/destroy-runner.ts',
+  'src/cli/commands/destroy-runner/run.ts',
+  'src/cli/commands/destroy-runner/under-lock.ts',
+];
 
 /**
  * A write to `<something>.interrupted`.
@@ -136,6 +145,13 @@ const ALLOWED: Array<{ statement: string; rationale: string }> = [
       'field being brought into existence false, before any signal can have ' +
       'been observed. Flipping it to `true` would be a publication, and ' +
       'changing the assigned value drops this entry so the fence reds.',
+  },
+  {
+    statement: 'interrupted: () => lock.interrupted,',
+    rationale:
+      "A READ: the drain check `runDeletesInDependencyOrder` asks before each " +
+      'dispatch (go-to-k/cdkd#7208), an option of the delete walk, never the ' +
+      'result field. It writes nothing to the per-stack owner.',
   },
   {
     statement: 'interrupted: stackInterrupted || stackCancelled,',
@@ -224,14 +240,18 @@ describe('DestroyRunnerResult.interrupted write sites are enumerated mechanicall
     const files = constructingFiles();
     // POPULATION floor: a broken pathspec, or a type-detection regex that
     // stopped matching, would otherwise report a clean tree.
-    expect(files).toContain(OWNER_FILE);
+    for (const owner of OWNER_FILES) expect(files).toContain(owner);
     // ...and the two CONSUMER files whose absence was the actual hole. A floor
     // naming only the owner is satisfied by the very file a narrowed
     // derivation collapses to: measured 2026-08-26, replacing the pathspec
     // with the literal `destroy-runner.ts` left the fence 4/4 GREEN. These two
     // are what a collapse drops first, so they are what the floor must name.
-    expect(files).toContain('src/cli/commands/destroy.ts');
-    expect(files).toContain('src/provisioning/providers/nested-stack-provider.ts');
+    // `cdkd destroy`'s `runDestroyForStack` call lives in its handler module
+    // (go-to-k/cdkd#5835).
+    expect(files).toContain('src/cli/commands/destroy/command.ts');
+    // The nested-stack provider's `runDestroyForStack` call lives in its
+    // companion `delete.ts` (go-to-k/cdkd#5835).
+    expect(files).toContain('src/provisioning/providers/nested-stack/delete.ts');
 
     const found = files.flatMap((rel) =>
       writeSites(rel).map((s) => ({ ...s, rel }))

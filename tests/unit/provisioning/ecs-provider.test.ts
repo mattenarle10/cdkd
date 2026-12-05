@@ -17,7 +17,7 @@ vi.mock('@aws-sdk/client-ecs', async () => {
   const actual = await vi.importActual('@aws-sdk/client-ecs');
   return {
     ...actual,
-    ECSClient: vi.fn().mockImplementation(() => ({
+    ECSClient: vi.fn(() => ({
       send: mockSend,
       config: { region: () => Promise.resolve('us-east-1') },
     })),
@@ -30,7 +30,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -236,8 +236,10 @@ describe('ECSProvider', () => {
 
     describe('update', () => {
       it('should convert DefaultCapacityProviderStrategy PascalCase -> camelCase on PutClusterCapacityProviders (issue #1165)', async () => {
-        // PutClusterCapacityProviders, then DescribeClusters for the ARN.
+        // PutClusterCapacityProviders, the attachments wait after it (#6562),
+        // then DescribeClusters for the ARN.
         mockSend.mockResolvedValueOnce({});
+        mockSend.mockResolvedValueOnce({ clusters: [{ attachmentsStatus: 'UPDATE_COMPLETE' }] });
         mockSend.mockResolvedValueOnce({
           clusters: [{ clusterArn: 'arn:aws:ecs:us-east-1:123456789012:cluster/my-cluster' }],
         });
@@ -1615,7 +1617,7 @@ describe('ECSProvider', () => {
         });
       });
 
-      it('should send empty LoadBalancers list on removal for the ECS controller (issue #975)', async () => {
+      it('keeps LoadBalancers attached on a template removal, as CloudFormation does (go-to-k/cdkd#7538)', async () => {
         mockSend.mockResolvedValueOnce({
           service: {
             serviceArn: 'arn:aws:ecs:us-east-1:123456789012:service/my-cluster/my-service',
@@ -1645,10 +1647,10 @@ describe('ECSProvider', () => {
         );
 
         const updateCall = mockSend.mock.calls[0][0];
-        expect(updateCall.input.loadBalancers).toEqual([]);
+        expect(updateCall.input.loadBalancers).toBeUndefined();
       });
 
-      it('should map changed and removed ServiceRegistries for the ECS controller (issue #975)', async () => {
+      it('maps changed ServiceRegistries and keeps removed ones for the ECS controller (issues #975, go-to-k/cdkd#7538)', async () => {
         // Changed: pass through
         mockSend.mockResolvedValueOnce({
           service: {
@@ -1687,7 +1689,7 @@ describe('ECSProvider', () => {
           },
         ]);
 
-        // Removed: empty list
+        // Removed: kept attached, nothing sent (go-to-k/cdkd#7538)
         mockSend.mockResolvedValueOnce({
           service: {
             serviceArn: 'arn:aws:ecs:us-east-1:123456789012:service/my-cluster/my-service',
@@ -1712,7 +1714,7 @@ describe('ECSProvider', () => {
           }
         );
 
-        expect(mockSend.mock.calls[1][0].input.serviceRegistries).toEqual([]);
+        expect(mockSend.mock.calls[1][0].input.serviceRegistries).toBeUndefined();
       });
 
       it('should THROW on a LoadBalancers / ServiceRegistries change under a non-ECS controller instead of silently dropping (issue #975)', async () => {

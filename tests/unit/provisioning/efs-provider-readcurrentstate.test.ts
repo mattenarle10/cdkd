@@ -18,7 +18,7 @@ vi.mock('@aws-sdk/client-efs', async () => {
   );
   return {
     ...actual,
-    EFSClient: vi.fn().mockImplementation(() => ({
+    EFSClient: vi.fn(() => ({
       send: mockSend,
       config: { region: () => Promise.resolve('us-east-1') },
     })),
@@ -31,7 +31,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -59,6 +59,9 @@ describe('EFSProvider.readCurrentState', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    // Drop answers a case left queued; an unshaped call answers `{}`.
+    mockSend.mockReset();
+    mockSend.mockResolvedValue({});
     provider = new EFSProvider();
   });
 
@@ -173,16 +176,25 @@ describe('EFSProvider.readCurrentState', () => {
       ).rejects.toThrow('denied');
     });
 
-    it('omits the key (no sentinel) on a message-only "not found" or AccessDenied from a sub-call', async () => {
+    it.each([
+      ['a message-only "not found"', 'BadRequest', 'FileSystemNotFound: not found'],
+      ['AccessDenied', 'AccessDeniedException', 'denied'],
+    ])('rejects (no sentinel) on %s from a sub-call (#6759)', async (_what, name, message) => {
       mockSend
         .mockResolvedValueOnce({ FileSystems: [fsItem] })
-        .mockRejectedValueOnce(
-          Object.assign(new Error('FileSystemNotFound: not found'), { name: 'BadRequest' })
-        )
-        .mockRejectedValueOnce(
-          Object.assign(new Error('denied'), { name: 'AccessDeniedException' })
-        )
-        .mockRejectedValueOnce(Object.assign(new Error('not found'), { name: 'PolicyNotFound' }));
+        .mockRejectedValueOnce(Object.assign(new Error(message), { name }));
+      await expect(provider.readCurrentState('fs-1', 'L', 'AWS::EFS::FileSystem')).rejects.toThrow(
+        message
+      );
+    });
+
+    it('omits each key on its sub-call\'s PolicyNotFound', async () => {
+      const none = () => Object.assign(new Error('not found'), { name: 'PolicyNotFound' });
+      mockSend
+        .mockResolvedValueOnce({ FileSystems: [fsItem] })
+        .mockRejectedValueOnce(none())
+        .mockRejectedValueOnce(none())
+        .mockRejectedValueOnce(none());
       const result = await provider.readCurrentState('fs-1', 'L', 'AWS::EFS::FileSystem');
       expect(result).toEqual({
         PerformanceMode: 'generalPurpose',
@@ -257,6 +269,31 @@ describe('EFSProvider.readCurrentState', () => {
           Path: '/data',
           CreationInfo: { OwnerUid: 1000, OwnerGid: 1000, Permissions: '755' },
         },
+        AccessPointTags: [],
+      });
+    });
+
+    // go-to-k/cdkd#6696: the deploy-time baseline is captured through this
+    // read, so a tag it never returned was never compared.
+    it('returns AccessPointTags without the aws: tags', async () => {
+      mockSend.mockResolvedValueOnce({
+        AccessPoints: [
+          {
+            AccessPointId: 'fsap-1',
+            FileSystemId: 'fs-1',
+            Tags: [
+              { Key: 'team', Value: 'storage' },
+              { Key: 'aws:cdk:path', Value: 'Stack/AccessPoint' },
+            ],
+          },
+        ],
+      });
+
+      const result = await provider.readCurrentState('fsap-1', 'L', 'AWS::EFS::AccessPoint');
+
+      expect(result).toEqual({
+        FileSystemId: 'fs-1',
+        AccessPointTags: [{ Key: 'team', Value: 'storage' }],
       });
     });
 

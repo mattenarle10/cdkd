@@ -13,7 +13,7 @@ const { mockSend, childLogger } = vi.hoisted(() => ({
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn(),
+    child: vi.fn((): unknown => childLogger),
   },
 }));
 
@@ -31,14 +31,12 @@ vi.mock('@aws-sdk/client-dynamodb', async (importOriginal) => {
   const { getAwsClients } = await import('../../../src/utils/aws-clients.js');
   return {
     ...actual,
-    DynamoDBClient: vi.fn().mockImplementation((cfg: { region?: string } | undefined) =>
-      cfg?.region === 'us-east-1' ? getAwsClients().dynamoDB : new actual.DynamoDBClient(cfg ?? {})
-    ),
+    DynamoDBClient: vi.fn((cfg: { region?: string } | undefined) =>
+      cfg?.region === 'us-east-1' ? getAwsClients().dynamoDB : new actual.DynamoDBClient(cfg ?? {})),
   };
 });
 
 vi.mock('../../../src/utils/logger.js', () => {
-  childLogger.child.mockReturnValue(childLogger);
   return {
     getLogger: () => ({
       child: () => childLogger,
@@ -94,8 +92,7 @@ function warnings(): string {
 /**
  * Answer every command generically instead of priming a `*Once` queue: these
  * tests drive whole `create()` / `update()` flows whose call SEQUENCE is not
- * what they are about, and an over-primed queue leaks into the next test (the
- * `once-leak-detect` class).
+ * what they are about, so a queue would pin a sequence nothing here asserts.
  */
 function primeGeneric(live?: { billingMode?: string; indexes?: unknown[] }): void {
   mockSend.mockImplementation((cmd: unknown) => {
@@ -191,7 +188,6 @@ describe('AWS::DynamoDB::Table Integer forwarders read CloudFormation grammar (#
     // the latter leaves a `*Once` queue intact across tests.
     mockSend.mockReset();
     vi.clearAllMocks();
-    childLogger.child.mockReturnValue(childLogger);
     provider = new DynamoDBTableProvider();
   });
 
@@ -377,7 +373,8 @@ describe('AWS::DynamoDB::Table Integer forwarders read CloudFormation grammar (#
         const backups = findCalls(UpdateContinuousBackupsCommand)[0];
         expect(backups?.input.PointInTimeRecoverySpecification).toEqual({
           PointInTimeRecoveryEnabled: true,
-          RecoveryPeriodInDays: row.sent,
+          // A dropped period goes out as the default, sent explicitly (#7680).
+          RecoveryPeriodInDays: row.sent ?? 35,
         });
         expect(warnings()).not.toContain('RecoveryPeriodInDays');
       });
@@ -406,7 +403,8 @@ describe('AWS::DynamoDB::Table Integer forwarders read CloudFormation grammar (#
         const backups = findCalls(UpdateContinuousBackupsCommand)[0];
         expect(backups?.input.PointInTimeRecoverySpecification).toEqual({
           PointInTimeRecoveryEnabled: true,
-          RecoveryPeriodInDays: row.sent,
+          // A dropped period goes out as the default, sent explicitly (#7680).
+          RecoveryPeriodInDays: row.sent ?? 35,
         });
       });
     }
@@ -493,9 +491,12 @@ describe('AWS::DynamoDB::Table Integer forwarders read CloudFormation grammar (#
       await createWith('1e1', true);
 
       const backups = findCalls(UpdateContinuousBackupsCommand)[0];
-      // PITR is still ENABLED — the drop is of the period, not of the feature.
+      // PITR is still ENABLED — the drop is of the period, not of the feature,
+      // and the default goes out explicitly (#7680: DynamoDB keeps an enabled
+      // table's old window otherwise; 35 is the maximum, so nothing shortens).
       expect(backups?.input.PointInTimeRecoverySpecification).toEqual({
         PointInTimeRecoveryEnabled: true,
+        RecoveryPeriodInDays: 35,
       });
       expect(warnings()).toContain('RecoveryPeriodInDays');
       expect(warnings()).toContain('decimal digits');
@@ -523,6 +524,7 @@ describe('AWS::DynamoDB::Table Integer forwarders read CloudFormation grammar (#
         const backups = findCalls(UpdateContinuousBackupsCommand)[0];
         expect(backups?.input.PointInTimeRecoverySpecification).toEqual({
           PointInTimeRecoveryEnabled: true,
+          RecoveryPeriodInDays: 35,
         });
         expect(warnings()).toContain('RecoveryPeriodInDays');
       });

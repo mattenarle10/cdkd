@@ -16,12 +16,11 @@ const { childLogger } = vi.hoisted(() => ({
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn(),
+    child: vi.fn((): unknown => childLogger),
   },
 }));
 
 vi.mock('../../../src/utils/logger.js', () => {
-  childLogger.child.mockReturnValue(childLogger);
   return {
     getLogger: () => ({
       child: () => childLogger,
@@ -70,7 +69,6 @@ describe('EC2Provider AWS::EC2::Route effectiveProperties (#1591)', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
-    childLogger.child.mockReturnValue(childLogger);
     provider = new EC2Provider();
     mockSend.mockResolvedValue({});
   });
@@ -185,7 +183,8 @@ describe('EC2Provider AWS::EC2::Route effectiveProperties (#1591)', () => {
         RESOURCE_TYPE,
         multiDestination(),
         { RouteTableId: ROUTE_TABLE, DestinationCidrBlock: '10.9.0.0/16' },
-        { desiredFromAwsReadback: true }
+        // A rollback replay: a drift revert refuses this arm (go-to-k/cdkd#6638).
+        { replayingState: true }
       );
 
       expect(result.effectiveProperties).toEqual({

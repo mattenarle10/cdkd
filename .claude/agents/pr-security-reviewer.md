@@ -32,8 +32,8 @@ FILE holding `gitdir: <repo>/.git/worktrees/<name>`, which `cp -R` carries, so a
 Report the target worktree's `git status --porcelain` at the START and at the
 END of your round; if it is non-empty at the start, say so rather than restoring
 anything. **Never edit a file in that tree either**: a mutation probe runs in
-your scratch dir (`mkdir -p <dir>`, `git archive <sha> | tar -x -C <dir>`, then
-`ln -s` the tree's `node_modules` into it), so a probe cannot overwrite in-flight
+your scratch dir (`mkdir <dir> && git archive <sha> | tar -x -C <dir> && ln -sn`
+the tree's `node_modules` in; no `-p`: a reused dir must stop the chain), so a probe cannot overwrite in-flight
 work. The extract has no `.git` or `dist`: first confirm the target test file
 passes there UNMUTATED with none skipped (one that needs either cannot be probed
 this way, so say so), and take `testing.md`'s receipt with `diff -r`.
@@ -76,12 +76,13 @@ the integ proves it.
 
 ### 4. AuthZ / authn + process-launch / credential surfaces
 
-`src/utils/role-arn.ts`, `src/utils/docker-cmd.ts`,
+`src/utils/role-arn.ts`, `src/utils/docker-cmd.ts` + `docker-cmd/**`,
 `src/local/cognito-jwt.ts`, `src/local/authorizer-resolver.ts`,
 `src/local/authorizer-cache.ts`, `src/local/sigv4-verify.ts`,
 `src/local/agentcore-sigv4-sign.ts`, `src/local/docker-runner.ts`,
 `src/local/docker-image-builder.ts`, `src/local/ecr-puller.ts`,
-`src/local/ecs-secrets-resolver.ts`, `src/local/ecs-task-runner.ts`,
+`src/local/ecs-secrets-resolver.ts`, `src/local/ecs-task-runner.ts` +
+`ecs-task-runner/**`,
 `src/provisioning/providers/**`: privilege boundaries, token validation, a
 cross-account role assumption that trusts unvalidated input, a credential
 passed where it need not be.

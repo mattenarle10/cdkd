@@ -40,6 +40,9 @@ nothing. When you do pass `--resource` for one, use this form:
 | `AWS::ECS::Service` | The service ARN, or `<clusterArn>\|<serviceName>`. |
 | `AWS::Glue::Table` | `<databaseName>\|<tableName>`, or the bare table name. |
 | `AWS::Pipes::Pipe` | The pipe name. |
+| `AWS::Logs::DeliverySource` | The delivery source name. |
+| `AWS::Logs::DeliveryDestination` | The delivery destination name. |
+| `AWS::Logs::Delivery` | The delivery id. |
 | `AWS::EMR::Cluster` | The cluster id `j-XXXX`. |
 
 Notes on single types:
@@ -51,6 +54,9 @@ Notes on single types:
 - **`AWS::ECS::Service`**: cdkd stores the service ARN.
 - **`AWS::Pipes::Pipe`** and **`AWS::Budgets::Budget`**: the template's `Name`
   and `Budget.BudgetName` find them without a flag.
+- **`AWS::Logs::Delivery`**: without `--resource`, cdkd finds the delivery
+  that links the template's `DeliverySourceName` to its
+  `DeliveryDestinationArn`.
 - **`AWS::BedrockAgentCore::Browser`** and
   **`AWS::BedrockAgentCore::CodeInterpreter`**: these stand for the defaults
   AWS manages. cdkd finds them with `GetBrowser` and `GetCodeInterpreter` and
@@ -114,11 +120,12 @@ with `--auto` and a CloudFormation stack of the same name.
 
 | Type | `--resource` value |
 | --- | --- |
-| `AWS::IAM::Policy` | The physical id of the inline policy. |
+| `AWS::IAM::Policy` | The inline policy's name. An id CloudFormation supplies is recorded as the template's `PolicyName`. |
 | `AWS::IAM::AccessKey` | The `AKIA...` access key id. |
 | `AWS::IAM::UserToGroupAddition` | The physical id. |
 | `AWS::CloudWatch::AnomalyDetector` | Any stable id. |
 | `AWS::Scheduler::Schedule` | The physical id. |
+| `AWS::CloudFormation::WaitCondition` | Any id. |
 | `AWS::CloudFormation::WaitConditionHandle` | Any id, or none. |
 | `AWS::ApiGateway::Account` | Any id. |
 | `AWS::CloudFront::OriginAccessControl` | The `E...` id. |
@@ -135,10 +142,15 @@ with `--auto` and a CloudFormation stack of the same name.
 - **`AWS::CloudFormation::WaitConditionHandle`**: cdkd records the id as
   given, and uses a placeholder when you pass none. Under
   `--migrate-from-cloudformation` it records CloudFormation's pre-signed URL.
+  Neither is a URL cdkd issued, so a wait condition on such a handle is
+  refused until the handle gets a new logical id.
+- **`AWS::CloudFormation::WaitCondition`**: cdkd records the id as given,
+  with no AWS call; there is nothing to look up. An imported wait condition
+  has no recorded `Data`, so `Fn::GetAtt <wait>.Data` cannot resolve for it.
 - **`AWS::ApiGateway::Account`**: there is one per account and region and it
   has no id of its own, so cdkd records the id without an AWS call. A deploy
-  records `ApiGatewayAccount`. `cdkd destroy` clears the region's
-  `CloudWatchRoleArn`.
+  records `ApiGatewayAccount`. `cdkd destroy` leaves the region's
+  `CloudWatchRoleArn` set, as CloudFormation's delete does.
 - **`AWS::CloudFront::OriginAccessControl`**: cdkd verifies the id with
   `GetOriginAccessControl`.
 
@@ -153,6 +165,7 @@ with `--auto` and a CloudFormation stack of the same name.
 | `AWS::S3Tables::Namespace` | `<tableBucketARN>\|<namespaceName>` |
 | `AWS::S3Tables::Table` | `<tableBucketARN>\|<namespace>\|<name>` |
 | `AWS::Route53::RecordSet` | `<hostedZoneId>\|<name>\|<type>` |
+| `AWS::Route53::RecordSetGroup` | CloudFormation's group name, or `<hostedZoneId>\|<groupName>` |
 | `AWS::EC2::Route` | `<routeTableId>\|<destination>` |
 | `AWS::EC2::NetworkAclEntry` | `<networkAclId>\|<ruleNumber>\|<egress>` |
 | `AWS::EC2::SecurityGroupIngress` | The `sgr-...` rule id. |
@@ -167,6 +180,11 @@ These types take the plain physical id: `AWS::ApiGateway::Authorizer`,
 
 - **`AWS::Route53::RecordSet`**: write `<name>` exactly as the template spells
   it. CDK emits a trailing dot.
+- **`AWS::Route53::RecordSetGroup`**: cdkd reads the zone and the records from
+  the template, checks that every record exists, and records
+  `<hostedZoneId>|<groupName>`, keeping CloudFormation's group name. If it
+  cannot check them, it warns and records a CloudFormation group name as
+  given, but does not import a `<hostedZoneId>|<groupName>` id at all.
 - **`AWS::EC2::Route`**: `<destination>` is the IPv4 CIDR, the IPv6 CIDR or
   the prefix-list id. CloudFormation's id has the same form.
 - **`AWS::S3Tables::Namespace`** and **`AWS::S3Tables::Table`**: only their

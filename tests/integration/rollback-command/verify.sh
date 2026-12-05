@@ -15,14 +15,29 @@
 #     3. `cdkd rollback --force`: exit 0. Marker is back to v1, Extra is GONE,
 #        the journal is GONE, and state.json records exactly the v1 resource set
 #        (1 resource: Marker). `cdkd events` shows a rollback run = SUCCEEDED.
+#   PHASE J (a journal that outlived a later successful deploy, go-to-k/cdkd#7524):
+#     J1. --no-rollback deploy creating Extra (Marker=vJ1) fails on
+#         FailingQueue: its segment holds the completed CREATE of Extra; a copy
+#         of the journal is kept.
+#     J2. Fix forward (Marker=vJ2, Extra kept): succeeds, deletes the journal,
+#         and its state save names the J1 segment (`supersededJournalSegments`).
+#     J3. Put the J1 journal back, which is what a kill after J2's save (or a
+#         failed journal delete) leaves, and run `cdkd rollback --force`: it
+#         replays nothing (Extra still exists and stays in state, Marker stays
+#         vJ2), says the journal was superseded, and clears it.
+#     J4. Deploy back to v1 for the phases below.
 #   PHASE R (reverse-replacement, issue #1199):
 #     R1. Deploy with REPLACE_SUFFIX=b + INJECT_FAIL under --no-rollback:
-#         ReplaceParam is REPLACED (old `-replace-a` deleted, new `-replace-b`
-#         created — Name is create-only), then FailingQueue fails. Journal
-#         records the replacement op.
+#         ReplaceParam is REPLACED (new `-replace-b` created — Name is
+#         create-only), then FailingQueue fails. The old `-replace-a` is
+#         deleted only in the cleanup phase after every other change succeeded
+#         (go-to-k/cdkd#6374), which the failed deploy never reaches: it still
+#         exists, untouched (same LastModifiedDate), state keeps it as
+#         superseded, and the deploy says so. Journal records the replacement op.
 #     R2. `cdkd rollback --force`: exit 0. The replacement is REVERSED —
-#         `-replace-a` re-created, `-replace-b` deleted, journal gone, and
-#         the rollback output mentions the reverse-replacement.
+#         the untouched `-replace-a` re-adopted (same LastModifiedDate, no
+#         longer superseded in state), `-replace-b` deleted, journal gone, and
+#         the rollback output says it re-adopted the old parameter.
 #   PHASE F (--revert-failed, issue #1198):
 #     F1. Deploy with MARKER_VALUE=vF + INJECT_UPDATE_FAIL under
 #         --no-rollback: Marker updates to vF (completes first), then
@@ -92,18 +107,30 @@
 #         ACTIVE and still in state, journal gone (the failed UPDATE settles
 #         with its orphan: the old stream was never written to).
 #     P4. A plain deploy without WITH_REPLACE_STREAM removes `-a`; journal gone.
-#   PHASE S (a SKIPPED rollback op on the automatic path, go-to-k/cdkd#3338):
+#   PHASE S (a removal whose delete fails, in the cleanup phase: no rollback,
+#   no journal; go-to-k/cdkd#6969, #7209, #7310):
 #     S1. Deploy with WITH_SKIP_PAIR=true (clean): SkipBucket + SkipDoomed.
 #         Put one object into SkipBucket (no autoDeleteObjects).
 #     S2. Deploy WITHOUT the pair and WITHOUT --no-rollback: SkipDoomed's DELETE
-#         completes, SkipBucket's DELETE fails (not empty), and the automatic
-#         rollback meets a completed DELETE it cannot undo. Asserts the run's
-#         ROLLBACK_RESOURCE_SKIPPED event for SkipDoomed (operation DELETE, a
-#         reason), and that the journal KEPT the full segment (reason
-#         auto-rollback-started, operations naming SkipDoomed) rather than the
-#         pre-fix failed-only `auto-rollback-clean` one with `operations: []`.
-#     S3. `cdkd rollback --force`: exit 2 (the skip again), journal gone, and
-#         the rollback run records the skip too.
+#         completes, SkipBucket's DELETE fails (not empty). As in
+#         CloudFormation's cleanup phase (DELETE_FAILED, stack UPDATE_COMPLETE),
+#         the deploy keeps its changes: exit 2, SkipBucket still recorded,
+#         NO rollback journal (nothing is offered to `cdkd rollback`), and the
+#         run records the bucket's RESOURCE_FAILED but no ROLLBACK_* event.
+#         Until go-to-k/cdkd#6969 this phase drove an automatic rollback that
+#         skipped SkipDoomed's completed DELETE (go-to-k/cdkd#3338). A deploy
+#         now deletes removals only after it succeeded (go-to-k/cdkd#7209), so
+#         no automatic rollback meets a completed DELETE. The skip a deploy
+#         can still reach is a delete-first replacement whose new create left
+#         an orphan under another id (skip-failed-replaced-deleted). Through a
+#         provider's error-path mark it has no known vehicle: a name-keyed id
+#         equals the old one, and the minted-id providers checked
+#         (SecurityGroup, TargetGroup, ServiceDiscovery Service) delete their
+#         partial create. A fired --resource-timeout during a minted-id
+#         create's wait (the created-resource sink, e.g. an ALB Scheme flip
+#         under --replace) is an UNPROBED candidate (go-to-k/cdkd#7310). The
+#         unit suite pins that the segment is kept
+#         (deploy-engine-rollback-journal.test.ts).
 #     S4. Empty SkipBucket and deploy plainly: SkipBucket deleted, state back to
 #         3 resources, journal gone.
 #   PHASE 2 (initialDeploy rollback):
@@ -241,6 +268,21 @@ ssm_value() { # usage: ssm_value <name>
 
 # --- Count resources recorded in a stack's cdkd state.json (echoes a number,
 # or 'gone' when the state object is absent). ---
+# ReplaceParam's old parameter's LastModifiedDate: unchanged across a deploy
+# and rollback that never wrote it, new on a re-create. Fails when it is gone.
+replace_a_modified() {
+  aws ssm get-parameter --name "${REPLACE_A_NAME}" --region "${REGION}" \
+    --query 'Parameter.LastModifiedDate' --output text
+}
+
+# How many superseded resources the stack's state records under physical id
+# "$1" (go-to-k/cdkd#6374: an old resource whose delete waits for the cleanup
+# phase).
+state_superseded_count() { # usage: state_superseded_count <physical-id>
+  aws s3 cp "s3://${STATE_BUCKET}/${STATE_KEY}" - \
+    | jq -r --arg id "$1" '[.supersededResources // [] | .[] | select(.state.physicalId == $id)] | length'
+}
+
 state_resource_count() { # usage: state_resource_count <state-key>
   local body
   if ! body="$(aws s3 cp "s3://${STATE_BUCKET}/$1" - 2>/dev/null)"; then
@@ -633,9 +675,90 @@ fi
 echo "[verify] step 4c ok: newest run = rollback / SUCCEEDED"
 
 # ---------------------------------------------------------------------------
+# PHASE J: a journal that outlived a later successful deploy (go-to-k/cdkd#7524)
+# ---------------------------------------------------------------------------
+echo "[verify] step J1: deploy ${STACK} (Marker=vJ1 + Extra + INJECT_FAIL) --no-rollback (expect FAILURE)"
+set +e
+MARKER_VALUE=vJ1 WITH_EXTRA=true INJECT_FAIL=true \
+  ${CLI} deploy "${STACK}" --state-bucket "${STATE_BUCKET}" --no-rollback > "${LOG_DIR}/rollback-cmd-j1.log" 2>&1
+J1_RC=$?
+set -e
+sed 's/^/  /' "${LOG_DIR}/rollback-cmd-j1.log" || true
+if [ "${J1_RC}" -eq 0 ]; then
+  echo "[verify] FAIL: J1 --no-rollback deploy unexpectedly SUCCEEDED"
+  exit 1
+fi
+# The journal a kill after the next deploy's save (or its failed delete) leaves.
+aws s3 cp "s3://${STATE_BUCKET}/${JOURNAL_KEY}" "${LOG_DIR}/stale-journal.json" >/dev/null
+J1_SEGMENT_TS="$(jq -r '.segments[-1].timestamp' "${LOG_DIR}/stale-journal.json")"
+# The synthesized logical id of the `Extra` construct (path-derived, stable).
+EXTRA_LOGICAL_ID="Extra6C4EAC05"
+J1_CREATES="$(jq -r --arg id "${EXTRA_LOGICAL_ID}" '[.segments[-1].operations[]? | select(.changeType == "CREATE" and .logicalId == $id)] | length' "${LOG_DIR}/stale-journal.json")"
+if [ "${J1_CREATES}" != "1" ]; then
+  echo "[verify] FAIL: J1's journal segment holds ${J1_CREATES} completed CREATE(s) of Extra (expected 1: the op a stale replay would delete)"
+  exit 1
+fi
+echo "[verify] step J1 ok: journal segment ${J1_SEGMENT_TS} holds the completed CREATE of Extra"
+
+echo "[verify] step J2: fix forward (Marker=vJ2, Extra kept) — expect SUCCESS, journal deleted"
+MARKER_VALUE=vJ2 WITH_EXTRA=true ${CLI} deploy "${STACK}" --state-bucket "${STATE_BUCKET}"
+if ! gone_probe aws s3api head-object --bucket "${STATE_BUCKET}" --key "${JOURNAL_KEY}"; then
+  echo "[verify] FAIL: the successful J2 deploy left the rollback journal"
+  exit 1
+fi
+J2_STAMP="$(aws s3 cp "s3://${STATE_BUCKET}/${STATE_KEY}" - | jq -r --argjson ts "${J1_SEGMENT_TS}" \
+  '[.supersededJournalSegments[]? | select(.timestamp == $ts)] | length')"
+if [ "${J2_STAMP}" != "1" ]; then
+  echo "[verify] FAIL: the J2 success save does not name journal segment ${J1_SEGMENT_TS} in supersededJournalSegments"
+  exit 1
+fi
+echo "[verify] step J2 ok: journal deleted, the success save names segment ${J1_SEGMENT_TS}"
+
+echo "[verify] step J3: put the J1 journal back (what a kill after J2's save leaves) and run cdkd rollback"
+aws s3 cp "${LOG_DIR}/stale-journal.json" "s3://${STATE_BUCKET}/${JOURNAL_KEY}" >/dev/null
+${CLI} rollback "${STACK}" --state-bucket "${STATE_BUCKET}" --force > "${LOG_DIR}/rollback-cmd-j3.log" 2>&1
+sed 's/^/  /' "${LOG_DIR}/rollback-cmd-j3.log" || true
+if ! grep -q 'a later successful deploy superseded' "${LOG_DIR}/rollback-cmd-j3.log"; then
+  echo "[verify] FAIL: cdkd rollback did not report the journal as superseded by the J2 success"
+  exit 1
+fi
+if ! aws ssm get-parameter --name "${EXTRA_NAME}" --region "${REGION}" >/dev/null 2>&1; then
+  echo "[verify] FAIL: cdkd rollback deleted ${EXTRA_NAME}, which the successful J2 deploy kept (go-to-k/cdkd#7524)"
+  exit 1
+fi
+J3_MARKER="$(ssm_value "${MARKER_NAME}")"
+if [ "${J3_MARKER}" != "vJ2" ]; then
+  echo "[verify] FAIL: after cdkd rollback, Marker is '${J3_MARKER}' (expected 'vJ2': the success's value, not reset under it)"
+  exit 1
+fi
+if [ "$(state_has_resource "${STATE_KEY}" "${EXTRA_LOGICAL_ID}")" != "true" ]; then
+  echo "[verify] FAIL: cdkd rollback dropped Extra from state"
+  exit 1
+fi
+if ! gone_probe aws s3api head-object --bucket "${STATE_BUCKET}" --key "${JOURNAL_KEY}"; then
+  echo "[verify] FAIL: cdkd rollback left the superseded journal in place"
+  exit 1
+fi
+echo "[verify] step J3 ok: Extra kept, Marker=vJ2, journal cleared"
+
+echo "[verify] step J4: deploy back to v1 (Extra removed) for the phases below"
+MARKER_VALUE=v1 ${CLI} deploy "${STACK}" --state-bucket "${STATE_BUCKET}"
+J4_COUNT="$(state_resource_count "${STATE_KEY}")"
+if [ "${J4_COUNT}" != "3" ]; then
+  echo "[verify] FAIL: after J4 state records ${J4_COUNT} resource(s) (expected 3)"
+  exit 1
+fi
+if [ "$(ssm_value "${MARKER_NAME}")" != "v1" ]; then
+  echo "[verify] FAIL: after J4 Marker is not v1"
+  exit 1
+fi
+echo "[verify] step J4 ok: back to the v1 resource set, Marker=v1"
+
+# ---------------------------------------------------------------------------
 # PHASE R: reverse-replacement rollback (issue #1199)
 # ---------------------------------------------------------------------------
 echo "[verify] step R1: deploy ${STACK} with REPLACE_SUFFIX=b + INJECT_FAIL --no-rollback (expect FAILURE after the replacement)"
+R0_A_MODIFIED="$(replace_a_modified)"
 # --force-stateful-recreation: AWS::SSM::Parameter is a stateful type, so the
 # property-driven replacement (create-only Name change) requires the explicit
 # data-loss confirmation flag.
@@ -653,14 +776,31 @@ if ! aws s3api head-object --bucket "${STATE_BUCKET}" --key "${JOURNAL_KEY}" >/d
   echo "[verify] FAIL: no rollback journal after the replacement deploy"
   exit 1
 fi
-# The replacement landed: new-named param exists, old-named param deleted.
+# The replacement landed: new-named param exists. go-to-k/cdkd#6374: the
+# failed deploy never sent the old one's delete, so it exists, untouched, and
+# state keeps it as superseded. AWS and state before the wording.
 if ! aws ssm get-parameter --name "${REPLACE_B_NAME}" --region "${REGION}" >/dev/null 2>&1; then
   echo "[verify] FAIL: ${REPLACE_B_NAME} missing — the replacement did not land"
   exit 1
 fi
-assert_gone "old ${REPLACE_A_NAME} still exists — the replacement did not delete it" \
-  aws ssm get-parameter --name "${REPLACE_A_NAME}" --region "${REGION}"
-echo "[verify] step R1 ok: replacement landed (b created, a deleted), journal present"
+if ! R1_A_MODIFIED="$(replace_a_modified)"; then
+  echo "[verify] FAIL: old ${REPLACE_A_NAME} is gone after the failed deploy — a failed deploy must never send the replaced resource's delete (go-to-k/cdkd#6374)"
+  exit 1
+fi
+if [ "${R1_A_MODIFIED}" != "${R0_A_MODIFIED}" ]; then
+  echo "[verify] FAIL: old ${REPLACE_A_NAME} was modified by the failed deploy (LastModifiedDate ${R0_A_MODIFIED} -> ${R1_A_MODIFIED}): it was deleted and re-created, or written"
+  exit 1
+fi
+R1_SUPERSEDED="$(state_superseded_count "${REPLACE_A_NAME}")"
+if [ "${R1_SUPERSEDED}" != "1" ]; then
+  echo "[verify] FAIL: state records ${R1_SUPERSEDED} superseded resource(s) named ${REPLACE_A_NAME} after the failed deploy (expected 1: kept for a later run)"
+  exit 1
+fi
+if ! grep -qF "(${REPLACE_A_NAME}) was not deleted: the deploy failed first" "${LOG_DIR}/rollback-cmd-replace.log"; then
+  echo "[verify] FAIL: the failed deploy did not say old ${REPLACE_A_NAME} was not deleted (output above)"
+  exit 1
+fi
+echo "[verify] step R1 ok: replacement landed (b created, a kept for the cleanup phase), journal present"
 
 echo "[verify] step R2: cdkd rollback ${STACK} --force (expect reverse-replacement, exit 0)"
 # Success-expected, but echo the captured output BEFORE asserting the exit
@@ -679,12 +819,44 @@ if ! grep -qi 'reverse-replace\|Reversing replacement' "${LOG_DIR}/rollback-cmd-
   echo "[verify] FAIL: rollback output does not mention the reverse-replacement"
   exit 1
 fi
-if ! aws ssm get-parameter --name "${REPLACE_A_NAME}" --region "${REGION}" >/dev/null 2>&1; then
-  echo "[verify] FAIL: ${REPLACE_A_NAME} was not re-created by the reverse-replacement"
+# AWS and state first: the SAME old parameter is back in the stack, and no
+# superseded entry is left for the next deploy to delete it by.
+if ! R2_A_MODIFIED="$(replace_a_modified)"; then
+  echo "[verify] FAIL: ${REPLACE_A_NAME} is gone after the reverse-replacement"
+  exit 1
+fi
+if [ "${R2_A_MODIFIED}" != "${R0_A_MODIFIED}" ]; then
+  echo "[verify] FAIL: ${REPLACE_A_NAME} was re-created or written by the rollback (LastModifiedDate ${R0_A_MODIFIED} -> ${R2_A_MODIFIED}); it must be re-adopted untouched (go-to-k/cdkd#6374)"
+  exit 1
+fi
+R2_SUPERSEDED="$(state_superseded_count "${REPLACE_A_NAME}")"
+if [ "${R2_SUPERSEDED}" != "0" ]; then
+  echo "[verify] FAIL: state still records ${REPLACE_A_NAME} as superseded after the rollback re-adopted it — the next deploy would delete the stack's live parameter"
+  exit 1
+fi
+R2_A_ID="$(aws s3 cp "s3://${STATE_BUCKET}/${STATE_KEY}" - | jq -r --arg id "${REPLACE_A_NAME}" '[.resources[] | select(.physicalId == $id)] | length')"
+if [ "${R2_A_ID}" != "1" ]; then
+  echo "[verify] FAIL: state records ${R2_A_ID} resource(s) named ${REPLACE_A_NAME} after the rollback (expected 1: ReplaceParam re-pointed at it)"
   exit 1
 fi
 assert_gone "new ${REPLACE_B_NAME} still exists — the reverse-replacement did not delete it" \
   aws ssm get-parameter --name "${REPLACE_B_NAME}" --region "${REGION}"
+if ! grep -qF "(${REPLACE_A_NAME}) was not deleted yet — re-adopting it" "${LOG_DIR}/rollback-cmd-replace-rb.log"; then
+  echo "[verify] FAIL: the rollback did not say it re-adopted the untouched old ${REPLACE_A_NAME} (output above)"
+  exit 1
+fi
+# go-to-k/cdkd#6655 (D5): an SSM parameter records no AWS-assigned id, so the
+# re-adopt says cdkd could not prove it is the one it created, once, with the
+# single-record `cdkd state orphan` way out; uncounted, so the exit above stays 0.
+R2_UNVERIFIED="$(grep -cF 'cdkd could not prove that the resource AWS reports under the old id of ReplaceParam' "${LOG_DIR}/rollback-cmd-replace-rb.log" || true)"
+if [ "${R2_UNVERIFIED}" != "1" ]; then
+  echo "[verify] FAIL: the re-adopt printed ${R2_UNVERIFIED} unverified-identity warning line(s) for ReplaceParam (expected 1, go-to-k/cdkd#6655)"
+  exit 1
+fi
+if ! grep -F 'cdkd could not prove' "${LOG_DIR}/rollback-cmd-replace-rb.log" | grep -qF 'cdkd state orphan'; then
+  echo "[verify] FAIL: the unverified-identity warning does not name cdkd state orphan (go-to-k/cdkd#6655)"
+  exit 1
+fi
 if ! gone_probe aws s3api head-object --bucket "${STATE_BUCKET}" --key "${JOURNAL_KEY}"; then
   echo "[verify] FAIL: rollback journal still present after the reverse-replacement rollback"
   exit 1
@@ -694,7 +866,7 @@ if [ "${R2_COUNT}" != "3" ]; then
   echo "[verify] FAIL: post-reverse-replacement state records ${R2_COUNT} resource(s) (expected 3)"
   exit 1
 fi
-echo "[verify] step R2 ok: replacement reversed (a re-created, b deleted), journal gone"
+echo "[verify] step R2 ok: replacement reversed (a re-adopted untouched, b deleted), journal gone"
 
 # ---------------------------------------------------------------------------
 # PHASE F: --revert-failed (issue #1198)
@@ -1567,7 +1739,8 @@ assert_gone "${REPLACE_STREAM_A_NAME} still exists after the deploy that removed
 echo "[verify] step P4 ok: ${REPLACE_STREAM_A_NAME} removed"
 
 # ---------------------------------------------------------------------------
-# PHASE S: a SKIPPED rollback op on the automatic path (go-to-k/cdkd#3338)
+# PHASE S: a removal's failed delete in the cleanup phase keeps the deploy,
+# with no rollback and no journal (go-to-k/cdkd#6969, #7209, #7310)
 # ---------------------------------------------------------------------------
 echo "[verify] step S1: deploy ${STACK} with WITH_SKIP_PAIR=true (clean)"
 WITH_SKIP_PAIR=true ${CLI} deploy "${STACK}" --state-bucket "${STATE_BUCKET}"
@@ -1581,48 +1754,64 @@ aws s3api head-bucket --bucket "${SKIP_BUCKET_NAME}" --region "${REGION}"
 aws s3api put-object --bucket "${SKIP_BUCKET_NAME}" --key keep.txt --region "${REGION}" >/dev/null
 echo "[verify] step S1 ok: SkipBucket (holding keep.txt) + SkipDoomed deployed"
 
-echo "[verify] step S2: deploy ${STACK} WITHOUT the pair, automatic rollback (expect FAILURE on SkipBucket's DELETE)"
+echo "[verify] step S2: deploy ${STACK} WITHOUT the pair (expect exit 2: SkipBucket's DELETE fails in the cleanup phase)"
 set +e
 ${CLI} deploy "${STACK}" --state-bucket "${STATE_BUCKET}" > "${LOG_DIR}/rollback-cmd-skip.log" 2>&1
 SKIP_RC=$?
 set -e
 sed 's/^/  /' "${LOG_DIR}/rollback-cmd-skip.log" || true
-if [ "${SKIP_RC}" -eq 0 ]; then
-  echo "[verify] FAIL: the pair-removal deploy unexpectedly SUCCEEDED (SkipBucket was not empty)"
+if [ "${SKIP_RC}" -ne 0 ] && [ "${SKIP_RC}" -ne 2 ]; then
+  echo "[verify] FAIL: the pair-removal deploy exited ${SKIP_RC}, expected 2 (output above;"
+  echo "         go-to-k/cdkd#6969: 1 after the bucket's failed delete is the pre-fix rollback of the whole deploy)"
   exit 1
 fi
-# PREMISE: the op the rollback skips really happened — SkipDoomed's DELETE
-# completed — and SkipBucket's really failed. Without both, the arm below
-# asserts about a run that never reached the skip.
-assert_gone "${SKIP_DOOMED_NAME} still exists — its DELETE never completed, so no rollback op was skipped" \
+# PREMISE: SkipDoomed's DELETE completed and SkipBucket's really failed.
+# Without both, the arms below assert about a run that never reached the
+# cleanup phase's failed delete.
+assert_gone "${SKIP_DOOMED_NAME} still exists — its DELETE never completed" \
   aws ssm get-parameter --name "${SKIP_DOOMED_NAME}" --region "${REGION}"
 aws s3api head-bucket --bucket "${SKIP_BUCKET_NAME}" --region "${REGION}"
 echo "[verify]   premise ok: SkipDoomed deleted, SkipBucket still there"
+# Sentinel: the bucket's own failure line prints whatever the outcome, so its
+# presence without the kept-record line means that line's wording drifted.
+SKIP_PLAIN="$(sed 's/\x1b\[[0-9;]*m//g' "${LOG_DIR}/rollback-cmd-skip.log")"
+if ! grep -qE 'SkipBucket[0-9A-F]* \(AWS::S3::Bucket\) was removed from the template, but its delete failed' <<<"${SKIP_PLAIN}"; then
+  if grep -qE 'Failed to delete SkipBucket' <<<"${SKIP_PLAIN}"; then
+    echo "[verify] FAIL: S2 printed SkipBucket's delete failure but not the kept-record line this fixture parses — update the marker"
+    exit 1
+  fi
+  echo "[verify] FAIL: S2 never reached SkipBucket's failed delete (output above)"
+  exit 1
+fi
+if [ "${SKIP_RC}" -ne 2 ]; then
+  echo "[verify] FAIL: the pair-removal deploy exited ${SKIP_RC}, expected 2 (a removal kept in the cleanup phase;"
+  echo "         go-to-k/cdkd#6969: 1 is the pre-fix rollback of the whole deploy)"
+  exit 1
+fi
+# No rollback: S2b's zero-ROLLBACK_* event check is the guard. A "Rolling back"
+# grep is not, since the replay prints it only over completed operations.
+if ! SKIP_STATE="$(aws s3 cp "s3://${STATE_BUCKET}/${STATE_KEY}" -)" \
+  || ! SKIP_KEPT="$(printf '%s' "${SKIP_STATE}" | jq '[(.resources // {}) | keys[] | select(startswith("SkipBucket"))] | length')" \
+  || ! SKIP_DROPPED="$(printf '%s' "${SKIP_STATE}" | jq '[(.resources // {}) | keys[] | select(startswith("SkipDoomed"))] | length')"; then
+  echo "[verify] FAIL: could not read state s3://${STATE_BUCKET}/${STATE_KEY} after S2"
+  exit 1
+fi
+if [ "${SKIP_KEPT}" != "1" ] || [ "${SKIP_DROPPED}" != "0" ]; then
+  echo "[verify] FAIL: after S2 state records SkipBucket x${SKIP_KEPT} (expected 1: kept for the retry)"
+  echo "         and SkipDoomed x${SKIP_DROPPED} (expected 0: deleted)"
+  exit 1
+fi
+echo "[verify]   ok: exit 2, SkipBucket's record kept for the next deploy, SkipDoomed's dropped"
 
-echo "[verify] step S2a: assert the journal KEPT the segment naming the skipped op"
-if ! SKIP_JOURNAL="$(aws s3 cp "s3://${STATE_BUCKET}/${JOURNAL_KEY}" - 2>/dev/null)"; then
-  echo "[verify] FAIL: no rollback journal after an automatic rollback that skipped an op"
-  echo "         (the pre-#3338 path settled it; with no failed op it would be gone entirely)"
+echo "[verify] step S2a: assert no rollback journal (the deploy succeeded; nothing to roll back)"
+if ! gone_probe aws s3api head-object --bucket "${STATE_BUCKET}" --key "${JOURNAL_KEY}"; then
+  echo "[verify] FAIL: a rollback journal is present after a deploy whose only failure was a cleanup-phase delete"
+  echo "         (CloudFormation leaves such an update applied; 'cdkd rollback' would revert a succeeded deploy)"
   exit 1
 fi
-# Each capture is guarded: under `set -e` a failed substitution would end the
-# script with no FAIL line naming what broke.
-if ! SKIP_SEG_REASON="$(printf '%s' "${SKIP_JOURNAL}" | jq -r '.segments[-1].reason')" \
-  || ! SKIP_SEG_OPS="$(printf '%s' "${SKIP_JOURNAL}" | jq -c '[(.segments[-1].operations // [])[] | select((.logicalId | startswith("SkipDoomed"))) | .changeType]')"; then
-  echo "[verify] FAIL: could not parse the rollback journal s3://${STATE_BUCKET}/${JOURNAL_KEY}"
-  exit 1
-fi
-if [ "${SKIP_SEG_REASON}" != "auto-rollback-started" ] || [ "${SKIP_SEG_OPS}" != '["DELETE"]' ]; then
-  echo "[verify] FAIL: the newest journal segment is reason=${SKIP_SEG_REASON} ops(SkipDoomed)=${SKIP_SEG_OPS};"
-  echo "         expected the full auto-rollback-started segment naming SkipDoomed's DELETE. A settled"
-  echo "         'auto-rollback-clean' segment with no operations is the pre-#3338 shape: the record of"
-  echo "         the op the rollback could not revert was deleted."
-  printf '%s\n' "${SKIP_JOURNAL}" | jq '.segments[-1] | {reason, operations: [.operations[] | {logicalId, changeType}]}' | sed 's/^/  /'
-  exit 1
-fi
-echo "[verify]   ok: journal kept the auto-rollback-started segment with SkipDoomed's DELETE"
+echo "[verify]   ok: no journal"
 
-echo "[verify] step S2b: assert the failed deploy's run recorded ROLLBACK_RESOURCE_SKIPPED for SkipDoomed"
+echo "[verify] step S2b: assert the deploy's run recorded SkipBucket's failed DELETE and no rollback"
 if ! SKIP_RUNS_JSON="$(${CLI} events "${STACK}" --state-bucket "${STATE_BUCKET}" --stack-region "${REGION}" --format json)" \
   || ! SKIP_RUN_ID="$(printf '%s' "${SKIP_RUNS_JSON}" | jq -r '.runs[0].runId')" \
   || ! SKIP_RUN_CMD="$(printf '%s' "${SKIP_RUNS_JSON}" | jq -r '.runs[0].command')"; then
@@ -1630,69 +1819,41 @@ if ! SKIP_RUNS_JSON="$(${CLI} events "${STACK}" --state-bucket "${STATE_BUCKET}"
   exit 1
 fi
 if [ "${SKIP_RUN_CMD}" != "deploy" ] || [ -z "${SKIP_RUN_ID}" ] || [ "${SKIP_RUN_ID}" = "null" ]; then
-  echo "[verify] FAIL: newest run is not the failed deploy (command=${SKIP_RUN_CMD} runId=${SKIP_RUN_ID})"
+  echo "[verify] FAIL: newest run is not the S2 deploy (command=${SKIP_RUN_CMD} runId=${SKIP_RUN_ID})"
   exit 1
 fi
 if ! SKIP_EVENTS_JSON="$(${CLI} events "${STACK}" --state-bucket "${STATE_BUCKET}" --stack-region "${REGION}" --run "${SKIP_RUN_ID}" --format json)"; then
   echo "[verify] FAIL: could not read run ${SKIP_RUN_ID}'s events"
   exit 1
 fi
-# Guard against a vacuous read: the run must have reached its rollback at all.
-if ! printf '%s' "${SKIP_EVENTS_JSON}" | jq -e '[.[] | select(.eventType == "ROLLBACK_FINISHED")] | length == 1' >/dev/null; then
-  echo "[verify] FAIL: run ${SKIP_RUN_ID} has no single ROLLBACK_FINISHED — the automatic rollback did not run"
+# Guard against a vacuous read: the run must hold the bucket's failed delete.
+if ! printf '%s' "${SKIP_EVENTS_JSON}" | jq -e '[.[] | select(.eventType == "RESOURCE_FAILED" and (.logicalId | startswith("SkipBucket")))] | length >= 1' >/dev/null; then
+  echo "[verify] FAIL: run ${SKIP_RUN_ID} has no RESOURCE_FAILED for SkipBucket — the events read is not the S2 run's"
   printf '%s\n' "${SKIP_EVENTS_JSON}" | sed 's/^/  /'
   exit 1
 fi
-if ! printf '%s' "${SKIP_EVENTS_JSON}" | jq -e '[.[] | select(.eventType == "ROLLBACK_RESOURCE_SKIPPED" and (.logicalId | startswith("SkipDoomed")) and .operation == "DELETE" and ((.reason // "") | length) > 0 and (has("physicalId") | not))] | length == 1' >/dev/null; then
-  echo "[verify] FAIL: run ${SKIP_RUN_ID} has no ROLLBACK_RESOURCE_SKIPPED for SkipDoomed (DELETE, with a reason, no physicalId)"
+if ! printf '%s' "${SKIP_EVENTS_JSON}" | jq -e '[.[] | select(.eventType | startswith("ROLLBACK_"))] | length == 0' >/dev/null; then
+  echo "[verify] FAIL: run ${SKIP_RUN_ID} recorded rollback events for a cleanup-phase delete failure"
   printf '%s\n' "${SKIP_EVENTS_JSON}" | jq '[.[] | select(.eventType | startswith("ROLLBACK_"))]' | sed 's/^/  /'
   exit 1
 fi
-echo "[verify] step S2 ok: skip recorded as an event, journal kept"
-
-echo "[verify] step S3: cdkd rollback ${STACK} --force (expect exit 2: the skip again)"
-set +e
-${CLI} rollback "${STACK}" --state-bucket "${STATE_BUCKET}" --force > "${LOG_DIR}/rollback-cmd-skip-rb.log" 2>&1
-S3_RC=$?
-set -e
-sed 's/^/  /' "${LOG_DIR}/rollback-cmd-skip-rb.log" || true
-if [ "${S3_RC}" -ne 2 ]; then
-  echo "[verify] FAIL: the rollback of a skipped op exited ${S3_RC} (expected 2, partial)"
-  exit 1
-fi
-if ! gone_probe aws s3api head-object --bucket "${STATE_BUCKET}" --key "${JOURNAL_KEY}"; then
-  echo "[verify] FAIL: rollback journal still present after the rollback replayed the skipped op"
-  exit 1
-fi
-if ! S3_RUNS_JSON="$(${CLI} events "${STACK}" --state-bucket "${STATE_BUCKET}" --stack-region "${REGION}" --format json)" \
-  || ! S3_RUN_ID="$(printf '%s' "${S3_RUNS_JSON}" | jq -r '.runs[0].runId')" \
-  || ! S3_RUN_CMD="$(printf '%s' "${S3_RUNS_JSON}" | jq -r '.runs[0].command')"; then
-  echo "[verify] FAIL: could not read the run listing after the rollback"
-  exit 1
-fi
-if [ "${S3_RUN_CMD}" != "rollback" ]; then
-  echo "[verify] FAIL: newest run is not the rollback (command=${S3_RUN_CMD})"
-  exit 1
-fi
-if ! ${CLI} events "${STACK}" --state-bucket "${STATE_BUCKET}" --stack-region "${REGION}" --run "${S3_RUN_ID}" --format json \
-  | jq -e '[.[] | select(.eventType == "ROLLBACK_RESOURCE_SKIPPED" and (.logicalId | startswith("SkipDoomed")))] | length == 1' >/dev/null; then
-  echo "[verify] FAIL: the rollback run ${S3_RUN_ID} has no ROLLBACK_RESOURCE_SKIPPED for SkipDoomed"
-  exit 1
-fi
-echo "[verify] step S3 ok: rollback exited 2, recorded the skip, cleared the journal"
+echo "[verify] step S2 ok: deploy kept, no journal, no rollback"
 
 echo "[verify] step S4: empty SkipBucket and deploy plainly (SkipBucket deleted)"
 aws s3 rm "s3://${SKIP_BUCKET_NAME}" --recursive >/dev/null
 ${CLI} deploy "${STACK}" --state-bucket "${STATE_BUCKET}"
 # HeadBucket can still answer 200 for a few seconds after DeleteBucket returns
-# (a pre-fix probe run read the bucket as live right after cdkd's "Deleted: 1").
-# Waits up to ~60s; the assert_gone below is the verdict.
-for _ in $(seq 1 12); do
+# (a pre-fix probe run read the bucket as live right after cdkd's "Deleted: 1"),
+# and it can flip back to 200 after a 404, so the loop's own 404 is the verdict:
+# a second probe after it reads the stale answer (go-to-k/cdkd#6476).
+for attempt in $(seq 1 12); do
   gone_probe aws s3api head-bucket --bucket "${SKIP_BUCKET_NAME}" --region "${REGION}" && break
+  if [ "${attempt}" = 12 ]; then
+    echo "FAIL: SkipBucket ${SKIP_BUCKET_NAME} still exists after the converging deploy" >&2
+    exit 1
+  fi
   sleep 5
 done
-assert_gone "SkipBucket ${SKIP_BUCKET_NAME} still exists after the converging deploy" \
-  aws s3api head-bucket --bucket "${SKIP_BUCKET_NAME}" --region "${REGION}"
 S4_COUNT="$(state_resource_count "${STATE_KEY}")"
 if [ "${S4_COUNT}" != "3" ]; then
   echo "[verify] FAIL: after the converging deploy state records ${S4_COUNT} resource(s) (expected 3)"
@@ -1948,9 +2109,11 @@ if [ -z "${D3_FAILED_MSG}" ]; then
   echo "[verify] FAIL: no new ROLLBACK_RESOURCE_FAILED / RESOURCE_FAILED event with an error message for OrphanStream under s3://${STATE_BUCKET}/${EVENTS_PREFIX} after step D3 (the #2319 checks below would pass for free)"
   exit 1
 fi
-D3_CLASS_ONLY="Failed to delete Kinesis stream OrphanStream: [A-Za-z0-9]+\. Re-run with --verbose for AWS's own message\."
+# Step D3's destroy is --verbose, so no "Re-run with --verbose" pointer
+# (go-to-k/cdkd#6162): the class ends the message.
+D3_CLASS_ONLY="Failed to delete Kinesis stream OrphanStream: [A-Za-z0-9]+\.$"
 if ! [[ "${D3_FAILED_MSG}" =~ ${D3_CLASS_ONLY} ]]; then
-  echo "[verify] FAIL: OrphanStream's persisted failure is not 'Failed to delete Kinesis stream OrphanStream: <ErrorClass>. Re-run with --verbose for AWS's own message.' (#2319); observed: ${D3_SHOWN}"
+  echo "[verify] FAIL: OrphanStream's persisted failure is not 'Failed to delete Kinesis stream OrphanStream: <ErrorClass>.' (#2319, #6162); observed: ${D3_SHOWN}"
   exit 1
 fi
 D3_LOWER="$(printf '%s' "${D3_FAILED_MSG}" | tr '[:upper:]' '[:lower:]')"

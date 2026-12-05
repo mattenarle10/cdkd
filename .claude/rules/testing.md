@@ -11,6 +11,21 @@ paths:
 - `tests/unit/**/*.test.ts`, Vitest. Mock the AWS SDK with `vi.mock()`.
 - **Import test APIs from `'vite-plus/test'`, never `'vitest'`** — a bare
   `'vitest'` resolves locally but fails `vp run typecheck:test` with TS2307.
+- **`vp test list --changed origin/main --filesOnly` lists the test files the
+  branch's change reaches by import** (~20 s, runs no test). Count before
+  running: one provider edit reaches ~180 files (the registry imports every
+  provider) and `src/utils/logger.ts` ~770, and a change to `vite.config.ts`,
+  `package.json` or a setup file lists every file. A list that large is a
+  full-suite run, not a few files. It follows imports only — a test that reads
+  a file (a workflow, a doc) or imports it through a computed path is not
+  listed — so it never replaces the full suite before merge.
+- **Do not use `--sinceLastRun` (`--since-last-run`)**: a test file without a
+  recorded run always runs, so in a fresh worktree it is a local full-suite run
+  (~3,080 files), and rx ships no record to its VM. Nor
+  `experimental.recordDependencies` with `--changed`: the record counts a
+  module a `vi.mock` factory replaces, so a `logger.ts` edit reaches 2,667
+  files instead of 805 and an `aws-clients.ts` edit 2,507 instead of 1,342.
+  Measured in #7494.
 - **`os.tmpdir()` is a per-run directory**: `tests/run-tmpdir-setup.ts` points
   `TMPDIR` at `cdkd-vitest-*` and removes it when the run ends normally, so a
   forgotten `mkdtempSync` cleanup does not pile up in the user's temp directory.
@@ -31,19 +46,18 @@ paths:
   walks or copies the real tree uses `tests/contended-case-timeout.ts`, on
   `spawnSync` too.
 
-### A `*Once` primer must be consumed by the test that primed it (mandatory)
+### Every mock is reset before each test (mandatory)
 
-- `vi.clearAllMocks()` clears call RECORDS but does NOT drain the `*Once` queue
-  (`mockReset` does). A leaked primer shifts every later call in the file, and
-  the shifted test still PASSES via absence assertions.
-- Enforced at RUNTIME by `tests/once-leak-detector.ts` + the `once-leak-detect`
-  CI job, OFF unless `CDKD_ONCE_LEAK_DETECT=1`. `once-leak-canary.test.ts` leaks
-  deliberately and the `detector canary` step requires a failure carrying the
-  detector's OWN wording — do not "fix" its priming. The allow-list grandfathers
-  whole FILES; fix a file and DROP its entry (`vp run gen:once-leak-allowlist`).
-- MEASURE consumption before pinning `toHaveBeenCalledTimes(N)`: the pin catches
-  a call-COUNT change, while a SURPLUS primer leaves the count unchanged and only
-  the detector sees it. Fixing the priming beats draining.
+- `mockReset: true` (`vite.config.ts`, #6928) drains the `*Once` queue, which
+  `vi.clearAllMocks()` does not, so a leaked primer cannot shift a later test.
+- It also WIPES a default set outside `beforeEach` / a test (module scope,
+  `describe` body, `vi.mock` factory, `vi.hoisted`, other hooks); a wiped
+  default returns `undefined`, which absence assertions still accept. **Set a
+  default in `beforeEach` / a test, or as `vi.fn(impl)`**, which survives.
+  `check-module-scope-mock-defaults.ts` refuses every other site; no allow-list.
+- A test needing an EARLIER test's state is wrong: set it in its own
+  `beforeEach`. MEASURE consumption before pinning `toHaveBeenCalledTimes(N)`:
+  the pin catches a call-COUNT change, never a SURPLUS primer.
 
 ## Mutation probes
 
@@ -133,10 +147,11 @@ Each is the shape a fixture must take; the named test blocks a wrong change.
   and never reset; read N from the live alias and assert `$((N + 1))`.
   (`integ-verify-version-literals.test.ts`.)
 - **No `aws` verb the CLI lacks** — it REMOVES operations the API still has, per
-  (service, verb) pair, with a misleading `[Errno 22]` / hang as the symptom.
-  `AWS_CLI_AUTO_PROMPT=off aws <svc> <verb> --help` settles existence; call a
-  missing verb through the SDK instead, with `|| return 1` and the provider's own
-  pagination. (`integ-aws-commands.test.ts`.)
+  (service, verb) pair (symptom: `[Errno 22]` / a hang); call one through the SDK,
+  with `|| return 1` and the provider's own pagination. Before a new arm's first
+  real-AWS run, run each NEW `aws` call once against a nonexistent id: only a
+  NotFound proves it parses (`--cli-input-json file:///dev/stdin` reads empty,
+  #6829). (`integ-aws-commands.test.ts`.)
 - **An upstream-`cdk` caller pins AND resolves a fixture-local CLI** — a pin
   without resolution takes the global `cdk` and synth dies on a schema-version
   mismatch. (`integ-cdk-cli-pins.test.ts`.)
@@ -209,10 +224,10 @@ Each is the shape a fixture must take; the named test blocks a wrong change.
   has plus `?*`, since a guard that never matches leaks silently. **The refusal
   warns on stderr with the words `teardown sweep refused`**
   ([#2690](https://github.com/go-to-k/cdkd/issues/2690) keys on that phrase).
-- **An assertion reads ONLY its subject**: a state record by logical id, never
-  `| first` over a type that may gain a second; cdkd's own lines, never all of
-  `cdkd diff` (it carries aws-cdk-lib `WARNING <Prop>:` lines); a read's rc, not
-  its bytes (`--output json` may print nothing, #5303).
+- **An assertion reads ONLY its subject**: a state record by its SYNTHESIZED
+  logical id (`TableCD117FA1`), never `| first` over a type; cdkd's
+  own lines, never all of `cdkd diff` (it carries `WARNING <Prop>:` lines); a
+  read's rc, not its bytes (`--output json` may print nothing, #5303).
 - **A fixture that greps cdkd's OWN output must fail loudly when the wording
   drifts** — a zero match is otherwise indistinguishable from "the condition did
   not occur". Carry a sentinel: a second, independent marker on the same line,

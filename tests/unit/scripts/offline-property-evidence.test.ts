@@ -26,9 +26,10 @@
  * 3. **Counting a READ-BACK as evidence that cdkd sends the value.** A `.X`
  *    property access used to count as wiring, and a drift comparator walking
  *    the SDK's response accesses exactly the same names — measured, it was the
- *    ONLY evidence for fifteen `AWS::Glue::Job` properties. Only a template
- *    read (`properties['X']`) counts now, and the inverted case below pins the
- *    refusal against those fifteen real names.
+ *    ONLY evidence for fifteen `AWS::Glue::Job` properties (twelve since
+ *    go-to-k/cdkd#7028 gave three a template read). Only a template read
+ *    (`properties['X']`) counts now, and the inverted case below pins the
+ *    refusal against those twelve real names.
  * 4. **Guessing when the input is absent.** Missing typings, a missing provider
  *    file, and a name that is not a member name at all each have to answer
  *    `undefined` rather than a confident anything — each paired with a control
@@ -49,6 +50,7 @@ import {
   typedSdkMember,
 } from '../../../scripts/offline-property-evidence.ts';
 import { collectSdkInterfaces } from '../../../scripts/gen-nested-key-coverage.ts';
+import { companionFiles } from '../../../scripts/provider-companion-files.ts';
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 
@@ -276,8 +278,9 @@ describe('providerWiresProperty', () => {
     // cannot tell delivery from read-back. `GlueJobProvider.readCurrentState`
     // is the real instance — it reads `job.MaxRetries`, `job.GlueVersion` and
     // the rest off a `GetJob` response — and it was the SOLE evidence for these
-    // fifteen `AWS::Glue::Job` properties (measured 2026-09-08, the whole
-    // declared set minus the nine that also have a template read).
+    // twelve `AWS::Glue::Job` properties (the whole declared set minus those
+    // that also have a template read; `MaxCapacity`, `WorkerType` and
+    // `NumberOfWorkers` gained one with go-to-k/cdkd#7028's revert rule).
     const DOT_ONLY_GLUE_JOB_PROPERTIES = [
       'AllocatedCapacity',
       'DefaultArguments',
@@ -287,18 +290,19 @@ describe('providerWiresProperty', () => {
       'JobRunQueuingEnabled',
       'LogUri',
       'MaintenanceWindow',
-      'MaxCapacity',
       'MaxRetries',
       'NonOverridableArguments',
-      'NumberOfWorkers',
       'SecurityConfiguration',
       'Timeout',
-      'WorkerType',
     ];
-    const glue = readFileSync(join(REPO_ROOT, GLUE), 'utf8');
+    // The provider file with its companion files (scripts/provider-companion-files.ts),
+    // which hold the read-back since the split; `providerWiresProperty` reads the same set.
+    const glue = [join(REPO_ROOT, GLUE), ...companionFiles(join(REPO_ROOT, GLUE))]
+      .map((f) => readFileSync(f, 'utf8'))
+      .join('\n');
     for (const property of DOT_ONLY_GLUE_JOB_PROPERTIES) {
-      // The half that makes the refusal observable: the access IS in the file,
-      // so a `.X` recognizer answers for every one of these.
+      // The half that makes the refusal observable: the access IS in the
+      // provider's files, so a `.X` recognizer answers for every one of these.
       expect(
         new RegExp(`\\.${property}\\b`).test(glue),
         `${property} is no longer read back off the SDK response — pick another anchor`
@@ -309,7 +313,7 @@ describe('providerWiresProperty', () => {
       ).toBe(undefined);
     }
     // Control from the same file: a Glue property the provider READS off the
-    // template still answers, so the fifteen `undefined`s above are the shape
+    // template still answers, so the twelve `undefined`s above are the shape
     // refusal and not the file failing to parse.
     expect(providerWiresProperty('Role', GLUE, REPO_ROOT)).toBeDefined();
 
@@ -318,7 +322,12 @@ describe('providerWiresProperty', () => {
     // none is the `.X` shape.
     const wired = providerWiresProperty('GeoProximityLocation', ROUTE53, REPO_ROOT);
     expect(
-      /[^'[]\.GeoProximityLocation\b/.test(readFileSync(join(REPO_ROOT, ROUTE53), 'utf8')),
+      // The provider's text includes its companion files (`route53/`).
+      /[^'[]\.GeoProximityLocation\b/.test(
+        [join(REPO_ROOT, ROUTE53), ...companionFiles(join(REPO_ROOT, ROUTE53))]
+          .map((f) => readFileSync(f, 'utf8'))
+          .join('\n')
+      ),
       'the anchor provider no longer contains a property access, so this half is vacuous'
     ).toBe(true);
     for (const site of wired!.sites) {
@@ -343,10 +352,16 @@ describe('providerWiresProperty', () => {
       wired!.sites.some((s) => /\bresult\['GeoProximityLocation'\]/.test(lineAt(s))),
       'the read-back element access is no longer credited — retire this bound'
     ).toBe(true);
-    // Every site is a `relPath:line` on the file that was asked about, unique
-    // and sorted — a site set naming another file would be the cross-provider
-    // misattribution this module's sibling was rewritten to close.
-    for (const site of wired!.sites) expect(site.startsWith(`${ROUTE53}:`)).toBe(true);
+    // Every site is a `relPath:line` on the file that was asked about or one of
+    // its companion files (`route53/`), unique and sorted — a site set naming
+    // another provider's file would be the cross-provider misattribution this
+    // module's sibling was rewritten to close.
+    for (const site of wired!.sites) {
+      expect(
+        site.startsWith(`${ROUTE53}:`) || site.startsWith('src/provisioning/providers/route53/'),
+        site
+      ).toBe(true);
+    }
     expect(new Set(wired!.sites).size).toBe(wired!.sites.length);
     expect([...wired!.sites]).toEqual([...wired!.sites].sort());
   });

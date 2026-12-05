@@ -31,7 +31,7 @@ vi.mock('../../../src/utils/logger.js', () => {
 });
 
 vi.mock('../../../src/deployment/intrinsic-function-resolver.js', () => ({
-  IntrinsicFunctionResolver: vi.fn().mockImplementation(() => ({
+  IntrinsicFunctionResolver: vi.fn(() => ({
     getPhysicalIdFallbackCount: vi.fn().mockReturnValue(0),
     resetPhysicalIdFallbackCount: vi.fn(),
     resolve: vi.fn().mockImplementation((props: unknown) => Promise.resolve(props)),
@@ -101,7 +101,7 @@ const deletion: ResourceChange = {
 };
 
 describe('DeployEngine --require-approval', () => {
-  let mockStateBackend: { getState: ReturnType<typeof vi.fn>; saveState: ReturnType<typeof vi.fn> };
+  let mockStateBackend: { getState: ReturnType<typeof vi.fn>; saveState: ReturnType<typeof vi.fn>; listStacks: ReturnType<typeof vi.fn> };
   let mockDiffCalculator: {
     calculateDiff: ReturnType<typeof vi.fn>;
     hasChanges: ReturnType<typeof vi.fn>;
@@ -135,6 +135,7 @@ describe('DeployEngine --require-approval', () => {
     };
     mockStateBackend = {
       getState: vi.fn(),
+      listStacks: vi.fn().mockResolvedValue([]),
       saveState: vi.fn().mockResolvedValue('etag-new'),
     };
     approve = vi.fn();
@@ -195,7 +196,8 @@ describe('DeployEngine --require-approval', () => {
     expect(approve.mock.calls[0]![0]).toEqual({
       stackName: STACK_NAME,
       level: 'destructive',
-      counts: { create: 0, update: 1, delete: 1 },
+      // go-to-k/cdkd#7005: the `Retain` removal is orphaned, not deleted.
+      counts: { create: 0, update: 1, delete: 0, orphan: 1 },
       destructiveChanges: [
         {
           stackName: STACK_NAME,

@@ -24,7 +24,7 @@ cdkd state list
 # logical id, type, physical id
 cdkd state resources MyStack
 
-# the whole record, with properties
+# the whole record, with properties (an AppSync API key shown as ****<last 4>)
 cdkd state show MyStack
 
 # pick a stack with the keyboard, then view its resources or record
@@ -104,9 +104,9 @@ which takes neither `--state-bucket` nor `--state-prefix`.
 | `-y`, `--yes` | off | Skip the confirmation prompt. No effect on the read-only subcommands. |
 | `--verbose` | off | Verbose logging. |
 
-`--region` is deprecated: set `AWS_REGION` or use your AWS profile instead.
-cdkd still honors the flag, with two differences. `state info` rejects it, and
-on `state migrate` it is a regular option that names the older bucket.
+`--region <region>` picks the region for cdkd's AWS calls, ahead of
+`AWS_REGION` and your AWS profile, with two differences. `state info` does not
+take it, and on `state migrate` it names the older bucket's region.
 
 ### `--stack-region`: which of a name's records
 
@@ -154,6 +154,33 @@ Asset storage:   legacy (CDK bootstrap) — run cdkd bootstrap to opt in
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--json` | off | Print the report as one JSON object on stdout, and nothing else. |
+
+`--json` prints one object. Every key is always present:
+
+```json
+{
+  "bucket": "cdkd-state-123456789012",
+  "region": "us-east-1",
+  "regionSource": "auto-detected",
+  "bucketSource": "default",
+  "schemaVersion": 17,
+  "stackCount": 4,
+  "assetStorage": []
+}
+```
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `bucket` | string | The state bucket's name. |
+| `region` | string or `null` | The bucket's region from `GetBucketLocation`. `null` when that call failed. |
+| `regionSource` | string | `auto-detected` when `region` was read from the bucket, and `unknown` when it is `null`. |
+| `bucketSource` | string | Where the bucket name came from: `cli-flag`, `env`, `cdk.json`, `default` or `default-legacy`. Each is the machine form of one `Source:` line below, in the order of that table. |
+| `schemaVersion` | number or string | The schema version of one state record, or the string `unknown` when the bucket holds no record, the record cannot be read or parsed, or it has no numeric version. |
+| `stackCount` | number | The number of `state.json` files under the state prefix. |
+| `assetStorage` | array | One entry for each region opted into cdkd-owned asset storage by [`cdkd bootstrap`](cli-bootstrap.md), sorted by region. The array is empty when every region still uses the CDK bootstrap destinations. A bootstrap marker that is malformed or unreadable, and one written by a newer cdkd (a higher `assetSupportVersion`), is skipped with a warning on stderr. |
+
+Each `assetStorage` entry has four string fields: `region`, `assetBucket`,
+`containerRepo` and `createdAt`, the ISO timestamp the marker records. `createdAt` is an empty string when the marker records none.
 
 The `Source:` line says where the bucket name came from:
 
@@ -220,6 +247,25 @@ done
 The plain listing reads no record. `--long`
 costs two extra S3 requests per stack, one for the record and one for its
 lock. `--tree` costs one.
+
+### `--json` on its own
+
+`--json` without `--long` or `--tree` prints an array with one object per stack,
+sorted by stack name and then region. The array is empty when the bucket holds
+no record.
+
+```json
+[
+  { "stackName": "MyStack", "region": "us-east-1" }
+]
+```
+
+| Field | Value |
+| --- | --- |
+| `stackName` | The stack's physical name. |
+| `region` | The record's region, or `null` for a legacy record without one. |
+
+Both fields are always present.
 
 ### `--long`
 
@@ -351,6 +397,41 @@ JobsTable1A2B3C4D
     Arn: arn:aws:dynamodb:us-east-1:123456789012:table/MyStack-JobsTable1A2B3C4D-9QK2M
 ```
 
+`--json` prints an array with one object per resource, sorted by logical id.
+The array is empty for a stack with no resources.
+
+```json
+[
+  {
+    "logicalId": "JobsTable1A2B3C4D",
+    "resourceType": "AWS::DynamoDB::Table",
+    "physicalId": "MyStack-JobsTable1A2B3C4D-9QK2M",
+    "dependencies": [],
+    "attributes": {
+      "Arn": "arn:aws:dynamodb:us-east-1:123456789012:table/MyStack-JobsTable1A2B3C4D-9QK2M"
+    }
+  }
+]
+```
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `logicalId` | string | The resource's logical id in the template. |
+| `resourceType` | string | The CloudFormation resource type. |
+| `physicalId` | string | The resource's physical id. See the section on physical ids with a pipe character below. |
+| `dependencies` | array of strings | The logical ids the resource depends on. An empty array when the record holds none. |
+| `attributes` | object | The attributes cdkd recorded, such as `Arn`, keyed by name. Values are as stored, so they can be strings, numbers or nested values. An empty object when the record holds none. |
+
+The types above hold for a record cdkd wrote. `logicalId`, `dependencies` and
+`attributes` are always present. For a hand-edited or damaged record,
+`resourceType`, `physicalId` and `dependencies` are printed as stored, so they
+can hold another type, and `resourceType` and `physicalId` are absent when the
+record lacks them. A missing or `null` `dependencies` prints as `[]`. Only
+`attributes` is repaired to an object.
+[cdkd state: malformed records](cli-state-malformed.md) lists what each mode
+prints for one. The [AppSync API key masking](#appsync-api-keys-are-masked) applies to `physicalId`
+and `attributes`.
+
 No mode of this subcommand prints resource properties. Use
 [`cdkd state show`](#cdkd-state-show) for those.
 
@@ -404,7 +485,27 @@ for cdkd's SDK providers, or `cc-api` for the AWS Cloud Control API.
 
 Use `--json` when you need the stored values exactly, for example to inspect a
 record that another command refused. The text output shortens and filters some
-values, and `--json` does not.
+values, and `--json` does not, apart from the API keys described next.
+
+### AppSync API keys are masked
+
+An `AWS::AppSync::ApiKey`'s physical id is `<apiId>|<apiKeyId>` (or, on a
+record imported before cdkd built its own ids, the key's ARN), and the key is
+the credential a client sends. `state show` and `state resources`, in text and
+in `--json`, print every key the record holds as `****<last 4>`: the ApiKey's
+id and attributes (`ApiKey`, `Arn`), and every other value the key was copied
+to, such as another resource's property (a Lambda environment variable), a
+stack output, a rollback orphan, a superseded copy, and, with `--show-nested`,
+a nested stack's values. The apiId stays readable. The record itself keeps the
+full key, and so does `cdkd export`. Read the object from the state bucket to
+see it.
+
+A key that a NESTED stack's record holds, repeated in the parent's row for
+that stack (an output of the child, under the row's attributes), is masked
+too: a deploy records which of the row's outputs carry one. A row the current
+version has not deployed since that output first carried the key has no such
+record until its next update, so without `--show-nested` (which reads the
+child's record itself) that output is printed in full.
 
 ### `--show-nested`
 
@@ -478,6 +579,31 @@ Three things to know when you read the block:
 - **A nested stack's resource shows `ProvisionedBy: cc-api` that you did not
   ask for.** An older cdkd release could record that. See
   [When a nested resource shows the wrong `provisionedBy`](cli-state-malformed.md#when-a-nested-resource-shows-the-wrong-provisionedby).
+
+### Credential attributes are masked
+
+A credential that a provider records in `attributes` so that `Fn::GetAtt`
+can read it, such as an `AWS::IAM::AccessKey`'s `SecretAccessKey`, is printed
+as `****<last 4>` by `state show` and `state resources`, in text and in
+`--json`, together with every value it was copied to (a Secrets Manager
+secret's `SecretString`). An attribute counts as a credential as
+[`cdkd diff` decides](cli-diff-secrets.md#an-attribute-that-is-a-credential).
+The record keeps the full value.
+
+A nested child's Output that holds one of the child's credentials is masked
+on the parent's nested-stack row too, and wherever the parent copied it. The
+parent's deploy records which outputs hold one when it creates or updates
+that row, and records an empty list when none does. For a row with no such
+list (an older cdkd deployed it), or one that names other outputs,
+`state show` and `state resources` read the child's state once to find out.
+`state show --show-nested` prints the child itself, which masks it too.
+
+A credential that a stack read from another stack through `Fn::ImportValue`
+or `Fn::GetStackOutput` is masked in that stack's record too. `state show`
+and `state resources` read each producer the record names once. A producer
+that no longer has a state record is skipped. If a producer's state cannot be
+read, they print a warning naming that producer and show the value as
+recorded.
 
 ## `cdkd state browse`
 

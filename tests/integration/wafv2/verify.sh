@@ -20,10 +20,24 @@
 #   2  CDKD_TEST_WAF_UPDATE=true: data protection changed, the DDoS mode
 #      unchanged. UpdateWebACL replaces the web ACL whole, so the unchanged
 #      OnSourceDDoSProtectionConfig must still read ALWAYS_ON (re-sent)
+#      Issue #7731 (a post-fix FUNCTIONAL check, not a regression pin): the
+#      same deploy creates a RegexPatternSet that a new web ACL rule
+#      references; the rule must reach the web ACL, and a NOTE counts cdkd's
+#      WAFUnavailableEntityException retries. Pre-fix cdkd passed this shape
+#      3/3 (measured 2026-12-05): Cloud Control reports the set's SUCCESS on
+#      its 3rd poll, ~3 s after submit, past AWS's ~1.9 s window. The unit
+#      file wafv2-unavailable-entity-retry-7731.test.ts is the proof.
 #   3  CDKD_TEST_WAF_REMOVAL=true: both dropped from the template. Data
 #      protection is cleared and the DDoS mode leaves ALWAYS_ON (whole
 #      replacement)
+#   3b the default action flipped to Block out of band; drift reports it and
+#      `drift --revert` restores Allow (#6986: the revert used to send the
+#      readback's empty CustomResponseBodies map, which UpdateWebACL refuses)
 #   4  destroy; assert every resource and the state file are gone
+#
+# PR #6884 rides the same phases with AnalyticsConfig: CROSS_REGION on the
+# deploy, DISABLED on the update, and dropped on the removal, where GetWebACL
+# must report no member (UpdateWebACL without it resets the scope default).
 #
 # ApplicationConfig and MonetizationConfig are wired too but unit-tested only
 # (see lib/wafv2-stack.ts). For ApplicationConfig, AWS refuses arbitrary
@@ -80,6 +94,8 @@ STATE_KEY="cdkd/${STACK}/${REGION}/state.json"
 ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text)"
 WEB_ACL_NAME="cdkd-test-webacl-${ACCOUNT_ID}"
 IP_SET_NAME="cdkd-test-blocked-ips-${ACCOUNT_ID}"
+REGEX_SET_NAME="cdkd-test-update-regex-${ACCOUNT_ID}"
+DEPLOY_LOG_7731="${TMPDIR:-/tmp}/cdkd-7731-waf-update.$$.log"
 
 LOCAL_DIST="${PWD}/../../../dist/cli.js"
 
@@ -87,11 +103,12 @@ LOCAL_DIST="${PWD}/../../../dist/cli.js"
 # id and a fresh lock token, so a name alone is resolved through list + get.
 # The CLI does not paginate WAFv2 lists (100 per page), so NextMarker is
 # followed: on a shared account the entity can sit past the first page.
-sweep_waf() { # usage: sweep_waf <web-acl|ip-set> <name>
+sweep_waf() { # usage: sweep_waf <web-acl|ip-set|regex-pattern-set> <name>
   local kind="$1" name="$2" list_key listing id="" token marker="" pages=0
   case "${kind}" in
     web-acl) list_key="WebACLs" ;;
     ip-set) list_key="IPSets" ;;
+    regex-pattern-set) list_key="RegexPatternSets" ;;
   esac
   while [ "${pages}" -lt 50 ]; do
     pages=$((pages + 1))
@@ -130,7 +147,8 @@ cleanup() {
   # ACL references cannot be deleted. The association goes with its stage.
   sweep_waf web-acl "${WEB_ACL_NAME}"
   sweep_waf ip-set "${IP_SET_NAME}"
-  rm -f "${STATE_TMP_IN:-}" "${STATE_TMP_OUT:-}"
+  sweep_waf regex-pattern-set "${REGEX_SET_NAME}"
+  rm -f "${STATE_TMP_IN:-}" "${STATE_TMP_OUT:-}" "${DEPLOY_LOG_7731:-}"
   if [ -n "${STATE_BUCKET:-}" ]; then
     # state.json is gated on the destroy SUCCEEDING: it is the only pointer to
     # resources a failed destroy left behind.
@@ -244,14 +262,15 @@ assert_acl "DataProtections[1] field type" \
   '.DataProtectionConfig.DataProtections[1].Field.FieldType' '"QUERY_STRING"'
 assert_acl "DataProtections[1] action" '.DataProtectionConfig.DataProtections[1].Action' '"SUBSTITUTION"'
 assert_acl "ALBLowReputationMode" '.OnSourceDDoSProtectionConfig.ALBLowReputationMode' '"ALWAYS_ON"'
+assert_acl "AnalyticsConfig mode" '.AnalyticsConfig.Mode' '"CROSS_REGION"'
 
 echo "==> Phase 1: drift of the #2762 members against their TEMPLATE values must be clean"
 # With the deploy-time observedProperties as the baseline, both sides come from
 # the same readCurrentState and the check could not fail. So the two members'
-# baseline is overwritten with their TEMPLATED values: a reordered list, or an
+# baseline (and AnalyticsConfig's, PR #6884) is overwritten with their TEMPLATED values: a reordered list, or an
 # echoed Exclude* default the read-back failed to drop (the second
 # data-protection entry leaves both booleans out), then shows up as drift.
-# Only these two are swapped, so the rest of the web ACL keeps its observed
+# Only these three are swapped, so the rest of the web ACL keeps its observed
 # baseline and cannot fail this phase for a reason that predates #2762.
 STATE_TMP_IN="${TMPDIR:-/tmp}/cdkd-2762-waf-state-in.$$.json"
 STATE_TMP_OUT="${TMPDIR:-/tmp}/cdkd-2762-waf-state-out.$$.json"
@@ -261,12 +280,12 @@ if [ "$(jq -r '.resources.WebAcl.observedProperties | type' "${STATE_TMP_IN}")" 
   rm -f "${STATE_TMP_IN}" "${STATE_TMP_OUT}"
   exit 1
 fi
-if [ "$(jq -r '.resources.WebAcl.properties | [.DataProtectionConfig, .OnSourceDDoSProtectionConfig] | map(type) | join(",")' "${STATE_TMP_IN}")" != "object,object" ]; then
+if [ "$(jq -r '.resources.WebAcl.properties | [.DataProtectionConfig, .OnSourceDDoSProtectionConfig, .AnalyticsConfig] | map(type) | join(",")' "${STATE_TMP_IN}")" != "object,object,object" ]; then
   echo "FAIL: the WebAcl record's templated properties lack a #2762 member -- the drift assertion would be vacuous" >&2
   rm -f "${STATE_TMP_IN}" "${STATE_TMP_OUT}"
   exit 1
 fi
-jq '.resources.WebAcl.observedProperties += (.resources.WebAcl.properties | {DataProtectionConfig, OnSourceDDoSProtectionConfig})' \
+jq '.resources.WebAcl.observedProperties += (.resources.WebAcl.properties | {DataProtectionConfig, OnSourceDDoSProtectionConfig, AnalyticsConfig})' \
   "${STATE_TMP_IN}" > "${STATE_TMP_OUT}"
 aws s3 cp "${STATE_TMP_OUT}" "s3://${STATE_BUCKET}/${STATE_KEY}" --region "${REGION}" >/dev/null
 rm -f "${STATE_TMP_IN}" "${STATE_TMP_OUT}"
@@ -274,12 +293,31 @@ drift_clean "template-baseline drift clean with the #2762 members"
 
 # --- Phase 2: update ---------------------------------------------------------
 echo "==> Phase 2: redeploy with CDKD_TEST_WAF_UPDATE=true (data protection changed)"
+# `--verbose` so the #7731 retry lines (debug level) reach the log; `pipefail`
+# keeps the deploy's own exit code.
 CDKD_TEST_WAF_UPDATE=true node "${LOCAL_DIST}" deploy "${STACK}" \
   --state-bucket "${STATE_BUCKET}" \
   --region "${REGION}" \
-  --yes
+  --yes --verbose 2>&1 | tee "${DEPLOY_LOG_7731}"
 
 assert_sdk_route
+# Issue #7731 functional check: the rule referencing the set created in this
+# same deploy reached the web ACL. The retry count is informational only.
+assert_acl "RegexSetReferenceRule references the just-created set" \
+  '[.Rules[] | select(.Name == "RegexSetReferenceRule") | .Statement.RegexPatternSetReferenceStatement.ARN | test("/regexpatternset/'"${REGEX_SET_NAME}"'/")] | first' 'true'
+RETRIES_7731="$(grep -cE 'Retrying WebAcl in .*(WAFUnavailableEntityException|retrieve the resource that you requested)' "${DEPLOY_LOG_7731}" || true)"
+echo "    NOTE: #7731 WebAcl retries after WAFUnavailableEntityException: ${RETRIES_7731} (the window is timing-dependent; 0 means AWS accepted the first UpdateWebACL)"
+REGEX_SET_PHYSICAL_ID="$(aws s3 cp "s3://${STATE_BUCKET}/${STATE_KEY}" - --region "${REGION}" \
+  | jq -r '[.resources | to_entries[] | select(.value.resourceType == "AWS::WAFv2::RegexPatternSet") | .value.physicalId] | first // empty')"
+case "${REGEX_SET_PHYSICAL_ID}" in
+  *"|"*) REGEX_SET_ID="$(printf '%s' "${REGEX_SET_PHYSICAL_ID}" | cut -d'|' -f2)" ;;
+  arn:*) REGEX_SET_ID="${REGEX_SET_PHYSICAL_ID##*/}" ;;
+  *) REGEX_SET_ID="" ;;
+esac
+if [ -z "${REGEX_SET_ID}" ]; then
+  echo "FAIL: cannot read the regex pattern set id from its state physical id '${REGEX_SET_PHYSICAL_ID}'" >&2
+  exit 1
+fi
 assert_acl "DataProtections count after update" '(.DataProtectionConfig.DataProtections | length)' '1'
 assert_acl "DataProtections[0] action after update" \
   '.DataProtectionConfig.DataProtections[0].Action' '"SUBSTITUTION"'
@@ -287,10 +325,11 @@ assert_acl "DataProtections[0] action after update" \
 # re-send would be reset by AWS.
 assert_acl "ALBLowReputationMode re-sent unchanged" \
   '.OnSourceDDoSProtectionConfig.ALBLowReputationMode' '"ALWAYS_ON"'
+assert_acl "AnalyticsConfig mode after update" '.AnalyticsConfig.Mode' '"DISABLED"'
 drift_clean "drift clean after the update" CDKD_TEST_WAF_UPDATE=true
 
 # --- Phase 3: removal --------------------------------------------------------
-echo "==> Phase 3: redeploy with CDKD_TEST_WAF_REMOVAL=true (both dropped)"
+echo "==> Phase 3: redeploy with CDKD_TEST_WAF_REMOVAL=true (all three dropped)"
 CDKD_TEST_WAF_REMOVAL=true node "${LOCAL_DIST}" deploy "${STACK}" \
   --state-bucket "${STATE_BUCKET}" \
   --region "${REGION}" \
@@ -303,7 +342,55 @@ if [ "${DDOS_MODE}" = '"ALWAYS_ON"' ]; then
   exit 1
 fi
 echo "    ok: ALBLowReputationMode left ALWAYS_ON (now ${DDOS_MODE})"
+assert_acl "AnalyticsConfig reset to the scope default" '.AnalyticsConfig' 'null'
+assert_acl "RegexSetReferenceRule dropped" '[.Rules[] | select(.Name == "RegexSetReferenceRule")] | length' '0'
+assert_gone "regex pattern set ${REGEX_SET_NAME} survived its removal from the template" \
+  aws wafv2 get-regex-pattern-set --scope REGIONAL --region "${REGION}" \
+  --name "${REGEX_SET_NAME}" --id "${REGEX_SET_ID}"
+echo "    ok: regex pattern set gone"
 drift_clean "drift clean after the removal" CDKD_TEST_WAF_REMOVAL=true
+
+# --- Phase 3b: drift --revert (go-to-k/cdkd#6986) -----------------------------
+# The template declares no CustomResponseBodies, so the deploy-time readback
+# records `{}`, and `--revert` sends its desired bag from that readback. Before
+# #6986 UpdateWebACL refused the empty map (ValidationException) and the
+# out-of-band default action stayed.
+echo "==> Phase 3b: flip the default action to Block out of band, then drift --revert"
+REVERT_ID="$(web_acl_id)"
+REVERT_TMP="${TMPDIR:-/tmp}/cdkd-6986-waf-update.$$.json"
+aws wafv2 get-web-acl --scope REGIONAL --region "${REGION}" \
+  --name "${WEB_ACL_NAME}" --id "${REVERT_ID}" --output json \
+  | jq '{Name: .WebACL.Name, Scope: "REGIONAL", Id: .WebACL.Id, LockToken: .LockToken,
+         DefaultAction: {Block: {}}, Rules: .WebACL.Rules, VisibilityConfig: .WebACL.VisibilityConfig}' \
+  > "${REVERT_TMP}"
+aws wafv2 update-web-acl --region "${REGION}" --cli-input-json "file://${REVERT_TMP}" >/dev/null
+rm -f "${REVERT_TMP}"
+assert_acl "default action flipped out of band" '.DefaultAction' '{"Block":{}}'
+assert_acl "no custom response bodies on the web ACL" '(.CustomResponseBodies // {} | length)' '0'
+# The arm is vacuous unless the revert's baseline really holds the empty map.
+OBSERVED_BODIES="$(aws s3 cp "s3://${STATE_BUCKET}/${STATE_KEY}" - --region "${REGION}" \
+  | jq -c '.resources.WebAcl.observedProperties.CustomResponseBodies')"
+if [ "${OBSERVED_BODIES}" != '{}' ]; then
+  echo "FAIL: the WebAcl observedProperties.CustomResponseBodies is '${OBSERVED_BODIES}', expected '{}' -- the revert arm would not exercise #6986" >&2
+  exit 1
+fi
+echo "    ok: the revert baseline holds CustomResponseBodies {}"
+
+set +e
+node "${LOCAL_DIST}" drift "${STACK}" --state-bucket "${STATE_BUCKET}" --region "${REGION}"
+DRIFT_RC=$?
+set -e
+if [ "${DRIFT_RC}" -ne 1 ]; then
+  echo "FAIL: drift after the out-of-band default action flip exited ${DRIFT_RC}, expected 1 (drift detected)" >&2
+  exit 1
+fi
+echo "    ok: drift reported the flip (exit 1)"
+
+node "${LOCAL_DIST}" drift "${STACK}" --revert --yes \
+  --state-bucket "${STATE_BUCKET}" \
+  --region "${REGION}"
+assert_acl "default action restored by --revert" '.DefaultAction' '{"Allow":{}}'
+drift_clean "drift clean after the revert" CDKD_TEST_WAF_REMOVAL=true
 
 # --- Phase 4: destroy --------------------------------------------------------
 WEB_ACL_ID="$(web_acl_id)"

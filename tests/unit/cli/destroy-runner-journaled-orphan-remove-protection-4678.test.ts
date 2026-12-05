@@ -145,6 +145,8 @@ describe('runDestroyForStack: --remove-protection reaches a journaled orphan (go
     return {
       stateBackend: {
         saveState: vi.fn().mockResolvedValue('"etag"'),
+        // go-to-k/cdkd#7710: no create-token ledger.
+        loadCreateTokenLedger: vi.fn(async () => null),
         deleteState: mockDeleteState,
         getState: mockGetState,
         loadRollbackJournal: mockLoadJournal,
@@ -180,7 +182,7 @@ describe('runDestroyForStack: --remove-protection reaches a journaled orphan (go
     warnSpy.mockReset();
   });
 
-  it('hands removeProtection to the orphan delete, as its final attempt', async () => {
+  it('hands removeProtection to the orphan delete, its first attempt not final', async () => {
     const result = await runDestroyForStack(
       'TestStack',
       makeState({ R: res() }),
@@ -188,7 +190,9 @@ describe('runDestroyForStack: --remove-protection reaches a journaled orphan (go
     );
     expect(result.errorCount).toBe(0);
     expect(seen.get('OrphanLb')?.context['removeProtection']).toBe(true);
-    expect(seen.get('OrphanLb')?.throttleTerminal).toBe(true);
+    // go-to-k/cdkd#7532: the delete is retried, so only its last attempt is
+    // final (`rollback-delete-retry-7532.test.ts`); this one succeeded first.
+    expect(seen.get('OrphanLb')?.throttleTerminal).toBe(false);
     // Control: the stack's own delete takes it too, as before.
     expect(seen.get('R')?.context['removeProtection']).toBe(true);
     expect(mockDeleteState).toHaveBeenCalledOnce();

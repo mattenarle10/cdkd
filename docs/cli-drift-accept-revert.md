@@ -33,8 +33,12 @@ Plan (--accept): update cdkd state for MyStack (us-east-1):
 
 The value is written to the snapshot drift compares against, which is the copy
 of the resource cdkd read from AWS at deploy time. The properties from your
-last deployed template stay as they were. A resource with no snapshot has only
-the template properties, so the value is written there.
+last deployed template stay as they were. A resource with no snapshot, recorded
+by an older cdkd, gets one: `--accept` captures it from AWS, as
+[`cdkd state refresh-observed`](cli-state-writing.md#cdkd-state-refresh-observed) does, so the template
+properties stay as they were too.
+That keeps your next `cdkd deploy` from undoing what you accepted. A list entry
+added in AWS and accepted is not read as an entry to remove.
 
 A `cdkd deploy` running at the same moment cannot be overwritten by this
 write. cdkd saves the state file only if it has not changed since `--accept`
@@ -54,12 +58,30 @@ each one.
   [Clearing a baseline refusal](cli-drift-not-compared.md#clearing-a-baseline-refusal).
 - **A deleted resource.** See [Deleted resources](#deleted-resources).
 
+One accepted value keeps being reported, and `--accept` warns that it will.
+On a Cognito user pool whose template declares no MFA factor under
+`MfaConfiguration: OFF`, a software-token factor in `EnabledMfas` is compared
+against the template, not the recorded value. Only `cdkd drift --revert`, or
+a template that declares the factor with `MfaConfiguration` set to `OPTIONAL`
+or `ON`, clears it.
+
 ## `--revert` (AWS ← state)
 
 `--revert` updates each drifted resource in AWS so that its drifted properties
 return to the values cdkd recorded. Properties that did not drift are sent
 with the values AWS already has, so the update leaves them alone. State is
 normally not modified.
+
+One value is left out instead. On a Cognito user pool under
+`MfaConfiguration: OFF`, `SMS_MFA` in `EnabledMfas` is not sent back. A pool
+with an `SmsConfiguration` reports that factor even with MFA off, and AWS
+refuses an SMS factor beside `OFF`. The pool keeps its SMS configuration.
+
+An email-OTP factor left on such a pool is different. A pool moved from
+email-OTP MFA to `OFF` by an older cdkd release still holds its
+`EmailMfaConfiguration`, so drift reports `EMAIL_OTP` in `EnabledMfas`. The
+revert sends no email block beside `OFF`, which AWS refuses, and clears the
+factor with `SetUserPoolMfaConfig` `OFF` instead.
 
 cdkd reverts several resources at once. `--concurrency <n>` sets how many, and
 the default is `4`. A failure on one resource does not stop the others.
@@ -72,12 +94,20 @@ The run ends with a count of what happened:
 Revert summary: 3 reverted, 1 update-not-supported, 1 failed.
 ```
 
-When anything was not reverted, the command exits `2`. Each count other than
-`reverted` has a line higher up that names the resource:
+After the updates, cdkd reads each stack with a reverted resource again and
+compares it the way `cdkd drift` does. A property that still differs is read
+up to twice more over about 13 seconds, since a read right after an update can
+lag.
+
+When anything was not reverted, or AWS did not apply a revert, the command
+exits `2`. Each count other than `reverted` has a line higher up that names
+the resource:
 
 | Count | Meaning |
 | --- | --- |
-| `reverted` | The resource was updated. |
+| `reverted` | AWS accepted the update. |
+| `not applied by AWS` | AWS accepted the update, but the re-read still shows the drift on a property the revert sent, and AWS does not hold the value sent there. Also counted in `reverted`. |
+| `not verified` | The re-read could not compare the resource. Also counted in `reverted`; does not change the exit code. |
 | `failed` | The AWS update call failed. |
 | `update-not-supported` | The type cannot be updated in place. |
 | `reference-unresolvable` | cdkd could not work out a secret value to send. |
@@ -86,9 +116,22 @@ What to do for each:
 
 - **`failed`** is printed on a line starting with `✗`. Read the AWS error on
   that line, fix the cause, and run `--revert` again.
+- **`not applied by AWS`** is printed as
+  `✗ <stack>/<id> (<type>): not applied by AWS — ...`, naming the properties
+  that still differ. The service ignored the value it was sent, so running
+  `--revert` again sends the same update. This is usually a cdkd bug; please
+  report it. A property that drifted elsewhere on the resource after the
+  revert does not count.
+- **`not verified`** is printed as
+  `? <stack>/<id> (<type>): reverted, but cdkd could not verify it: ...`. Run
+  `cdkd drift` to check the resource.
 - **`update-not-supported`** is printed as
-  `⊘ <stack>/<id> (<type>): could not revert — ...`. Redeploy with
-  `cdkd deploy --replace`, or destroy and redeploy the stack.
+  `⊘ <stack>/<id> (<type>): could not revert — ...`. A deploy does not fix
+  it, with or without `--replace`: the template still matches state, so the
+  deploy leaves the resource unchanged. Re-create it by deploying the stack
+  without it and then with it again (anything that references it has to come
+  out with it), or by destroying and re-deploying the stack, which deletes
+  every resource in the stack along with its data.
 - **`reference-unresolvable`** means a secret reference in state could not be
   resolved again, or a masked value could not be matched to the live one. cdkd
   made no AWS call for that resource. Grant `secretsmanager:GetSecretValue` or
@@ -101,7 +144,8 @@ Some types report `update-not-supported` every time.
 AWS treats these as immutable:
 
 - `AWS::Lambda::LayerVersion`
-- `AWS::Lambda::Permission`
+- `AWS::Lambda::Permission` (see
+  [A revert never replaces a resource](#a-revert-never-replaces-a-resource))
 
 cdkd has no in-place update for these:
 
@@ -136,7 +180,23 @@ names each key the revert keeps.
 
 **A resource with no snapshot.** Without a snapshot, cdkd cannot tell a value
 AWS set on its own from a value someone added, so it leaves every value your
-template never declared. The plan prints a
+template never declared. A policy document whose service adds nothing to it
+is the exception. That covers the IAM policy documents, S3 bucket, SQS queue
+and SNS topic policies, KMS key policies and Secrets Manager resource
+policies; [cdkd drift](cli-drift.md) lists them. A key only AWS holds there
+was added out of band, and the revert sends your template's document whole.
+An IAM role's, user's or group's managed policies, inline policies,
+permissions boundary and group memberships are another: the revert removes
+each one that your template does not declare and no other resource of the
+stack writes, and the plan lists each. An inline policy adopted with
+`cdkd drift --accept` is pinned to the document it
+had then: if the stack or tool that owns it later changes that document,
+drift reports the change and `--revert` puts the recorded document back, so
+accept again instead. An inline policy that a resource of the same stack writes (an
+`AWS::IAM::Policy` or `RolePolicy`) is different: drift compares it against
+that resource's template, so `--accept` does not silence an out-of-band edit
+of its document. `--revert` puts the template's document back; to keep the
+edit, put it in that resource's template and deploy. The plan prints a
 `! this resource has no observed-capture baseline ... LEAVES N AWS-authored
 values untouched` line that names each path. To have those values reverted
 too, record a snapshot first with `cdkd state refresh-observed MyStack`, or
@@ -151,12 +211,44 @@ the whole resource when it cannot tell which live value belongs at the masked
 position. The cases are in
 [cdkd drift: secrets and redacted values](cli-drift-secrets.md#redacted-noecho-baselines).
 
-### A revert that re-creates the resource
+### A revert never replaces a resource
 
-Reverting some resources means removing the resource and creating it again.
-An `AWS::EC2::SecurityGroupIngress` rule, for example, is revoked and
-authorized again, and AWS gives it a new `sgr-` id. cdkd then records the new
-physical id and attributes in state.
+When a provider could reach the recorded values only by deleting the resource
+and creating it again, the revert refuses that resource before any AWS call and
+reports it `update-not-supported` (`could not revert`); the run exits 2. To
+re-create it, deploy the stack without it and then with it again (anything
+that references it has to come out with it), or destroy and re-deploy the
+stack, which deletes every resource in the stack along with its data.
+`cdkd deploy --replace` does not re-create it: the deploy leaves an unchanged
+resource alone. The refusals are:
+
+- `AWS::SNS::Subscription`: `FilterPolicy` and `FilterPolicyScope` drifted
+  together on a confirmed subscription, an attribute SNS cannot reset, a
+  `TopicArn` / `Protocol` / `Endpoint` that differs from the live one, or a
+  subscription AWS no longer has or returns no attributes for. A mutable
+  attribute is still reverted in place, on a `PendingConfirmation`
+  subscription too.
+- `AWS::CertificateManager::Certificate`: a `DomainName`,
+  `SubjectAlternativeNames`, `ValidationMethod`, `DomainValidationOptions`,
+  `CertificateAuthorityArn`, `CertificateExport` or `KeyAlgorithm` difference.
+  The DomainName that ACM lists among the SubjectAlternativeNames it reports is
+  not a difference.
+- `AWS::EC2::SecurityGroupIngress`: a rule whose protocol, ports or source
+  differ from the record, a description update that finds no rule, or a
+  recorded description that is redacted. A description is still reverted in
+  place. A record holding its rule's `sgr-` id reads that rule, so a rule
+  moved to other ports or another source out of band
+  (`ModifySecurityGroupRules`, which keeps the id) is reported on this resource
+  and its revert is refused; the group's revert never revokes it.
+- `AWS::Lambda::Permission`: always, since it has no update API.
+- `AWS::ApiGateway::Resource`: a changed `PathPart`.
+- `AWS::EC2::Route`: a bag that names another route than the physical id.
+- `AWS::IAM::Policy`: a PolicyName other than the one the policy is recorded
+  under (a rename would put the policy under the new name and remove the old).
+
+If a provider still reports a replacement or a different physical id, the
+revert counts the resource as failed and names both ids; state records what
+AWS then holds, so the new resource is not orphaned.
 
 How cdkd builds the update, and when a revert writes a value back to state,
 is in

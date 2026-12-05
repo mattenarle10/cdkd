@@ -89,6 +89,18 @@ cdkd destroy MyStack
   accepts a recreation that loses data, so it also allows cdkd to empty the
   replaced resource.
 
+### Table buckets and vector buckets
+
+An `AWS::S3Tables::TableBucket` that still holds a table or a namespace, or an
+`AWS::S3Vectors::VectorBucket` that still holds a vector index, fails its
+delete too. The stack's own tables, namespaces and indexes are deleted before
+their bucket, so what is left was created outside the stack (for example by
+Firehose, Athena or Spark) or kept by a `DeletionPolicy: Retain`. The error
+names up to five of each. A destroy has no opt-in for these types: delete the
+content by hand (`aws s3tables delete-table`, then `aws s3tables
+delete-namespace`, or `aws s3vectors delete-index`) and run the destroy again.
+A replacement under `--force-stateful-recreation` empties the old bucket first.
+
 ### Compared with other tools
 
 CloudFormation reports `DELETE_FAILED` in all three cases; for ECR, unless
@@ -98,7 +110,19 @@ and `force_delete` on a repository.
 cdkd also follows CloudFormation in two deletes that go the other way. An
 `AWS::SecretsManager::Secret` is deleted at once, with no recovery window. IAM
 role policy attachments that were made outside the template are
-force-detached.
+force-detached. An IAM role that an instance profile outside the stack still
+holds is the exception: CloudFormation's delete cannot remove a role from a
+profile, so `cdkd destroy` refuses the role, naming the profile. So is an IAM
+group that a user outside the stack is still in: `cdkd destroy` refuses the
+group, naming the user, rather than removing the user from it. A `cdkd deploy`
+refuses both the same way when it deletes the role or group because the
+template no longer has it, a nested stack holding it was removed, or it was
+replaced. Only a same-name re-create (`--recreate-via-*`, `--replace`'s
+delete-first), whose new copy the stack's own profile or membership takes back,
+and a rollback deleting what the failed deploy created remove holders, and
+only the stack's own: the instance profiles and users the stack's records or
+the failed deploy name. A holder outside the stack refuses those too, before
+any holder is removed.
 
 ## `DeletionPolicy: Snapshot`: final snapshots on delete (`--skip-final-snapshot`)
 
@@ -146,10 +170,16 @@ first, waits for it, and then deletes.
 | `AWS::Redshift::Cluster` | `CreateClusterSnapshot`, waited to `available`, then the delete |
 | `AWS::ElastiCache::ReplicationGroup` | ElastiCache `CreateSnapshot`, waited to `available`, then the delete |
 
-Three limits apply:
+Four limits apply:
 
 - An RDS instance that is a member of a cluster is deleted without a snapshot,
-  as in CloudFormation.
+  as in CloudFormation, through Cloud Control too.
+- An RDS read replica is deleted without a snapshot too, as in
+  CloudFormation: RDS takes none of a replica. cdkd asks AWS whether the
+  instance is a replica when it deletes it, so one promoted to a standalone
+  instance takes its snapshot. This holds for a replica cdkd manages through
+  Cloud Control as well. If AWS cannot be asked, such an instance is refused
+  as below.
 - The two ElastiCache types take a snapshot for the Redis engine only. A
   Memcached cache cluster or replication group fails with AWS's rejection.
 - A node type that cannot snapshot fails the same way.
@@ -228,8 +258,9 @@ CloudFormation's default:
 So an L1 `CfnDBCluster` or a standalone `CfnDBInstance` with no
 `DeletionPolicy` gets a final snapshot on destroy. It gets one too when a
 deploy removes it and when a rollback undoes its creation. If cdkd manages it
-through Cloud Control, the delete is refused as for an explicit `Snapshot`.
-Pass `--skip-final-snapshot` to delete without a snapshot.
+through Cloud Control, the delete is refused as for an explicit `Snapshot`,
+unless AWS reports a read replica. Pass `--skip-final-snapshot` to delete without a
+snapshot.
 
 `UpdateReplacePolicy` defaults to `Delete` for every type, so the delete of a
 replaced resource takes no snapshot by default.
@@ -260,7 +291,8 @@ that copy under its `DeletionPolicy`.
 
 A type cdkd cannot snapshot, or a resource it manages through Cloud Control,
 fails at every one of these deletes. CloudFormation fails the update in the
-same cases.
+same cases. An RDS read replica or cluster member is the exception: it is
+deleted without a snapshot at each of them.
 
 ### Re-running after a failed destroy
 
@@ -268,7 +300,9 @@ A destroy can fail after the snapshot was taken. What the re-run does then
 depends on the type:
 
 - **EC2 volume:** the snapshot is tagged `cdkd:final-snapshot-of: <volumeId>`,
-  so the re-run reuses it.
+  so the re-run resumes it while it is still in progress. Once it has
+  completed, the re-run takes a fresh one, which holds the writes the volume
+  took since, and AWS bills for both.
 - **Redshift and ElastiCache:** the re-run creates a second snapshot with a
   new timestamp, and AWS bills for both. Their snapshot names can be reused,
   so an existing snapshot with that name could hold older data.
@@ -276,6 +310,27 @@ depends on the type:
 [cdkd destroy internals](cli-destroy-internals.md#final-snapshots) has the rest:
 per-type notes, what each delete does when a snapshot fails part-way, and how
 a Cloud Control delete behaves under `DeletionPolicy: Delete`.
+
+## Aurora clusters created with express configuration
+
+An `AWS::RDS::DBCluster` declaring `WithExpressConfiguration: true` comes with
+a writer instance that RDS creates itself, named `<cluster>-instance-1`. No
+template declares it, and RDS refuses to delete the cluster while it exists.
+So cdkd deletes that writer first, without a final snapshot, and then the
+cluster, as CloudFormation does.
+
+cdkd deletes only that writer:
+
+| The cluster | What the destroy does |
+| --- | --- |
+| Has only the writer RDS created | Deletes the writer, then the cluster |
+| Has another instance that is not already being deleted | Refuses before deleting anything, exit `2`, naming the instance |
+| Has a writer that is not the one RDS created when cdkd deployed it | Refuses before deleting anything, exit `2` |
+| Has deletion protection on | Keeps the writer; the cluster delete fails with the AWS error |
+
+An instance declared in the same stack is deleted before the cluster, so it
+does not stop the destroy. Delete an instance you added by hand, then run the
+destroy again.
 
 ## Related
 

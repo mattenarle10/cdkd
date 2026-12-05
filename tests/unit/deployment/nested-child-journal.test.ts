@@ -32,6 +32,8 @@ const replay = vi.hoisted(() => ({
   orphanFor: new Set<string>(),
   /** go-to-k/cdkd#5064: CREATEs the replay deletes, reported with this generation. */
   deletedCreateFor: new Map<string, number>(),
+  /** go-to-k/cdkd#6374: the record the replay leaves for an id (a re-adopted old resource). */
+  recordFor: new Map<string, unknown>(),
   /** Runs inside the replay, with the scope the replay was bound in. */
   duringReplay: undefined as
     | ((inner: NestedRevertRun, ctx: Record<string, unknown>) => void)
@@ -87,6 +89,8 @@ vi.mock('../../../src/deployment/rollback-executor.js', () => ({
             logicalId: op.logicalId,
             record: { nameGeneration: replay.deletedCreateFor.get(op.logicalId) },
           });
+        } else if (replay.recordFor.has(op.logicalId)) {
+          stateResources[op.logicalId] = replay.recordFor.get(op.logicalId);
         } else {
           stateResources[op.logicalId] = { reverted: true };
         }
@@ -109,6 +113,7 @@ import {
   dropSettledNestedJournals,
   getNestedRevertRun,
   nestedPendingSnapshot,
+  recordChildTemplateDependencies,
   revertNestedChildFromJournal,
   revertedNestedRowIds,
   type NestedRevertRun,
@@ -186,6 +191,10 @@ function harness(opts: {
       .fn()
       .mockResolvedValue(opts.segments === null ? null : { segments: opts.segments ?? [] }),
     saveState: vi.fn().mockResolvedValue('e2'),
+    // go-to-k/cdkd#7523: a retried save finds this process's own write unless
+    // a case says otherwise.
+    readOwnStateWrite: vi.fn().mockResolvedValue({ kind: 'own', etag: 'e-own' }),
+    stackRef: vi.fn((stack: string, region: string) => `${stack} (${region})`),
     loadCreateTokenLedger: vi.fn().mockResolvedValue(null),
     saveCreateTokenLedger: vi.fn().mockResolvedValue(undefined),
   };
@@ -231,6 +240,7 @@ beforeEach(() => {
   replay.warningsFor.clear();
   replay.orphanFor.clear();
   replay.deletedCreateFor.clear();
+  replay.recordFor.clear();
   replay.duringReplay = undefined;
 });
 
@@ -471,6 +481,72 @@ describe('revertNestedChildFromJournal (#3754)', () => {
     expect(h.exportIndexStore.updateForStack).not.toHaveBeenCalled();
   });
 
+  describe('previousDependencies (go-to-k/cdkd#6314)', () => {
+    const q = (dependencies?: string[]) => ({
+      resourceType: 'AWS::SQS::Queue',
+      physicalId: 'p',
+      ...(dependencies && { dependencies }),
+    });
+    const savedResources = (h: ReturnType<typeof harness>) =>
+      (h.stateBackend.saveState.mock.calls.at(-1)![2] as StackState).resources;
+
+    it('puts back the ids the child success trimmed, the OLDEST segment winning', async () => {
+      const h = harness({
+        state: childState({ U: q(), X: q(), Y: q(['U']) }),
+        segments: [
+          // Older than the run's own: it would win if the run filter let it in.
+          seg('run-other', [], { previousDependencies: { Y: [] } }),
+          seg('run-1', ['U'], { previousDependencies: { X: ['U'], Y: ['U', 'Gone'] } }),
+          seg('run-1', [], { previousDependencies: { X: ['Y'] } }),
+        ],
+      });
+
+      await h.run('run-1');
+
+      const resources = savedResources(h);
+      expect(resources['X']!.dependencies).toEqual(['U']);
+      expect(resources['Y']!.dependencies).toEqual(['U', 'Gone']);
+      expect(resources['U']).toEqual({ reverted: true });
+    });
+
+    it('a record an older segment of the run touched keeps what its replay put back', async () => {
+      const h = harness({
+        state: childState({ U: q(), X: q() }),
+        segments: [
+          seg('run-1', ['X']),
+          seg('run-1', [], { previousDependencies: { X: ['U'] } }),
+        ],
+      });
+
+      await h.run('run-1');
+
+      expect(savedResources(h)['X']).toEqual({ reverted: true });
+    });
+
+    it('restores nothing that would record a cycle', async () => {
+      const h = harness({
+        state: childState({ W: q(['X']), X: q() }),
+        segments: [seg('run-1', [], { previousDependencies: { X: ['W'] } })],
+      });
+
+      await h.run('run-1');
+
+      expect(savedResources(h)['X']!.dependencies).toBeUndefined();
+    });
+
+    it('restores nothing when a replayed op failed', async () => {
+      replay.failuresFor.add('U');
+      const h = harness({
+        state: childState({ U: q(), X: q() }),
+        segments: [seg('run-1', ['U'], { previousDependencies: { X: ['U'] } })],
+      });
+
+      await expect(h.run('run-1')).rejects.toThrow();
+
+      expect(savedResources(h)['X']!.dependencies).toBeUndefined();
+    });
+  });
+
   it('an EMPTY segment for the run is a successful no-op, not a refusal', async () => {
     const h = harness({ segments: [seg('run-1', [])] });
 
@@ -677,6 +753,115 @@ describe('revertNestedChildFromJournal — review round (#3754)', () => {
     expect(saved.retiredNameGenerations).toEqual(retired);
   });
 
+  // go-to-k/cdkd#6374: a replacement's old resource, deferred to the cleanup
+  // phase, is recorded in `supersededResources`; the child's revert re-adopts
+  // it, so a record holds it again and its entry must leave every save. An
+  // entry no record holds stays.
+  describe('supersededResources after the child revert (go-to-k/cdkd#6374)', () => {
+    const QUEUE = 'AWS::SQS::Queue';
+    const entry = (logicalId: string, physicalId: string) => ({
+      logicalId,
+      supersededAt: 0,
+      state: { physicalId, resourceType: QUEUE, properties: {} },
+    });
+    const withSuperseded = (entries: unknown[]): StackState =>
+      ({
+        ...childState({ Q: { physicalId: 'q-new', resourceType: QUEUE, properties: {} } }),
+        supersededResources: entries,
+      }) as StackState;
+
+    it('drops the entry of the re-adopted old resource from every save', async () => {
+      replay.recordFor.set('Q', { physicalId: 'q-old', resourceType: QUEUE, properties: {} });
+      const h = harness({ segments: [seg('r', ['Q'])], state: withSuperseded([entry('Q', 'q-old')]) });
+
+      await h.run('r');
+
+      expect(h.stateBackend.saveState).toHaveBeenCalled();
+      for (const call of h.stateBackend.saveState.mock.calls) {
+        expect(call[2] as StackState).not.toHaveProperty('supersededResources');
+      }
+    });
+
+    it('keeps an entry no record holds after the revert, beside the dropped one', async () => {
+      replay.recordFor.set('Q', { physicalId: 'q-old', resourceType: QUEUE, properties: {} });
+      const h = harness({
+        segments: [seg('r', ['Q'])],
+        state: withSuperseded([entry('Q', 'q-old'), entry('Other', 'other-old')]),
+      });
+
+      await h.run('r');
+
+      const saved = h.stateBackend.saveState.mock.calls.at(-1)![2] as StackState;
+      expect(saved.supersededResources).toEqual([entry('Other', 'other-old')]);
+    });
+  });
+
+  // go-to-k/cdkd#6399: the child's revert can replay a segment a later deploy
+  // followed, so the executor gets the state's superseded entries to judge a
+  // `'deferred'` op's unanswered survivor read against.
+  it("hands the replay the child state's supersededResources", async () => {
+    const QUEUE = 'AWS::SQS::Queue';
+    const entry = { logicalId: 'Q', supersededAt: 0, state: { physicalId: 'q-old', resourceType: QUEUE, properties: {} } };
+    let seen: unknown;
+    replay.duringReplay = (_run, ctx) => {
+      seen = (ctx as { supersededResources?: unknown }).supersededResources;
+    };
+    const h = harness({
+      segments: [seg('r', ['Q'])],
+      state: {
+        ...childState({ Q: { physicalId: 'q-new', resourceType: QUEUE, properties: {} } }),
+        supersededResources: [entry],
+      } as StackState,
+    });
+    await h.run('r');
+    expect(seen).toEqual([entry]);
+  });
+
+  // go-to-k/cdkd#6621: every deferred bucket's holder, in EVERY segment, is
+  // read before the first segment replays: a newer segment's revert may
+  // write an older segment's old bucket.
+  it('hands the first replay the holder of each deferred bucket in every segment', async () => {
+    const BUCKET = 'AWS::S3::Bucket';
+    const replacedSurvivorIdentity = vi.fn(async (physicalId: string) => ({
+      kind: 'owned',
+      identity: `us-west-2|${physicalId}`,
+    }));
+    const seenAtEachReplay: unknown[][] = [];
+    replay.duringReplay = (_run, ctx) => {
+      const map = (ctx as { survivorIdentities?: Map<string, unknown> }).survivorIdentities;
+      seenAtEachReplay.push([...(map ?? new Map()).values()]);
+    };
+    const bucketOp = (logicalId: string, oldId: string) => ({
+      logicalId,
+      resourceType: BUCKET,
+      changeType: 'UPDATE',
+      physicalId: `${oldId}-new`,
+      previousState: { physicalId: oldId, resourceType: BUCKET, properties: {} },
+      oldResourceMaySurvive: 'deferred',
+    });
+    const h = harness({
+      segments: [
+        seg('r', [], { operations: [bucketOp('A', 'a-old')] as never }),
+        seg('r', [], { operations: [bucketOp('B', 'b-old')] as never }),
+      ],
+      state: childState({
+        A: { physicalId: 'a-old-new', resourceType: BUCKET, properties: {} },
+        B: { physicalId: 'b-old-new', resourceType: BUCKET, properties: {} },
+      }),
+      ctxExtra: { providerRegistry: { getProvider: () => ({ replacedSurvivorIdentity }) } },
+    });
+    await h.run('r');
+    expect(replacedSurvivorIdentity.mock.calls.map((c) => c[0]).sort()).toEqual(['a-old', 'b-old']);
+    expect(replacedSurvivorIdentity).toHaveBeenCalledWith('a-old', BUCKET, { expectedRegion: REGION });
+    expect(seenAtEachReplay[0]).toHaveLength(2);
+    expect(seenAtEachReplay[0]).toEqual(
+      expect.arrayContaining([
+        { kind: 'owned', identity: 'us-west-2|a-old' },
+        { kind: 'owned', identity: 'us-west-2|b-old' },
+      ])
+    );
+  });
+
   it('REFUSES a child record whose region field disagrees with its key, before any replay', async () => {
     const h = harness({ segments: [seg('r', ['Q'])], divergentBodyRegion: 'eu-west-1' });
 
@@ -684,11 +869,9 @@ describe('revertNestedChildFromJournal — review round (#3754)', () => {
     expect(replay.calls).toHaveLength(0);
   });
 
-  it('retries a conflicting save once with the RE-READ record ETag', async () => {
+  it('retries a conflicting save once with the RE-READ record ETag when the record is its own write', async () => {
     const h = harness({ segments: [seg('r', ['Q'])] });
-    h.stateBackend.getState
-      .mockResolvedValueOnce({ state: childState(), etag: 'e1' })
-      .mockResolvedValue({ state: childState(), etag: 'e5' });
+    h.stateBackend.readOwnStateWrite.mockResolvedValue({ kind: 'own', etag: 'e5' });
     h.stateBackend.saveState.mockRejectedValueOnce(new Error('412')).mockResolvedValue('e9');
 
     await h.run('r');
@@ -699,7 +882,34 @@ describe('revertNestedChildFromJournal — review round (#3754)', () => {
     // ...and the saves after it chain on the ETag the retry returned.
     expect(calls[2]![3]).toEqual({ expectedEtag: 'e9' });
     expect(h.logger.warn).not.toHaveBeenCalled();
+    expect(h.scope.settled.has('Child')).toBe(true);
   });
+
+  // go-to-k/cdkd#7523: a 412 whose record another process wrote is not
+  // retried over; the row fails so the journal re-runs the revert.
+  for (const [label, read] of [
+    ['another process wrote the record', { kind: 'foreign' }],
+    ['the record cannot be re-read', { kind: 'unreadable', error: new Error('SlowDown') }],
+  ] as const) {
+    it(`does not overwrite the child record when ${label}: no later save, the row fails`, async () => {
+      const h = harness({ segments: [seg('r', ['Q', 'Ok'])] });
+      h.stateBackend.readOwnStateWrite.mockResolvedValue(read);
+      h.stateBackend.saveState.mockRejectedValueOnce(new Error('PreconditionFailed'));
+
+      await expect(h.run('r')).rejects.toThrow(
+        /Cannot record the revert of nested stack .*: Did not overwrite .*\. Its resources were reverted in AWS/
+      );
+
+      // Only the lost first attempt: neither the retry nor any later op's
+      // save (nor the final one) wrote over the record.
+      expect(h.stateBackend.saveState).toHaveBeenCalledTimes(1);
+      expect(h.stateBackend.readOwnStateWrite).toHaveBeenCalledTimes(1);
+      expect(h.scope.settled.has('Child')).toBe(false);
+      expect(h.exportIndexStore.updateForStack).not.toHaveBeenCalled();
+      expect(h.logger.warn).toHaveBeenCalledWith(expect.stringContaining('Failed to persist the state'));
+      expect(h.lockManager.releaseLock).toHaveBeenCalled();
+    });
+  }
 
   it('saves the child state once more after the replay, BEFORE refusing a failed one', async () => {
     replay.failuresFor.add('Q');
@@ -922,6 +1132,32 @@ describe('revertNestedChildFromJournal — review round (#3754)', () => {
   });
 });
 
+describe('recordChildTemplateDependencies (go-to-k/cdkd#6314)', () => {
+  const args = (runId: string | undefined, segments: RollbackJournalSegment[]) => ({
+    stateBackend: { saveState: vi.fn().mockResolvedValue('e2') },
+    child: CHILD,
+    region: REGION,
+    state: childState({ A: { resourceType: 'T', physicalId: 'a' }, B: { resourceType: 'T', physicalId: 'b' } }),
+    etag: 'e1',
+    segments,
+    runId,
+    logger: { debug: vi.fn(), warn: vi.fn() },
+  });
+
+  it('writes the newest run segment lists over the etag', async () => {
+    const a = args('run-1', [seg('run-1', [], { templateDependencies: { A: ['B'] } })]);
+    await recordChildTemplateDependencies(a);
+    expect(a.stateBackend.saveState).toHaveBeenCalledOnce();
+    expect(a.stateBackend.saveState.mock.calls[0]![3]).toEqual({ expectedEtag: 'e1' });
+  });
+
+  it('a deploy with no run id writes nothing, even over a run-less segment', async () => {
+    const a = args(undefined, [seg(undefined, [], { templateDependencies: { A: ['B'] } })]);
+    await recordChildTemplateDependencies(a);
+    expect(a.stateBackend.saveState).not.toHaveBeenCalled();
+  });
+});
+
 describe('nestedPendingSnapshot / revertedNestedRowIds (#3754)', () => {
   it('copies outputs, exportNames, imports and outputReads — and only what the record holds', () => {
     const state = {
@@ -1099,7 +1335,10 @@ describe('dropNestedChildJournals — the root sweep (#3754)', () => {
 
   it('hands beforeDelete the record re-read under the child lock, not the walk snapshot', async () => {
     const t = tree();
-    const fresh = { state: { resources: { Imported: { resourceType: 'AWS::Kinesis::Stream' } } } };
+    const fresh = {
+      state: { resources: { Imported: { resourceType: 'AWS::Kinesis::Stream' } } },
+      etag: 'fresh-etag',
+    };
     let locked = false;
     t.lockManager.acquireLockWithRetry.mockImplementation(async () => {
       locked = true;
@@ -1124,7 +1363,8 @@ describe('dropNestedChildJournals — the root sweep (#3754)', () => {
       beforeDelete,
     });
 
-    expect(beforeDelete).toHaveBeenCalledWith('Root~Child', fresh.state);
+    // go-to-k/cdkd#6314: with the etag of that read, for a save under the lock.
+    expect(beforeDelete).toHaveBeenCalledWith('Root~Child', fresh.state, 'fresh-etag');
   });
 
   it.each([
@@ -1148,7 +1388,7 @@ describe('dropNestedChildJournals — the root sweep (#3754)', () => {
       beforeDelete,
     });
 
-    expect(beforeDelete).toHaveBeenCalledWith('Root~Child', undefined);
+    expect(beforeDelete).toHaveBeenCalledWith('Root~Child', undefined, undefined);
   });
 
   it('hands beforeDelete no record when the child state cannot be read', async () => {
@@ -1170,7 +1410,7 @@ describe('dropNestedChildJournals — the root sweep (#3754)', () => {
       beforeDelete,
     });
 
-    expect(beforeDelete).toHaveBeenCalledWith('Root~Child', undefined);
+    expect(beforeDelete).toHaveBeenCalledWith('Root~Child', undefined, undefined);
   });
 
   // The backend REPORTS a failed DeleteObject as `false` (#4402): that is a

@@ -1,13 +1,17 @@
 import type { IntrinsicFunctionResolver } from '../intrinsic-function-resolver.js';
-import { displayLeaf, displayMasked, logRender, maskValueLeaves } from './masking-display.js';
-import { resolveDynamicReferences } from './dynamic-refs.js';
+import {
+  displayLeaf,
+  displayMasked,
+  logOperand,
+  logRender,
+  maskValueLeaves,
+} from './masking-display.js';
 import { outputNameLogText } from './masking.js';
 import type { ResourceState } from '../../types/state.js';
 import { canonicalizeRegion } from '../../utils/aws-partition.js';
 import { IntrinsicResolutionRefusalError } from '../../utils/error-handler.js';
-import { safeMsg } from '../../utils/display-safe.js';
 import {
-  isSensitiveAttributeName,
+  isLogRedactedAttribute,
   stringifyAttributeForLog,
   stringifyValue,
 } from '../../utils/stringify.js';
@@ -15,7 +19,6 @@ import {
   type AwsAccountInfo,
   NESTED_STACK_OUTPUT_ATTRIBUTE_PREFIX,
   NESTED_STACK_RESOURCE_TYPE,
-  type RedactedAttributeRead,
   type ResolverContext,
   carriesDynamicReference,
   isImpossibleEmptyStoredAttribute,
@@ -25,83 +28,69 @@ import {
   quotedRender,
 } from './support.js';
 import { markNonRetryable } from '../retryable-errors.js';
-import { classifyReplaySecretRegion } from '../secret-region-classification.js';
 import {
   carriesSecretMask,
   crossStackSourceKey,
-  dynamicReferenceTokens,
-  recordFreshNoEchoValuesIn,
-  MIN_NEEDLE_LENGTH,
-  recordLogOnlyValue,
   splitGetAttStringForm,
-  wholeStringLeavesOf,
 } from '../secret-redaction.js';
 import { type StaleAttributeHealOutcome } from '../stale-attribute-heal.js';
-import {
-  hasPassProvenance,
-  passProvenanceFor,
-  recordReferenceProvenanceEntry,
-} from '../secret-redaction/reference-provenance.js';
 import { NOT_CONSTRUCTED, constructAttributeForCoreTypes } from './getatt-construct-core.js';
-import {
-  type TokenResolution,
-  recordedTokenRoutes,
-  recordedTokenVersions,
-  reresolveByRecordedRoutes,
-} from './recorded-reference-routes.js';
+import { recordedTokenRoutes, reresolveByRecordedRoutes } from './recorded-reference-routes.js';
 import { constructAttributeForAppTypes } from './getatt-construct-app.js';
 import { constructAttributeForComputeTypes } from './getatt-construct-compute.js';
 import {
   constructWithStaleRecordHeal,
   healMaskedOwnIdAttribute,
   healStaleAttributes,
+  healStaleShapeAttribute,
   serveHealedAttribute,
   staleRecordRemedy,
   usableHealedAttribute,
 } from './getatt-heal.js';
-import { guardedPhysicalIdFallback } from './getatt-refusals.js';
+import {
+  guardedPhysicalIdFallback,
+  refuseEndpointTheEngineLacks,
+  refuseUnexposedRecordedIdentity,
+} from './getatt-refusals.js';
 import { reresolveCrossStackValue } from './cross-stack.js';
+import { recordProducerCredentialNeedles } from './cross-stack/producer-credentials.js';
+import { mayCarryUnjudgedCredential } from '../../provisioning/nested-output-credentials.js';
+import { safeMsg } from '../../utils/display-safe.js';
 import { lookupResourceRecord } from './refs.js';
+import { noteAttributeSecrecy, recordSecretNamedRead } from './getatt/secrecy.js';
+import { reresolveRecordedReferences } from './getatt/reresolve.js';
+import { assembleFlatObjectAttribute } from './getatt/flat-object-attributes.js';
+
+export {
+  noteAttributeSecrecy,
+  publicNoEchoTokens,
+  pushRedactedAttributeRead,
+  recordSecretNamedRead,
+} from './getatt/secrecy.js';
+export { referencesMatchPhysicalId, reresolveRecordedReferences } from './getatt/reresolve.js';
 
 /**
- * The ONE writer of {@link ResolverContext.redactedAttributeReads}, so the
- * bag's absent-context check and its de-duplication rule live in one place
- * rather than being re-spelled at each of the three pushing branches.
- *
- * DE-DUPES ON THE WHOLE TUPLE, not on `display` alone, and that is the last
- * decision this file moved out of string space (issue #2847 round-5 review).
- * An earlier revision compared renderings, which is where two of this PR's
- * blockers came from: a decision keyed on a joined human-readable string.
- * Here it gated entry EXISTENCE while `DeployEngine`'s Outputs guard filters
- * the surviving entries by `kind`, so an `attribute` entry whose `display`
- * collided with a later `ref-state-key` one suppressed the refusal outright.
- * Reachable only through an adversarial logical id (`Ref Foo (state key Table`
- * with an attribute named `Name)`) — `main`'s string bag is equally
- * contrived, which is why review called it a cleanup rather than a defect —
- * but the class is the point, not this instance.
- *
- * `key` carries its weight here: for the `attribute` kind it is the
- * ALREADY-MASKED attribute name, so two names differing only ABOVE the mask
- * still render and compare identically and still collapse, exactly as they
- * did when the bag held strings. Nothing else reads it, and comparing it is
- * what keeps it from being a field written by two producers and read by none.
+ * An attribute `resolveGetAtt` never serves from the state record, because it
+ * changes on the live resource after the create and nothing re-records it:
+ * the VPC's `Ipv6CidrBlocks` and `CidrBlockAssociations` (a later
+ * `VPCCidrBlock` association; a Cloud Control record holds the list as it
+ * was at create, go-to-k/cdkd#6232) and the
+ * Subnet's `Ipv6CidrBlocks`, `NetworkAclAssociationId` and
+ * `BlockPublicAccessStates` (an in-place `Ipv6CidrBlock` update, a
+ * `SubnetNetworkAclAssociation`, a VPC block-public-access exclusion;
+ * go-to-k/cdkd#5944). Exported so a reader that otherwise prefers the
+ * recorded value can mirror it.
  */
-export function pushRedactedAttributeRead(
-  _resolver: IntrinsicFunctionResolver,
-  context: ResolverContext,
-  read: RedactedAttributeRead
-): void {
-  const bag = context.redactedAttributeReads;
-  if (bag === undefined) return;
-  const duplicate = bag.some(
-    (entry) =>
-      entry.kind === read.kind &&
-      entry.logicalId === read.logicalId &&
-      entry.key === read.key &&
-      entry.display === read.display
+export function isAlwaysLiveAttribute(resourceType: string, attributeName: string): boolean {
+  if (resourceType === 'AWS::EC2::VPC')
+    return attributeName === 'Ipv6CidrBlocks' || attributeName === 'CidrBlockAssociations';
+  if (resourceType !== 'AWS::EC2::Subnet') return false;
+  return (
+    attributeName === 'Ipv6CidrBlocks' ||
+    attributeName === 'NetworkAclAssociationId' ||
+    attributeName === 'BlockPublicAccessStates' ||
+    attributeName.startsWith('BlockPublicAccessStates.')
   );
-  if (duplicate) return;
-  bag.push(read);
 }
 
 /**
@@ -131,7 +120,7 @@ export async function resolveGetAtt(
     if (typeof resolvedAttributeName !== 'string') {
       throw markNonRetryable(
         new Error(
-          `Fn::GetAtt attribute name for ${displayMasked(resolver, logicalId, context)} must resolve to a string, got ${typeof resolvedAttributeName}: ${stringifyValue(maskValueLeaves(resolver, resolvedAttributeName, context))}`
+          `Fn::GetAtt attribute name for ${displayMasked(resolver, logicalId, context)} must resolve to a string, got ${typeof resolvedAttributeName}: ${logOperand(resolver, stringifyValue(maskValueLeaves(resolver, resolvedAttributeName, context)), context, { render: String })}`
         )
       );
     }
@@ -174,7 +163,9 @@ export async function resolveGetAtt(
       // so being pre-resolution answers the secret question but not the
       // control-character one.
       throw markNonRetryable(
-        new Error(`Invalid Fn::GetAtt format: ${displayMasked(resolver, getAtt, context)}`)
+        new Error(
+          `Invalid Fn::GetAtt format: ${logOperand(resolver, getAtt, context, { render: 'plain' })}`
+        )
       );
     }
     logicalId = split.logicalId;
@@ -199,7 +190,7 @@ export async function resolveGetAtt(
     // SDK error surfacing out of `reresolveCrossStackValue` below must stay
     // retryable, which is why the mark is here and not in the `Fn::Sub` catch.
     // THIS MESSAGE IS RE-PARSED, which makes sanitizing it a GATE decision and not only a display one
-    // (go-to-k/cdkd#3432). `src/cli/commands/scrub.ts`'s `TEMPLATE_SHAPE_FAILURE_PATTERNS` holds
+    // (go-to-k/cdkd#3432). `src/cli/commands/scrub/abandoned-scan.ts`'s `TEMPLATE_SHAPE_FAILURE_PATTERNS` holds
     // `/^Resource \S+ not found for Fn::GetAtt$/`, and a unit whose scan this error abandoned is
     // classified by whether that pattern matches: matching makes it a `warn`, missing makes it a `count`
     // that `cdkd scrub --dry-run --fail` gates on. The builder STRIPS and TRIMS, so an id carrying a CR
@@ -221,11 +212,25 @@ export async function resolveGetAtt(
   // each branch serves it.
   recordSecretNamedRead(logicalId, undefined, context);
 
+  // go-to-k/cdkd#6242: an ElastiCache endpoint the cluster's engine does not
+  // have is refused BEFORE the flat-member assembly and the heal -- also when
+  // an older record holds a value for it, and with no re-read for a value no
+  // read can produce.
+  refuseEndpointTheEngineLacks(resolver, resource, logicalId, attributeName, context);
+  // go-to-k/cdkd#6655: an identity id cdkd records but CloudFormation does
+  // not expose (`TableId`) is refused before the record is read.
+  refuseUnexposedRecordedIdentity(
+    resolver,
+    resource.resourceType,
+    logicalId,
+    attributeName,
+    context
+  );
+
   // Check if attribute exists in resource.attributes
-  // For VPC Ipv6CidrBlocks, always use constructAttribute (dynamic fetch with retry)
-  // because the stored value may be stale (empty array from before VPCCidrBlock association)
-  const skipCachedAttribute =
-    resource.resourceType === 'AWS::EC2::VPC' && attributeName === 'Ipv6CidrBlocks';
+  // except an always-live attribute, which goes to constructAttribute's live
+  // read because a stored copy may be stale (`isAlwaysLiveAttribute`).
+  const skipCachedAttribute = isAlwaysLiveAttribute(resource.resourceType, attributeName);
 
   if (!skipCachedAttribute && resource.attributes !== undefined) {
     // Flat-key lookup first (SDK providers store nested attributes as flat
@@ -235,20 +240,30 @@ export async function resolveGetAtt(
     // from `JSON.parse` of state.json, so `Fn::GetAtt: [R, "constructor"]` read
     // the `Object` function, passed the `!== undefined` test below, and was
     // returned as the attribute VALUE into a live property.
+    // go-to-k/cdkd#6242: an object-valued attribute a provider records as
+    // flat dotted members (an RDS `Endpoint`) is assembled from them, and is
+    // then served exactly as a recorded value is.
     const storedValue = Object.hasOwn(resource.attributes, attributeName)
       ? resource.attributes[attributeName]
-      : undefined;
+      : assembleFlatObjectAttribute(resource.resourceType, attributeName, resource.attributes);
     // A pre-#3097 record for a security group declared without `VpcId`
     // holds `''` (the template's absent property, copied), and nothing
     // rewrites it on a no-change deploy; served here it would shadow the
     // live arm forever. Read it as ABSENT for this ONE attribute only.
-    const flatValue = isImpossibleEmptyStoredAttribute(
-      resource.resourceType,
-      attributeName,
-      storedValue
-    )
-      ? undefined
-      : storedValue;
+    // go-to-k/cdkd#7015: a value the record's own properties contradict (a
+    // pre-#7006 port / CA / Multi-AZ record) is re-read first; a completed
+    // read that lacks it resolves as a miss below.
+    const staleShapeRead =
+      storedValue === undefined
+        ? undefined
+        : healStaleShapeAttribute(resolver, logicalId, resource, attributeName, context);
+    const staleShape = staleShapeRead === undefined ? undefined : await staleShapeRead;
+    if (staleShape?.kind === 'served') return staleShape.value;
+    const flatValue =
+      staleShape?.kind === 'absent' ||
+      isImpossibleEmptyStoredAttribute(resource.resourceType, attributeName, storedValue)
+        ? undefined
+        : storedValue;
     if (flatValue !== undefined) {
       if (isStalePlaceholderArnAttribute(resource.resourceType, attributeName, flatValue)) {
         // A pre-#1681 placeholder is a STALE record like a missing key is, and
@@ -263,7 +278,14 @@ export async function resolveGetAtt(
           healed !== undefined &&
           !isStalePlaceholderArnAttribute(resource.resourceType, attributeName, healed)
         ) {
-          return serveHealedAttribute(resolver, logicalId, attributeName, healed, context);
+          return serveHealedAttribute(
+            resolver,
+            logicalId,
+            attributeName,
+            healed,
+            context,
+            resource.resourceType
+          );
         }
         rejectPlaceholderArnAttribute(
           resolver,
@@ -313,7 +335,7 @@ export async function resolveGetAtt(
           context
         );
         resolver.logger.debug(
-          `Normalized legacy Fn::GetAtt attribute: ${logRender(resolver, logicalId, context)}.${logRender(resolver, attributeName, context)} normalized to ${logRender(resolver, stringifyAttributeForLog(attributeName, maskValueLeaves(resolver, nameServers, context)), context, { structured: isStructured(nameServers), redacted: isSensitiveAttributeName(attributeName) })}`
+          `Normalized legacy Fn::GetAtt attribute: ${logRender(resolver, logicalId, context)}.${logRender(resolver, attributeName, context)} normalized to ${logOperand(resolver, stringifyAttributeForLog(attributeName, maskValueLeaves(resolver, nameServers, context), resource.resourceType), context, { structured: isStructured(nameServers), redacted: isLogRedactedAttribute(resource.resourceType, attributeName) })}`
         );
         return notedNameServers;
       }
@@ -323,6 +345,33 @@ export async function resolveGetAtt(
         resource.resourceType === NESTED_STACK_RESOURCE_TYPE &&
         attributeName.startsWith(NESTED_STACK_OUTPUT_ATTRIBUTE_PREFIX) &&
         carriesDynamicReference(flatValue);
+      // go-to-k/cdkd#7409: a child output holding one of the child's
+      // credentials, on a row with no `secretNamedAttributes` list or a
+      // non-empty one not naming this attribute: a diff opts in with the
+      // sink; one memoized read of the child, a failed one warned once.
+      if (
+        context.producerCredentialSink !== undefined &&
+        mayCarryUnjudgedCredential(resource, attributeName) &&
+        typeof context.stackName === 'string' &&
+        context.stackName !== ''
+      ) {
+        const childStackName = `${context.stackName}~${logicalId}`;
+        await recordProducerCredentialNeedles(
+          context,
+          flatValue,
+          {
+            stackName: childStackName,
+            region:
+              nestedStackChildRegionFromLocalArn(resource.physicalId) ??
+              resolver.resolverRegion ??
+              '',
+          },
+          () =>
+            resolver.logger.warn(
+              safeMsg`Could not read the state of the nested child of ${displayMasked(resolver, logicalId, context)} for its credentials; a credential its output carries is not masked in this diff (go-to-k/cdkd#7409)`
+            )
+        );
+      }
       // Noted BEFORE the log line (go-to-k/cdkd#3659): the note is what puts
       // a `NoEcho` value into the CONSUMER's bag, and the line masks against
       // that bag, so logging first printed the plaintext at `--verbose`.
@@ -330,7 +379,7 @@ export async function resolveGetAtt(
         ? flatValue
         : noteAttributeSecrecy(resolver, logicalId, attributeName, flatValue, context);
       resolver.logger.debug(
-        `Resolved Fn::GetAtt from attributes: ${logRender(resolver, logicalId, context)}.${logRender(resolver, attributeName, context)} resolved to ${logRender(resolver, stringifyAttributeForLog(attributeName, maskValueLeaves(resolver, flatValue, context)), context, { structured: isStructured(flatValue), redacted: isSensitiveAttributeName(attributeName) })}`
+        `Resolved Fn::GetAtt from attributes: ${logRender(resolver, logicalId, context)}.${logRender(resolver, attributeName, context)} resolved to ${logOperand(resolver, stringifyAttributeForLog(attributeName, maskValueLeaves(resolver, flatValue, context), resource.resourceType), context, { structured: isStructured(flatValue), redacted: isLogRedactedAttribute(resource.resourceType, attributeName) })}`
       );
       // A nested-stack child's outputs are read out of the child's PERSISTED
       // state by `NestedStackProvider`, which since PR #1899 holds a
@@ -458,7 +507,7 @@ export async function resolveGetAtt(
           context
         );
         resolver.logger.debug(
-          `Resolved Fn::GetAtt from nested attributes: ${logRender(resolver, logicalId, context)}.${logRender(resolver, attributeName, context)} resolved to ${logRender(resolver, stringifyAttributeForLog(attributeName, maskValueLeaves(resolver, cursor, context)), context, { structured: isStructured(cursor), redacted: isSensitiveAttributeName(attributeName) })}`
+          `Resolved Fn::GetAtt from nested attributes: ${logRender(resolver, logicalId, context)}.${logRender(resolver, attributeName, context)} resolved to ${logOperand(resolver, stringifyAttributeForLog(attributeName, maskValueLeaves(resolver, cursor, context), resource.resourceType), context, { structured: isStructured(cursor), redacted: isLogRedactedAttribute(resource.resourceType, attributeName) })}`
         );
         // NO nested-stack re-resolution arm here, unlike the flat-key lookup
         // above, and that is a REACHABILITY claim rather than a decision:
@@ -541,8 +590,8 @@ export async function resolveGetAtt(
         // the unknown-account refusal in `constructGuardedAttribute`.
         `Cannot resolve Fn::GetAtt [${loggedLogicalId}, ${displayMasked(resolver, attributeName, context)}]: the nested stack ` +
           `${quotedRender(loggedLogicalId, "'")} declares no output named ` +
-          `${quotedRender(displayMasked(resolver, outputNameLogText(resolver, attributeName, context), context), "'")}. ` +
-          `Its outputs are ${displayMasked(resolver, declaredText, context)}. ` +
+          `${quotedRender(logOperand(resolver, outputNameLogText(resolver, attributeName, context), context, { render: 'plain' }), "'")}. ` +
+          `Its outputs are ${logOperand(resolver, declaredText, context, { render: 'plain' })}. ` +
           `Check the output name in the nested stack's template, and deploy the child ` +
           `stack again if you have just added it.`
       )
@@ -561,558 +610,15 @@ export async function resolveGetAtt(
   // that note.
   recordSecretNamedRead(logicalId, value, context);
   resolver.logger.debug(
-    `Resolved Fn::GetAtt: ${logRender(resolver, logicalId, context)}.${logRender(resolver, attributeName, context)} resolved to ${logRender(resolver, stringifyAttributeForLog(attributeName, maskValueLeaves(resolver, value, context)), context, { structured: isStructured(value), redacted: isSensitiveAttributeName(attributeName) })}`
+    `Resolved Fn::GetAtt: ${logRender(resolver, logicalId, context)}.${logRender(resolver, attributeName, context)} resolved to ${logOperand(resolver, stringifyAttributeForLog(attributeName, maskValueLeaves(resolver, value, context), resource.resourceType), context, { structured: isStructured(value), redacted: isLogRedactedAttribute(resource.resourceType, attributeName) })}`
   );
   return value;
-}
-
-/**
- * Values state already holds in the clear that a `NoEcho` handler can echo
- * back (go-to-k/cdkd#2453): the region, the stack name, and — for a named
- * producer — its `ServiceToken` plus each `:`-separated segment of it (the
- * account id, the function name) and every literal string of its template
- * `Properties`. {@link recordFreshNoEchoValuesIn} keeps a
- * value EQUAL to one of them out of the containment arm, so an echoed region
- * or account id does not flatten every ARN of the reading resource.
- */
-export function publicNoEchoTokens(
-  resolver: IntrinsicFunctionResolver,
-  context: ResolverContext,
-  producer?: string
-): ReadonlySet<string> {
-  const tokens = new Set<string>([resolver.resolverRegion]);
-  if (context.stackName !== undefined) tokens.add(context.stackName);
-  const serviceToken =
-    producer === undefined || !Object.hasOwn(context.resources, producer)
-      ? undefined
-      : context.resources[producer]?.properties?.['ServiceToken'];
-  if (typeof serviceToken === 'string') {
-    tokens.add(serviceToken);
-    for (const segment of serviceToken.split(':')) tokens.add(segment);
-  }
-  // The producer's LITERAL template inputs: a handler echoing
-  // `event.ResourceProperties` returns them verbatim, and the template is
-  // public. A literal carrying a `{{resolve:` is skipped: what the handler
-  // saw was its resolved secret, not this text.
-  const resources = context.template.Resources ?? {};
-  if (producer !== undefined && Object.hasOwn(resources, producer)) {
-    const walk = (node: unknown): void => {
-      if (typeof node === 'string') {
-        if (!node.includes('{{resolve:')) tokens.add(node);
-        return;
-      }
-      if (node === null || typeof node !== 'object') return;
-      for (const child of Object.values(node as Record<string, unknown>)) walk(child);
-    };
-    walk(resources[producer]?.Properties);
-  }
-  return tokens;
-}
-
-/**
- * Note what SECRECY the attribute just read carries, then hand it back
- * UNCHANGED (issue [#2274](https://github.com/go-to-k/cdkd/issues/2274)).
- *
- * Two independent notes, in the two directions a `NoEcho` custom-resource
- * `Data` value travels, and they are on one function because both are read
- * off the same value at the same instant:
- *
- * 1. **This run's fresh value.** If a provider declared this resource's
- *    attributes `NoEcho` earlier in THIS deploy, every string leaf becomes a
- *    MASK-ONLY needle in the CONSUMER's own bag, so the plaintext this
- *    resolution is about to substitute into the dependent's properties is
- *    masked when that record is persisted. Registering into
- *    `context.recordedSecretValues` — the consumer's bag — rather than the
- *    producer's is what makes it work at all: `perResourceSecrets` is keyed by
- *    LOGICAL ID, so a needle recorded under the custom resource's own id is
- *    not in the bag the DEPENDENT's record is scrubbed with.
- * 2. **A previous run's masked value.** If what came back IS the mask, this
- *    attribute was redacted into `state.json` by an earlier deploy and cdkd
- *    cannot recover it (there is no durable `NoEcho` flag and no expression to
- *    re-resolve — issue #2449). It is recorded as a redacted READ so the
- *    deploy engine can refuse to push the literal `***` to AWS.
- *
- * IT RETURNS THE VALUE, and passing through rather than mutating in place is
- * the point: a new attribute-serving branch is written as `return
- * noteAttributeSecrecy(resolver,...)` by imitation of the two that have it.
- * `Fn::GetAtt` must keep delivering the REAL value (CloudFormation does,
- * measured), so this can never rewrite what it is handed.
- *
- * IT IS NOT A GUARANTEE, and an earlier revision claimed it was ("impossible
- * to add a third branch that silently skips the note"). Nothing in the type
- * system stops a branch returning a value it never passed through here, and
- * one already did: the Route 53 `NameServers` legacy-shape normalization,
- * which reads the SAME persisted `attributes` bag and shipped without the
- * note (it takes it now). The rule the note actually needs is about the
- * SOURCE of the value — every branch serving one out of a PERSISTED
- * `attributes` bag must call this, and so must one serving (or embedding) a
- * persisted `properties` leaf, which a mask-only needle masks whole
- * (go-to-k/cdkd#2936: the VPC `CidrBlock` and Events rule `Arn` arms) — and
- * that is not a shape a compiler can enforce. A branch serving `attributes`
- * also hands what it serves through {@link reresolveRecordedReferences}
- * (go-to-k/cdkd#4800); the VPC `CidrBlock` and Events rule `Arn` arms do not,
- * since no physical id proves which generation of their value AWS holds. `constructGuardedAttribute`'s return is deliberately outside it:
- * that value is fetched from AWS in this run, not read back from state, so
- * it can be neither a stale mask nor a value a provider declared `NoEcho`.
- *
- * A context supplying NEITHER field — the diff / no-op resolver, `cdkd
- * scrub`, `cdkd import` — pays two undefined checks and gets its value back.
- *
- * ORDERING: call it BEFORE any log line that prints the value
- * (go-to-k/cdkd#3659). Note 1 is what puts a `NoEcho` value into the bag
- * `displayMasked` masks against, so a line logged first prints the plaintext
- * at `--verbose`.
- */
-export function noteAttributeSecrecy(
-  resolver: IntrinsicFunctionResolver,
-  logicalId: string,
-  attributeName: string,
-  value: unknown,
-  context: ResolverContext
-): unknown {
-  // go-to-k/cdkd#4043 §3.3: a held producer's declared attribute, read back
-  // from AWS for this resolution, in place of the mask its record holds.
-  const override = carriesSecretMask(value)
-    ? context.noEchoAttributeOverrides?.get(logicalId)
-    : undefined;
-  const served = override !== undefined && Object.hasOwn(override, attributeName);
-  if (served) value = override[attributeName];
-  recordSecretNamedRead(logicalId, value, context);
-  recordProducerSecretPairs(logicalId, value, context);
-  const declared = context.noEchoAttributeResources?.get(logicalId);
-  const attributeIsDeclared =
-    served || declared === true || (declared !== undefined && declared.has(attributeName));
-  if (attributeIsDeclared && context.recordedSecretValues) {
-    // FRESH (go-to-k/cdkd#3662): declared by a provider in THIS deploy.
-    recordFreshNoEchoValuesIn(
-      value,
-      context.recordedSecretValues,
-      undefined,
-      publicNoEchoTokens(resolver, context, logicalId)
-    );
-  }
-  // The bag test stays HERE as well as inside `pushRedactedAttributeRead`:
-  // a bagless context (the diff / no-op resolver, `cdkd scrub`, `cdkd
-  // import`) must not pay for `displayMasked` on the hot path.
-  if (context.redactedAttributeReads !== undefined && carriesSecretMask(value)) {
-    // Masked for the reason the `origin` pusher states (issue #2827 review
-    // round 2): `attributeName` is `resolveGetAtt`'s resolved one, and this
-    // array is joined into a default-verbosity throw by the deploy engine.
-    // THE FIELD AND THE DISPLAY NOW DIVERGE, deliberately (go-to-k/cdkd#3432).
-    //
-    // `logicalId` the FIELD stays raw: it is the routing key
-    // `DeployEngine.maskedRecordRemedyFor` partitions on and the id its
-    // `--resource <id>=` command interpolates, so a sanitized copy there
-    // would be a different id.
-    //
-    // `display` is SANITIZED, which go-to-k/cdkd#3426 review round 3 raised
-    // and deferred. The deferral rested on two claims, and BOTH were
-    // re-measured before this change rather than inherited:
-    //
-    //  - "`displayIdent` quotes an id containing a space, breaking
-    //    `intrinsic-ref-state-mask.test.ts`'s deliberate collision with
-    //    `noteRefStateMask`'s rendering" — TRUE, which is why the remedy here
-    //    is `displayMasked`, not `displayIdent`. The builder strips and
-    //    `displaySafe`s without quoting or bounding, so `Ref Foo` and
-    //    `Foo.Bar` render byte-identically to before and that fixture's
-    //    collision survives. Both sites take it, so the two halves stay
-    //    comparable.
-    //  - "the sibling's spelling is PARSED by
-    //    `DeployEngine.maskedRecordRemedyFor`" — NO LONGER TRUE, and that is
-    //    what unblocks the pair. That helper's round-4 review moved its
-    //    partition off a regex over `display` and onto the `kind` /
-    //    `logicalId` FIELDS ("THE ROUTING KEY IS THE FIELD, not a capture
-    //    group"); `targetOf` reads `read.logicalId`. Re-derived from the
-    //    READERS rather than from the call graph: the only readers of
-    //    `display` in `src` are this file's whole-tuple de-dup comparison and
-    //    two `.join(', ')` message builders in `deploy-engine.ts`. Nothing
-    //    re-parses it.
-    const maskedAttributeName = displayMasked(resolver, attributeName, context);
-    // go-to-k/cdkd#2449: the record says whether its producer DECLARED this
-    // attribute `NoEcho`, which makes the refusal exact. Still refused: cdkd
-    // never re-runs the producer to recover the value.
-    const record = Object.hasOwn(context.resources, logicalId)
-      ? context.resources[logicalId]
-      : undefined;
-    const names = record?.noEchoAttributeNames as unknown;
-    const declaredNoEcho = Array.isArray(names) && names.includes(attributeName);
-    pushRedactedAttributeRead(resolver, context, {
-      kind: 'attribute',
-      logicalId,
-      key: maskedAttributeName,
-      ...(declaredNoEcho && { declaredNoEcho: true as const }),
-      display: `${displayMasked(resolver, logicalId, context)}.${maskedAttributeName}`,
-    });
-  }
-  return value;
-}
-
-/**
- * go-to-k/cdkd#4802: a producer resolved in THIS run (created or updated)
- * returns its attributes from the provider, in plaintext, and the reader is
- * served that value. Record into the READER's bag each of the producer's own
- * (plaintext, reference) pairs whose plaintext the value carries, so the
- * reader persists the reference form, as a reader of an UNCHANGED producer
- * does (go-to-k/cdkd#4800, whose re-resolution records the same pairs) and as
- * the next deploy's diff reads it. Without it the reader stored the plaintext
- * and the next deploy updated it once more.
- *
- * Only pairs whose value is a reference (never a mask-only entry, which the
- * `NoEcho` arms answer), whose plaintext clears {@link MIN_NEEDLE_LENGTH}, and
- * that the reader's bag does not already key. The producer's bag is read,
- * never written.
- *
- * And only for the SAME GENERATION: the producer keeps the physical id this
- * run loaded, and that id embeds the plaintext
- * ({@link ResolverContext.producerPreRunPhysicalId}). A reference says nothing
- * of which value it stood for, so a reader of a producer REPLACED under a
- * rotated secret would compare its recorded reference equal to the new one and
- * be skipped, left pointing at the deleted resource. A created or replaced
- * producer copies nothing: its reader stores the plaintext once, as before.
- */
-function recordProducerSecretPairs(
-  logicalId: string,
-  value: unknown,
-  context: ResolverContext
-): void {
-  const bag = context.recordedSecretValues;
-  if (bag === undefined || context.producerSecrets === undefined) return;
-  const producer = context.producerSecrets(logicalId);
-  if (producer === undefined || producer === bag || producer.size === 0) return;
-  // State schema v12 (go-to-k/cdkd#4852): the producer's PASS provenance of
-  // each reference whose plaintext the served value carries, on the `read`
-  // route, whatever the generation gate below decides for the pair: the value
-  // is this run's, so its version is too. Only what clears the needle floor,
-  // as for the pairs, so a short plaintext matching by chance adds nothing.
-  if (hasPassProvenance(producer)) {
-    const served = [...wholeStringLeavesOf(value)];
-    for (const [plaintext, expression] of producer) {
-      if (plaintext.length < MIN_NEEDLE_LENGTH || !expression.startsWith('{{resolve:')) continue;
-      if (!served.some((leaf) => leaf.includes(plaintext))) continue;
-      const entry = passProvenanceFor(producer, expression);
-      if (entry === undefined) continue;
-      recordReferenceProvenanceEntry(bag, expression, entry, 'read');
-      if (context.provenanceSink !== undefined) {
-        recordReferenceProvenanceEntry(context.provenanceSink, expression, entry, 'read');
-      }
-    }
-  }
-  const preRun = context.producerPreRunPhysicalId?.(logicalId);
-  const record = Object.hasOwn(context.resources, logicalId)
-    ? context.resources[logicalId]
-    : undefined;
-  if (typeof preRun !== 'string' || record?.physicalId !== preRun) return;
-  const physicalId = preRun.toLowerCase();
-  const leaves = [...wholeStringLeavesOf(value)];
-  if (leaves.length === 0) return;
-  for (const [plaintext, expression] of producer) {
-    if (plaintext.length < MIN_NEEDLE_LENGTH || bag.has(plaintext)) continue;
-    if (typeof expression !== 'string' || !expression.startsWith('{{resolve:')) continue;
-    if (!physicalId.includes(plaintext.toLowerCase())) continue;
-    if (leaves.some((leaf) => leaf.includes(plaintext))) bag.set(plaintext, expression);
-  }
-}
-
-/**
- * Record what a `Ref` / `Fn::GetAtt` read from a resource NAMED from a secret
- * (go-to-k/cdkd#3869) as LOG-ONLY needles of the reading pass's bag: the
- * resource's own physical-id needles ({@link ResolverContext.secretNameNeedles})
- * and each string leaf of `value`. A name derived from a secret, or an ARN /
- * URL embedding one, is no recorded plaintext, so without them the reader's
- * provider masker, the engine's error and event masking and the resolver's
- * `resolved to` line all print it.
- *
- * LOG-ONLY: the value is the reader's real input and is persisted and sent
- * as it is. Call it BEFORE any line printing `value`. A context without the
- * callback or a bag records nothing.
- */
-export function recordSecretNamedRead(
-  logicalId: string,
-  value: unknown,
-  context: ResolverContext
-): void {
-  // A context carrying a print-only bag records there instead: the deploy
-  // engine gives one to every context whose own bag DECIDES something from
-  // its log-only needles (a nested-stack row, the masked-input fingerprint
-  // pass, the outputs pass; the list is at `secretNameNeedles` in
-  // `deploy-engine/resolver-context.ts`). A command resolving against state
-  // names a sink of its own (`secretNameSink`), which wins over both.
-  const bag = context.secretNameSink ?? context.printingSecrets ?? context.recordedSecretValues;
-  if (bag === undefined || context.secretNameNeedles === undefined) return;
-  const needles = context.secretNameNeedles(logicalId);
-  if (needles === undefined) return;
-  for (const needle of needles) recordLogOnlyValue(bag, needle);
-  // A leaf only when it carries a needle (an ARN or URL around the name), so
-  // an unrelated attribute (`Endpoint.Port`'s `5432`) masks nothing. A leaf
-  // EQUAL to a needle is already recorded above.
-  for (const leaf of wholeStringLeavesOf(value)) {
-    for (const needle of needles) {
-      if (needle.length >= MIN_NEEDLE_LENGTH && leaf.includes(needle)) {
-        recordLogOnlyValue(bag, leaf);
-        break;
-      }
-    }
-  }
-}
-
-/**
- * Re-resolve the `{{resolve:...}}` references in a value served out of a
- * PERSISTED record of this stack (go-to-k/cdkd#4800). State stores a secret
- * plaintext as the expression that produced it, in `attributes` too (an SQS
- * `Arn` around a queue NAMED from a secret persists as
- * `arn:...:{{resolve:secretsmanager:...}}`), so serving the leaf as it is sends
- * that spelling to AWS whenever the producer is `NO_CHANGE`. A producer updated
- * in this run serves the provider's fresh value and never reaches here with one.
- *
- * Resolved by THIS resolver, and only when every token's region is PROVEN: one
- * the producer's own template leaves spell (see {@link referencesProvenLocal}),
- * or any token when the deploy's producer-region evidence is complete and names
- * no producer in another region ({@link referencesRegionProven},
- * go-to-k/cdkd#4805). A record can also hold the expression a cross-region
- * `Fn::GetStackOutput` handed it, which this region would answer from a
- * same-named secret, silently.
- * Each plaintext is recorded into the reader's bag, so the reader's record
- * persists the expression back, and a diff context (`skipDynamicReferences`)
- * keeps the secret's spelling, comparing expression with expression.
- *
- * Unchanged: a value carrying no reference; one carrying the MASK, which
- * {@link noteAttributeSecrecy} already reported for the deploy to refuse; a
- * value with a token not proven local, or whose resolution the producer's
- * physical id does not contain ({@link referencesMatchPhysicalId}: a rotated
- * secret, or a value that is no name), served as before with a warning; and
- * any value in a context with no bag to record the plaintext into, since its
- * caller could persist the plaintext unredacted.
- */
-export async function reresolveRecordedReferences(
-  resolver: IntrinsicFunctionResolver,
-  value: unknown,
-  logicalId: string,
-  context: ResolverContext,
-  origin: string,
-  sourceKey: string | undefined
-): Promise<unknown> {
-  if (!carriesDynamicReference(value) || carriesSecretMask(value)) return value;
-  if (context.recordedSecretValues === undefined) return value;
-  const notReresolvingLine = (): void =>
-    resolver.logger.debug(
-      safeMsg`Not re-resolving the reference(s) in ${displayMasked(resolver, origin, context)}: the template of ${displayMasked(resolver, logicalId, context)} does not spell them, and this stack may read a stack in another region, so the region that resolved them is unknown`
-    );
-  const servingAsRecordedLine = (): void =>
-    resolver.logger.warn(
-      safeMsg`Serving ${displayMasked(resolver, origin, context)} as recorded, with its {{resolve:...}} reference(s) unresolved: cdkd cannot confirm the secret still holds the value ${displayMasked(resolver, logicalId, context)} was deployed with, because its physical id does not contain it. Either the secret changed since then (update ${displayMasked(resolver, logicalId, context)} so cdkd deploys it with the new value), or the value is not part of its name (a custom resource's Data, a name shorter than four characters), and cdkd sends the recorded reference as before.`
-    );
-  // go-to-k/cdkd#4847: a record carrying v12 provenance names each token's
-  // region and version; each arm falls back to today's proof independently.
-  const record = Object.hasOwn(context.resources, logicalId)
-    ? context.resources[logicalId]
-    : undefined;
-  const routes = recordedTokenRoutes(value, record);
-  if (routes !== undefined) {
-    return await reresolveByRecordedRoutes(
-      resolver,
-      value,
-      logicalId,
-      context,
-      origin,
-      sourceKey,
-      routes,
-      {
-        region: undefined,
-        proofs: {
-          regionProven: (tokens) =>
-            referencesProvenLocal(tokens, logicalId, context) ||
-            referencesRegionProven(tokens, context, resolver.resolverRegion),
-          onRegionUnproven: notReresolvingLine,
-          generationProven: (tokens, routeOf) =>
-            referencesMatchPhysicalId(resolver, tokens, logicalId, context, routeOf),
-          onGenerationUnproven: () => {
-            if (context.provenanceCapture !== true) servingAsRecordedLine();
-          },
-        },
-      }
-    );
-  }
-  if (
-    !referencesProvenLocal(value, logicalId, context) &&
-    !referencesRegionProven(value, context, resolver.resolverRegion)
-  ) {
-    notReresolvingLine();
-    return value;
-  }
-  // The GENERATION proof: each reference must still resolve to text the
-  // producer's physical id holds. A secret rotated since the producer was
-  // deployed leaves it NO_CHANGE (the diff compares references), still under
-  // the old name, and today's value would name a resource that does not exist.
-  if (!(await referencesMatchPhysicalId(resolver, value, logicalId, context))) {
-    // The v12 migration capture resolves records the deploy itself resolves
-    // too; the line is the deploy's to print.
-    if (context.provenanceCapture) return value;
-    servingAsRecordedLine();
-    return value;
-  }
-  // go-to-k/cdkd#4852 (design §2.2): a record whose provenance gives no region
-  // and no single version (two generations of a create-only token) still names
-  // the versions it holds, which the read route records.
-  const readVersions = recordedTokenVersions(value, record);
-  return await reresolveCrossStackValue(
-    resolver,
-    value,
-    undefined,
-    readVersions === undefined ? context : { ...context, recordedReadVersions: readVersions },
-    origin,
-    sourceKey
-  );
-}
-
-/**
- * Does every `{{resolve:...}}` token in `value` resolve to text the producer's
- * physical id contains (go-to-k/cdkd#4800 review)? The physical id is stored
- * in plaintext and names what was DEPLOYED, so a match proves the reference
- * still resolves to that generation. A plaintext under
- * {@link MIN_NEEDLE_LENGTH} proves nothing and refuses; a token left unresolved
- * (a diff context's `skipDynamicReferences`) is not sent resolved, so it passes.
- * Each token is resolved through the resolver's per-instance cache, so the
- * re-resolution that follows makes no second lookup.
- */
-export async function referencesMatchPhysicalId(
-  resolver: IntrinsicFunctionResolver,
-  value: unknown,
-  logicalId: string,
-  context: ResolverContext,
-  // go-to-k/cdkd#4847: the resolver and context each token resolves in (its
-  // recorded region's); this resolver and `context` when absent.
-  routeOf?: (token: string) => TokenResolution
-): Promise<boolean> {
-  const record = Object.hasOwn(context.resources, logicalId)
-    ? context.resources[logicalId]
-    : undefined;
-  const physicalId = typeof record?.physicalId === 'string' ? record.physicalId.toLowerCase() : '';
-  for (const leaf of wholeStringLeavesOf(value)) {
-    for (const token of dynamicReferenceTokens(leaf)) {
-      const route = routeOf?.(token);
-      const plaintext =
-        route === undefined
-          ? await resolveDynamicReferences(resolver, token, context)
-          : // The ROUTE's resolver (its recorded region's), never this one.
-            await resolveDynamicReferences(route.resolver, token, route.context);
-      if (plaintext.includes('{{resolve:')) continue;
-      if (plaintext.length < MIN_NEEDLE_LENGTH) return false;
-      if (!physicalId.includes(plaintext.toLowerCase())) return false;
-    }
-  }
-  return true;
-}
-
-/**
- * Is every `{{resolve:...}}` token in `value` known to have been resolved in
- * this region, by the deploy's producer-region evidence
- * ({@link ResolverContext.secretRegionEvidence}, go-to-k/cdkd#4805)? A token
- * reaches this stack's record from its own resolution (this region), from a
- * same-account stack it reads (whose region its `imports` / `outputReads`
- * record; a cross-account read of a reference is refused), from a nested
- * parent (whose regions a child's evidence inherits), or from a nested
- * child's `Outputs.X` (re-resolved in the child's region, which is this
- * stack's). So with COMPLETE evidence naming no other region, a region-less
- * token is local; a token naming its region by ARN resolves there, through
- * the region-pinned sibling. Incomplete or absent evidence proves nothing,
- * an ARN token included.
- */
-function referencesRegionProven(value: unknown, context: ResolverContext, region: string): boolean {
-  const evidence = context.secretRegionEvidence?.();
-  if (evidence?.complete !== true) return false;
-  return [...wholeStringLeavesOf(value)].every((leaf) =>
-    dynamicReferenceTokens(leaf).every(
-      (token) => classifyReplaySecretRegion(token, region, evidence.regions).kind !== 'ambiguous'
-    )
-  );
-}
-
-/**
- * Is `node` a read whose value another stack resolved, possibly in another
- * region: `Fn::ImportValue`, `Fn::GetStackOutput`, or a nested stack's
- * `Fn::GetAtt Child.Outputs.X`? Such a read can hand the producer's record a
- * region-less expression spelled like a literal token beside it.
- */
-function readsAnotherStack(node: Record<string, unknown>): boolean {
-  if (Object.hasOwn(node, 'Fn::ImportValue') || Object.hasOwn(node, 'Fn::GetStackOutput')) {
-    return true;
-  }
-  if (!Object.hasOwn(node, 'Fn::GetAtt')) return false;
-  const getAtt = node['Fn::GetAtt'];
-  const attributeName =
-    typeof getAtt === 'string'
-      ? splitGetAttStringForm(getAtt)?.attributeName
-      : Array.isArray(getAtt)
-        ? getAtt[1]
-        : undefined;
-  // A non-literal attribute name proves nothing either.
-  return (
-    typeof attributeName !== 'string' ||
-    attributeName.startsWith(NESTED_STACK_OUTPUT_ATTRIBUTE_PREFIX)
-  );
-}
-
-/** The taken branch of an `Fn::If` node whose condition `context` evaluated, else `undefined`. */
-function takenIfBranch(node: object, context: ResolverContext): { branch: unknown } | undefined {
-  if (Array.isArray(node) || !Object.hasOwn(node, 'Fn::If')) return undefined;
-  const args = (node as Record<string, unknown>)['Fn::If'];
-  if (!Array.isArray(args) || args.length !== 3 || typeof args[0] !== 'string') return undefined;
-  const conditions = context.conditions;
-  if (conditions === undefined || !Object.hasOwn(conditions, args[0])) return undefined;
-  const verdict = conditions[args[0]];
-  if (typeof verdict !== 'boolean') return undefined;
-  return { branch: verdict ? args[1] : args[2] };
-}
-
-/**
- * Does the producer's own template `Properties` spell, as a literal string
- * leaf (or inside one), every `{{resolve:...}}` token `value` carries, with no
- * read of another stack anywhere in them ({@link readsAnotherStack})? A literal
- * token is resolved by the producer's template-leaf route in THIS resolver's
- * region, so re-resolving it here answers from the region the record's value
- * came from; whether it is still the same VALUE is
- * {@link referencesMatchPhysicalId}'s question. A token assembled by
- * an intrinsic, or read from another stack, proves nothing about its region
- * (go-to-k/cdkd#4800 security review). The walk covers one resource's
- * properties, so it does not scale with the stack.
- */
-function referencesProvenLocal(
-  value: unknown,
-  logicalId: string,
-  context: ResolverContext
-): boolean {
-  const resources = context.template.Resources ?? {};
-  if (!Object.hasOwn(resources, logicalId)) return false;
-  const literals: string[] = [];
-  let crossStack = false;
-  const walk = (node: unknown): void => {
-    if (typeof node === 'string') {
-      if (node.includes('{{resolve:')) literals.push(node);
-      return;
-    }
-    if (node === null || typeof node !== 'object') return;
-    if (!Array.isArray(node) && readsAnotherStack(node as Record<string, unknown>))
-      crossStack = true;
-    // An `Fn::If` whose condition is known contributes its TAKEN branch only:
-    // a token spelled in the other one never reached the record.
-    const taken = takenIfBranch(node, context);
-    if (taken !== undefined) {
-      walk(taken.branch);
-      return;
-    }
-    for (const child of Object.values(node as Record<string, unknown>)) walk(child);
-  };
-  walk(resources[logicalId]?.Properties);
-  if (crossStack) return false;
-  return [...wholeStringLeavesOf(value)].every((leaf) =>
-    dynamicReferenceTokens(leaf).every((token) => literals.some((l) => l.includes(token)))
-  );
 }
 
 /**
  * Refuse a pre-#1681 PLACEHOLDER ARN served from the cached attribute map
  * (issue #1729) — the `Fn::GetAtt` half of the guard
- * {@link cfnRefValueFromPhysicalId} applies to `Ref`.
+ * `cfnRefValueFromPhysicalId` applies to `Ref`.
  *
  * `Ref` and `Fn::GetAtt` read the SAME recorded attribute, and #1681 treated
  * only the `Ref` side: for an `AWS::AppSync::*` child created by a pre-#1681
@@ -1120,11 +626,11 @@ function referencesProvenLocal(
  * to `arn:aws:appsync:*:*:apis/.../datasources/...` — structurally valid,
  * unusable, and indistinguishable downstream from a real ARN.
  *
- * Scoped to the {@link REF_RETURNS_ARN_FROM_STATE} types AND their declared
+ * Scoped to the `REF_RETURNS_ARN_FROM_STATE` types AND their declared
  * ARN attribute names, the narrowest form of the fix: a wildcard-bearing ARN
- * is only KNOWN to be a placeholder for these three attributes, and some
+ * is only KNOWN to be a placeholder for these attributes, and some
  * other type could legitimately cache an ARN-shaped string carrying a `*` in
- * a position {@link isPlaceholderArn} inspects. Every other attribute of
+ * a position `isPlaceholderArn` inspects. Every other attribute of
  * these same types (`AWS::AppSync::ApiKey`'s `ApiKey`,
  * `AWS::AppSync::DataSource`'s `Name`) is untouched.
  *
@@ -1169,7 +675,7 @@ export function rejectPlaceholderArnAttribute(
   throw markNonRetryable(
     new IntrinsicResolutionRefusalError(
       `Cannot resolve Fn::GetAtt [${displayMasked(resolver, logicalId, context)}, ${displayMasked(resolver, attributeName, context)}] for ` +
-        `${resource.resourceType}: the recorded value ${quotedRender(stringifyValue(maskValueLeaves(resolver, value, context)), '"')} is a placeholder ` +
+        `${resource.resourceType}: the recorded value ${quotedRender(logOperand(resolver, stringifyValue(maskValueLeaves(resolver, value, context)), context, { render: String }), '"')} is a placeholder ` +
         `written by an older cdkd version — its region and account ` +
         `fields are literal wildcards, so it is not a usable ARN. ` +
         staleRecordRemedy(resolver, healOutcome, context)
@@ -1183,7 +689,7 @@ export function rejectPlaceholderArnAttribute(
  * Many CloudFormation attributes are not returned by Cloud Control API,
  * so we need to construct them manually.
  *
- * Reached only through {@link constructGuardedAttribute}, which vets the
+ * Reached only through `constructGuardedAttribute`, which vets the
  * result. Keep this method's NAME — `scripts/gen-sdk-attr-coverage.ts` reads
  * the resource types it and its `constructAttributeFor*` helpers reference.
  */

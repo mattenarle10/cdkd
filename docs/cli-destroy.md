@@ -46,12 +46,14 @@ cdkd has locked nothing and deleted nothing.
 ```text
 $ cdkd destroy MyStack
 
-Resources to be deleted (3):
+Resources to be deleted (2):
   - Queue (AWS::SQS::Queue)
   - Handler (AWS::Lambda::Function)
-  - Uploads (AWS::S3::Bucket)
 
-Are you sure you want to destroy stack MyStack and delete all 3 resources? (Y/n): y
+Resources kept in AWS by their DeletionPolicy (1):
+  - Uploads (AWS::S3::Bucket), DeletionPolicy: Retain
+
+Are you sure you want to destroy stack MyStack and delete all 2 resources (1 kept in AWS by their DeletionPolicy)? (Y/n): y
   ✓ Handler (AWS::Lambda::Function) deleted
   ✓ Queue (AWS::SQS::Queue) deleted
   ⊘ Uploads (AWS::S3::Bucket) retained — DeletionPolicy: Retain
@@ -68,7 +70,8 @@ To see the same list without starting a destroy, run
 ## What a destroy does, in order
 
 ```text diagram=destroy-flow
- Select stacks (a stack that reads another stack's outputs goes first)
+ Select stacks, plus every stack that depends on one (unless -e);
+ a stack that depends on another goes first
    │
    ▼
  Checks that refuse before anything changes
@@ -144,16 +147,41 @@ says what to do.
 | Another stack imports one of its outputs | `STACK_HAS_ACTIVE_IMPORTS` | [Use Another Stack's Outputs](cross-stack-references.md) |
 | A bucket or ECR repository that still holds data | That resource fails, exit `2` | [Non-empty buckets and repositories](cli-destroy-guards.md#non-empty-s3-buckets-and-ecr-repositories) |
 | Deletion protection on a resource | That resource fails with the AWS error, exit `2` | [`--remove-protection`](#remove-protection-bypass-deletion-protection-on-destroy) |
+| An Auto Scaling group with an instance protected from scale in, in `Standby` or retained | That group fails, exit `2` | [Auto Scaling groups with running instances](cli-destroy-protection.md#auto-scaling-groups-with-running-instances) |
+| An Aurora cluster created with express configuration that still has an instance you added | That cluster is refused, exit `2` | [Aurora clusters created with express configuration](cli-destroy-guards.md#aurora-clusters-created-with-express-configuration) |
 | A `Snapshot` resource cdkd cannot snapshot | That resource is refused, exit `2` | [When cdkd refuses to delete](cli-destroy-guards.md#when-cdkd-refuses-to-delete) |
 | A nested stack named directly | Refused, exit `2` | [Nested stacks](#nested-stacks) |
 | Another `--state-prefix` records the same stack | Refused before any prompt or delete | [The same stack name under another state prefix](#the-same-stack-name-under-another-state-prefix) |
 | A damaged state record | `STATE_RESOURCES_MALFORMED`, exit `1` | [A damaged state record](cli-destroy-edge-cases.md#a-damaged-state-record-refuses-the-destroy) |
 | Another command wrote the stack's state while the confirmation prompt waited | `STATE_CHANGED`, exit `1`, nothing deleted; re-run the destroy | — |
 | An unfinished `cdkd refactor` move involves the stack | `REFACTOR_UNFINISHED`, exit `1` | [If a refactor is interrupted](cli-refactor.md#if-a-refactor-is-interrupted) |
+| The resource under a recorded name is not the one cdkd created | That resource is refused, exit `2` | [Resources deleted by name](#resources-deleted-by-name) |
 
 For `terminationProtection`, the other way through is to set it to `false` in
 your CDK code and redeploy. For an imported output, destroy the importing
 stack first.
+
+## Resources deleted by name
+
+Many types are deleted by the name their state record holds. For some of
+them cdkd also compares an id that AWS assigns at create and never reuses,
+such as an IAM role's `RoleId`, with the live one before the delete. When
+they differ, the resource holding the name is not the one cdkd created. cdkd
+sends no delete, keeps the record, and prints the `cdkd state orphan` command
+that drops it.
+
+Every other name-addressed type is deleted by its name alone: an SNS topic,
+an SQS queue, a Lambda function and an SSM parameter among them. cdkd cannot
+tell the resource it created from one created under the same name after it
+was deleted, and deletes whichever holds the name. A record written before
+cdkd recorded the id is deleted by name the same way.
+
+If you delete a resource of a deployed stack by hand and create another under
+its name, drop the stack's record of it before the next destroy:
+
+```bash
+cdkd state orphan MyStack --stack-region us-east-1 --resource MyTopic
+```
 
 ## The same stack name under another state prefix
 
@@ -176,7 +204,10 @@ destroy keeps (`RemovalPolicy.RETAIN`) is listed in `retained.json` beside
 the record's key. The next deploy starts a new lifetime of the stack, whose
 generated names differ, so it creates new resources beside the kept ones (as
 CloudFormation does) and warns once, naming `cdkd import` for adopting them.
-`cdkd state orphan` empties that list.
+`cdkd state orphan` empties that list. A destroy by an older cdkd wrote no
+`retained.json`; the next deploy then finds what it kept in the stack's
+earlier `state.json` versions and deployment history, and gives the same
+warning.
 
 If S3 denies access to the marker, the destroy warns and falls back to
 listing the bucket's prefixes.
@@ -188,10 +219,12 @@ listing the bucket's prefixes.
 | `[stacks...]` | — | Stack name(s) to destroy: CDK display paths with `*` / `**`, or exact physical names. |
 | `--stack <name>` | — | A single stack name, as an alternative to the positional argument. |
 | `--all` | off | Destroy every top-level stack in the CDK app (Stage stacks: `'**'`). |
+| `-e`, `--exclusively` | off | Destroy only the stacks you name, not the stacks that depend on them. |
 | `-y`, `--yes` | off | Answer the confirmation prompts automatically. |
 | `-f`, `--force` | off | Same as `--yes` on `cdkd destroy`. |
 | `--remove-protection` | off | Turn deletion protection off before each delete. |
 | `--skip-final-snapshot` | off | Delete `DeletionPolicy: Snapshot` resources without the final snapshot (data loss). |
+| `--no-local-custom-resources` | run locally | Under `--aws-emulator`, invoke custom resource functions in the emulator's own runtime instead of the official Lambda runtime image in Docker. See [Custom resources run on your machine](aws-emulator.md#custom-resources-run-on-your-machine). |
 | `--purge-events` | off | After a clean destroy, also delete the stack's deployment-event history. |
 | `--allow-unsupported-types <types>` | — | Comma-separated resource types to attempt through Cloud Control although cdkd reports them unsupported. |
 | `--resource-warn-after <duration>` | `5m` | Warn when one resource delete runs long. Repeatable, and accepts `TYPE=DURATION`. |
@@ -202,7 +235,8 @@ listing the bucket's prefixes.
 | `--state-prefix <prefix>` | `cdkd` | S3 key prefix for state files. |
 | `--profile <profile>` | — | AWS profile. |
 | `--role-arn <arn>` | `CDKD_ROLE_ARN` | IAM role to assume for AWS API calls. |
-| `-c`, `--context <key=value...>` | — | Context values, repeatable. |
+| `-c`, `--context <key=value>` | — | Context values, repeatable. |
+| `--lookups`, `--no-lookups` | on | With `--no-lookups`, synthesis fails when the app needs a context lookup, instead of calling AWS. |
 | `--verbose` | off | Verbose logging. |
 
 The two `--resource-*` flags share their syntax with `cdkd deploy`; see
@@ -222,11 +256,56 @@ syntax is in [stack selection](cli-list.md#selecting-stacks).
 | `'**'` | Every stack in the app, Stage stacks included |
 | `--all` | Every top-level stack, as `cdk destroy --all` does |
 
-When you select more than one stack, cdkd destroys a stack that reads another
-stack's outputs before the stack it reads from.
+### Stacks that depend on a selected stack
+
+As `cdk destroy` does, cdkd also destroys every deployed stack that depends on
+a stack you select, directly or through other stacks. The dependencies are the
+ones the CDK app records in its cloud assembly: a cross-stack reference, a
+`crossRegionReferences` reference, or an explicit `stack.addDependency()`.
+The run names the added stacks before it starts:
+
+```text
+Also destroying 1 stack(s) that depend on the selected stack(s) (pass -e / --exclusively to destroy only the named stacks): Consumer (depends on Producer)
+Found 2 stack(s) to destroy: Consumer (depends on Producer), Producer
+```
+
+An added stack names the stack you selected that it depends on, directly or
+through other stacks.
+
+Pass `-e` / `--exclusively` to destroy only the stacks you name. A stack that
+depends on them then stays deployed and keeps references to what was deleted.
+
+A dependent that is not deployed is not added; one whose state record of its
+name is in another region than the app pins is not added either. A stack you
+name that is not deployed still adds its deployed dependents, as in the AWS CDK
+CLI. The selection does not grow upstream: `cdkd destroy Consumer` leaves
+`Producer` running.
+
+`--remove-protection` applies only to the stacks you name. An added stack with
+termination protection is refused, and so are the stacks it depends on in that
+run. Name it to remove its protection too.
+
+### Order
+
+cdkd destroys a stack before every stack it depends on: a dependency in the
+cloud assembly, or a reference it finds in the templates (`Fn::ImportValue`,
+`Fn::GetStackOutput`). This holds for the stacks you name too, in any order
+you name them.
+
+When a dependent is not destroyed (you answered `n` at its prompt, it is
+termination-protected, or its destroy failed), cdkd does not destroy the
+stacks it depends on through the cloud assembly in that run, and warns:
+
+```text
+Not destroying stack Producer: Consumer depends on it and was not destroyed in this run.
+```
+
+A stack whose output another stack still imports is refused on its own; see
+[What can stop a destroy](#what-can-stop-a-destroy).
 
 `--all` does not reach into a CDK Stage. It leaves the stacks inside a Stage
-running and names them in one warning line. If every stack of the app is
+running and names them in one warning line, except a Stage stack that depends
+on a top-level stack, which is destroyed with it. If every stack of the app is
 inside a Stage, `--all` is refused; use `'**'`.
 
 A name that matches nothing is reported with a warning, as in the AWS CDK CLI.
@@ -252,6 +331,16 @@ nothing, use `cdkd state destroy '<child>'`.
   but is not a stack of this app (a nested stack, or another app's stack that
   shares the bucket) gets its own warning and is skipped. This applies when you
   pass it beside names that did match.
+- **A record of the name in another region.** A stack is destroyed only in the
+  region it targets: its `env.region`, or for an env-agnostic stack the region
+  you name with `--region` or `AWS_REGION`. When the name's only state is in
+  another region, that state belongs to another deployment (the same app
+  deployed per region, or a stack whose `env.region` you changed), so cdkd warns
+  and skips the stack without touching it, as `cdk destroy` finds no stack
+  there. To destroy that deployment, run destroy from an app targeting its
+  region, or use `cdkd state destroy <stack> --stack-region <region>`. An
+  env-agnostic stack with an inferred region (your profile or
+  `AWS_DEFAULT_REGION`) still destroys the name's only record wherever it is.
 
 ## Confirmation
 

@@ -25,9 +25,12 @@ the edge cases they summarize.
 7. Preprocess the phase-1 template, then
    `CreateChangeSet --change-set-type IMPORT`, wait, `ExecuteChangeSet`, wait
    for the import to complete.
-8. If the stack has Custom Resources or IMPORT-unsupported types, delete the
-   IMPORT-unsupported AWS resources and submit the phase-2 UPDATE changeset
-   carrying the full template.
+8. Delete the IMPORT-unsupported AWS resources, if any, and submit the
+   phase-2 UPDATE changeset carrying the full template. It runs whenever the
+   phase-1 template differs from the full one (`Outputs`, the
+   `AWS::CDK::Metadata` row and the injected `DeletionPolicy` are enough), so
+   a stack with nothing to create still ends with its outputs and exports.
+   CloudFormation's "didn't contain changes" refusal ends it as done.
 9. Delete cdkd state for the migrated stack and release the lock.
 
 The whole plan is built before the lock is acquired (step 4 precedes step 5).
@@ -112,7 +115,7 @@ because cdkd's physical id already is that value.
 
 Types whose CloudFormation `primaryIdentifier` names more than one field are
 mapped by a per-type splitter (`COMPOSITE_ID_SPLITTERS` in
-`src/cli/commands/export.ts`; the public page's table is checked against its
+`src/cli/commands/export/composite-id-splitters.ts`; the public page's table is checked against its
 keys). Sub-resource types whose identifier includes an AWS-generated id
 (`IntegrationId`, `RouteId`, `AWS::Lambda::Permission`'s `Id`,
 `AWS::AppSync::ApiKey`'s `ApiKeyId`) narrow the `Properties` overlay to the
@@ -178,6 +181,82 @@ while phase 2 re-attaches the policy to the principals the template names.
 The pre-delete is fatal on failure, because phase 2 would otherwise collide
 with the still-present AWS resource.
 
+### Putting the policies back
+
+Before each per-principal delete, the pre-delete reads the inline policy's live
+document (`Get{Role,User,Group}Policy`, URL-decoded) into a journal. Only an
+`AccessDenied` read falls back to the recorded `PolicyDocument` unless it holds the redaction
+mask or a `{{resolve:...}}` reference; with neither, the pre-delete stops before
+that delete. A principal that does not hold the policy journals nothing.
+
+When a later pre-delete or phase 2 fails, cdkd replays the journal with
+`Put{Role,User,Group}Policy`, each put independent of the others. After a
+phase-2 failure it first polls `DescribeStacks` until the status is neither
+`*_IN_PROGRESS` nor `UPDATE_FAILED` (at most 30 minutes): the rollback deletes
+the policies CloudFormation created under the same names, so a put during it
+would be undone. A stack still changing, or one that reached `UPDATE_COMPLETE`
+after all, is left alone; for the latter the error asks only for the record
+clean-up. The poll runs only once the `ExecuteChangeSet` request was sent
+and not refused with a 4xx answer on its first attempt (a retried one may follow an attempt that ran; after any other failure an `AVAILABLE` change set that cdkd then deletes never ran: CloudFormation refuses to delete one executing or executed): a failure before it changed nothing on the
+stack, whose status (a non-root nested stack is already `UPDATE_COMPLETE`)
+says nothing about phase 2. The
+single-stack and nested paths share this code.
+
+An interrupt replays the same journal. From the first pre-delete to the end of
+phase 2 a listener holds SIGINT and SIGTERM. The first signal aborts an
+`AbortSignal`: the pre-delete loop checks it before each entry (a delete in
+flight is never cut short, since it could land after the put), and phase 2
+checks it before `ExecuteChangeSet` (deleting the unexecuted change set) and
+passes it to the update waiter. The UPDATE is never cancelled; the put-back
+then runs as after a phase-2 failure, and the error exits 130, naming a
+failure of the step in flight beside the interrupt. A signal that lands once
+the UPDATE completed is acted on after it: the single-stack path and the
+tree's last stack finish the export, any other nested stack stops the loop. The second
+signal prints the by-hand recovery and the lock lines, releases the locks
+best-effort and exits 130.
+
+Around that window a command-wide guard holds both signals from before the
+first `acquireLock` to after the last release, as `cdkd deploy` and `destroy`
+do. It tracks every lock the run holds (the root's, then each nested child's)
+and the current stage's recovery text. The first signal is acted on at the
+next step boundary: no IMPORT changeset is created after it; one still being
+created is deleted unexecuted, with the empty `REVIEW_IN_PROGRESS` stack it
+created; an executed IMPORT is waited for. A nested stack with no pre-delete
+and no phase 2 is complete once imported, so it does not stop there. A
+terminal confirmation prompt takes Ctrl-C itself; its abort exits 130 the
+same way. The second signal prints the stage's text and a
+`cdkd force-unlock` line per held lock, releases them best-effort and exits
+130. While the put-back listener is armed, the guard only records signals and
+leaves the output and the exit to it. With nothing to put back, the guard's
+signal stops phase 2 only before its `ExecuteChangeSet`; an executed update is
+waited for, so its outcome is known.
+
+Phase 1B re-adds each nested-stack row after filtering, and filters the row's
+`DependsOn` the same way: CDK lifts a child's dependency on a parent resource
+(a parent role's `DefaultPolicy`) onto the row.
+
+A property reading a resource the IMPORT template leaves out takes the
+value its state record holds at that position. Phase 1A leaves out the
+nested-stack rows as well as the phase-2 resources, so a parent resource
+reading a child's output takes the recorded value there; Phase 1B repeats
+Phase 1A's copy of each leaf (an IMPORT may not change a resource the stack
+already holds), and runs each re-added row's `Parameters` through the same
+substitution. Phase 2 submits the full template.
+
+## The queue and topic policy step
+
+An `AWS::SQS::QueuePolicy` / `AWS::SNS::TopicPolicy` names its queues or
+topics the way the provider's own delete reads them: a queue policy's
+written-queue attribute plus its id and its recorded `Queues`, a topic policy's
+ARN list. The plan compares them with the template's `Queues` / `Topics`
+(literals, and `Ref`s to a recorded queue or topic of the same template), and
+refuses one another record of the stack also writes. Between the phases each
+`Policy` attribute is read into the same journal and nothing is deleted:
+CloudFormation's CREATE of these types overwrites the queue's or topic's
+policy in place, while a rollback's delete leaves it with none. The put-back
+writes the journal with `SetQueueAttributes` / `SetTopicAttributes`, in the
+queue's or topic's region.
+
 ## Nested-stack changesets
 
 cdkd walks the cdkd state tree recursively and submits one IMPORT changeset per
@@ -199,7 +278,9 @@ Between phases each non-root stack is flipped from `IMPORT_COMPLETE` to
 `UPDATE_COMPLETE` by a no-op tag-only `UpdateStack`, because AWS rejects
 `IMPORT_COMPLETE` as a non-importable status for nesting. The flip adds a
 transient `cdkd:nested-export-flip` tag, which phase 1B then forwards verbatim
-into the parent template.
+into the parent template. The update replaces the stack's whole tag set and
+re-tags its resources to match, so the flip also sends the stack's own
+[stack tags](cli-export-nested-stacks.md#stack-tags).
 
 There is no single-changeset alternative: AWS rejects `IncludeNestedStacks` on
 an IMPORT changeset outright (`ValidationError: IncludeNestedStacks is not

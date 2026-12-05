@@ -80,8 +80,14 @@ export class S3CloudFrontStack extends cdk.Stack {
       // Before that fix the header was silently dropped on create and WIPED
       // on update by the #1371 required-field fill; verify.sh asserts it
       // reaches AWS in Phase 1 AND survives the Phase 1.5 merge update.
+      // go-to-k/cdkd#7761: CloudFront returns an origin's headers in a varying
+      // order, so three of them make verify.sh's repeated drift reads see it.
       fallbackOrigin: new origins.HttpOrigin('fallback.example.com', {
-        customHeaders: { 'X-Cdkd-Test-Header': 'cdkd-integ' },
+        customHeaders: {
+          'X-Cdkd-Test-Header': 'cdkd-integ',
+          'X-Cdkd-Zed': 'z',
+          'X-Cdkd-Alpha': 'a',
+        },
       }),
       fallbackStatusCodes: [500, 502, 503, 504],
     });
@@ -121,7 +127,25 @@ export class S3CloudFrontStack extends cdk.Stack {
     // (issue #1371) — before that fix, ANY update failed with "WebACLId is
     // missing for the resource" because the template config was sent
     // verbatim instead of merged over the live one.
+    // go-to-k/cdkd#6854: standard logging to LogBucket. verify.sh switches the
+    // live Logging.Bucket to AltLogBucket out of band and asserts drift names
+    // it (it was skipped from drift on a premise CloudFront does not bear out:
+    // it reads the bucket domain back verbatim). Both buckets are ACL-enabled,
+    // which CloudFront standard logging requires, and stay empty: the
+    // distribution serves no traffic.
+    const logBucketProps: s3.BucketProps = {
+      objectOwnership: s3.ObjectOwnership.OBJECT_WRITER,
+      encryption: s3.BucketEncryption.S3_MANAGED,
+      blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
+      removalPolicy: cdk.RemovalPolicy.DESTROY,
+      autoDeleteObjects: false,
+    };
+    const logBucket = new s3.Bucket(this, 'LogBucket', logBucketProps);
+    const altLogBucket = new s3.Bucket(this, 'AltLogBucket', logBucketProps);
+
     const distribution = new cloudfront.Distribution(this, 'Distribution', {
+      enableLogging: true,
+      logBucket,
       defaultBehavior: {
         origin: originGroup,
         viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
@@ -141,6 +165,89 @@ export class S3CloudFrontStack extends cdk.Stack {
         ? cloudfront.GeoRestriction.allowlist('JP')
         : cloudfront.GeoRestriction.allowlist('JP', 'US'),
     });
+
+    // go-to-k/cdkd#7741: a raw legacy distribution that omits every member the
+    // API requires and CloudFormation fills with a default: the legacy TTLs,
+    // ForwardedValues Headers / QueryStringCacheKeys / Cookies,
+    // ErrorCachingMinTTL, the S3 origin's OriginAccessIdentity and the default
+    // certificate's MinimumProtocolVersion, plus a custom origin without
+    // OriginSSLProtocols, which cdkd deliberately leaves to CloudFront's
+    // TLSv1-TLSv1.2 rather than CloudFormation's SSLv3 / TLSv1. Before the fix the
+    // create was refused. UPDATE mode REMOVES the /api/* behavior's MinTTL and
+    // Headers and the geo Locations (CloudFormation ends on 0, none, and
+    // RestrictionType none) and changes the comment, an update CloudFront used
+    // to refuse for the default certificate's missing MinimumProtocolVersion.
+    // Disabled: it serves nothing, and its destroy skips the disable wait.
+    const legacyDistribution = new cloudfront.CfnDistribution(this, 'LegacyDistribution', {
+      distributionConfig: {
+        enabled: false,
+        comment: isUpdate ? 'cdkd #7741 legacy defaults (updated)' : 'cdkd #7741 legacy defaults',
+        origins: [
+          { id: 'legacy-s3', domainName: bucket.bucketRegionalDomainName, s3OriginConfig: {} },
+          {
+            id: 'legacy-custom',
+            domainName: 'legacy.example.com',
+            customOriginConfig: { originProtocolPolicy: 'https-only' },
+            // go-to-k/cdkd#7761: the measured instance (a legacy distribution's
+            // origin headers, read back in a varying order).
+            originCustomHeaders: [
+              { headerName: 'X-B', headerValue: 'b' },
+              { headerName: 'X-A', headerValue: 'a' },
+              { headerName: 'X-M', headerValue: 'm' },
+            ],
+          },
+        ],
+        defaultCacheBehavior: {
+          targetOriginId: 'legacy-s3',
+          viewerProtocolPolicy: 'allow-all',
+          forwardedValues: { queryString: false },
+        },
+        cacheBehaviors: [
+          {
+            pathPattern: '/api/*',
+            targetOriginId: 'legacy-custom',
+            viewerProtocolPolicy: 'allow-all',
+            minTtl: isUpdate ? undefined : 5,
+            defaultTtl: 60,
+            maxTtl: 600,
+            forwardedValues: {
+              queryString: true,
+              headers: isUpdate ? undefined : ['Origin'],
+              queryStringCacheKeys: ['k'],
+              cookies: { forward: 'none' },
+            },
+          },
+        ],
+        customErrorResponses: [{ errorCode: 404, responseCode: 200, responsePagePath: '/e.html' }],
+        restrictions: {
+          geoRestriction: isUpdate
+            ? { restrictionType: 'whitelist' }
+            : { restrictionType: 'whitelist', locations: ['US'] },
+        },
+        viewerCertificate: { cloudFrontDefaultCertificate: true },
+      },
+    });
+    new cdk.CfnOutput(this, 'LegacyDistributionId', { value: legacyDistribution.ref });
+
+    // go-to-k/cdkd#7761: IAM returns a trust policy's Principal.Service list in
+    // a varying order (6 of 6 GetRole reads differed from the order sent), and
+    // drift compared it by position. One statement holding the list (the L2
+    // CompositePrincipal writes a statement per service). Nothing assumes it.
+    const edgeRole = new iam.CfnRole(this, 'EdgeTrustRole', {
+      assumeRolePolicyDocument: {
+        Version: '2012-10-17',
+        Statement: [
+          {
+            Effect: 'Allow',
+            Principal: {
+              Service: ['lambda.amazonaws.com', 'edgelambda.amazonaws.com', 'states.amazonaws.com'],
+            },
+            Action: 'sts:AssumeRole',
+          },
+        ],
+      },
+    });
+    new cdk.CfnOutput(this, 'EdgeTrustRoleName', { value: edgeRole.ref });
 
     // Tag the distribution end-to-end so the cdkd `Tags` backfill (#609)
     // is exercised against real AWS — the property was SDK-unwired
@@ -181,6 +288,11 @@ export class S3CloudFrontStack extends cdk.Stack {
     new cdk.CfnOutput(this, 'BucketArn', {
       value: bucket.bucketArn,
       description: 'S3 bucket ARN',
+    });
+
+    new cdk.CfnOutput(this, 'LogBucketDomain', { value: logBucket.bucketRegionalDomainName });
+    new cdk.CfnOutput(this, 'AltLogBucketDomain', {
+      value: altLogBucket.bucketRegionalDomainName,
     });
 
     new cdk.CfnOutput(this, 'OACId', {

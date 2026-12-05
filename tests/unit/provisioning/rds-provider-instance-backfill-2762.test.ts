@@ -10,7 +10,7 @@ vi.mock('@aws-sdk/client-rds', async () => {
   const actual = await vi.importActual('@aws-sdk/client-rds');
   return {
     ...actual,
-    RDSClient: vi.fn().mockImplementation(() => ({
+    RDSClient: vi.fn(() => ({
       send: mockSend,
       config: { region: () => Promise.resolve('us-east-1') },
     })),
@@ -23,7 +23,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -100,6 +100,15 @@ const BACKFILL: Input = {
 
 const BACKFILL_MEMBERS = Object.keys(BACKFILL);
 
+/** A live instance that has applied the CA certificate and Multi-AZ values the tests send. */
+const APPLIED: Record<string, Input> = {
+  MultiAZ: { MultiAZ: false },
+  CACertificateIdentifier: {
+    CACertificateIdentifier: 'rds-ca-ecc384-g1',
+    CertificateDetails: { CAIdentifier: 'rds-ca-ecc384-g1' },
+  },
+};
+
 describe('RDSProvider DBInstance backfill (go-to-k/cdkd#2762)', () => {
   let provider: RDSProvider;
 
@@ -138,6 +147,18 @@ describe('RDSProvider DBInstance backfill (go-to-k/cdkd#2762)', () => {
       });
       const [input] = sent('CreateDBInstanceCommand');
       expect(input).toMatchObject({ EnablePerformanceInsights: true, PerformanceInsightsKMSKeyId: KMS });
+    });
+
+    it('an empty Performance Insights key is no key (go-to-k/cdkd#7713)', async () => {
+      armLive({});
+      await provider.create('Db', 'AWS::RDS::DBInstance', {
+        ...BASE,
+        EnablePerformanceInsights: true,
+        PerformanceInsightsKMSKeyId: '',
+      });
+      const [input] = sent('CreateDBInstanceCommand');
+      expect(input).toMatchObject({ EnablePerformanceInsights: true });
+      expect(input).not.toHaveProperty('PerformanceInsightsKMSKeyId');
     });
 
     it('sends the Performance Insights key only with Performance Insights enabled, as CloudFormation does; the retention always', async () => {
@@ -186,7 +207,9 @@ describe('RDSProvider DBInstance backfill (go-to-k/cdkd#2762)', () => {
       ['OptionGroupName', 'og-2', 'og-2'],
       ['CACertificateIdentifier', 'rds-ca-ecc384-g1', 'rds-ca-ecc384-g1'],
     ])('a changed %s is sent alone', async (key, value, wire) => {
-      armLive({ AllocatedStorage: 400 });
+      // The instance reads a changed CA certificate or Multi-AZ setting as
+      // applied, which the update waits for (go-to-k/cdkd#7006).
+      armLive({ AllocatedStorage: 400, ...APPLIED[key] });
       await update({ ...BASE, ...BACKFILL, [key]: value }, { ...BASE, ...BACKFILL });
       const input = modify();
       expect(input[key]).toEqual(wire);
@@ -322,7 +345,13 @@ describe('RDSProvider DBInstance backfill (go-to-k/cdkd#2762)', () => {
     });
 
     it('a forced update naming every key (reput) re-sends no unchanged storage member, and the rest as named', async () => {
-      armLive({ AllocatedStorage: 512 });
+      armLive({
+        AllocatedStorage: 512,
+        MultiAZ: true,
+        SecondaryAvailabilityZone: 'us-east-1b',
+        CACertificateIdentifier: 'rds-ca-rsa2048-g1',
+        CertificateDetails: { CAIdentifier: 'rds-ca-rsa2048-g1' },
+      });
       const bag = { ...BASE, ...BACKFILL };
       await provider.update('Db', 'db-1', 'AWS::RDS::DBInstance', bag, { ...bag }, {
         changedProperties: new Set(Object.keys(bag)),
@@ -417,6 +446,33 @@ describe('RDSProvider DBInstance backfill (go-to-k/cdkd#2762)', () => {
         armLive({});
         await update({ ...BASE, ...PI, PerformanceInsightsKMSKeyId: KMS_2 }, { ...BASE, ...PI });
         expect(pi(modify())).toEqual({ enable: true, key: KMS_2, retention: undefined });
+      });
+
+      // go-to-k/cdkd#7713: CloudFormation measured runs ModifyDBInstance
+      // without the key, and RDS keeps the key it holds.
+      it('a removed key sends no Performance Insights member', async () => {
+        armLive({});
+        const { PerformanceInsightsKMSKeyId: _key, ...withoutKey } = PI;
+        await update({ ...BASE, ...withoutKey }, { ...BASE, ...PI });
+        expect(pi(modify())).toEqual({ enable: undefined, key: undefined, retention: undefined });
+        expect(modify()).not.toHaveProperty('PerformanceInsightsKMSKeyId');
+      });
+
+      it('an emptied key sends no key', async () => {
+        armLive({});
+        await update({ ...BASE, ...PI, PerformanceInsightsKMSKeyId: '' }, { ...BASE, ...PI });
+        expect(modify()).not.toHaveProperty('PerformanceInsightsKMSKeyId');
+      });
+
+      it('a removed key beside a changed retention sends no key', async () => {
+        armLive({});
+        const { PerformanceInsightsKMSKeyId: _key, ...withoutKey } = PI;
+        await update(
+          { ...BASE, ...withoutKey, PerformanceInsightsRetentionPeriod: 31 },
+          { ...BASE, ...PI }
+        );
+        expect(pi(modify())).toEqual({ enable: true, key: undefined, retention: 31 });
+        expect(modify()).not.toHaveProperty('PerformanceInsightsKMSKeyId');
       });
 
       it('a changed retention sends it with the declared flag and key', async () => {

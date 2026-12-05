@@ -68,7 +68,7 @@ vi.mock('@aws-sdk/client-dynamodb', async () => {
   );
   return {
     ...actual,
-    DynamoDBClient: vi.fn().mockImplementation((cfg: { region?: string } | undefined) => {
+    DynamoDBClient: vi.fn((cfg: { region?: string } | undefined) => {
       regionalClientSpy(cfg?.region);
       return {
         send: mockSend,
@@ -90,9 +90,7 @@ vi.mock('@aws-sdk/client-application-auto-scaling', async () => {
   >('@aws-sdk/client-application-auto-scaling');
   return {
     ...actual,
-    ApplicationAutoScalingClient: vi
-      .fn()
-      .mockImplementation((cfg: { region?: string } | undefined) => {
+    ApplicationAutoScalingClient: vi.fn((cfg: { region?: string } | undefined) => {
         regionalAutoScalingClientSpy(cfg?.region);
         return { send: mockAutoScalingSend };
       }),
@@ -105,7 +103,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: warnSpy,
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -124,7 +122,10 @@ import {
   diffGlobalSecondaryIndexes,
   replicaDeleteGoneWait,
 } from '../../../src/provisioning/providers/dynamodb-globaltable-provider.js';
-import { ProvisioningError } from '../../../src/utils/error-handler.js';
+import {
+  ProvisioningError,
+  ResourceUpdateNotSupportedError,
+} from '../../../src/utils/error-handler.js';
 
 const RESOURCE_TYPE = 'AWS::DynamoDB::GlobalTable';
 const TABLE_NAME = 'my-table';
@@ -601,8 +602,13 @@ describe('DynamoDBGlobalTableProvider round-trip', () => {
     });
 
     it('issues one combined UpdateTable for the flat fields, then TableClass and SSE each alone (DynamoDB refuses them combined)', async () => {
+      // An on-demand table: a bag without BillingMode keeps the live mode (#7538).
       mockSend.mockImplementation(async () => ({
-        Table: { TableStatus: 'ACTIVE', TableArn: TABLE_ARN },
+        Table: {
+          TableStatus: 'ACTIVE',
+          TableArn: TABLE_ARN,
+          BillingModeSummary: { BillingMode: 'PAY_PER_REQUEST' },
+        },
       }));
 
       await provider.update(
@@ -1030,8 +1036,10 @@ describe('DynamoDBGlobalTableProvider round-trip', () => {
     });
 
     it('serializes Replica add via ReplicaUpdates: [{Create}] + waits for ACTIVE', async () => {
+      // The describes report an on-demand table: with no mode on either side the
+      // live one decides (#7538), and a PROVISIONED one needs write auto-scaling.
       mockSend.mockResolvedValueOnce({ Table: { TableStatus: 'ACTIVE' } }); // wait
-      mockSend.mockResolvedValueOnce({ Table: { TableArn: TABLE_ARN } }); // DescribeTable for ARN
+      mockSend.mockResolvedValueOnce({ Table: { TableArn: TABLE_ARN, BillingModeSummary: { BillingMode: 'PAY_PER_REQUEST' } } }); // DescribeTable for ARN
       mockSend.mockResolvedValueOnce({}); // UpdateTable (replica Create)
       mockSend.mockResolvedValueOnce({
         Table: { Replicas: [{ RegionName: 'eu-west-1', ReplicaStatus: 'ACTIVE' }] },
@@ -1106,7 +1114,7 @@ describe('DynamoDBGlobalTableProvider round-trip', () => {
       });
     });
 
-    it('throws ProvisioningError on immutable TableName change', async () => {
+    it('throws ResourceUpdateNotSupportedError on immutable TableName change (#6363)', async () => {
       await expect(
         provider.update(
           'X',
@@ -1115,10 +1123,10 @@ describe('DynamoDBGlobalTableProvider round-trip', () => {
           { TableName: 'new-name' },
           { TableName: 'old-name' }
         )
-      ).rejects.toBeInstanceOf(ProvisioningError);
+      ).rejects.toBeInstanceOf(ResourceUpdateNotSupportedError);
     });
 
-    it('throws ProvisioningError on immutable KeySchema change', async () => {
+    it('throws ResourceUpdateNotSupportedError on immutable KeySchema change (#6363)', async () => {
       await expect(
         provider.update(
           'X',
@@ -1127,7 +1135,7 @@ describe('DynamoDBGlobalTableProvider round-trip', () => {
           { KeySchema: [{ AttributeName: 'pk', KeyType: 'HASH' }] },
           { KeySchema: [{ AttributeName: 'other', KeyType: 'HASH' }] }
         )
-      ).rejects.toBeInstanceOf(ProvisioningError);
+      ).rejects.toBeInstanceOf(ResourceUpdateNotSupportedError);
     });
 
     it('throws ProvisioningError on AttributeDefinitions removal (additions allowed)', async () => {
@@ -1136,8 +1144,18 @@ describe('DynamoDBGlobalTableProvider round-trip', () => {
           'X',
           TABLE_NAME,
           RESOURCE_TYPE,
-          { AttributeDefinitions: [{ AttributeName: 'pk', AttributeType: 'S' }] },
           {
+            KeySchema: [
+              { AttributeName: 'pk', KeyType: 'HASH' },
+              { AttributeName: 'sk', KeyType: 'RANGE' },
+            ],
+            AttributeDefinitions: [{ AttributeName: 'pk', AttributeType: 'S' }],
+          },
+          {
+            KeySchema: [
+              { AttributeName: 'pk', KeyType: 'HASH' },
+              { AttributeName: 'sk', KeyType: 'RANGE' },
+            ],
             AttributeDefinitions: [
               { AttributeName: 'pk', AttributeType: 'S' },
               { AttributeName: 'sk', AttributeType: 'S' },
@@ -1147,7 +1165,7 @@ describe('DynamoDBGlobalTableProvider round-trip', () => {
       ).rejects.toBeInstanceOf(ProvisioningError);
     });
 
-    it('throws ProvisioningError on LocalSecondaryIndexes change', async () => {
+    it('throws ResourceUpdateNotSupportedError on LocalSecondaryIndexes change (#6363)', async () => {
       await expect(
         provider.update(
           'X',
@@ -1156,12 +1174,15 @@ describe('DynamoDBGlobalTableProvider round-trip', () => {
           { LocalSecondaryIndexes: [{ IndexName: 'idx2' } as never] },
           { LocalSecondaryIndexes: [{ IndexName: 'idx1' } as never] }
         )
-      ).rejects.toBeInstanceOf(ProvisioningError);
+      ).rejects.toBeInstanceOf(ResourceUpdateNotSupportedError);
     });
 
     it('issues GSI Create with AttributeDefinitions overlay', async () => {
       mockSend.mockResolvedValueOnce({ Table: { TableStatus: 'ACTIVE' } }); // wait
-      mockSend.mockResolvedValueOnce({ Table: { TableArn: TABLE_ARN } }); // DescribeTable for ARN
+      // An on-demand table: a bag without BillingMode keeps the live mode (#7538).
+      mockSend.mockResolvedValueOnce({
+        Table: { TableArn: TABLE_ARN, BillingModeSummary: { BillingMode: 'PAY_PER_REQUEST' } },
+      }); // DescribeTable for ARN
       mockSend.mockResolvedValueOnce({}); // UpdateTable (GSI Create)
       mockSend.mockResolvedValueOnce({ Table: { TableStatus: 'ACTIVE' } }); // wait
       mockSend.mockResolvedValueOnce({ Table: { TableArn: TABLE_ARN } }); // final describe
@@ -1375,7 +1396,7 @@ describe('DynamoDBGlobalTableProvider round-trip', () => {
 
     it('propagates Tags to cross-region replica via regional UntagResource + TagResource (Issue #389)', async () => {
       mockSend.mockResolvedValueOnce({ Table: { TableStatus: 'ACTIVE' } }); // wait
-      mockSend.mockResolvedValueOnce({ Table: { TableArn: TABLE_ARN } }); // DescribeTable for local tag diff
+      mockSend.mockResolvedValueOnce({ Table: { TableArn: TABLE_ARN, BillingModeSummary: { BillingMode: 'PAY_PER_REQUEST' } } }); // DescribeTable for local tag diff
       mockSend.mockResolvedValueOnce({}); // Untag (regional)
       mockSend.mockResolvedValueOnce({}); // Tag (regional)
       mockSend.mockResolvedValueOnce({ Table: { TableArn: TABLE_ARN } }); // final describe
@@ -1439,7 +1460,7 @@ describe('DynamoDBGlobalTableProvider round-trip', () => {
       // `cdkd deploy` must propagate Tags the same way the create
       // path does.
       mockSend.mockResolvedValueOnce({ Table: { TableStatus: 'ACTIVE' } }); // wait
-      mockSend.mockResolvedValueOnce({ Table: { TableArn: TABLE_ARN } }); // DescribeTable for tag diff
+      mockSend.mockResolvedValueOnce({ Table: { TableArn: TABLE_ARN, BillingModeSummary: { BillingMode: 'PAY_PER_REQUEST' } } }); // DescribeTable for tag diff
       mockSend.mockResolvedValueOnce({}); // UpdateTable: addReplica Create
       mockSend.mockResolvedValueOnce({
         Table: {
@@ -1493,7 +1514,7 @@ describe('DynamoDBGlobalTableProvider round-trip', () => {
 
     it('skips cross-region Tag propagation gracefully when local DescribeTable returns no TableArn', async () => {
       mockSend.mockResolvedValueOnce({ Table: { TableStatus: 'ACTIVE' } }); // wait
-      mockSend.mockResolvedValueOnce({ Table: {} }); // DescribeTable returns no ARN
+      mockSend.mockResolvedValueOnce({ Table: { BillingModeSummary: { BillingMode: 'PAY_PER_REQUEST' } } }); // DescribeTable returns no ARN
       mockSend.mockResolvedValueOnce({ Table: { TableArn: TABLE_ARN } }); // final describe
 
       await provider.update(
@@ -1530,7 +1551,7 @@ describe('DynamoDBGlobalTableProvider round-trip', () => {
       // continues. The deploy must not abort and downstream replicas
       // must still process.
       mockSend.mockResolvedValueOnce({ Table: { TableStatus: 'ACTIVE' } }); // wait
-      mockSend.mockResolvedValueOnce({ Table: { TableArn: TABLE_ARN } }); // DescribeTable for local tag diff
+      mockSend.mockResolvedValueOnce({ Table: { TableArn: TABLE_ARN, BillingModeSummary: { BillingMode: 'PAY_PER_REQUEST' } } }); // DescribeTable for local tag diff
       mockSend.mockRejectedValueOnce(new Error('AccessDenied: TagResource (eu-west-1)')); // regional Tag/Untag throws
       mockSend.mockResolvedValueOnce({ Table: { TableArn: TABLE_ARN } }); // final describe
 
@@ -1983,6 +2004,8 @@ describe('DynamoDBGlobalTableProvider round-trip', () => {
           Replicas: [{ RegionName: 'us-east-1' }, { RegionName: 'eu-west-1' }],
         },
       });
+      // #6367: the eu-west-1 copy's deletion-protection read, before any write
+      mockSend.mockResolvedValueOnce({ Table: { DeletionProtectionEnabled: false } });
       // UpdateTable Delete eu-west-1
       mockSend.mockResolvedValueOnce({});
       // waitForReplicaGone — eu-west-1 not in replicas anymore
@@ -2000,10 +2023,10 @@ describe('DynamoDBGlobalTableProvider round-trip', () => {
         expectedRegion: 'us-east-1',
       });
 
-      expect(mockSend.mock.calls[1]?.[0]).toBeInstanceOf(UpdateTableCommand);
-      const updateInput = (mockSend.mock.calls[1]?.[0] as UpdateTableCommand).input;
+      expect(mockSend.mock.calls[2]?.[0]).toBeInstanceOf(UpdateTableCommand);
+      const updateInput = (mockSend.mock.calls[2]?.[0] as UpdateTableCommand).input;
       expect(updateInput.ReplicaUpdates).toEqual([{ Delete: { RegionName: 'eu-west-1' } }]);
-      const deleteCall = mockSend.mock.calls[4]?.[0];
+      const deleteCall = mockSend.mock.calls[5]?.[0];
       expect(deleteCall).toBeInstanceOf(DeleteTableCommand);
     });
 
@@ -2039,6 +2062,8 @@ describe('DynamoDBGlobalTableProvider round-trip', () => {
           Replicas: [{ RegionName: 'us-east-1' }, { RegionName: 'eu-west-1' }],
         },
       });
+      // #6367: the eu-west-1 copy's deletion-protection read, before any write
+      mockSend.mockResolvedValueOnce({ Table: { DeletionProtectionEnabled: false } });
       // 2. UpdateTable Delete eu-west-1
       mockSend.mockResolvedValueOnce({});
       // 3 + 4. waitForReplicaGone — replica still DELETING for two polls.
@@ -2080,6 +2105,7 @@ describe('DynamoDBGlobalTableProvider round-trip', () => {
       // regional read + DeleteTable + final RNF poll + the regional gone-wait.
       expect(names).toEqual([
         'DescribeTableCommand', // pre-delete scan
+        'DescribeTableCommand', // #6367: eu-west-1 deletion-protection read
         'UpdateTableCommand', // Delete eu-west-1
         'DescribeTableCommand', // waitForReplicaGone poll #1 (still DELETING)
         'DescribeTableCommand', // waitForReplicaGone poll #2 (still DELETING)
@@ -2108,6 +2134,7 @@ describe('DynamoDBGlobalTableProvider round-trip', () => {
             Replicas: [{ RegionName: 'us-east-1' }, { RegionName: 'eu-west-1' }],
           },
         }); // pre-delete scan
+        mockSend.mockResolvedValueOnce({ Table: { DeletionProtectionEnabled: false } }); // #6367 protection read
         mockSend.mockResolvedValueOnce({}); // UpdateTable Delete eu-west-1
         mockSend.mockResolvedValueOnce({ Table: { Replicas: [{ RegionName: 'us-east-1' }] } }); // waitForReplicaGone
         mockSend.mockResolvedValueOnce({ Table: { TableStatus: 'DELETING' } }); // #5581 regional read
@@ -2133,7 +2160,7 @@ describe('DynamoDBGlobalTableProvider round-trip', () => {
           'DescribeTableCommand', // eu-west-1 copy DELETING
           'DescribeTableCommand', // eu-west-1 copy -> RNF ends the wait
         ]);
-        expect(mockSend).toHaveBeenCalledTimes(9);
+        expect(mockSend).toHaveBeenCalledTimes(10);
         // The wait reads the eu-west-1 client, not the source's: the source
         // table is already gone, so reading it would end the wait at once.
         const regions = await Promise.all(
@@ -2153,6 +2180,7 @@ describe('DynamoDBGlobalTableProvider round-trip', () => {
             Replicas: [{ RegionName: 'us-east-1' }, { RegionName: 'eu-west-1' }],
           },
         });
+        mockSend.mockResolvedValueOnce({ Table: { DeletionProtectionEnabled: false } }); // #6367 protection read
         mockSend.mockResolvedValueOnce({}); // UpdateTable Delete eu-west-1
         mockSend.mockResolvedValueOnce({ Table: { Replicas: [{ RegionName: 'us-east-1' }] } });
         mockSend.mockResolvedValueOnce({ Table: { TableStatus: 'DELETING' } }); // #5581 read
@@ -2321,44 +2349,52 @@ describe('DynamoDBGlobalTableProvider round-trip', () => {
   });
 
   describe('readCurrentState', () => {
+    beforeEach(() => {
+      // go-to-k/cdkd#6759: a follow-up read the test does not script answers "nothing
+      // configured" (a failed sub-read now rejects the read, so `undefined` would be a TypeError).
+      mockSend.mockResolvedValue({});
+    });
+
     /**
      * Helper to queue the per-replica sub-spec calls + DescribeTimeToLive
      * + ListTagsOfResource that readCurrentState now issues after the
      * initial DescribeTable. Local-region replicas trigger 3 sub-spec
      * calls (DescribeContributorInsights / DescribeContinuousBackups /
      * DescribeKinesisStreamingDestination); cross-region replicas don't.
+     * The local replica is always read, synthesized when `DescribeTable`
+     * reports none, so these three are always queued: since
+     * go-to-k/cdkd#6759 a sub-read that answers `undefined` throws.
      */
     function queueReadCurrentStateTail(
       opts: {
-        localReplica?: boolean;
         contributorInsightsStatus?: 'ENABLED' | 'DISABLED';
         pitrStatus?: 'ENABLED' | 'DISABLED';
         kinesisStreamArn?: string;
-        ttl?: { Status: 'ENABLED' | 'DISABLED'; AttributeName?: string };
+        ttl?: { Status: 'ENABLED' | 'DISABLED' | 'UPDATING'; AttributeName?: string };
         tags?: Array<{ Key: string; Value: string }>;
       } = {}
     ): void {
-      if (opts.localReplica !== false) {
-        // DescribeContributorInsights
-        mockSend.mockResolvedValueOnce({
-          ContributorInsightsStatus: opts.contributorInsightsStatus ?? 'DISABLED',
-        });
-        // DescribeContinuousBackups
-        mockSend.mockResolvedValueOnce({
-          ContinuousBackupsDescription: {
-            ContinuousBackupsStatus: 'ENABLED',
-            PointInTimeRecoveryDescription: {
-              PointInTimeRecoveryStatus: opts.pitrStatus ?? 'DISABLED',
-            },
+      // DescribeContributorInsights
+      mockSend.mockResolvedValueOnce({
+        ContributorInsightsStatus: opts.contributorInsightsStatus ?? 'DISABLED',
+      });
+      // DescribeContinuousBackups
+      mockSend.mockResolvedValueOnce({
+        ContinuousBackupsDescription: {
+          ContinuousBackupsStatus: 'ENABLED',
+          PointInTimeRecoveryDescription: {
+            PointInTimeRecoveryStatus: opts.pitrStatus ?? 'DISABLED',
           },
-        });
-        // DescribeKinesisStreamingDestination
-        mockSend.mockResolvedValueOnce({
-          KinesisDataStreamDestinations: opts.kinesisStreamArn
-            ? [{ StreamArn: opts.kinesisStreamArn, DestinationStatus: 'ACTIVE' }]
-            : [],
-        });
-      }
+        },
+      });
+      // DescribeKinesisStreamingDestination
+      mockSend.mockResolvedValueOnce({
+        KinesisDataStreamDestinations: opts.kinesisStreamArn
+          ? [{ StreamArn: opts.kinesisStreamArn, DestinationStatus: 'ACTIVE' }]
+          : [],
+      });
+      // ListTagsOfResource (the replica's tags are read before the table's TTL)
+      mockSend.mockResolvedValueOnce({ Tags: opts.tags ?? [] });
       // DescribeTimeToLive
       mockSend.mockResolvedValueOnce({
         TimeToLiveDescription: opts.ttl
@@ -2368,8 +2404,6 @@ describe('DynamoDBGlobalTableProvider round-trip', () => {
             }
           : { TimeToLiveStatus: 'DISABLED' },
       });
-      // ListTagsOfResource
-      mockSend.mockResolvedValueOnce({ Tags: opts.tags ?? [] });
     }
 
     it('reverse-maps DescribeTable for a single-region PAY_PER_REQUEST table', async () => {
@@ -2442,7 +2476,7 @@ describe('DynamoDBGlobalTableProvider round-trip', () => {
       mockSend.mockResolvedValueOnce({
         Table: { TableArn: TABLE_ARN }, // no Replicas in response
       });
-      queueReadCurrentStateTail({ localReplica: false });
+      queueReadCurrentStateTail();
       const observed = bagOf(await provider.readCurrentState(TABLE_NAME, 'X', RESOURCE_TYPE));
       const replicas = observed!['Replicas'] as Array<Record<string, unknown>>;
       expect(replicas).toHaveLength(1);
@@ -2456,7 +2490,7 @@ describe('DynamoDBGlobalTableProvider round-trip', () => {
           StreamSpecification: { StreamEnabled: true, StreamViewType: 'NEW_AND_OLD_IMAGES' },
         },
       });
-      queueReadCurrentStateTail({ localReplica: false });
+      queueReadCurrentStateTail();
       const observed = bagOf(await provider.readCurrentState(TABLE_NAME, 'X', RESOURCE_TYPE));
       expect(observed!['StreamSpecification']).toEqual({
         StreamEnabled: true,
@@ -2480,7 +2514,7 @@ describe('DynamoDBGlobalTableProvider round-trip', () => {
           Replicas: [],
         },
       });
-      queueReadCurrentStateTail({ localReplica: false });
+      queueReadCurrentStateTail();
       const observed = bagOf(await provider.readCurrentState(TABLE_NAME, 'X', RESOURCE_TYPE));
       expect(observed!['SSESpecification']).toEqual({ SSEEnabled: true, SSEType: 'KMS' });
     });
@@ -2489,7 +2523,7 @@ describe('DynamoDBGlobalTableProvider round-trip', () => {
       mockSend.mockResolvedValueOnce({
         Table: { TableArn: TABLE_ARN, DeletionProtectionEnabled: true, Replicas: [] },
       });
-      queueReadCurrentStateTail({ localReplica: false });
+      queueReadCurrentStateTail();
       const observed = bagOf(await provider.readCurrentState(TABLE_NAME, 'X', RESOURCE_TYPE));
       // go-to-k/cdkd#5381: the CFn schema keeps it per replica, not top-level.
       expect(observed).not.toHaveProperty('DeletionProtectionEnabled');
@@ -2526,12 +2560,7 @@ describe('DynamoDBGlobalTableProvider round-trip', () => {
       mockSend.mockResolvedValueOnce({
         Table: { TableArn: TABLE_ARN, Replicas: [] },
       });
-      // Manually queue tail with a transient TTL status — helper only
-      // supports ENABLED/DISABLED, so inline-queue the TTL response.
-      mockSend.mockResolvedValueOnce({
-        TimeToLiveDescription: { TimeToLiveStatus: 'UPDATING', AttributeName: 'expiresAt' },
-      });
-      mockSend.mockResolvedValueOnce({ Tags: [] });
+      queueReadCurrentStateTail({ ttl: { Status: 'UPDATING', AttributeName: 'expiresAt' } });
       const observed = bagOf(await provider.readCurrentState(TABLE_NAME, 'X', RESOURCE_TYPE));
       expect(observed).not.toHaveProperty('TimeToLiveSpecification');
     });
@@ -2658,7 +2687,7 @@ describe('DynamoDBGlobalTableProvider round-trip', () => {
           OnDemandThroughput: { MaxWriteRequestUnits: 1500 },
         },
       });
-      queueReadCurrentStateTail({ localReplica: false });
+      queueReadCurrentStateTail();
       const observed = bagOf(await provider.readCurrentState(TABLE_NAME, 'X', RESOURCE_TYPE));
       expect(observed!['WriteOnDemandThroughputSettings']).toEqual({
         MaxWriteRequestUnits: 1500,
@@ -2669,7 +2698,7 @@ describe('DynamoDBGlobalTableProvider round-trip', () => {
       mockSend.mockResolvedValueOnce({
         Table: { TableArn: TABLE_ARN, Replicas: [] },
       });
-      queueReadCurrentStateTail({ localReplica: false });
+      queueReadCurrentStateTail();
       const observed = bagOf(await provider.readCurrentState(TABLE_NAME, 'X', RESOURCE_TYPE));
       expect(observed!['WriteOnDemandThroughputSettings']).toEqual({});
     });
@@ -2683,7 +2712,7 @@ describe('DynamoDBGlobalTableProvider round-trip', () => {
           ProvisionedThroughput: { WriteCapacityUnits: 7, ReadCapacityUnits: 4 },
         },
       });
-      queueReadCurrentStateTail({ localReplica: false });
+      queueReadCurrentStateTail();
       // mockAutoScalingSend defaults to ScalingPolicies: [] in beforeEach.
 
       const observed = bagOf(await provider.readCurrentState(TABLE_NAME, 'X', RESOURCE_TYPE));
@@ -2701,7 +2730,7 @@ describe('DynamoDBGlobalTableProvider round-trip', () => {
           ProvisionedThroughput: { WriteCapacityUnits: 7 },
         },
       });
-      queueReadCurrentStateTail({ localReplica: false });
+      queueReadCurrentStateTail();
       // Autoscaling-active: 1st call is DescribeScalableTargets
       // (recovers Min/Max), 2nd is DescribeScalingPolicies (recovers
       // the TargetTrackingScaling policy).
@@ -2749,7 +2778,7 @@ describe('DynamoDBGlobalTableProvider round-trip', () => {
           ProvisionedThroughput: { WriteCapacityUnits: 5 },
         },
       });
-      queueReadCurrentStateTail({ localReplica: false });
+      queueReadCurrentStateTail();
       // Dimension-dispatching mock: the synthesized local replica probes the
       // READ dimension first, so an ordered queue would hand it the write
       // responses. Only the write dimension answers here.
@@ -2785,7 +2814,7 @@ describe('DynamoDBGlobalTableProvider round-trip', () => {
           ProvisionedThroughput: { WriteCapacityUnits: 7 },
         },
       });
-      queueReadCurrentStateTail({ localReplica: false });
+      queueReadCurrentStateTail();
       // ScalableTarget exists but the only policy is StepScaling —
       // CFn's shape only carries TargetTrackingScaling, so fall back
       // to the flat surface.
@@ -2820,7 +2849,7 @@ describe('DynamoDBGlobalTableProvider round-trip', () => {
           ProvisionedThroughput: { WriteCapacityUnits: 7 },
         },
       });
-      queueReadCurrentStateTail({ localReplica: false });
+      queueReadCurrentStateTail();
       // Dimension-dispatching mock: the synthesized local replica probes the
       // READ dimension first, so an ordered queue would hand it the write
       // responses. Only the write dimension answers here.
@@ -2856,7 +2885,7 @@ describe('DynamoDBGlobalTableProvider round-trip', () => {
           ProvisionedThroughput: { WriteCapacityUnits: 7 },
         },
       });
-      queueReadCurrentStateTail({ localReplica: false });
+      queueReadCurrentStateTail();
       // Dimension-dispatching mock: the synthesized local replica probes the
       // READ dimension first, so an ordered queue would hand it the write
       // responses. Only the write dimension answers here.
@@ -3063,12 +3092,12 @@ describe('DynamoDBGlobalTableProvider round-trip', () => {
           BillingModeSummary: { BillingMode: 'PAY_PER_REQUEST' },
         },
       });
-      queueReadCurrentStateTail({ localReplica: false });
+      queueReadCurrentStateTail();
       const observed = bagOf(await provider.readCurrentState(TABLE_NAME, 'X', RESOURCE_TYPE));
       expect(observed!['WriteProvisionedThroughputSettings']).toEqual({});
     });
 
-    it('falls back to flat WriteCapacityUnits when DescribeScalableTargets fails (best-effort, regression PR #393)', async () => {
+    it('rejects the read when DescribeScalableTargets fails (formerly a flat-capacity fallback, regression PR #393)', async () => {
       mockSend.mockResolvedValueOnce({
         Table: {
           TableArn: TABLE_ARN,
@@ -3077,20 +3106,18 @@ describe('DynamoDBGlobalTableProvider round-trip', () => {
           ProvisionedThroughput: { WriteCapacityUnits: 4 },
         },
       });
-      queueReadCurrentStateTail({ localReplica: false });
+      queueReadCurrentStateTail();
       mockAutoScalingSend.mockReset();
       mockAutoScalingSend.mockRejectedValueOnce(new Error('permission denied on DescribeScalableTargets'));
 
-      const observed = bagOf(await provider.readCurrentState(TABLE_NAME, 'X', RESOURCE_TYPE));
-      // Lookup failure is treated as "no policy" — the flat-value
-      // surface IS emitted (false-positive risk on scale is the
-      // tradeoff vs hiding the actual capacity).
-      expect(observed!['WriteProvisionedThroughputSettings']).toEqual({
-        WriteCapacityUnits: 4,
-      });
+      // go-to-k/cdkd#6759: Application Auto Scaling has no not-found code, so a
+      // failed lookup rejects the read instead of reading as "no scaling policy".
+      await expect(provider.readCurrentState(TABLE_NAME, 'X', RESOURCE_TYPE)).rejects.toThrow(
+        'permission denied on DescribeScalableTargets'
+      );
     });
 
-    it('falls back to flat WriteCapacityUnits when DescribeScalingPolicies fails after DescribeScalableTargets succeeded (PR #397 review minor)', async () => {
+    it('rejects the read when DescribeScalingPolicies fails after DescribeScalableTargets succeeded (PR #397 review minor; formerly a flat-capacity fallback)', async () => {
       // Covers the second-call failure path: DescribeScalableTargets
       // succeeds (returns Min/Max) → DescribeScalingPolicies throws.
       // Same outer try/catch wraps both; symmetric behavior.
@@ -3102,17 +3129,17 @@ describe('DynamoDBGlobalTableProvider round-trip', () => {
           ProvisionedThroughput: { WriteCapacityUnits: 7 },
         },
       });
-      queueReadCurrentStateTail({ localReplica: false });
+      queueReadCurrentStateTail();
       mockAutoScalingSend.mockReset();
       mockAutoScalingSend.mockResolvedValueOnce({
         ScalableTargets: [{ MinCapacity: 5, MaxCapacity: 100 }],
       });
       mockAutoScalingSend.mockRejectedValueOnce(new Error('throttle on DescribeScalingPolicies'));
 
-      const observed = bagOf(await provider.readCurrentState(TABLE_NAME, 'X', RESOURCE_TYPE));
-      expect(observed!['WriteProvisionedThroughputSettings']).toEqual({
-        WriteCapacityUnits: 7,
-      });
+      // go-to-k/cdkd#6759: the second call's failure rejects the read too.
+      await expect(provider.readCurrentState(TABLE_NAME, 'X', RESOURCE_TYPE)).rejects.toThrow(
+        'throttle on DescribeScalingPolicies'
+      );
     });
 
     it('caches getRegionalAutoScalingClient per region (no duplicate construction on repeated cross-region reads)', async () => {
@@ -3138,7 +3165,7 @@ describe('DynamoDBGlobalTableProvider round-trip', () => {
         // Skip the local replica's sub-spec queue tail (4 calls) — we
         // only care that the regional client is reused; the regional
         // sub-spec calls just need send-able mocks.
-        queueReadCurrentStateTail({ localReplica: false });
+        queueReadCurrentStateTail();
         // Cross-region sub-spec calls (4): CI / PITR / Kinesis / Tags
         mockSend.mockResolvedValueOnce({ ContributorInsightsStatus: 'DISABLED' });
         mockSend.mockResolvedValueOnce({
@@ -3170,10 +3197,7 @@ describe('DynamoDBGlobalTableProvider round-trip', () => {
       expect(newCalls).toBeGreaterThan(0);
     });
 
-    it('omits the offending sub-spec key when the per-region call fails (best-effort)', async () => {
-      // Per-CLIENT dispatch (see the #389 case): the eu-west-1 client fails
-      // PITR and ListTagsOfResource, the local client answers everything. The
-      // whole drift read must continue and surface only the keys that worked.
+    const primeFailingRegion = async (replicaStatus?: string) => {
       const remoteSend = vi.fn((command: unknown) => {
         if (command instanceof DescribeContributorInsightsCommand) {
           return Promise.resolve({ ContributorInsightsStatus: 'DISABLED' });
@@ -3194,7 +3218,12 @@ describe('DynamoDBGlobalTableProvider round-trip', () => {
       mockSend.mockImplementation((command: unknown) => {
         if (command instanceof DescribeTableCommand) {
           return Promise.resolve({
-            Table: { TableArn: TABLE_ARN, Replicas: [{ RegionName: 'eu-west-1' }] },
+            Table: {
+              TableArn: TABLE_ARN,
+              Replicas: [
+                { RegionName: 'eu-west-1', ...(replicaStatus === undefined ? {} : { ReplicaStatus: replicaStatus }) },
+              ],
+            },
           });
         }
         if (command instanceof DescribeContributorInsightsCommand) {
@@ -3216,6 +3245,23 @@ describe('DynamoDBGlobalTableProvider round-trip', () => {
         return Promise.resolve({ Tags: [] });
       });
 
+    };
+
+    it('rejects the read when a served replica\'s per-region call fails', async () => {
+      // Per-CLIENT dispatch (see the #389 case): the eu-west-1 client fails PITR and
+      // ListTagsOfResource, the local client answers everything. go-to-k/cdkd#6759: the
+      // failure rejects the whole read instead of omitting the keys.
+      await primeFailingRegion();
+      await expect(provider.readCurrentState(TABLE_NAME, 'X', RESOURCE_TYPE)).rejects.toThrow(
+        'access denied in eu-west-1'
+      );
+    });
+
+    it('omits the offending sub-spec key when the per-region call fails on a replica AWS is not serving', async () => {
+      // The same eu-west-1 failures, on a replica in CREATION_FAILED: AWS is not serving
+      // it, so the reads stay tolerant (go-to-k/cdkd#6759) and the whole drift read
+      // continues, surfacing only the keys that worked.
+      await primeFailingRegion('CREATION_FAILED');
       const observed = bagOf(await provider.readCurrentState(TABLE_NAME, 'X', RESOURCE_TYPE));
       const replicas = observed!['Replicas'] as Array<Record<string, unknown>>;
       const replica = replicas.find((entry) => entry['Region'] === 'eu-west-1');

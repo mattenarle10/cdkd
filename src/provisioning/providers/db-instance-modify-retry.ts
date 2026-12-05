@@ -23,11 +23,27 @@ const DEADLINE_MARGIN_MS = 30_000;
  * enough, since the same fault carries refusals no wait ends. The wording is
  * the one {@link isFinalSnapshotNotAvailableRefusal} matches, so both stay one
  * match.
+ *
+ * Issue #5994: a CLUSTER refusal also comes worded "DB cluster isn't available
+ * for modification with status backing-up." (`InvalidDBClusterStateFault`,
+ * read us-east-1, 2026-11-07, on an Aurora cluster's first automated backup
+ * after create; Neptune words a restored cluster still settling the same way,
+ * "... with status creating.", measured in #5638). That wording is matched for
+ * the cluster fault only, where it names the status the cluster is in; a
+ * TERMINAL one still fails at once, since the retry reads the status before
+ * it resends. The widening reaches every caller of this matcher, not only the
+ * cluster updates: an instance's `ModifyDBInstance` refused with this cluster
+ * wording while the instance reads `available` is now resent until the budget
+ * runs out instead of failing at once, and so are the RDS / Neptune role calls
+ * and the RDS protection flips.
  */
 export function isModifyNotAvailableRefusal(error: unknown): boolean {
   return (
     isFinalSnapshotNotAvailableRefusal(error, 'InvalidDBInstanceStateFault') ||
-    isFinalSnapshotNotAvailableRefusal(error, 'InvalidDBClusterStateFault')
+    isFinalSnapshotNotAvailableRefusal(error, 'InvalidDBClusterStateFault') ||
+    (error instanceof Error &&
+      error.name === 'InvalidDBClusterStateFault' &&
+      /(?:isn't|is not|isn’t) available for modification with status/i.test(error.message))
   );
 }
 
@@ -43,6 +59,10 @@ export interface InstanceModifyRetryOptions {
   readonly label: string;
   /** What a failure calls the resource: `instance` unless the caller is a cluster call. */
   readonly subject?: 'instance' | 'cluster';
+  /** What a failure calls the refused call: `update` unless the caller words its own (`create`). */
+  readonly action?: string;
+  /** What a failure calls the refused resource, overriding `subject`'s wording (`source instance`). */
+  readonly nounText?: string;
   /**
    * Which refusal is waited out: {@link isModifyNotAvailableRefusal} unless a
    * call words its own. Such a refusal need not mean the status is anything but
@@ -53,6 +73,8 @@ export interface InstanceModifyRetryOptions {
   /** What the engine's per-resource deadline leaves (`enclosingDeadlineRemainingMs()`). */
   readonly remainingMs: number;
   readonly maxWaitMs?: number;
+  /** The command a failure tells the user to re-run: `deploy` unless the call runs under `destroy`. */
+  readonly command?: 'deploy' | 'destroy';
 }
 
 /**
@@ -86,7 +108,9 @@ export interface InstanceModifyRetryOptions {
 export async function modifyDbInstanceWhenAvailable(
   opts: InstanceModifyRetryOptions
 ): Promise<void> {
-  const noun = opts.subject ?? 'instance';
+  const noun = opts.nounText ?? opts.subject ?? 'instance';
+  const action = opts.action ?? 'update';
+  const command = opts.command ?? 'deploy';
   const capMs = opts.maxWaitMs ?? INSTANCE_MODIFY_RETRY_WAIT_MS;
   const deadlineBound = opts.remainingMs - DEADLINE_MARGIN_MS < capMs;
   const budgetMs = deadlineBound ? opts.remainingMs - DEADLINE_MARGIN_MS : capMs;
@@ -101,27 +125,29 @@ export async function modifyDbInstanceWhenAvailable(
     } catch (error) {
       if (!(opts.isRefusal ?? isModifyNotAvailableRefusal)(error)) throw error;
       const subject =
-        noun === 'cluster'
-          ? 'the cluster is'
-          : (error as Error).name === 'InvalidDBClusterStateFault'
-            ? 'the instance or its cluster is'
-            : 'the instance is';
+        opts.nounText !== undefined
+          ? `the ${opts.nounText} is`
+          : noun === 'cluster'
+            ? 'the cluster is'
+            : (error as Error).name === 'InvalidDBClusterStateFault'
+              ? 'the instance or its cluster is'
+              : 'the instance is';
       refusals += 1;
       opts.logger.debug(
-        safeMsg`${opts.label} ${opts.logicalId}: update refused as not 'available' (refusal ${String(refusals)}); waiting for it to return to 'available' before retrying`
+        safeMsg`${opts.label} ${opts.logicalId}: ${action} refused as not 'available' (refusal ${String(refusals)}); waiting for it to return to 'available' before retrying`
       );
       for (;;) {
         if (Date.now() - startTime + delay >= budgetMs) {
           if (opts.isRefusal !== undefined) {
             throw new Error(
-              `AWS kept refusing the update as the ${noun} being busy, and cdkd stopped retrying after ${String(refusals)} ${refusals === 1 ? 'refusal' : 'refusals'}; it last read status '${lastStatus ?? 'unknown'}'. Re-run the deploy once the ${noun} has settled${deadlineBound ? ', or with a longer --resource-timeout' : ''}`,
+              `AWS kept refusing the ${action} as the ${noun} being busy, and cdkd stopped retrying after ${String(refusals)} ${refusals === 1 ? 'refusal' : 'refusals'}; it last read status '${lastStatus ?? 'unknown'}'. Re-run the ${command} once the ${noun} has settled${deadlineBound ? ', or with a longer --resource-timeout' : ''}`,
               { cause: error }
             );
           }
           throw new Error(
             deadlineBound
-              ? `AWS refused the update because ${subject} not in the 'available' state, and the resource timeout leaves no more time to wait for it; re-run the deploy once the ${noun} is 'available', or with a longer --resource-timeout`
-              : `AWS refused the update because ${subject} not in the 'available' state, and it did not return to 'available' within ${String(Math.max(1, Math.round(capMs / 60_000)))} minutes; re-run the deploy once the ${noun} is 'available'`,
+              ? `AWS refused the ${action} because ${subject} not in the 'available' state, and the resource timeout leaves no more time to wait for it; re-run the ${command} once the ${noun} is 'available', or with a longer --resource-timeout`
+              : `AWS refused the ${action} because ${subject} not in the 'available' state, and it did not return to 'available' within ${String(Math.max(1, Math.round(capMs / 60_000)))} minutes; re-run the ${command} once the ${noun} is 'available'`,
             { cause: error }
           );
         }
@@ -132,7 +158,7 @@ export async function modifyDbInstanceWhenAvailable(
         if (status === undefined || isProceedDbStatus(status)) break;
         if (isTerminalDbWaitStatus(status)) {
           throw new Error(
-            `AWS refused the update because ${subject} not in the 'available' state, and it reads status '${status}', which does not end on its own; re-run the deploy once the ${noun} is 'available'`,
+            `AWS refused the ${action} because ${subject} not in the 'available' state, and it reads status '${status}', which does not end on its own; re-run the ${command} once the ${noun} is 'available'`,
             { cause: error }
           );
         }

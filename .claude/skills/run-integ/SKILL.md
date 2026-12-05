@@ -30,7 +30,9 @@ verify, clean up.
    fixture's next `node dist/cli.js` (its cleanup trap's too) dies
    `ERR_MODULE_NOT_FOUND`. In a set, run each building fixture
    (`grep -lE '^\s*\(cd [^)]*&& vp run build[ )]' <dir>/*.sh`; a bare
-   `vp run build` also matches error text) alone, BEFORE the others. After a
+   `vp run build` also matches error text) alone in its tree: BEFORE the
+   others, or beside the rest run from a `--detach` sibling at the same sha,
+   installed and built on its own (rows and marker in the PR tree). After a
    build beside a live run, re-scan per steps 6-7, record that fixture `FAIL`,
    and re-run it.
 
@@ -50,7 +52,11 @@ verify, clean up.
    asset-storage ownership, #4063) gets its OWN region, probed for what that
    header needs absent or present, passed via `AWS_REGION` or the header's
    region variable. A fixture that runs `cdkd gc` runs ALONE, after the set:
-   gc refuses while ANY stack holds a lock, its batch-mates' included. Every
+   gc refuses while ANY stack holds a lock, its batch-mates' included. So does
+   `custom-resource-provider`: its Arm D needs ITS deploy to add the state
+   bucket's lifecycle rule, which any batch-mate invoking a Lambda-backed
+   custom resource (`autoDeleteObjects`, `BucketDeployment`, `AwsCustomResource`
+   included) adds first (go-to-k/cdkd#5752). Every
    resource-scan `--region`, `AWS_REGION` and synth/deploy/destroy `--region`
    in steps 4-7 then uses the fixture's region. Synth first (for the stack name and
    resource types), then scan:
@@ -91,7 +97,8 @@ verify, clean up.
    newer-schema record. `grep -l rollback-journal` over the set's `verify.sh`
    names the settle readers (`fsx-lustre` ran on the shared bucket and failed,
    #5104); a `cdkd rollback` caller is picked by its invocation. Give each its own
-   bucket: `cdkd bootstrap --state-bucket <unique> --no-assets`, pass
+   bucket (`cdkd-state-<tag>-<accountId>` when the fix concerns the default
+   name's account id, #7309): `cdkd bootstrap --state-bucket <unique> --no-assets`, pass
    `STATE_BUCKET=<unique>`, then after step 6 delete it, every version and
    delete marker with it, via `cls3 -b <unique> -r <region> -f`. A set's buckets in
    one region go in ONE call, deleted in parallel: `cls3 -b <b1> -b <b2> -r
@@ -146,8 +153,10 @@ verify, clean up.
    # Own process group (`perl`: zsh refuses `set -m` without a terminal), so a
    # FIRE also reaches verify's `node` child. `>>`: cleanup output after a FIRE
    # must not overwrite WATCHDOG_FIRED. Before a re-run, `ps -g <old VPID>` is rc=1.
-   # The env: a profile's `cli_auto_prompt`/pager otherwise hangs a bad `aws` call.
-   AWS_PAGER= AWS_CLI_AUTO_PROMPT=off \
+   # The env: a profile's `cli_auto_prompt`/pager otherwise hangs a bad `aws` call;
+   # fill <region> / <bucket> (step 4): a launch without STATE_BUCKET false-starts.
+   S=$(date +%s)   # step 11's duration_s, never a log mtime (#7208 sweep rows)
+   AWS_REGION=<region> STATE_BUCKET=<bucket> AWS_PAGER= AWS_CLI_AUTO_PROMPT=off \
    perl -e 'setpgrp(0,0); exec @ARGV or die' bash verify.sh >> "$LOG" 2>&1 &
    VPID=$!
    # 5s polls that end on their own: NEVER kill the watchdog (orphaned `sleep`,
@@ -162,7 +171,7 @@ verify, clean up.
    wait "$VPID"; RC=$?
    wait "$WPID"   # at most 5s more
    grep -c WATCHDOG_FIRED "$LOG" || echo "watchdog did not fire"
-   echo "verify.sh rc=$RC"   # the verdict steps 6-11 read
+   echo "verify.sh rc=$RC duration_s=$(( $(date +%s) - S ))"   # the verdict steps 6-11 read
    ```
 
    The `grep` and `rc` lines are load-bearing: a grep of 1 is a FIRE whatever
@@ -250,7 +259,8 @@ verify, clean up.
    PR's own worktree on the PR branch, and if any success condition failed, do
    NOT set the marker. **The agent sets the marker, and commits and pushes step
    11's ledger row, itself** — the maintainer explicitly authorizes it. When the
-   auto-mode classifier refuses one, retry it ONCE stating that authorization;
+   auto-mode classifier refuses one, retry it ONCE stating that authorization (a
+parent retrying a lane's refused call IS that retry);
    only if that is refused too, ask the maintainer (`AskUserQuestion`) to TYPE
    the authorization in their own words (a picked option has not always cleared
    a refusal), then run it yourself. Never hand either command to the
@@ -300,8 +310,8 @@ verify, clean up.
     docker network ls --filter name=cdkd-local-svc- --format '{{.ID}}'
     ```
 
-    Subnet-overlap gotcha: `cdkd local start-service` uses the FIXED subnet
-    `169.254.171.0/24`, so a `local-start-*` test can fail with `Pool overlaps`
+    Subnet-overlap gotcha: `run-task` and `--assume-role` runs PIN
+    `169.254.170.0/24`, so a `local-*` test can fail with `Pool overlaps`
     even when all three are empty — a foreign leftover network (e.g. cdk-local's
     `cdkl-svc-*`) may own the subnet. Diagnose with
     `docker network inspect $(docker network ls -q) --format '{{.Name}} {{range .IPAM.Config}}{{.Subnet}}{{end}} {{len .Containers}}'`
@@ -315,7 +325,8 @@ verify, clean up.
 11. **Record the run in the integ ledger (MANDATORY — every run, pass OR fail)**:
     `docs/_generated/integ-last-run.tsv` is a COMMITTED update-type ledger (one
     row per test) feeding `/pick-integ`. Write it on EVERY invocation, right
-    after step 9 (or right after a failure).
+    after step 9 (or right after a failure) — except a `/work-issues` EARLY run
+    or §8-d probe, which commits none: the final run's row replaces it (#5795).
 
     Columns (TAB): `test  last_run_iso  result  duration_s  flow  note`. `result`
     is `PASS` only at the same bar as step 9's marker (destroy 0 errors / 0
@@ -332,7 +343,7 @@ verify, clean up.
     # first — `>>` alone creates it headerless and the normalizer preserves
     # whatever header it finds (none).
     TEST="<test-name>"; TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    RESULT="PASS"; DUR="<seconds>"; FLOW="verify.sh"; NOTE="rc ok, orph clean"
+    RESULT="PASS"; DUR="<step 5's duration_s>"; FLOW="verify.sh"; NOTE="rc ok, orph clean"
     # One printf per row from NAMED variables: zsh never word-splits `set -- $row`.
     printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$TEST" "$TS" "$RESULT" "$DUR" "$FLOW" "$NOTE" >> "$LEDGER"
     vp run integ-ledger-normalize

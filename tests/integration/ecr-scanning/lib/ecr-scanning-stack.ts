@@ -1,7 +1,9 @@
 import * as cdk from 'aws-cdk-lib';
 import { Construct } from 'constructs';
 import * as ecr from 'aws-cdk-lib/aws-ecr';
+import * as iam from 'aws-cdk-lib/aws-iam';
 import * as kms from 'aws-cdk-lib/aws-kms';
+import * as sqs from 'aws-cdk-lib/aws-sqs';
 
 /**
  * Integ probe for ECR ImageScanningConfiguration / EncryptionConfiguration
@@ -34,6 +36,27 @@ import * as kms from 'aws-cdk-lib/aws-kms';
  *   The exclusion filters change to two DIFFERENT patterns while
  *   `imageTagMutability` stays IMMUTABLE_WITH_EXCLUSION — a filters-ONLY edit,
  *   which is precisely the case the pre-#1392 update() gate skipped.
+ *
+ * Both phases: one repository policy statement (`CdkdIntegPull`, the account
+ * root allowed two pull actions), the drift arm of issue #6631 —
+ * `readCurrentState` never read `RepositoryPolicyText` back, so an
+ * out-of-band policy change was never reported, and a template-only baseline
+ * reported the policy (and `EmptyOnDelete`) as drift on an untouched repo.
+ *
+ * `KeepRepo`, go-to-k/cdkd#7538: CloudFormation KEEPS a removed
+ * `ImageScanningConfiguration` and `ImageTagMutability` (measured A/B), and
+ * its update handler calls PutImageTagMutability only when the mode is
+ * declared, so removing the mode with its exclusion filters keeps both.
+ *   Phase 1: scanOnPush true, IMMUTABLE_WITH_EXCLUSION with filter `keep-*`,
+ *     tag `keep=v1`.
+ *   Phase 2 (CDKD_TEST_UPDATE=true): all three scan / mutability / filter
+ *     properties removed; the companion change `keep=v2` makes the update run.
+ *     Pre-fix cdkd sent scanOnPush false and MUTABLE.
+ *   Phase 2r (also CDKD_TEST_KEEP_ROLLBACK=true): scanOnPush false and MUTABLE
+ *     declared beside a queue SQS refuses (created after the repository), so
+ *     the deploy rolls back; the rollback must put back scanOnPush true and
+ *     IMMUTABLE_WITH_EXCLUSION + `keep-*` from the restored record's observed
+ *     snapshot, which the record itself no longer names.
  */
 export class EcrScanningStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props?: cdk.StackProps) {
@@ -72,6 +95,42 @@ export class EcrScanningStack extends cdk.Stack {
       removalPolicy: cdk.RemovalPolicy.DESTROY,
       emptyOnDelete: true,
     });
+
+    // Identical in both phases: the drift arm edits it out of band only.
+    repo.addToResourcePolicy(
+      new iam.PolicyStatement({
+        sid: 'CdkdIntegPull',
+        effect: iam.Effect.ALLOW,
+        principals: [new iam.AccountRootPrincipal()],
+        actions: ['ecr:BatchGetImage', 'ecr:GetDownloadUrlForLayer'],
+      })
+    );
+
+    // go-to-k/cdkd#7538 (see the class comment).
+    const keepRollback = isUpdate && process.env.CDKD_TEST_KEEP_ROLLBACK === 'true';
+    const keepRepo = new ecr.Repository(this, 'KeepRepo', {
+      repositoryName: `${this.stackName.toLowerCase()}-keep`,
+      ...(keepRollback
+        ? { imageScanOnPush: false, imageTagMutability: ecr.TagMutability.MUTABLE }
+        : isUpdate
+          ? {}
+          : {
+              imageScanOnPush: true,
+              imageTagMutability: ecr.TagMutability.IMMUTABLE_WITH_EXCLUSION,
+              imageTagMutabilityExclusionFilters: [
+                ecr.ImageTagMutabilityExclusionFilter.wildcard('keep-*'),
+              ],
+            }),
+      removalPolicy: cdk.RemovalPolicy.DESTROY,
+      emptyOnDelete: true,
+    });
+    cdk.Tags.of(keepRepo).add('keep', isUpdate ? 'v2' : 'v1');
+    if (keepRollback) {
+      // Created after the repository's update and refused by SQS (the minimum
+      // retention is 60 s), so the deploy rolls the repository back.
+      const doomed = new sqs.CfnQueue(this, 'DoomedQueue', { messageRetentionPeriod: 10 });
+      doomed.node.addDependency(keepRepo);
+    }
 
     // Phase 1: env=dev, team=platform. Phase 2: env changed to prod, team
     // removed entirely (untag path).

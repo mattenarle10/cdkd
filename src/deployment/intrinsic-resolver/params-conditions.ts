@@ -16,8 +16,9 @@ import {
   recordInheritedPseudoParameterValues,
   refuseCoercedInheritedSecret,
 } from './parameter-secrets.js';
-import { displayMasked, maskValueLeaves } from './masking-display.js';
+import { displayMasked, logOperand, maskValueLeaves } from './masking-display.js';
 import { abandonedUnit } from './masking.js';
+import { isSelectOutOfBounds } from './string-functions.js';
 import {
   type AbandonedResolution,
   type ResolverContext,
@@ -81,7 +82,7 @@ export async function resolveParameters(
   // print a template-supplied PARAMETER VALUE, so the control-character class
   // reaches them exactly as it reached the `Fn::ImportValue` bindings; they
   // are `debug` rather than `warn`, which changes when a reader sees it, not
-  // whether. Mask, strip, mask — the {@link maskThenStripThenMask} order, and
+  // whether. Mask, strip, mask — the `maskThenStripThenMask` order, and
   // for its reason: `stripControlChars` DELETES, so a plaintext split by an
   // invisible would be reconstituted contiguous by a strip after one mask.
   // Then `displaySafe`, for the class the strip does not cover. This is the
@@ -192,11 +193,14 @@ export async function resolveParameters(
         refuseCoercedInheritedSecret(resolver, name, paramDef, userValue, inheritedSecrets);
         parameters[name] = resolver.coerceParameterValue(userValue, paramDef.Type);
         resolver.logger.debug(
-          `Parameter ${maskInherited(name)}: using user-provided value ${maskInherited(
+          `Parameter ${maskInherited(name)}: using user-provided value ${logOperand(
+            resolver,
             stringifyParameterForLog(
               paramDef,
               maskValueLeaves(resolver, userValue, inheritedLogContext)
-            )
+            ),
+            inheritedLogContext,
+            { render: maskInherited, parameter: { name, value: userValue } }
           )}`
         );
         continue;
@@ -208,17 +212,18 @@ export async function resolveParameters(
       // SSM Parameter type: resolve the default value (SSM parameter path) via SSM API
       if (paramDef.Type.startsWith('AWS::SSM::Parameter::Value')) {
         // Skip the SSM lookup for parameters nothing in Resources / Outputs /
-        // Conditions consumes. The load-bearing case is the CDK default
+        // Conditions / Rules consumes. The load-bearing case is the CDK default
         // synthesizer's `BootstrapVersion` parameter (default
         // `/cdk-bootstrap/<qualifier>/version`), which is referenced only by
-        // the `Rules.CheckBootstrapVersion` assertion cdkd never evaluates —
+        // the `Rules.CheckBootstrapVersion` assertion, the one rule cdkd skips
+        // (`template-rules.ts`, issue #7438) —
         // resolving it eagerly makes every deploy require `cdk bootstrap` in
         // the target region (GetParameter throws ParameterNotFound
         // otherwise), defeating cdkd-owned asset storage (issue #1002).
         referencedNames ??= collectReferencedParameterNames(template);
         if (!referencedNames.has(name)) {
           resolver.logger.debug(
-            `Parameter ${maskInherited(name)}: skipping SSM resolution (not referenced by Resources/Outputs/Conditions)`
+            `Parameter ${maskInherited(name)}: skipping SSM resolution (not referenced by Resources/Outputs/Conditions/Rules)`
           );
           continue;
         }
@@ -229,7 +234,29 @@ export async function resolveParameters(
         resolver.logger.debug(
           `Parameter ${maskInherited(name)}: resolving SSM parameter path ${maskInherited(ssmPath)}`
         );
-        const resolved = await resolver.resolveSSMParameter(ssmPath);
+        let resolved: string;
+        try {
+          resolved = await resolver.resolveSSMParameter(ssmPath);
+        } catch (error) {
+          // SSM answers a missing path with a MESSAGE-LESS `ParameterNotFound`
+          // (the SDK fills in `UnknownError`), so relayed raw it never names
+          // the path (go-to-k/cdkd#6380). Worded like CloudFormation's
+          // `Unable to fetch parameters [...] from parameter store`.
+          if ((error as { name?: unknown } | null)?.name !== 'ParameterNotFound') throw error;
+          const region =
+            resolver.explicitRegion !== undefined
+              ? ` in region ${displaySafe(resolver.explicitRegion, { asciiOnly: true })}`
+              : '';
+          throw markNonRetryable(
+            new Error(
+              `SSM parameter ${maskInherited(ssmPath)} (the value of template parameter ` +
+                `${maskInherited(name)}) was not found${region}. Create it there, or fix ` +
+                `the path the stack reads (for example the name passed to ` +
+                `ssm.StringParameter.valueForStringParameter).`,
+              { cause: error }
+            )
+          );
+        }
         // Coerced against the INNER type peeled out of `Value<...>`, never
         // the declared outer one -- see {@link ssmResolvedValueType} for why
         // the outer type is a silent no-op here, and for the two
@@ -255,8 +282,11 @@ export async function resolveParameters(
             ? resolved
             : resolver.coerceParameterValue(resolved, resolvedType);
         resolver.logger.debug(
-          `Parameter ${maskInherited(name)}: resolved SSM value ${maskInherited(
-            stringifyParameterForLog(paramDef, resolved)
+          `Parameter ${maskInherited(name)}: resolved SSM value ${logOperand(
+            resolver,
+            stringifyParameterForLog(paramDef, resolved),
+            inheritedLogContext,
+            { render: maskInherited, parameter: { name, value: parameters[name] } }
           )}`
         );
         continue;
@@ -268,8 +298,11 @@ export async function resolveParameters(
       // {@link coerceParameterDefault} for the measured parsed shapes.
       parameters[name] = coerceParameterDefault(paramDef.Default, paramDef.Type);
       resolver.logger.debug(
-        `Parameter ${maskInherited(name)}: using default value ${maskInherited(
-          stringifyParameterForLog(paramDef, paramDef.Default)
+        `Parameter ${maskInherited(name)}: using default value ${logOperand(
+          resolver,
+          stringifyParameterForLog(paramDef, paramDef.Default),
+          inheritedLogContext,
+          { render: maskInherited, parameter: { name, value: parameters[name] } }
         )}`
       );
       continue;
@@ -473,6 +506,11 @@ export async function evaluateConditions(
       // `run` there would have cost `#conditions x` the cap on top.
       await withSharedDrainBudget(() => evaluateByName(name));
     } catch (error) {
+      // go-to-k/cdkd#6181: CloudFormation refuses a template whose condition
+      // selects past the end of a list, so this one is not assumed false --
+      // that would prune, and so delete, a resource CloudFormation never
+      // evaluates. The refusal names only the (masked) index and a length.
+      if (isSelectOutOfBounds(error)) throw error;
       // MASKED (issue #2748). This catch renders a resolver error verbatim
       // at WARN level, so it is reached on an ordinary `cdkd deploy` with no
       // `--verbose`. `evaluateByName` reaches `resolveDynamicReferences`
@@ -545,7 +583,7 @@ export async function evaluateConditions(
  * Resolve ONE key of a bag, recovering per key when the caller opted in.
  *
  * Shared by the two sequential key walks that had this defect — the generic
- * object walk in {@link resolveValue} and `resolveSub`'s variable map — so
+ * object walk in `resolveValue` and `resolveSub`'s variable map — so
  * the recovery and the REFUSAL partition cannot drift between them. Both were
  * bare `for … await` loops, so the first failing key abandoned every later
  * one (issue go-to-k/cdkd#3218; the variable map was found beside it and is

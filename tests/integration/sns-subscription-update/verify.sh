@@ -13,9 +13,31 @@
 #     without #4853 is RED here (the ARN changes: it unsubscribed and
 #     subscribed again).
 #   Phase 2a (+body-scope): FilterPolicyScope MessageBody alone, in place.
-#   Phase 2b (+drop-filter): FilterPolicy and its scope removed from the
-#     template: the policy is cleared on the live subscription (the scope of a
-#     subscription with no policy filters nothing and is left), same ARN.
+#   Phase 2d (+dlq,delivery): a RedrivePolicy to the always-present DLQ and a
+#     DeliveryPolicy, in place.
+#   Phase 2b (+drop-filter, dlq and delivery gone): FilterPolicy, its scope,
+#     the RedrivePolicy and the DeliveryPolicy removed from the template (the
+#     synthesized template is checked to lack the DeliveryPolicy key): the
+#     policy is cleared on the
+#     live subscription and its scope reset (SNS keeps a scope it no longer
+#     lists, #7677), and so
+#     is the RedrivePolicy, which SNS clears only with the value omitted
+#     (#6835), and the DeliveryPolicy, cleared the same way instead of
+#     re-creating the subscription (#7538), same ARN.
+#   Phase 2c (filter-c, drop-filter gone): a FilterPolicy on the message
+#     body added to the subscription 2b left with no policy and the default
+#     scope. `cdkd diff` must report the
+#     replacement the provider makes (#6509); `--fail-on=destructive` must
+#     fail; the deploy re-creates the subscription (new ARN) with kind=c and
+#     the MessageBody scope.
+#   Phase 2r (filter-c + fail-after, before 2c): the same re-create in a deploy
+#     that a later resource fails (#6731). The rollback's Subscribe returns the
+#     live new subscription, so it is adopted: state must record its policy c,
+#     and a redeploy of the 2b template must clear it.
+#   Phase 2e (go-to-k/cdkd#7677): 2c's MessageBody filter dropped again, then
+#     a policy with NO scope (filter-d) added: both in place, and the policy
+#     must filter the message ATTRIBUTES (before the fix SNS applied it under
+#     the hidden MessageBody scope the drop left behind).
 #   Phase 3 (unreadable record): the state physicalId is rewritten to a
 #     malformed subscription ARN; the in-place path's readback is refused, so
 #     cdkd fails the deploy WITHOUT unsubscribing or subscribing anything.
@@ -118,6 +140,7 @@ SUB_TYPE="AWS::SNS::Subscription"
 # every assertion below reads AWS by real name rather than by logical id.
 TOPIC_NAME="cdkd-sub-update-topic"
 QUEUE_NAME="cdkd-sub-update-queue"
+DLQ_NAME="cdkd-sub-update-dlq"
 
 LOCAL_DIST="${PWD}/../../../dist/cli.js"
 
@@ -152,12 +175,14 @@ cleanup() {
   if [ -n "${TOPIC_ARN}" ]; then
     aws sns delete-topic --region "${REGION}" --topic-arn "${TOPIC_ARN}" >/dev/null 2>&1
   fi
-  local qurl
-  qurl=$(aws sqs get-queue-url --region "${REGION}" --queue-name "${QUEUE_NAME}" \
-    --query 'QueueUrl' --output text 2>/dev/null)
-  if [ -n "${qurl}" ] && [ "${qurl}" != "None" ]; then
-    aws sqs delete-queue --region "${REGION}" --queue-url "${qurl}" >/dev/null 2>&1
-  fi
+  local qurl qname
+  for qname in "${QUEUE_NAME}" "${DLQ_NAME}"; do
+    qurl=$(aws sqs get-queue-url --region "${REGION}" --queue-name "${qname}" \
+      --query 'QueueUrl' --output text 2>/dev/null)
+    if [ -n "${qurl}" ] && [ "${qurl}" != "None" ]; then
+      aws sqs delete-queue --region "${REGION}" --queue-url "${qurl}" >/dev/null 2>&1
+    fi
+  done
   if [ -f "${LOCAL_DIST}" ]; then
     node "${LOCAL_DIST}" state destroy "${STACK}" \
       --state-bucket "${STATE_BUCKET:-}" --region "${REGION}" --yes
@@ -241,6 +266,26 @@ filter_policy_of() { # usage: filter_policy_of <subscriptionArn>; compact JSON, 
     printf 'None\n'
   else
     printf '%s' "${raw}" | jq -c . || return 1
+  fi
+}
+delivery_retries_of() { # usage: delivery_retries_of <subscriptionArn>; healthyRetryPolicy.numRetries, or None
+  local raw
+  raw=$(aws sns get-subscription-attributes --region "${REGION}" --subscription-arn "$1" \
+    --query 'Attributes.DeliveryPolicy' --output text) || return 1
+  if [ "${raw}" = "None" ] || [ -z "${raw}" ]; then
+    printf 'None\n'
+  else
+    printf '%s' "${raw}" | jq -r '.healthyRetryPolicy.numRetries' || return 1
+  fi
+}
+redrive_target_of() { # usage: redrive_target_of <subscriptionArn>; the DLQ ARN, or None
+  local raw
+  raw=$(aws sns get-subscription-attributes --region "${REGION}" --subscription-arn "$1" \
+    --query 'Attributes.RedrivePolicy' --output text) || return 1
+  if [ "${raw}" = "None" ] || [ -z "${raw}" ]; then
+    printf 'None\n'
+  else
+    printf '%s' "${raw}" | jq -r '.deadLetterTargetArn' || return 1
   fi
 }
 state_sub_physical_id() {
@@ -405,8 +450,49 @@ if [ "${SCOPE_2A}" != "MessageBody" ] || [ "$(filter_policy_of "${SUB_ARN_1}")" 
 fi
 echo "    OK: FilterPolicyScope MessageBody on ${SUB_ARN_1}, policy kept"
 
+# --- Phase 2d: a dead-letter queue added (#6835) -----------------------------
+# 2b then drops it with the filter; SNS clears a RedrivePolicy only with the
+# value omitted, and refused the empty string cdkd used to send there.
+echo "==> Phase 2d: RedrivePolicy -> ${DLQ_NAME} and a DeliveryPolicy (in place)"
+CDKD_TEST_UPDATE=raw-delivery,filter-b,body-scope,dlq,delivery node "${LOCAL_DIST}" deploy "${STACK}" \
+  --state-bucket "${STATE_BUCKET}" \
+  --region "${REGION}" \
+  --yes
+
+assert_exactly_one_subscription "phase 2d"
+if [ "$(sub_arn)" != "${SUB_ARN_1}" ]; then
+  echo "FAIL: phase 2d: SubscriptionArn changed, expected ${SUB_ARN_1} kept" >&2
+  exit 1
+fi
+DLQ_ARN="arn:aws:sqs:${REGION}:${ACCOUNT_ID}:${DLQ_NAME}"
+REDRIVE_2D=$(redrive_target_of "${SUB_ARN_1}")
+if [ "${REDRIVE_2D}" != "${DLQ_ARN}" ]; then
+  echo "FAIL: phase 2d: RedrivePolicy targets '${REDRIVE_2D}', expected ${DLQ_ARN}" >&2
+  exit 1
+fi
+# The baseline the 2b removal arm reads (#7538): the policy is live.
+DELIVERY_2D=$(delivery_retries_of "${SUB_ARN_1}")
+if [ "${DELIVERY_2D}" != "3" ]; then
+  echo "FAIL: phase 2d: DeliveryPolicy healthyRetryPolicy.numRetries is '${DELIVERY_2D}', expected 3" >&2
+  exit 1
+fi
+echo "    OK: RedrivePolicy -> ${DLQ_ARN} and DeliveryPolicy (numRetries 3) on ${SUB_ARN_1}"
+
 # --- Phase 2b: attributes dropped from the template --------------------------
-echo "==> Phase 2b: remove FilterPolicy and its scope from the template (reset in place)"
+echo "==> Phase 2b: remove FilterPolicy, its scope, RedrivePolicy and DeliveryPolicy from the template (reset in place)"
+# The removal arm's premise (#7538): the 2b template genuinely LACKS the key.
+# Under WORKDIR, so `cleanup` removes it on any exit.
+SYNTH_2B="${WORKDIR}/synth-2b"
+CDKD_TEST_UPDATE=raw-delivery,filter-b,body-scope,drop-filter node "${LOCAL_DIST}" synth \
+  --region "${REGION}" --output "${SYNTH_2B}" >/dev/null
+SYNTH_SUBS_2B=$(jq '[.Resources[] | select(.Type == "AWS::SNS::Subscription")] | length' \
+  "${SYNTH_2B}/${STACK}.template.json")
+SYNTH_DELIVERY_2B=$(jq '[.Resources[] | select(.Type == "AWS::SNS::Subscription") | .Properties | has("DeliveryPolicy")] | any' \
+  "${SYNTH_2B}/${STACK}.template.json")
+if [ "${SYNTH_SUBS_2B}" != "1" ] || [ "${SYNTH_DELIVERY_2B}" != "false" ]; then
+  echo "FAIL: phase 2b premise: the synthesized template has ${SYNTH_SUBS_2B} subscription(s), DeliveryPolicy present: ${SYNTH_DELIVERY_2B}" >&2
+  exit 1
+fi
 CDKD_TEST_UPDATE=raw-delivery,filter-b,body-scope,drop-filter node "${LOCAL_DIST}" deploy "${STACK}" \
   --state-bucket "${STATE_BUCKET}" \
   --region "${REGION}" \
@@ -415,6 +501,7 @@ CDKD_TEST_UPDATE=raw-delivery,filter-b,body-scope,drop-filter node "${LOCAL_DIST
 assert_exactly_one_subscription "phase 2b"
 if [ "$(sub_arn)" != "${SUB_ARN_1}" ]; then
   echo "FAIL: phase 2b: SubscriptionArn changed, expected ${SUB_ARN_1} kept" >&2
+  echo "    => a removed DeliveryPolicy re-created the subscription instead of clearing it (#7538)." >&2
   exit 1
 fi
 FILTER_2B=$(filter_policy_of "${SUB_ARN_1}")
@@ -422,12 +509,205 @@ if [ "${FILTER_2B}" != "None" ] && [ -n "${FILTER_2B}" ]; then
   echo "FAIL: phase 2b: FilterPolicy is still '${FILTER_2B}' after it left the template" >&2
   exit 1
 fi
+REDRIVE_2B=$(redrive_target_of "${SUB_ARN_1}")
+if [ "${REDRIVE_2B}" != "None" ]; then
+  echo "FAIL: phase 2b: RedrivePolicy still targets '${REDRIVE_2B}' after it left the template (#6835)" >&2
+  exit 1
+fi
 if [ "$(raw_delivery_of "${SUB_ARN_1}")" != "true" ]; then
   echo "FAIL: phase 2b: RawMessageDelivery changed, expected the untouched 'true'" >&2
   exit 1
 fi
-echo "    OK: FilterPolicy cleared on ${SUB_ARN_1}; RawMessageDelivery still true"
+DELIVERY_2B=$(delivery_retries_of "${SUB_ARN_1}")
+if [ "${DELIVERY_2B}" != "None" ]; then
+  echo "FAIL: phase 2b: DeliveryPolicy is still on ${SUB_ARN_1} (numRetries '${DELIVERY_2B}') after it left the template (#7538)" >&2
+  exit 1
+fi
+echo "    OK: FilterPolicy, RedrivePolicy and DeliveryPolicy cleared on ${SUB_ARN_1}; RawMessageDelivery still true"
 SUB_ARN_2="${SUB_ARN_1}"
+
+# --- Phase 2r: the same re-create in a deploy that then fails (#6731) --------
+# The provider re-creates the subscription (delete, then Subscribe with policy
+# c on the message body), then Breaker fails the deploy. The rollback's
+# re-create of the old subscription is a Subscribe for the same topic,
+# protocol and endpoint, which SNS answers with the LIVE new subscription, so
+# the rollback adopts it. State must then describe what AWS holds (policy c),
+# so the next deploy of the 2b template clears it; before the fix state kept
+# 2b's record, that deploy diffed no change, and the filter stayed on.
+echo "==> Phase 2r: the 2c change in a deploy that fails after the re-create (rollback adopts the live subscription)"
+FAIL_LOG_2R="$(mktemp)"
+FAIL_RC_2R=0
+CDKD_TEST_UPDATE=raw-delivery,filter-b,body-scope,filter-c,fail-after node "${LOCAL_DIST}" deploy "${STACK}" \
+  --state-bucket "${STATE_BUCKET}" \
+  --region "${REGION}" \
+  --yes </dev/null >"${FAIL_LOG_2R}" 2>&1 || FAIL_RC_2R=$?
+if [ "${FAIL_RC_2R}" -eq 0 ] || ! grep -qF 'Failed to create SSM parameter Breaker' "${FAIL_LOG_2R}"; then
+  echo "FAIL: phase 2r premise: the deploy did not fail on Breaker (rc ${FAIL_RC_2R})" >&2
+  cat "${FAIL_LOG_2R}" >&2
+  exit 1
+fi
+# PREMISE: the rollback adopted the live new subscription (the arm under test).
+if ! grep -qF 'StandaloneSubscription adopted the live resource' "${FAIL_LOG_2R}"; then
+  # Sentinel: the subscription's replacement line, present whatever the rollback did.
+  grep -qF 'Resource StandaloneSubscription was replaced' "${FAIL_LOG_2R}" \
+    || { echo "FAIL: phase 2r premise: no replacement line for StandaloneSubscription (wording drift?)" >&2; cat "${FAIL_LOG_2R}" >&2; exit 1; }
+  echo "FAIL: phase 2r premise: the rollback did not adopt the live subscription, so this run does not reach #6731" >&2
+  cat "${FAIL_LOG_2R}" >&2
+  exit 1
+fi
+rm -f "${FAIL_LOG_2R}"
+assert_exactly_one_subscription "phase 2r"
+SUB_ARN_2R=$(sub_arn)
+if [ "$(filter_policy_of "${SUB_ARN_2R}")" != '{"kind":["c"]}' ]; then
+  echo "FAIL: phase 2r premise: the adopted subscription does not carry the failed deploy's policy c" >&2
+  exit 1
+fi
+STATE_FILTER_2R=$(aws s3 cp "s3://${STATE_BUCKET}/${STATE_KEY}" - | jq -c --arg t "${SUB_TYPE}" \
+  '[.resources | to_entries[] | select(.value.resourceType == $t) | .value.properties.FilterPolicy] | first // null') || {
+  echo "FAIL: phase 2r: state.json unreadable" >&2
+  exit 1
+}
+if [ "${STATE_FILTER_2R}" != '{"kind":["c"]}' ]; then
+  echo "FAIL: phase 2r: state records FilterPolicy ${STATE_FILTER_2R} while AWS holds kind=c, so the next deploy cannot see the difference (#6731)" >&2
+  exit 1
+fi
+if [ "$(state_sub_physical_id)" != "${SUB_ARN_2R}" ]; then
+  echo "FAIL: phase 2r: state physicalId does not name the live ${SUB_ARN_2R}" >&2
+  exit 1
+fi
+CDKD_TEST_UPDATE=raw-delivery,filter-b,body-scope,drop-filter node "${LOCAL_DIST}" deploy "${STACK}" \
+  --state-bucket "${STATE_BUCKET}" \
+  --region "${REGION}" \
+  --yes
+assert_exactly_one_subscription "phase 2r (redeploy)"
+FILTER_2R=$(filter_policy_of "$(sub_arn)")
+if [ "${FILTER_2R}" != "None" ] && [ -n "${FILTER_2R}" ]; then
+  echo "FAIL: phase 2r: the redeploy of the 2b template left FilterPolicy '${FILTER_2R}' on (#6731)" >&2
+  exit 1
+fi
+if [ "$(raw_delivery_of "$(sub_arn)")" != "true" ]; then
+  echo "FAIL: phase 2r: RawMessageDelivery changed, expected the untouched 'true'" >&2
+  exit 1
+fi
+DRIFT_RC_2R=0
+node "${LOCAL_DIST}" drift "${STACK}" --state-bucket "${STATE_BUCKET}" --region "${REGION}" </dev/null >/dev/null 2>&1 || DRIFT_RC_2R=$?
+if [ "${DRIFT_RC_2R}" -ne 0 ]; then
+  echo "FAIL: phase 2r: cdkd drift exited ${DRIFT_RC_2R} after the redeploy (expected 0, no drift)" >&2
+  exit 1
+fi
+echo "    OK: the rollback adopted ${SUB_ARN_2R} and recorded its policy; the redeploy cleared it; drift clean"
+# 2c reads the subscription the arm left.
+SUB_ARN_1=$(sub_arn)
+
+# --- Phase 2c: a policy and scope change in one deploy (#6509) ---------------
+# After 2b the subscription has no policy and the default scope (#7677 resets
+# it). A policy on the message body then needs both attributes
+# set, which the provider does by re-creating the subscription (Subscribe sets
+# the pair together). The diff must say "replacement", not "update".
+echo "==> Phase 2c: FilterPolicy c on the message body added after 2b (diff reports the replacement)"
+SCOPE_PRE_2C=$(aws sns get-subscription-attributes --region "${REGION}" --subscription-arn "${SUB_ARN_1}" \
+  --query 'Attributes.FilterPolicyScope' --output text)
+if [ "${SCOPE_PRE_2C}" = "MessageBody" ]; then
+  echo "FAIL: phase 2c premise: live FilterPolicyScope after 2b is already MessageBody, so 2c would change only the policy" >&2
+  exit 1
+fi
+DIFF_LOG_2C="$(mktemp)"
+DIFF_RC_2C=0
+CDKD_TEST_UPDATE=raw-delivery,filter-b,body-scope,filter-c node "${LOCAL_DIST}" diff "${STACK}" \
+  --state-bucket "${STATE_BUCKET}" \
+  --region "${REGION}" \
+  --fail-on=destructive </dev/null >"${DIFF_LOG_2C}" 2>&1 || DIFF_RC_2C=$?
+# Sentinel: the resource row itself, independent of the note under it.
+if ! grep -qF '[~] StandaloneSubscription (AWS::SNS::Subscription)' "${DIFF_LOG_2C}"; then
+  echo "FAIL: phase 2c: cdkd diff printed no update row for StandaloneSubscription" >&2
+  cat "${DIFF_LOG_2C}" >&2
+  exit 1
+fi
+if ! grep -qF '[requires replacement: FilterPolicy and FilterPolicyScope change together; deleted, then created again]' "${DIFF_LOG_2C}"; then
+  echo "FAIL: phase 2c: cdkd diff did not report that the deploy re-creates the subscription (#6509)" >&2
+  cat "${DIFF_LOG_2C}" >&2
+  exit 1
+fi
+if [ "${DIFF_RC_2C}" -ne 1 ] || ! grep -qF 'StandaloneSubscription will be replaced' "${DIFF_LOG_2C}"; then
+  echo "FAIL: phase 2c: diff --fail-on=destructive exited ${DIFF_RC_2C} (expected 1 naming the replacement)" >&2
+  cat "${DIFF_LOG_2C}" >&2
+  exit 1
+fi
+rm -f "${DIFF_LOG_2C}"
+echo "    OK: cdkd diff reports the replacement and --fail-on=destructive fails"
+
+CDKD_TEST_UPDATE=raw-delivery,filter-b,body-scope,filter-c node "${LOCAL_DIST}" deploy "${STACK}" \
+  --state-bucket "${STATE_BUCKET}" \
+  --region "${REGION}" \
+  --yes
+
+assert_exactly_one_subscription "phase 2c"
+SUB_ARN_2C=$(sub_arn)
+if [ "${SUB_ARN_2C}" = "${SUB_ARN_1}" ]; then
+  echo "FAIL: phase 2c: SubscriptionArn unchanged (${SUB_ARN_1}); the diff predicted a replacement" >&2
+  echo "    => either the provider now applies this change in place (then update the diff marker" >&2
+  echo "       in src/analyzer/diff-calculator/provider-replacement.ts) or the replacement was skipped." >&2
+  exit 1
+fi
+SCOPE_2C=$(aws sns get-subscription-attributes --region "${REGION}" --subscription-arn "${SUB_ARN_2C}" \
+  --query 'Attributes.FilterPolicyScope' --output text)
+if [ "$(filter_policy_of "${SUB_ARN_2C}")" != '{"kind":["c"]}' ] || [ "${SCOPE_2C}" != "MessageBody" ]; then
+  echo "FAIL: phase 2c: FilterPolicy / scope on ${SUB_ARN_2C} are not kind=c / MessageBody (scope '${SCOPE_2C}')" >&2
+  exit 1
+fi
+if [ "$(state_sub_physical_id)" != "${SUB_ARN_2C}" ] || [ "$(state_output SubscriptionArn)" != "${SUB_ARN_2C}" ]; then
+  echo "FAIL: phase 2c: state physicalId / Output SubscriptionArn do not name the new ${SUB_ARN_2C}" >&2
+  exit 1
+fi
+echo "    OK: re-created as ${SUB_ARN_2C} with FilterPolicy kind=c, scope MessageBody; state in sync"
+# Later phases follow the subscription the replacement created.
+SUB_ARN_1="${SUB_ARN_2C}"
+SUB_ARN_2="${SUB_ARN_2C}"
+
+# --- Phase 2e: a scope-less policy after a dropped MessageBody filter (#7677) -
+# SNS keeps a subscription's scope while it holds no policy but stops listing
+# it, and applies the next policy under it. Dropping 2c's MessageBody filter
+# must reset the scope, so a later policy with no declared scope filters the
+# message attributes, as the template (and CloudFormation's default) says.
+# The fix has two halves (reset on removal, default scope sent before a policy
+# added to a subscription holding none); either alone turns this phase green,
+# and the API cannot show a hidden scope, so each half is pinned by unit tests
+# (sns-subscription-hidden-scope-7677, sns-subscription-in-place-update-4853).
+echo "==> Phase 2e: drop 2c's MessageBody filter, then add FilterPolicy d with no scope"
+CDKD_TEST_UPDATE=raw-delivery,filter-b,body-scope,drop-filter node "${LOCAL_DIST}" deploy "${STACK}" \
+  --state-bucket "${STATE_BUCKET}" \
+  --region "${REGION}" \
+  --yes
+assert_exactly_one_subscription "phase 2e (drop)"
+if [ "$(sub_arn)" != "${SUB_ARN_2C}" ]; then
+  echo "FAIL: phase 2e: dropping the filter re-created the subscription (expected ${SUB_ARN_2C} kept)" >&2
+  exit 1
+fi
+FILTER_2E_DROP=$(filter_policy_of "${SUB_ARN_2C}")
+if [ "${FILTER_2E_DROP}" != "None" ] && [ -n "${FILTER_2E_DROP}" ]; then
+  echo "FAIL: phase 2e premise: FilterPolicy '${FILTER_2E_DROP}' is still on after it left the template" >&2
+  exit 1
+fi
+CDKD_TEST_UPDATE=raw-delivery,filter-d node "${LOCAL_DIST}" deploy "${STACK}" \
+  --state-bucket "${STATE_BUCKET}" \
+  --region "${REGION}" \
+  --yes
+assert_exactly_one_subscription "phase 2e"
+if [ "$(sub_arn)" != "${SUB_ARN_2C}" ]; then
+  echo "FAIL: phase 2e: adding a policy re-created the subscription (expected ${SUB_ARN_2C} kept, in place)" >&2
+  exit 1
+fi
+SCOPE_2E=$(aws sns get-subscription-attributes --region "${REGION}" --subscription-arn "${SUB_ARN_2C}" \
+  --query 'Attributes.FilterPolicyScope' --output text)
+if [ "$(filter_policy_of "${SUB_ARN_2C}")" != '{"kind":["d"]}' ]; then
+  echo "FAIL: phase 2e: FilterPolicy on ${SUB_ARN_2C} is not kind=d" >&2
+  exit 1
+fi
+if [ "${SCOPE_2E}" != "MessageAttributes" ]; then
+  echo "FAIL: phase 2e: FilterPolicyScope is '${SCOPE_2E}', expected MessageAttributes: the policy filters the message body the template never named (#7677)" >&2
+  exit 1
+fi
+echo "    OK: in place on ${SUB_ARN_2C}; FilterPolicy kind=d filters the message attributes"
 
 # --- Phase 3: an unreadable record ---------------------------------------
 # A malformed subscription ARN makes SNS answer `InvalidParameter` (measured
@@ -435,7 +715,7 @@ SUB_ARN_2="${SUB_ARN_1}"
 # not `NotFoundException`, so the in-place path's readback refuses, and cdkd
 # must fail the deploy without unsubscribing or subscribing anything.
 echo "==> Phase 3: corrupt the recorded physicalId so the readback is refused"
-# Checked at the first USE rather than only at creation: that is where a
+# Checked at a USE (phase 2b's synth is the first) rather than only at creation: that is where a
 # re-ordering of the pre-run cleanup bites, and without it the failure is a bare
 # `No such file or directory` from a redirect 200 lines from the cause.
 if [ ! -d "${WORKDIR:-/nonexistent}" ]; then
@@ -570,7 +850,9 @@ echo "    OK: topic is gone (its subscriptions with it)"
 
 assert_gone "queue ${QUEUE_NAME} still exists after destroy (orphan)" \
   aws sqs get-queue-url --region "${REGION}" --queue-name "${QUEUE_NAME}"
-echo "    OK: queue is gone"
+assert_gone "queue ${DLQ_NAME} still exists after destroy (orphan)" \
+  aws sqs get-queue-url --region "${REGION}" --queue-name "${DLQ_NAME}"
+echo "    OK: queues are gone"
 
 assert_gone "state file s3://${STATE_BUCKET}/${STATE_KEY} still exists after destroy" \
   aws s3api head-object --bucket "${STATE_BUCKET}" --key "${STATE_KEY}"

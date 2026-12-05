@@ -122,11 +122,27 @@ function armDefinitionObject(): void {
 
 // Not a gap: UpdateStateMachine is patch-style, an omitted member keeping its
 // live value, so cdkd sends the role, the definition and each config block
-// from `next` on every update, and reads `prev` only to reset a removed block
-// (which those probes observe). A member removed from `prev` alone therefore
-// sends the same request; its update-add probe observes delivery.
+// from `next` on every update, and reads `prev` only to decide whether a
+// rollback revert restores a block the restored record lacks. A member removed
+// from `prev` alone therefore sends the same request; its update-add probe
+// observes delivery.
 const SM_FROM_NEXT =
-  'sent from next on every update; prev is read only to reset a removed block';
+  'sent from next on every update; prev is read only by a rollback revert of a removed block';
+// Not a gap (go-to-k/cdkd#7538): CloudFormation keeps a removed config block's
+// live value (real CloudFormation A/B), so a template removal sends nothing;
+// only a rollback revert puts back the observed value (stepfunctions/removal-restore.ts).
+const SM_KEPT_ON_REMOVAL =
+  'kept on removal: CloudFormation keeps the live config when the template removes it (real CloudFormation A/B, go-to-k/cdkd#7538), so update() sends nothing; only a rollback revert puts back the observed value (stepfunctions/removal-restore.ts)';
+const SM_KEPT = Object.fromEntries(
+  [
+    'EncryptionConfiguration',
+    'EncryptionConfiguration.Type',
+    'LoggingConfiguration',
+    'LoggingConfiguration.Level',
+    'TracingConfiguration',
+    'TracingConfiguration.Enabled',
+  ].map((l) => [`update-remove:${l}`, SM_KEPT_ON_REMOVAL])
+);
 // Not a gap: a state machine always has a role and a definition (`RoleArn` is
 // required; a body in one of the three forms is the machine), so no valid
 // template removes the only one a bag declares.
@@ -156,6 +172,11 @@ function armActiveConnector(physicalId: string): void {
 const VPC_EGRESS_REQUIRED: Throw = {
   why: 'the VPC egress block is the whole connector; a missing one is refused before any call',
   says: /Configuration\.VpcEgressConfiguration must be an object/,
+};
+
+const ELASTIC_IP_TYPE_REQUIRED: Throw = {
+  why: 'ElasticIpConfiguration.Type is required by the schema; a block without it is refused before any call',
+  says: /ElasticIpConfiguration must be an object whose Type is None or ServiceManaged/,
 };
 
 /** A Tags entry without its Key: refused before any call. */
@@ -424,7 +445,8 @@ export const CASES_5: TypeCase[] = [
           'LoggingConfiguration.Level': 'ERROR',
           'EncryptionConfiguration.Type': 'AWS_OWNED_KEY',
         },
-        expectedSilent: smFromNext(
+        expectedSilent: {
+          ...smFromNext(
           [
             ...SM_DEFINITION_FROM_NEXT,
             'EncryptionConfiguration.KmsDataKeyReusePeriodSeconds',
@@ -436,7 +458,9 @@ export const CASES_5: TypeCase[] = [
             'LoggingConfiguration.IncludeExecutionData',
           ],
           ['RoleArn', 'DefinitionString']
-        ),
+          ),
+          ...SM_KEPT,
+        },
         expectedRemovalThrows: { ...SM_ROLE_REQUIRED, ...TAG_THROWS(ALL_DIRECTIONS, 2) },
       },
       {
@@ -512,10 +536,6 @@ export const CASES_5: TypeCase[] = [
     createOnly: createOnlyOf('AWS::Lambda::NetworkConnector'),
     arm: armActiveConnector,
     exempt: {},
-    nestedExempt: {
-      'Configuration.VpcEgressConfiguration.ElasticIpConfiguration':
-        'refused before any call: no @aws-sdk/client-lambda-core release models the member, so it could not reach the wire (lambda-network-connector-provider.ts, elasticIpRefusalMessage; pinned by lambda-network-connector-provider.test.ts and sdk-pending-members.test.ts)',
-    },
     targets: [
       { path: ['Tags', 0], command: 'UntagResourceCommand', names: 'k1', notNames: 'k2' },
       { path: ['Tags', 1], command: 'UntagResourceCommand', names: 'k2', notNames: 'k1' },
@@ -531,6 +551,7 @@ export const CASES_5: TypeCase[] = [
               SecurityGroupIds: ['sg-1', 'sg-2'],
               NetworkProtocol: 'IPv4',
               AssociatedComputeResourceTypes: ['MicroVm', 'WebFunction'],
+              ElasticIpConfiguration: { Type: 'ServiceManaged' },
             },
           },
           OperatorRole: `arn:aws:iam::${ACCOUNT}:role/operator`,
@@ -542,6 +563,7 @@ export const CASES_5: TypeCase[] = [
             ALL_DIRECTIONS.flatMap((d) => [
               [`${d}:Configuration`, VPC_EGRESS_REQUIRED],
               [`${d}:Configuration.VpcEgressConfiguration`, VPC_EGRESS_REQUIRED],
+              [`${d}:Configuration.VpcEgressConfiguration.ElasticIpConfiguration.Type`, ELASTIC_IP_TYPE_REQUIRED],
             ])
           ),
           'update-remove:OperatorRole': {

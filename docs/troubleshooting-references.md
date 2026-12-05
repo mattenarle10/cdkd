@@ -170,7 +170,9 @@ attribute for three reasons:
   `AWS::RDS::DBSubnetGroup`.
 - AWS had not assigned the value when the record was written. Examples are
   `Endpoint.Address` and `Endpoint.Port` of a `DBInstance` created with
-  `--no-wait`.
+  `--no-wait`. A reference in the same deploy waits for the instance to be
+  available first
+  ([details](cli-deploy-waits.md#when-the-deploy-needs-a-resource-it-did-not-wait-for)).
 - An old release stored a wildcard placeholder in place of the ARN of an
   `AWS::AppSync::*` child resource.
 
@@ -204,7 +206,7 @@ a denied call quotes the caller's account, role and session.
 | --- | --- |
 | `cdkd deploy --dry-run` | Re-reads, records nothing |
 | `cdkd diff` | Re-reads and previews the value, never writes it; its message starts `This preview re-read the attributes from AWS, but ...` |
-| `cdkd drift`, `cdkd export` | Never re-read; report an `*Arn` / `*Url` reference as unresolved, and resolve any other attribute to the physical ID with a warning |
+| `cdkd drift`, `cdkd export` | Never re-read; report an `*Arn` / `*ARN` / `*Url` / `*URL` reference as unresolved, and resolve any other attribute to the physical ID with a warning |
 
 ## Related
 

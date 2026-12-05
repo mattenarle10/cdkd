@@ -18,6 +18,42 @@
  * misfiled entry only changes the retry CADENCE, never whether the error is
  * retryable at all.
  */
+/**
+ * A resource-policy write refusing a principal IAM has not propagated yet
+ * (issue #7428): the same race as the SNS / SQS (#839), S3 and KMS entries of
+ * {@link IAM_PROPAGATION_ERROR_MESSAGE_PATTERNS}, which composes this list in.
+ * Measured 2026-12-01 against a role created seconds earlier: each refusal
+ * cleared within 12 s, and CloudFormation deploys every one. Each anchor is the
+ * service's own sentence, so a typo'd or deleted principal only burns the
+ * bounded retries before surfacing.
+ *
+ * Kept separate because a provider that writes the policy AFTER its main
+ * create call retries that one call itself (`isResourcePolicyPrincipalError`):
+ * a replayed create() would collide with the resource its attempt made, and
+ * retrying only these wordings leaves every other refusal (an access denial)
+ * failing as fast as before.
+ */
+export const RESOURCE_POLICY_PRINCIPAL_PATTERNS: readonly string[] = [
+  // Secrets Manager `PutResourcePolicy` (`AWS::SecretsManager::ResourcePolicy`).
+  'This resource policy contains an unsupported principal',
+  // ECR `SetRepositoryPolicy` (`RepositoryPolicyText`), retried in the provider.
+  "failed to satisfy constraint: 'Principal not found'",
+  // Backup `PutBackupVaultAccessPolicy` (`AccessPolicy`, via Cloud Control,
+  // which deletes the vault it made before the engine's retry re-creates it).
+  'Provided principal is not valid',
+  // EFS `PutFileSystemPolicy` (`FileSystemPolicy`), retried in the provider's
+  // own control-plane loop (`efs/core.ts`).
+  'Policy contains invalid Principal block',
+  // EventBridge `PutPermission` (`AWS::Events::EventBus` `Policy`), retried in
+  // the provider.
+  'Policy contains an invalid principal',
+  // DynamoDB `PutResourcePolicy`. A table's own policy rides on CreateTable
+  // (S3's `Invalid principal in policy` already matched it); a stream's, or a
+  // global table replica's, is written after the table exists and is retried
+  // in the provider.
+  'Invalid principal in policy document',
+];
+
 export const IAM_PROPAGATION_ERROR_MESSAGE_PATTERNS: readonly string[] = [
   // IAM propagation
   'cannot be assumed',
@@ -30,6 +66,40 @@ export const IAM_PROPAGATION_ERROR_MESSAGE_PATTERNS: readonly string[] = [
   // because of explicit deny" from a different service won't false-
   // positive into the retry loop.
   'Firehose is unable to assume role',
+  // IoT's wording of the same race (issue #6559): an `AWS::IoT::TopicRule`
+  // created through Cloud Control seconds after its action role is refused
+  // with "AWS IoT (iot.amazonaws.com) is unable to assume role
+  // (sts:AssumeRole) on resource: <arn>. If the role was just created or
+  // updated, please try again in a few seconds." None of the other
+  // `unable to assume` entries match `assume role (sts:AssumeRole)`. Anchored
+  // on the service name, like Firehose's; a probe against a fresh role cleared
+  // after 7s (us-east-1, 2026-11-19), inside the dense grid.
+  'AWS IoT (iot.amazonaws.com) is unable to assume role',
+  // DataSync's wording of the same race (issue #6573): an
+  // `AWS::DataSync::LocationS3` created through Cloud Control seconds after its
+  // bucket access role is refused with "Invalid request provided: Invalid IAM
+  // role, <arn>. DataSync service was unable to perform sts:AssumeRole." None of
+  // the existing entries match it. Anchored on the service name, like
+  // Firehose's and IoT's.
+  'DataSync service was unable to perform sts:AssumeRole',
+  // The second wording of the same race (issue #6573): once DataSync can assume
+  // the role, its create-time access test runs before the role's same-stack
+  // policy has propagated and is refused with "DataSync location access test
+  // failed: could not perform s3:ListObjectsV2 on bucket ... Access denied".
+  // Anchored on DataSync's own sentence. A genuinely missing permission burns
+  // only the bounded IAM-propagation retries before surfacing, the same
+  // trade-off the Glue `is unable to assume the role` entry accepts.
+  'DataSync location access test failed',
+  // Budgets' wording of the same race (issue #6845): an
+  // `AWS::Budgets::BudgetsAction` created through Cloud Control seconds after
+  // its `ExecutionRoleArn` role is refused with "Budgets permission required to
+  // assume [ExecutionRole: <arn>]. Please follow the instruction to grant
+  // assumeRole access to [Service Principal: budgets.amazonaws.com] ...".
+  // Without a retry the rollback deleted the new role, so every re-run met the
+  // race again. Anchored on the service name, like Firehose's and IoT's; a role
+  // whose trust policy genuinely lacks the principal burns only the bounded
+  // IAM-propagation retries before surfacing.
+  'Budgets permission required to assume [ExecutionRole',
   // Glue Crawler / Job / Trigger create validates that the Glue service can
   // assume the same-stack IAM role at create time. cdkd's fast SDK path issues
   // the Crawler create only ~1s after the role's CREATE, before IAM finishes
@@ -249,6 +319,17 @@ export const IAM_PROPAGATION_ERROR_MESSAGE_PATTERNS: readonly string[] = [
   // re-validates its operator role could carry one, and would then spend up to
   // ~35s of retry backoff if the rejection persisted through every attempt.
   'One or more security group IDs are invalid',
+  // Lambda NetworkConnector (issue #6775): the same seconds-old operator role
+  // race as the CapacityProvider entries above, on a different handler. The
+  // create rejects the role first with "The operator role is invalid ..." and
+  // then, as the rejection MOVES, with "Encountered unauthorized operation
+  // while calling EC2 due to invalid ConnectorOperatorRole permissions"
+  // (observed in the lambda-network-connector integ, us-east-1, 2026-11-21).
+  // Anchored on the handler's trailing clause only, NOT on "Encountered
+  // unauthorized operation while calling EC2", so another service's
+  // authorization failure cannot false-positive into the retry loop. Same five
+  // readers as above; no connector DELETE was observed carrying this wording.
+  'due to invalid ConnectorOperatorRole permissions',
   // CodeDeploy DeploymentGroup: the Cloud Control CreateResource references a
   // same-stack service IAM role, but cdkd's fast path issues the create before
   // IAM finishes propagating the just-created role's trust policy, so AWS
@@ -354,6 +435,15 @@ export const IAM_PROPAGATION_ERROR_MESSAGE_PATTERNS: readonly string[] = [
   // tests/integration/propagation-races-2, which also reports the measured
   // producer→consumer gap so a green run cannot be mistaken for a raced one.
   'does not have a trust relationship allowing',
+  // The SECOND stage of the same race (go-to-k/cdkd#5809): once the trust
+  // policy is visible, `CreateUserPool` / `SetUserPoolMfaConfig` answer
+  // `InvalidSmsRoleAccessPolicyException` until the role's inline
+  // `sns:Publish` grant propagates. Measured on real AWS (us-east-1): "Role
+  // does not have permission to publish with SNS". Without this entry the
+  // outer loop rode stage 1 out and gave up the moment stage 2 appeared. AWS
+  // sends the same text for a role that truly lacks the grant; that case
+  // spends the bounded schedule first, the trade-off the entry above takes.
+  'does not have permission to publish with SNS',
   // Step Functions CreateStateMachine / UpdateStateMachine validates that the
   // states.amazonaws.com service principal can assume the same-stack IAM role
   // at create time. cdkd's fast SDK path issues the create only ~1s after the
@@ -424,8 +514,52 @@ export const IAM_PROPAGATION_ERROR_MESSAGE_PATTERNS: readonly string[] = [
   // Observed per window (tests/integration/stepfunctions-logging isolates each,
   // so the COMPOSED case is derived rather than measured): 6 attempts for the
   // assume-role window, up to 10 for this one. 16 of the 26 attempts is 27.75s
-  // of the 47.75s grid, leaving 10 attempts / 20s spare.
+  // of the 47.75s grid, leaving 10 attempts / 20s spare -- before #6081's
+  // managed-rule window below took up to 8 of them (its comment composes all
+  // three).
   'not authorized to access the Log Destination',
+  // Step Functions CreateStateMachine (measured; UpdateStateMachine is not)
+  // for a definition
+  // using a `.sync` (RUN_JOB) integration: when that integration's EventBridge
+  // managed rule (`StepFunctionsGetEventsFor<Service>Rule`) does not exist yet
+  // in the account and region, the call validates that the role may
+  // `events:PutRule` it, and cdkd issues it ~0.2s after the role's
+  // DefaultPolicy CREATE. AWS rejects it with "'<role arn>' is not authorized
+  // to create managed-rule." (issue #6081). A live A/B, us-east-1, 2026-11-10,
+  // against an absent `StepFunctionsGetEventsForBatchJobsRule`:
+  //
+  //   - grants ABSENT -> the same message on 16 attempts over 46s, permanent.
+  //   - grants PUT    -> the same message on 5 attempts, then the IDENTICAL
+  //                      call SUCCEEDS at t+11s.
+  //
+  // When the rule already exists the check is skipped (a grant-less create
+  // succeeded), so only the first `.sync` deploy of each integration type per
+  // account and region reaches it -- and before this entry it failed every
+  // time, since the rollback deletes the role and the re-run races a fresh
+  // policy again. Anchored on the full "is not authorized to create
+  // managed-rule" phrase; a role genuinely lacking the grant burns the bounded
+  // budget before surfacing, the same trade as the entry above.
+  //
+  // Budget, composed with the two windows above (one shared `attemptLimit`):
+  // the assume-role window is measured at 6 attempts and the Log Destination
+  // one at up to 10, and this one ran ~11s, which the dense grid covers in 8
+  // attempts (0.25 + 0.5 + 1 + 2 x 5 = 11.75s). 24 of the 26 attempts is the
+  // worst case only when all three windows open on one call -- a first
+  // deploy with a brand-new role, logging AND a `.sync` task; the windows
+  // observed one at a time are the evidence, the composition is derived.
+  'is not authorized to create managed-rule',
+  // CloudWatch Logs `PutSubscriptionFilter` with a Lambda destination
+  // (issue #6989): Logs checks the function's resource policy, and right after
+  // a NEW function and its `logs.amazonaws.com` permission are created the
+  // check can fail with "Could not execute the lambda function. Make sure you
+  // have given CloudWatch Logs permission to execute your function." A probe
+  // (us-east-1, 2026-11-25: create-function, add-permission, then
+  // put-subscription-filter at once) got it on 2 of 13 first calls, each
+  // succeeding about 1s later. Anchored on Logs' sentence through
+  // "CloudWatch Logs permission"; a function that genuinely lacks the
+  // permission spends the bounded budget before surfacing. The Kinesis
+  // destination's wording is `Could not deliver test message` below.
+  'Could not execute the lambda function. Make sure you have given CloudWatch Logs permission',
   // DynamoDB Streams / Kinesis: IAM role not yet propagated
   'Cannot access stream',
   'Please ensure the role can perform',
@@ -444,6 +578,7 @@ export const IAM_PROPAGATION_ERROR_MESSAGE_PATTERNS: readonly string[] = [
   // deployment latency; cdkd retries. Surfaced by tests/integration/
   // propagation-races-2 (the KMS key-policy fresh-principal race edge).
   'Policy contains a statement with one or more invalid principals',
+  ...RESOURCE_POLICY_PRINCIPAL_PATTERNS,
   // EC2 RunInstances / AssociateIamInstanceProfile: cdkd's fast SDK path
   // creates the AWS::IAM::InstanceProfile only ~1s before launching the
   // instance that references it, but the instance profile + its role
@@ -457,6 +592,10 @@ export const IAM_PROPAGATION_ERROR_MESSAGE_PATTERNS: readonly string[] = [
   // deployment latency; cdkd retries. Surfaced by tests/integration/
   // propagation-races-2 (the fresh-instance-profile EC2 launch race edge).
   'Invalid IAM Instance Profile',
+  // go-to-k/cdkd#6740: the same race on an Auto Scaling launch configuration
+  // (Cloud Control route), which Auto Scaling spells `Invalid
+  // IamInstanceProfile: <name>` -- the EC2 pattern above does not match it.
+  'Invalid IamInstanceProfile',
   // EMR RunJobFlow: cdkd's fast SDK path creates the
   // AWS::IAM::InstanceProfile (the cluster's JobFlowRole) only ~1s before
   // RunJobFlow references it, but the instance profile takes a few seconds to
@@ -543,8 +682,10 @@ export const IAM_PROPAGATION_ERROR_MESSAGE_PATTERNS: readonly string[] = [
  * apart (issue [#2116](https://github.com/go-to-k/cdkd/issues/2116)).
  */
 const OTHER_TRANSIENT_ERROR_MESSAGE_PATTERNS: readonly string[] = [
-  // Freshly-created resource still leaving its Pending/Creating state
+  // Freshly-created resource still leaving its Pending/Creating state. Lambda
+  // now quotes the state (go-to-k/cdkd#6605); the bare spelling is older.
   'currently in the following state: Pending',
+  "currently in the following state: 'Pending'",
   // DELETE dependency ordering (parallel deletion race conditions)
   'has dependencies and cannot be deleted',
   "can't be deleted since it has",
@@ -568,6 +709,16 @@ const OTHER_TRANSIENT_ERROR_MESSAGE_PATTERNS: readonly string[] = [
   // operation`. The conflicting writer typically finishes within
   // milliseconds, so a retry recovers.
   'concurrent update operation',
+  // Lambda: an UpdateFunctionConfiguration / UpdateFunctionCode sent while the
+  // function's PREVIOUS update is still `LastUpdateStatus: InProgress` is
+  // refused with `ResourceConflictException: The operation cannot be performed
+  // at this time. An update is in progress for resource: <arn>`. cdkd waits
+  // after its own updates, so the in-flight one came from outside the run (a
+  // console change, another pipeline, an interrupted deploy) and usually
+  // settles within the retry budget; a longer one still fails after it
+  // (go-to-k/cdkd#6401). Matched by message, never by the exception
+  // name: Lambda raises `ResourceConflictException` for a name collision too.
+  'An update is in progress for resource',
   // Lambda EventSourceMapping: on destroy, DeleteEventSourceMapping can
   // throw `ResourceInUseException` ("Cannot delete the event source
   // mapping because it is in use") while the ESM is briefly locked by its
@@ -575,8 +726,9 @@ const OTHER_TRANSIENT_ERROR_MESSAGE_PATTERNS: readonly string[] = [
   // is being torn down in the same destroy run). This is a transient
   // state-lifecycle lock that clears on its own within seconds-to-a-minute
   // — a manual `cdkd destroy` re-run deletes it cleanly. Match the message
-  // substring so the retry fires on both destroy paths (deploy-engine's
-  // delete loop and destroy-runner's). Confirmed by the multi-resource
+  // substring so the retry fires on every delete path (deploy-engine's
+  // delete loop, destroy-runner's, and the rollback replay's,
+  // go-to-k/cdkd#7532). Confirmed by the multi-resource
   // real-AWS regression sweep (2026-06-02). Matched by message (not the
   // bare `ResourceInUseException` name) to stay specific to the "in use"
   // teardown lock and avoid retrying unrelated create-already-exists
@@ -633,6 +785,44 @@ const OTHER_TRANSIENT_ERROR_MESSAGE_PATTERNS: readonly string[] = [
   // resources on each run, which is the signature of contention rather than of
   // a bad request. Issue #1607.
   'Unable to complete operation due to concurrent modification',
+  // EventBridge (the `eventsv2` API behind `AWS::EventsV2::*`) can refuse a
+  // `CreateSubscriber` that overlaps another one on the same event bus with an
+  // HTTP 409 asking for a retry ("This resource was modified concurrently.
+  // Please retry your request."). cdkd creates sibling Subscribers of one bus
+  // in parallel by design, so their creates can contend on the service side.
+  // The contention is load-shaped, so the entry belongs on
+  // the exponential half, like the API Gateway v2 one above. Observed live
+  // (2026-11-24, ap-northeast-1): on v0.368.1, six Subscribers on one bus
+  // failed 4 of 4 deploys, the refused set moving between runs, while one
+  // deploy of the same six created serially succeeded; parallel
+  // `create-subscriber` CLI calls reproduce the refusal without cdkd (as
+  // `ConcurrentModificationException`). With this entry, on a build of
+  // 2d00bb610, 3 of 3 deploys succeeded with 1, 2 and 6 matching retry lines.
+  // The match names the contention rather than the status code: another 409
+  // seen from the same service ("The event bus cannot be deleted because it
+  // has one or more subscribers ...") is a dependency refusal and stays
+  // unmatched. Issue #6944.
+  'This resource was modified concurrently',
+  // WAFv2 `WAFUnavailableEntityException`: a CreateWebACL / UpdateWebACL whose
+  // rules reference an IPSet, RegexPatternSet or RuleGroup created moments
+  // earlier is refused with "AWS WAF couldn’t retrieve the resource that you
+  // requested. Retry your request." (HTTP 400). cdkd creates the referenced set
+  // and the web ACL in one deploy, so the web ACL's call lands inside the
+  // window. Measured 2026-12-05 (us-east-1) through the SDK: 10 of 10 creates
+  // sent right after the referenced sets were refused; re-sent every 150 ms,
+  // 3 of them were accepted within 1.9 s, and 3 of 3 updates adding a
+  // just-created IPSet within 1.6 s. CloudFormation deploys the same
+  // template. A reference to an entity that does not exist is a different
+  // exception (`WAFNonexistentItemException`: "... because your resource
+  // doesn’t exist.") and stays unmatched, so only a real propagation window
+  // spends the bounded exponential budget. The anchor starts after the
+  // apostrophe: AWS sends a curly one. The SDK's own documentation of the
+  // exception is worded differently ("WAF couldn’t retrieve a resource that
+  // you specified ...") and says propagation can take "from a few seconds to a
+  // number of minutes"; the anchor and the 47 s budget rest on the text
+  // Create/UpdateWebACL actually returned and the measured sub-2 s window.
+  // Issue #7731.
+  'retrieve the resource that you requested. Retry your request',
 ];
 
 /**

@@ -30,7 +30,7 @@ vi.mock('@aws-sdk/client-kinesis', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@aws-sdk/client-kinesis')>();
   return {
     ...actual,
-    KinesisClient: vi.fn().mockImplementation(() => {
+    KinesisClient: vi.fn(() => {
       const config = {
         region: () => Promise.resolve('us-east-1'),
         retryStrategy: async (): Promise<unknown> => baseStrategy,
@@ -68,7 +68,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -153,9 +153,10 @@ class FakeKinesis {
         }
         return {};
       }
-      case 'DescribeStreamCommand':
+      // The ACTIVE wait polls DescribeStreamSummary (go-to-k/cdkd#6242).
+      case 'DescribeStreamSummaryCommand':
         return {
-          StreamDescription: {
+          StreamDescriptionSummary: {
             StreamStatus: 'ACTIVE',
             StreamARN: `arn:aws:kinesis:us-east-1:123456789012:stream/${streamName}`,
           },
@@ -243,7 +244,7 @@ describe('KinesisStreamProvider create retry safety (issue #3978)', () => {
       strategy.refreshRetryTokenForRetry('t', { error: throttled() } as never)
     ).resolves.toBe('retry-token');
 
-    for (const name of ['DescribeStreamCommand', 'IncreaseStreamRetentionPeriodCommand']) {
+    for (const name of ['DescribeStreamSummaryCommand', 'IncreaseStreamRetentionPeriodCommand']) {
       const config = sentVia.find(([n]) => n === name)![1];
       expect(await config.retryStrategy()).toBe(baseStrategy);
     }

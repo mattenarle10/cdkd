@@ -35,6 +35,13 @@
 #      `cdkd deploy` refuses the replacement (CREATE_ONLY_DROP_NEEDS_REPLACEMENT)
 #      instead of calling the unchanged template NO_CHANGE; the refusal's
 #      `cdkd import --force` remedy then clears the evidence.
+#   8. (issue #6167) The TableBucket's LoggingConfiguration, SDK-unwired (so
+#      Cloud Control routing) before #6167, is sent by PutTableBucketLogging:
+#      Phase 1 reads it back from AWS, Phase 1b changes it in place, Phase 1c
+#      removes it and asserts logging is off.
+#   9. (issue #6749) Phase 1f creates a namespace and table outside the stack
+#      in its TableBucket and asserts `cdkd destroy` is refused naming them,
+#      as CloudFormation refuses it, and that the table survives.
 #
 # Required env vars:
 #   STATE_BUCKET — cdkd state bucket (e.g. cdkd-state-{accountId})
@@ -95,9 +102,28 @@ LOCAL_DIST="${PWD}/../../../dist/cli.js"
 
 TABLE_ARN=""
 TABLE_BUCKET_ARN=""
+LOG_BUCKET=""
+
+# The log bucket's `autoDeleteObjects` (issue #6167) runs CDK's S3 auto-delete
+# custom resource, whose Lambda log group no stack resource owns, so destroy
+# leaves it behind (#3885).
+. ../cr-log-groups.sh
+
+# Issue #6749: the out-of-stack namespace and table Phase 1f creates, deleted
+# here first when a run stops before the phase deletes them, or the destroy
+# below is refused.
+OOB_NS="cdkd_oob_ns_6749"
+OOB_TABLE="cdkd_oob_table_6749"
+OOB_BUCKET_ARN=""
 
 cleanup() {
   echo "==> Cleanup: dropping any leftover state + AWS resources"
+  if [ -n "${OOB_BUCKET_ARN}" ]; then
+    aws s3tables delete-table --table-bucket-arn "${OOB_BUCKET_ARN}" --namespace "${OOB_NS}" \
+      --name "${OOB_TABLE}" --region "${REGION}" >/dev/null 2>&1 || true
+    aws s3tables delete-namespace --table-bucket-arn "${OOB_BUCKET_ARN}" --namespace "${OOB_NS}" \
+      --region "${REGION}" >/dev/null 2>&1 || true
+  fi
   # Pass --state-bucket explicitly (PR #735 / #738 retrospective: the
   # cdk.json placeholder otherwise poisons state destroy). Do NOT silence
   # stderr — a partial-failure on the deeply-nested TableBucket → Namespace
@@ -119,6 +145,15 @@ cleanup() {
   # partial-failure that left it behind is swept here directly.
   aws ssm delete-parameter --region "${REGION}" --name "/${STACK}/iceberg-table-ref" >/dev/null 2>&1 || true
   aws ssm delete-parameter --region "${REGION}" --name "/${STACK}/table-ref" >/dev/null 2>&1 || true
+  sweep_stack_lambda_log_groups "${STACK}" "${REGION}"
+  # The log bucket (issue #6167) has a CDK-generated name that only the state
+  # output carries, and the state is dropped above: a destroy that failed on
+  # BucketNotEmpty (a late log delivery) would otherwise leave it untraceable.
+  case "${LOG_BUCKET:-}" in
+    s3tablesstack-logbucket?*) aws s3 rb "s3://${LOG_BUCKET}" --force --region "${REGION}" >/dev/null 2>&1 || true ;;
+    "") ;;
+    *) echo "WARN: teardown sweep refused for log bucket '${LOG_BUCKET}' (outside this stack's prefix)" >&2 ;;
+  esac
   set -eu
 }
 
@@ -287,7 +322,8 @@ echo "    OK: bucket-team tag == '${EXPECTED_BUCKET_TEAM_TAG}' on AWS"
 # Confirm TableBucket routed via SDK provider too (same routing-flip guard
 # as the Table assertion above).
 # Before issue #2762 the bucket's StorageClass / Metrics / UnreferencedFileRemoval
-# routed it to Cloud Control, so this is where a pre-fix run goes RED first.
+# routed it to Cloud Control, and before issue #6167 its LoggingConfiguration
+# did, so this is where a pre-fix run goes RED first.
 BUCKET_PROVISIONED_BY=$(echo "${STATE}" | jq -r '.resources.TableBucket.provisionedBy // "MISSING"')
 if [ "${BUCKET_PROVISIONED_BY}" != "sdk" ]; then
   echo "FAIL: AWS::S3Tables::TableBucket routed via '${BUCKET_PROVISIONED_BY}', expected 'sdk' (SDK-unwired routing flip)" >&2
@@ -386,6 +422,51 @@ if [ "${BUCKET_UFR}" != "enabled 5 7" ]; then
   exit 1
 fi
 echo "    OK: TableBucket storage class, metrics and unreferenced file removal on AWS (issue #2762)"
+
+# Issue #6167: the TableBucket's LoggingConfiguration, sent by
+# PutTableBucketLogging after the create. The installed aws CLI has no
+# `s3tables get-table-bucket-logging` verb, so the SDK cdkd itself ships reads
+# it, resolved from the repo root.
+REPO_ROOT="$(cd "${PWD}/../../.." && pwd)"
+LOG_BUCKET="$(echo "${STATE}" | jq -r '.outputs.LogBucketName // ""')"
+case "${LOG_BUCKET}" in
+  ""|null) echo "FAIL: LogBucketName output is empty (issue #6167)" >&2; exit 1 ;;
+esac
+bucket_logging() { # usage: bucket_logging -> "<target bucket> <prefix> <date source>" | "off"
+  TABLE_BUCKET_ARN="${TABLE_BUCKET_ARN}" REGION="${REGION}" REPO_ROOT="${REPO_ROOT}" node -e '
+    const sdk = require(require.resolve("@aws-sdk/client-s3tables", { paths: [process.env.REPO_ROOT] }));
+    new sdk.S3TablesClient({ region: process.env.REGION })
+      .send(new sdk.GetTableBucketLoggingCommand({ tableBucketARN: process.env.TABLE_BUCKET_ARN }))
+      .then((r) => {
+        const l = r.tableBucketLoggingStatus?.loggingEnabled;
+        console.log(l === undefined ? "off"
+          : `${l.targetBucket} ${l.targetPrefix} ${l.targetObjectKeyFormat?.partitionedPrefix?.partitionDateSource ?? "<no date source>"}`);
+      })
+      .catch((e) => {
+        console.error(`FAIL: GetTableBucketLogging ${process.env.TABLE_BUCKET_ARN}: ${e.name}: ${e.message}`);
+        process.exit(1);
+      });
+  ' || return 1
+}
+# The drift check after a logging Put reads GetTableBucketLogging too, and its
+# read-after-write consistency is unmeasured: wait (bounded) for the readback
+# to show the expected value before drift runs, so a lagging read cannot fail
+# the drift assertion. Prints the last value read; the caller compares it.
+await_bucket_logging() { # usage: await_bucket_logging "<expected>"
+  local seen="" i
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    seen="$(bucket_logging)" || return 1
+    [ "${seen}" = "$1" ] && break
+    sleep 5
+  done
+  printf '%s\n' "${seen}"
+}
+BUCKET_LOGGING="$(bucket_logging)"
+if [ "${BUCKET_LOGGING}" != "${LOG_BUCKET} cdkd-logs-v1/ EventTime" ]; then
+  echo "FAIL: TableBucket logging is '${BUCKET_LOGGING}', expected '${LOG_BUCKET} cdkd-logs-v1/ EventTime' (issue #6167: LoggingConfiguration did not reach PutTableBucketLogging)" >&2
+  exit 1
+fi
+echo "    OK: TableBucket logging to ${LOG_BUCKET} on AWS (issue #6167)"
 
 TABLE_STORAGE_CLASS="$(aws s3tables get-table-storage-class --region "${REGION}" --table-bucket-arn "${TABLE_BUCKET_ARN}" --namespace cdkd_integ_ns --name "${ICEBERG_TABLE_NAME}" --query 'storageClassConfiguration.storageClass' --output text)"
 if [ "${TABLE_STORAGE_CLASS}" != "INTELLIGENT_TIERING" ]; then
@@ -530,6 +611,12 @@ if [ "${POST_MAINTENANCE}" != "enabled 256 enabled 2 200" ]; then
   exit 1
 fi
 echo "    OK: UnreferencedFileRemoval and Compaction updated in place (issue #2762)"
+POST_LOGGING="$(await_bucket_logging "${LOG_BUCKET} cdkd-logs-v2/ DeliveryTime")"
+if [ "${POST_LOGGING}" != "${LOG_BUCKET} cdkd-logs-v2/ DeliveryTime" ]; then
+  echo "FAIL: TableBucket logging is '${POST_LOGGING}' after Phase 1b, expected '${LOG_BUCKET} cdkd-logs-v2/ DeliveryTime' (issue #6167: the update did not reach PutTableBucketLogging)" >&2
+  exit 1
+fi
+echo "    OK: LoggingConfiguration updated in place (issue #6167)"
 # Phase 1b also drops MetricsConfiguration: the removal deletes the bucket's
 # metrics configuration, whose Get then answers NotFound (the premise the
 # readback's "NotFound = Disabled" rests on).
@@ -582,6 +669,22 @@ assert_gone "a table still answers to the old name cdkd_integ_ns.cdkd_integ_tbl 
   aws s3tables get-table --region "${REGION}" --table-bucket-arn "${TABLE_BUCKET_ARN}" \
   --namespace cdkd_integ_ns --name cdkd_integ_tbl
 echo "    OK: state records ${EXPECTED_RENAMED_ID}; TableArn and tags unchanged; old name gone (issue #5313)"
+
+# Issue #6167: Phase 1c also drops LoggingConfiguration, whose removal sends
+# the empty logging status and turns logging off; the readback then emits no
+# key, so the stack reads back clean. The TableBucket is updated in place.
+RENAMED_BUCKET_ID="$(state_physical_id TableBucket)"
+if [ "${RENAMED_BUCKET_ID}" != "${PRE_BUCKET_ID}" ]; then
+  echo "FAIL: Phase 1c replaced the TableBucket (${PRE_BUCKET_ID} -> ${RENAMED_BUCKET_ID}); removing LoggingConfiguration must update in place (issue #6167)" >&2
+  exit 1
+fi
+REMOVED_LOGGING="$(await_bucket_logging off)"
+if [ "${REMOVED_LOGGING}" != "off" ]; then
+  echo "FAIL: TableBucket logging is '${REMOVED_LOGGING}' after Phase 1c removed LoggingConfiguration, expected 'off' (issue #6167)" >&2
+  exit 1
+fi
+echo "    OK: removing LoggingConfiguration turned the bucket's logging off (issue #6167)"
+assert_no_drift "Phase 1c"
 
 # The Table's `Ref` is its TableARN, which the rename keeps (issue #5316), so
 # the Ref output and its reader still hold the ARN.
@@ -756,7 +859,9 @@ fi
 # here: the seed is a fiction): a selective `cdkd import --force` re-records
 # the table from AWS with no evidence. Then a flag-less redeploy of the same
 # template must succeed with nothing to do.
-grep -qF -- "cdkd import with --resource 'IcebergTable=PHYSICAL_ID'" <<<"${REFUSE_1E_PLAIN}" || {
+# Copied from cdkd's output: since #6265 the remedy carries the run's typed
+# --state-bucket between the verb and its arguments.
+grep -qF -- "cdkd import --state-bucket ${STATE_BUCKET} with --resource 'IcebergTable=PHYSICAL_ID'" <<<"${REFUSE_1E_PLAIN}" || {
   echo "FAIL: the #5572 refusal does not name the cdkd import remedy this phase takes next" >&2; exit 1; }
 echo "==> Phase 1e: re-record IcebergTable with cdkd import --force"
 # `cdkd import` takes no --region: pin the region through the environment, or
@@ -796,6 +901,48 @@ if [ "${POST_IMPORT_1E_ARN}" != "${EXPECTED_ICEBERG_ARN}" ]; then
 fi
 echo "    OK: diff warns and deploy refuses the replacement without touching IcebergTable; cdkd import clears the evidence and the redeploy is clean (issue #5572)"
 
+# --- Phase 1f: an out-of-stack table refuses the destroy (#6749) ------
+# CloudFormation's delete handler holds only s3tables:DeleteTableBucket, so a
+# bucket still holding a table the stack did not create fails its delete.
+# Before #6749 cdkd deleted every table and namespace first and the destroy
+# succeeded.
+echo "==> Phase 1f: destroy refuses a table bucket holding an out-of-stack table (issue #6749)"
+[ -n "${TABLE_BUCKET_ARN}" ] || { echo "FAIL: TableBucketArn output is empty; Phase 1f needs it" >&2; exit 1; }
+OOB_BUCKET_ARN="${TABLE_BUCKET_ARN}"
+aws s3tables create-namespace --table-bucket-arn "${TABLE_BUCKET_ARN}" --namespace "${OOB_NS}" \
+  --region "${REGION}" >/dev/null
+aws s3tables create-table --table-bucket-arn "${TABLE_BUCKET_ARN}" --namespace "${OOB_NS}" \
+  --name "${OOB_TABLE}" --format ICEBERG --region "${REGION}" >/dev/null
+set +e
+REFUSE_1F_LOG="$(node "${LOCAL_DIST}" destroy "${STACK}" \
+  --state-bucket "${STATE_BUCKET}" \
+  --region "${REGION}" \
+  --force 2>&1)"
+refuse_1f_rc=$?
+set -e
+REFUSE_1F_PLAIN="$(printf '%s' "${REFUSE_1F_LOG}" | sed $'s/\x1b\\[[0-9;]*m//g')"
+if [ "${refuse_1f_rc}" -eq 0 ]; then
+  echo "FAIL: destroy succeeded although TableBucket ${TABLE_BUCKET_ARN} held the out-of-stack table ${OOB_NS}.${OOB_TABLE} (issue #6749)" >&2
+  exit 1
+fi
+NEEDLE_1F="table bucket ${TABLE_BUCKET_ARN} is not empty: it holds table(s) ${OOB_NS}.${OOB_TABLE}; namespace(s) ${OOB_NS}."
+if ! grep -qF -- "${NEEDLE_1F}" <<<"${REFUSE_1F_PLAIN}"; then
+  echo "FAIL: the refused destroy does not name the out-of-stack table (expected: ${NEEDLE_1F})" >&2
+  printf '%s\n' "${REFUSE_1F_PLAIN}" | tail -20 >&2
+  exit 1
+fi
+aws s3tables get-table --table-bucket-arn "${TABLE_BUCKET_ARN}" --namespace "${OOB_NS}" \
+  --name "${OOB_TABLE}" --region "${REGION}" >/dev/null || {
+  echo "FAIL: the out-of-stack table ${OOB_NS}.${OOB_TABLE} did not survive the refused destroy (issue #6749)" >&2
+  exit 1
+}
+echo "    OK: destroy refused, naming the out-of-stack table, and the table survived"
+aws s3tables delete-table --table-bucket-arn "${TABLE_BUCKET_ARN}" --namespace "${OOB_NS}" \
+  --name "${OOB_TABLE}" --region "${REGION}"
+aws s3tables delete-namespace --table-bucket-arn "${TABLE_BUCKET_ARN}" --namespace "${OOB_NS}" \
+  --region "${REGION}"
+OOB_BUCKET_ARN=""
+
 # --- Phase 2: destroy -------------------------------------------------
 echo "==> Phase 2: destroy"
 node "${LOCAL_DIST}" destroy "${STACK}" \
@@ -812,6 +959,9 @@ if [ -n "${TABLE_BUCKET_ARN}" ]; then
   assert_gone "TableBucket ${TABLE_BUCKET_ARN} still exists after destroy" aws s3tables get-table-bucket --region "${REGION}" --table-bucket-arn "${TABLE_BUCKET_ARN}"
   echo "    OK: TableBucket cascade complete"
 fi
+# Issue #6167: the logging target, emptied by its auto-delete opt-in.
+assert_gone "log bucket ${LOG_BUCKET} still exists after destroy" aws s3api head-bucket --bucket "${LOG_BUCKET}"
+echo "    OK: log bucket gone"
 
 echo ""
 echo "=== PASS: S3Tables::Table #609 Tags backfill integ ==="

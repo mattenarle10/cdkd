@@ -39,7 +39,7 @@ const awsScope = vi.hoisted(() => ({
   providerRegion: undefined as string | undefined,
 }));
 vi.mock('../../../src/utils/aws-clients.ts', () => ({
-  AwsClients: vi.fn().mockImplementation((config?: { region?: string }) => ({
+  AwsClients: vi.fn((config?: { region?: string }) => ({
     configuredRegion: config?.region,
     get s3() {
       return {};
@@ -83,7 +83,7 @@ const mockSaveState =
   >();
 
 vi.mock('../../../src/state/s3-state-backend.js', () => ({
-  S3StateBackend: vi.fn().mockImplementation(() => ({
+  S3StateBackend: vi.fn(() => ({
     destroyClient: vi.fn(),
     getState: mockGetState,
     listStacks: mockListStacks,
@@ -100,7 +100,7 @@ const mockAcquireLock = vi.fn<() => Promise<boolean>>();
 const mockGetLockInfo = vi.fn<() => Promise<unknown>>();
 const mockReleaseLock = vi.fn<() => Promise<void>>();
 vi.mock('../../../src/state/lock-manager.js', () => ({
-  LockManager: vi.fn().mockImplementation(() => ({
+  LockManager: vi.fn(() => ({
     acquireLock: mockAcquireLock,
     getLockInfo: mockGetLockInfo,
     releaseLock: mockReleaseLock,
@@ -108,12 +108,10 @@ vi.mock('../../../src/state/lock-manager.js', () => ({
 }));
 
 const mockRegistryGetProvider = vi.fn<(resourceType: string) => unknown>();
-const mockRegistryShouldSkip = vi.fn<(resourceType: string) => boolean>().mockReturnValue(false);
+const mockRegistryShouldSkip = vi.fn<(resourceType: string) => boolean>(() => false);
 // #614: state refresh-observed now calls `getProviderFor` (legacy
 // `getProvider` is still used by other state subcommands).
-const mockRegistryGetProviderFor = vi
-  .fn<(input: { resourceType: string }) => unknown>()
-  .mockImplementation((input) => ({
+const mockRegistryGetProviderFor = vi.fn<(input: { resourceType: string }) => unknown>((input) => ({
     provider: mockRegistryGetProvider(input.resourceType),
     provisionedBy: 'sdk',
   }));
@@ -121,7 +119,7 @@ vi.mock('../../../src/provisioning/provider-registry.js', () => ({
   // Each registry remembers the AWS scope region it was CONSTRUCTED in — a
   // provider takes its clients at construction (go-to-k/cdkd#4283) — and
   // publishes it as `awsScope.providerRegion` when it hands out a provider.
-  ProviderRegistry: vi.fn().mockImplementation(() => {
+  ProviderRegistry: vi.fn(() => {
     const constructedIn = awsScope.region;
     return {
       getProvider: mockRegistryGetProvider,
@@ -325,6 +323,92 @@ describe('cdkd state refresh-observed on a v11 record with NoEcho coordinates', 
       { Key: 'k', Value: '***' },
     ]);
     expect(observed['Name']).toBe('kept');
+  });
+
+  it('masks and names a NoEcho value or a secret reference plaintext the readback echoes under a key the template lacks (go-to-k/cdkd#7158, #7152)', async () => {
+    mockListStacks.mockResolvedValueOnce([{ stackName: 'TestStack', region: 'us-east-1' }]);
+    const record = makeResource({
+      physicalId: 'db',
+      resourceType: 'AWS::RDS::DBInstance',
+      properties: {
+        Value: '***',
+        Users: [{ Password: '{{resolve:ssm-secure:/db/pw}}' }],
+        Version: '{{resolve:ssm:/public/version}}',
+      },
+    });
+    record.noEchoLeaves = [['Value']];
+    mockGetState.mockResolvedValueOnce(makeState({ Db: record }));
+    mockRegistryGetProvider.mockReturnValue({
+      readCurrentState: async () => ({
+        Value: 'hunter2-secret',
+        Users: [{ Password: 'pw-plain-7152' }],
+        Version: 'release-2026-11',
+        Echo: 'hunter2-secret',
+        Login: 'user:pw-plain-7152',
+        Release: 'release-2026-11',
+      }),
+    });
+
+    const { error } = await runRefresh(['TestStack']);
+    expect(error).toBeUndefined();
+    const [, , savedState] = mockSaveState.mock.calls[0] as unknown as [string, string, StackState];
+    const saved = savedState.resources['Db']!;
+    expect(JSON.stringify(savedState)).not.toContain('hunter2-secret');
+    expect(JSON.stringify(savedState)).not.toContain('pw-plain-7152');
+    expect(saved.observedProperties!['Echo']).toBe('***');
+    expect(saved.observedProperties!['Login']).toBe('***');
+    // A public ssm parameter's value is no secret: its echo is never masked
+    // (the baseline walk keeps or rewrites it into its reference, as before).
+    expect(saved.observedProperties!['Release']).not.toBe('***');
+    expect(saved.observedMaskedLeaves).toEqual([['Echo'], ['Login']]);
+  });
+
+  it('never learns the region or the stack name, and keeps a named position the readback no longer shows (go-to-k/cdkd#7158, #7602)', async () => {
+    mockListStacks.mockResolvedValueOnce([{ stackName: 'TestStack', region: 'us-east-1' }]);
+    const record = makeResource({
+      physicalId: 'db',
+      resourceType: 'AWS::RDS::DBInstance',
+      properties: { Value: '***', Stack: '***' },
+      observedProperties: { Value: '***', Stack: '***', Gone: '***' },
+    });
+    record.noEchoLeaves = [['Value'], ['Stack']];
+    record.observedMaskedLeaves = [['Gone']];
+    mockGetState.mockResolvedValueOnce(makeState({ Db: record }));
+    mockRegistryGetProvider.mockReturnValue({
+      readCurrentState: async () => ({ Value: 'us-east-1', Stack: 'TestStack', Region: 'us-east-1', Name: 'TestStack' }),
+    });
+
+    const { error } = await runRefresh(['TestStack']);
+    expect(error).toBeUndefined();
+    const [, , savedState] = mockSaveState.mock.calls[0] as unknown as [string, string, StackState];
+    const saved = savedState.resources['Db']!;
+    expect(saved.observedProperties!['Region']).toBe('us-east-1');
+    expect(saved.observedProperties!['Name']).toBe('TestStack');
+    // go-to-k/cdkd#7602: a position lapses only when the template sets the key.
+    expect(saved.observedMaskedLeaves).toEqual([['Gone']]);
+  });
+
+  it('keeps a named position masked when nothing in the record can find its value again (go-to-k/cdkd#7602)', async () => {
+    // A deploy removed `Description`, whose reference AWS kept the resolved
+    // text of: the record names the position, and no reference is left.
+    mockListStacks.mockResolvedValueOnce([{ stackName: 'TestStack', region: 'us-east-1' }]);
+    const record = makeResource({
+      physicalId: 'db',
+      resourceType: 'AWS::RDS::DBInstance',
+      properties: { Name: 'db-7602' },
+      observedProperties: { Name: 'db-7602', Description: '***' },
+    });
+    record.observedMaskedLeaves = [['Description']];
+    mockGetState.mockResolvedValueOnce(makeState({ Db: record }));
+    mockRegistryGetProvider.mockReturnValue({
+      readCurrentState: async () => ({ Name: 'db-7602', Description: 'kept-pl41ntext-7602' }),
+    });
+
+    const { error } = await runRefresh(['TestStack']);
+    expect(error).toBeUndefined();
+    const [, , savedState] = mockSaveState.mock.calls[0] as unknown as [string, string, StackState];
+    expect(JSON.stringify(savedState)).not.toContain('kept-pl41ntext-7602');
+    expect(savedState.resources['Db']!.observedMaskedLeaves).toEqual([['Description']]);
   });
 
   it('masks a whole-*** leaf of a record that names NO coordinate (pre-v11 #2449 reader, import / scrub; review round 9 SECURITY)', async () => {

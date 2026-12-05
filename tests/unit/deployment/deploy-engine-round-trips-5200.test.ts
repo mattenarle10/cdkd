@@ -35,7 +35,7 @@ vi.mock('../../../src/utils/logger.js', () => {
 });
 
 vi.mock('../../../src/deployment/intrinsic-function-resolver.js', () => ({
-  IntrinsicFunctionResolver: vi.fn().mockImplementation(() => ({
+  IntrinsicFunctionResolver: vi.fn(() => ({
     getPhysicalIdFallbackCount: vi.fn().mockReturnValue(0),
     resetPhysicalIdFallbackCount: vi.fn(),
     resolve: vi.fn().mockImplementation((props: unknown) => Promise.resolve(props)),
@@ -74,8 +74,8 @@ function makeCreate(logicalId: string): ResourceChange {
 }
 
 /**
- * An existing stack (so per-resource saves run: a first deploy has no ETag and
- * makes none) creating `ids`. `createGate(id)` decides when each create returns;
+ * An existing stack (so every per-resource save is a conditional overwrite)
+ * creating `ids`. `createGate(id)` decides when each create returns;
  * `saveGate(n)` when the n-th save (0-based) returns.
  */
 function buildEngine(opts: {
@@ -394,7 +394,10 @@ describe("the final save's deferred cleanup on a failing deploy (#5200)", () => 
         _state: StackState,
         options?: { deferCleanup?: (c: Promise<void>) => void }
       ) => {
-        options?.deferCleanup?.(
+        // Only the final save (the one handing a cleanup over) fails: a failed
+        // per-resource save now stops the deploy before it (#7700).
+        if (options?.deferCleanup === undefined) return 'etag-partial';
+        options.deferCleanup(
           cleanupHeld.then(() => {
             cleanupSettled = true;
           })

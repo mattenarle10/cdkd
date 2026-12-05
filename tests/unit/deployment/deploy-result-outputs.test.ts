@@ -25,7 +25,7 @@ vi.mock('../../../src/utils/logger.js', () => ({
 }));
 
 vi.mock('../../../src/deployment/intrinsic-function-resolver.js', () => ({
-  IntrinsicFunctionResolver: vi.fn().mockImplementation(() => ({
+  IntrinsicFunctionResolver: vi.fn(() => ({
     getPhysicalIdFallbackCount: vi.fn().mockReturnValue(0),
     resetPhysicalIdFallbackCount: vi.fn(),
     resolve: vi.fn().mockImplementation((value: unknown) => Promise.resolve(value)),
@@ -40,6 +40,7 @@ vi.mock('p-limit', () => ({
 
 describe('DeployEngine - DeployResult.outputs', () => {
   let mockStateBackend: {
+    listStacks: ReturnType<typeof vi.fn>;
     getState: ReturnType<typeof vi.fn>;
     saveState: ReturnType<typeof vi.fn>;
   };
@@ -71,6 +72,7 @@ describe('DeployEngine - DeployResult.outputs', () => {
     vi.clearAllMocks();
 
     mockStateBackend = {
+      listStacks: vi.fn().mockResolvedValue([]),
       getState: vi.fn().mockResolvedValue({
         state: {
           version: 5,

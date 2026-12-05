@@ -1,14 +1,20 @@
 /**
  * go-to-k/cdkd#5111: an UNCHANGED deploy still retries the delete of a
  * superseded resource an earlier deploy recorded, and saves the record
- * without it once it is gone; `--dry-run` sends nothing.
+ * without it once it is gone; `--dry-run` sends nothing. A nested child
+ * reports the ones still owed, pending on its parent's row (go-to-k/cdkd#7243).
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vite-plus/test';
 import { DeployEngine } from '../../../src/deployment/deploy-engine.js';
 import type { CloudFormationTemplate } from '../../../src/types/resource.js';
+import type { DeploymentApprovalRequest } from '../../../src/deployment/deploy-engine/options.js';
 import type { ResourceChange, ResourceState, StackState } from '../../../src/types/state.js';
 import { STATE_SCHEMA_VERSION_CURRENT } from '../../../src/types/state.js';
+import {
+  NestedCleanupQueue,
+  withNestedCleanupQueue,
+} from '../../../src/deployment/nested-cleanup-scope.js';
 
 // No real AWS client: the create-only DescribeType prefetch reads the
 // process-global client factory (see _inert-cloudformation-client.ts).
@@ -29,7 +35,7 @@ vi.mock('../../../src/utils/logger.js', () => {
 });
 
 vi.mock('../../../src/deployment/intrinsic-function-resolver.js', () => ({
-  IntrinsicFunctionResolver: vi.fn().mockImplementation(() => ({
+  IntrinsicFunctionResolver: vi.fn(() => ({
     getPhysicalIdFallbackCount: vi.fn().mockReturnValue(0),
     resetPhysicalIdFallbackCount: vi.fn(),
     resolve: vi.fn().mockImplementation((props: unknown) => Promise.resolve(props)),
@@ -52,7 +58,7 @@ describe('an unchanged deploy retries a recorded superseded delete (#5111)', () 
   const saveState = vi.fn();
   const getState = vi.fn();
 
-  function makeEngine(dryRun = false) {
+  function makeEngine(dryRun = false, approval: Record<string, unknown> = {}) {
     const provider = { create: vi.fn(), update: vi.fn(), delete: del, getAttribute: vi.fn() };
     return new DeployEngine(
       {
@@ -99,7 +105,7 @@ describe('an unchanged deploy retries a recorded superseded delete (#5111)', () 
         validateResourceProperties: vi.fn(),
         ccRouteUnavailableReason: vi.fn().mockReturnValue(undefined),
       } as never,
-      { dryRun } as never,
+      { dryRun, ...approval } as never,
       'us-east-1',
       {
         updateForStack: vi.fn().mockResolvedValue(undefined),
@@ -145,6 +151,142 @@ describe('an unchanged deploy retries a recorded superseded delete (#5111)', () 
     expect(last).toBeDefined();
     expect(last!.supersededResources).toBeUndefined();
     expect(last!.resources['Tg']!.physicalId).toBe(NEW);
+  });
+
+  // go-to-k/cdkd#7235: the delete is destructive, so `--require-approval`
+  // asks before it, though no resource changes.
+  it('asks --require-approval=destructive first, and deletes nothing on a no', async () => {
+    const approveDeployment = vi.fn(async () => false);
+    await expect(
+      makeEngine(false, { requireApproval: 'destructive', approveDeployment }).deploy(
+        STACK_NAME,
+        template
+      )
+    ).rejects.toThrow(/was not approved/);
+    expect(approveDeployment).toHaveBeenCalledTimes(1);
+    expect(del).not.toHaveBeenCalled();
+  });
+
+  it('deletes it once --require-approval=destructive is answered yes', async () => {
+    const approveDeployment = vi.fn(async () => true);
+    await makeEngine(false, { requireApproval: 'destructive', approveDeployment }).deploy(
+      STACK_NAME,
+      template
+    );
+    expect(approveDeployment).toHaveBeenCalledTimes(1);
+    expect(del.mock.calls.map((c) => c[1])).toEqual([OLD]);
+  });
+
+  it('asks one question under any-change when the Outputs change too', async () => {
+    const approveDeployment = vi.fn(async (_request: DeploymentApprovalRequest) => true);
+    const withOutput = {
+      ...template,
+      Outputs: { Out: { Value: 'v' } },
+    } as unknown as CloudFormationTemplate;
+    await makeEngine(false, { requireApproval: 'any-change', approveDeployment }).deploy(
+      STACK_NAME,
+      withOutput
+    );
+    // Premise: the Outputs change alone asks (`requireOutputsOnlyApproval`).
+    expect(saveState.mock.calls.at(-1)?.[2]?.outputs).toEqual({ Out: 'v' });
+    expect(approveDeployment).toHaveBeenCalledTimes(1);
+    // The one question names both: the old copy and the Outputs change.
+    const request = approveDeployment.mock.calls[0]![0];
+    expect(request.outputsOnly).toBe(true);
+    expect(request.destructiveChanges.map((c) => c.logicalId)).toEqual(['Tg']);
+    expect(del.mock.calls.map((c) => c[1])).toEqual([OLD]);
+  });
+
+  it('does not name an Outputs change under any-change when none changes', async () => {
+    const approveDeployment = vi.fn(async (_request: DeploymentApprovalRequest) => true);
+    await makeEngine(false, { requireApproval: 'any-change', approveDeployment }).deploy(
+      STACK_NAME,
+      template
+    );
+    expect(approveDeployment).toHaveBeenCalledTimes(1);
+    const request = approveDeployment.mock.calls[0]![0];
+    expect(request.outputsOnly).toBeUndefined();
+  });
+
+  it('a no under any-change with an Outputs change deletes and saves nothing', async () => {
+    const approveDeployment = vi.fn(async () => false);
+    const withOutput = {
+      ...template,
+      Outputs: { Out: { Value: 'v' } },
+    } as unknown as CloudFormationTemplate;
+    await expect(
+      makeEngine(false, { requireApproval: 'any-change', approveDeployment }).deploy(
+        STACK_NAME,
+        withOutput
+      )
+    ).rejects.toThrow(/was not approved/);
+    expect(approveDeployment).toHaveBeenCalledTimes(1);
+    expect(del).not.toHaveBeenCalled();
+    expect(saveState.mock.calls.some((c) => (c[2] as StackState).outputs?.['Out'] === 'v')).toBe(
+      false
+    );
+  });
+
+  // go-to-k/cdkd#7258: the old copies go after the outputs resolved, as on the
+  // change path (go-to-k/cdkd#7209), so a failed outputs pass deletes none.
+  it('deletes nothing when the outputs pass fails', async () => {
+    const engine = makeEngine();
+    vi.spyOn(engine, 'outputsDeps').mockImplementation(() => {
+      throw new Error('outputs pass failed');
+    });
+    await expect(engine.deploy(STACK_NAME, template)).rejects.toThrow(/outputs pass failed/);
+    expect(del).not.toHaveBeenCalled();
+  });
+
+  it('--dry-run asks nothing under --require-approval', async () => {
+    const approveDeployment = vi.fn(async () => true);
+    await makeEngine(true, { requireApproval: 'destructive', approveDeployment }).deploy(
+      STACK_NAME,
+      template
+    );
+    expect(approveDeployment).not.toHaveBeenCalled();
+    expect(del).not.toHaveBeenCalled();
+  });
+
+  // go-to-k/cdkd#7243: the parent runs no engine for an unchanged row, so an
+  // owed old copy is pending on it: the next deploy runs this child again.
+  describe('a nested child', () => {
+    const nested = {
+      parentStackInfo: { parentStack: 'Root', parentLogicalId: 'Child', parentRegion: 'us-east-1' },
+    };
+
+    it('reports the old copy pending while its pass waits in the root queue', async () => {
+      const queue = new NestedCleanupQueue();
+      const result = await withNestedCleanupQueue(queue, () =>
+        makeEngine(false, nested).deploy(STACK_NAME, template)
+      );
+
+      expect(del).not.toHaveBeenCalled();
+      expect(queue.size).toBe(1);
+      expect(result.queuedRemovals).toBe(1);
+    });
+
+    it('reports the one its own retry kept, and none once it deleted it', async () => {
+      del.mockRejectedValueOnce(
+        Object.assign(new Error('Cannot delete entity'), { name: 'DeleteConflict' })
+      );
+      const kept = await makeEngine(false, nested).deploy(STACK_NAME, template);
+      expect(del).toHaveBeenCalledTimes(1);
+      expect(kept.queuedRemovals).toBe(1);
+
+      const deleted = await makeEngine(false, nested).deploy(STACK_NAME, template);
+      expect(del).toHaveBeenCalledTimes(2);
+      expect(deleted.queuedRemovals).toBeUndefined();
+    });
+
+    it('a top-level stack reports none', async () => {
+      del.mockRejectedValueOnce(
+        Object.assign(new Error('Cannot delete entity'), { name: 'DeleteConflict' })
+      );
+      const result = await makeEngine().deploy(STACK_NAME, template);
+      expect(del).toHaveBeenCalledTimes(1);
+      expect(result.queuedRemovals).toBeUndefined();
+    });
   });
 
   it('--dry-run sends nothing', async () => {

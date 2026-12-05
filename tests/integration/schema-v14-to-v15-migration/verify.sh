@@ -89,6 +89,9 @@ assert_gone() { # usage: assert_gone "<leak description>" aws <service> <read-ve
 # ---------------------------------------------------------------------------
 
 . ../s3-versions.sh
+# The NEW binary writes the LOWEST schema version a record's shape needs, not
+# its newest one (state-schema-version.sh, #7178, #7201).
+. ../state-schema-version.sh
 
 STACK="CdkdSchemaV14ToV15Migration"
 REGION="${AWS_REGION:-us-east-1}"
@@ -239,6 +242,19 @@ assert_version() { # <label> <expected>
   assert_eq "$1: state.version" "$(state_field '.version')" "$2"
 }
 
+# The version the NEW binary writes is derived from the record's shape
+# (16 / 17 / 18, stateSchemaVersionFor), never the binary's newest: a migration
+# deploy of a record with no NoEcho MAC and no attestation stays 16 (#7201).
+assert_version_by_shape() { # <label>
+  local expected
+  expected="$(expected_state_schema_version "${STATE_FILE}")"
+  if [ -z "${expected}" ]; then
+    echo "FAIL: $1: could not derive the expected schema version from state.json" >&2
+    exit 1
+  fi
+  assert_version "$1 (the version its records' shape needs: 18 versionsSent / 17 noEchoValueMacs / 16)" "${expected}"
+}
+
 # Run a cdkd command, its output into DEPLOY_LOG and its SDK calls into CALLS
 # (truncated first, so the counts are this command's alone).
 run_cdkd() { # <expect: ok|fail> <label> <binary> <args...>
@@ -278,7 +294,7 @@ run_cdkd_json() { # <label> <binary> <args...>
 }
 
 # `cdkd state show --json` reserializes the parsed record and withholds the
-# stack instance id (`withStackInstanceIdWithheld`, src/cli/commands/state.ts:
+# stack instance id (`withStackInstanceIdWithheld`, src/cli/commands/state/show.ts:
 # a present id prints as "<withheld>"); nothing else in the record is
 # rewritten. A comparison against S3 masks the id on BOTH sides and sorts
 # keys; byte-level checks read the raw S3 object instead.
@@ -444,7 +460,7 @@ echo "==> Phase 5: the MIGRATION deploy of the base template"
 run_cdkd ok "local migration deploy" "${LOCAL_DIST}" deploy "${STACK}" \
   --state-bucket "${STATE_BUCKET}" --region "${REGION}" --yes
 fetch_state "local migration deploy"
-assert_version "local migration deploy" "${LOCAL_SCHEMA_VERSION}"
+assert_version_by_shape "local migration deploy"
 assert_eq "local migration deploy: gsioob is KEPT (v14 recorded no attempted items)" \
   "$(index_status gsioob)" "ACTIVE"
 assert_log_has "local migration deploy" "GSI gsioob on DynamoDB table ${TABLE_NAME} is live, but neither"
@@ -466,9 +482,19 @@ CHANGED_PATHS="$(jq -r -n --slurpfile a "${PRE_STATE}" --slurpfile b "${STATE_FI
 # re-captures it from AWS (a fire-and-forget readback), and AWS now holds
 # gsioob, so its index list legitimately appears there. Only that subtree is
 # exempt; any other added, dropped or changed field fails.
-UNEXPECTED="$(printf '%s\n' "${CHANGED_PATHS}" | grep -vE '^(version|lastModified|resources\.Table\.unsettledProperties(\.0)?|resources\.Table\.observedProperties(\..*)?)$' | grep -v '^$' || true)"
+# `noEchoLeaves` is the empty marker (go-to-k/cdkd#7194, #7300): a deploy that
+# writes a live record from today's template and finds no `NoEcho` position
+# records `[]`. The table declares no `NoEcho` value, so the planted record
+# lacks the field and the migrated one holds exactly `[]`; only the field's own
+# path is exempt (a leaf under it would show as `noEchoLeaves.0...`), and the
+# exact value is asserted below.
+assert_eq "local migration deploy: the planted v14 record had no noEchoLeaves" \
+  "$(jq -c '.resources.Table | has("noEchoLeaves")' "${PRE_STATE}")" "false"
+assert_eq "local migration deploy: the record gains the empty noEchoLeaves marker (#7194)" \
+  "$(state_field '.resources.Table.noEchoLeaves | tojson')" "[]"
+UNEXPECTED="$(printf '%s\n' "${CHANGED_PATHS}" | grep -vE '^(version|lastModified|resources\.Table\.unsettledProperties(\.0)?|resources\.Table\.noEchoLeaves|resources\.Table\.observedProperties(\..*)?)$' | grep -v '^$' || true)"
 [ -z "${UNEXPECTED}" ] || fail "local migration deploy: the record changed beyond the intended fields: ${UNEXPECTED//$'\n'/ }"
-pass "local migration deploy: the record changed only in version / lastModified / unsettledProperties (observedProperties re-captured)"
+pass "local migration deploy: the record changed only in version / lastModified / unsettledProperties / the empty noEchoLeaves marker (observedProperties re-captured)"
 aws dynamodb update-table --table-name "${TABLE_NAME}" --region "${REGION}" \
   --global-secondary-index-updates '[{"Delete":{"IndexName":"gsioob"}}]' >/dev/null
 wait_index gsioob gone "hand delete"
@@ -481,7 +507,7 @@ run_cdkd fail "local cut-short gsi2 add" "${LOCAL_DIST}" deploy "${STACK}" \
   --state-bucket "${STATE_BUCKET}" --region "${REGION}" --yes --no-rollback \
   --resource-warn-after AWS::DynamoDB::Table=5s --resource-timeout AWS::DynamoDB::Table=10s
 fetch_state "local cut-short gsi2 add"
-assert_version "local cut-short gsi2 add" "${LOCAL_SCHEMA_VERSION}"
+assert_version_by_shape "local cut-short gsi2 add"
 assert_eq "local cut-short gsi2 add: the record names GlobalSecondaryIndexes unsettled" \
   "$(state_field '(.resources.Table.unsettledProperties // []) | join(",")')" "GlobalSecondaryIndexes"
 assert_eq "local cut-short gsi2 add: the record names gsi2 as the accepted Create" \
@@ -530,7 +556,7 @@ if grep -qF "GSI gsi2 on DynamoDB table ${TABLE_NAME} is live, but neither" "${D
 fi
 pass "local converging deploy: no undeclared-index warning for gsi2"
 fetch_state "local converging deploy"
-assert_version "local converging deploy" "${LOCAL_SCHEMA_VERSION}"
+assert_version_by_shape "local converging deploy"
 assert_eq "local converging deploy: the names and items are cleared" \
   "$(state_field '.resources.Table | (has("unsettledProperties") or has("unsettledItems"))')" "false"
 
@@ -577,7 +603,7 @@ ASSERTIONS_RUN=$((ASSERTIONS_RUN + 1))
 # THE EXECUTED-ASSERTION COUNT, an exact literal maintained by hand: every
 # assertion on the success path runs once, so any other count means a block
 # was skipped (or one was added without updating this line).
-EXPECTED_ASSERTIONS=51
+EXPECTED_ASSERTIONS=53
 if [ "${ASSERTIONS_RUN:-0}" -ne "${EXPECTED_ASSERTIONS}" ]; then
   echo "FAIL: ${ASSERTIONS_RUN:-0} assertions executed, expected exactly ${EXPECTED_ASSERTIONS} — a block was skipped," >&2
   echo "      so this run proves less than it claims." >&2

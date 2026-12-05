@@ -27,7 +27,24 @@ cdkd rollback MyStack               # roll back a partial stack later
 
 The rollback handles each resource according to what the failed deploy had
 done to it. It works through them in the reverse of the order the deploy
-used.
+used, then deletes the resources the deploy created, except where one step
+needs another first, as in CloudFormation's rollback: a step that restores an
+old configuration (an in-place update, a re-created replacement) runs after
+whatever that configuration refers to is restored, also through resources the
+deploy did not change, and a step that deletes a resource (a replacement's new
+copy, a created resource) runs after whatever refers to it has moved off it. A
+Lambda event source mapping whose failure destination needs the function
+role's policy is restored after that policy; a created resource that refers
+to a replacement's new copy is deleted before that copy. When restoring a
+Secrets Manager secret makes AWS generate a new value (the deploy had changed
+its `GenerateSecretString`), the secret is restored before the resources that
+read it through a `{{resolve:secretsmanager:...}}` reference, and they get its
+new value. That includes the resource whose own update failed, and a reader a
+`cdkd rollback` re-run restores after the secret already was. Where the
+resources' recorded dependencies form a cycle, cdkd keeps the reverse
+completion order for that pair and warns; a reader left ahead of its secret
+that way gets a warning naming `cdkd drift <stack> --revert`, which restores
+the reader from the secret's current value.
 
 ```text diagram=guide-rollback-undo
                     A resource fails mid-deploy
@@ -49,11 +66,20 @@ used.
 
 | The deploy had | The rollback |
 | --- | --- |
-| Created the resource | Deletes it |
-| Updated the resource | Sets it back to its previous properties |
+| Created the resource | Deletes it, unless a resource the rollback could not revert still uses it: then it is kept, and recorded |
+| Updated the resource | Sets it back to its previous properties. If those name a copy of another resource that was lost before the deploy, AWS refuses that for good: the rollback leaves it as the deploy made it, warns, and names `cdkd deploy` |
 | Replaced the resource | Re-creates the old one and deletes the new one |
 | Deleted the resource | Cannot restore it; warns and moves on |
 | Not touched the resource | Leaves it alone |
+
+A resource can still be busy with the update the rollback undoes: a Redshift
+Serverless namespace stays `MODIFYING` for minutes after a password change.
+When Cloud Control fails the revert because of that (`NotStabilized` or
+`ResourceConflict`), cdkd says so, waits, and sends the revert again, up to
+four more times, deciding on none after 15 minutes; if it still fails, that
+error is reported as any other failed revert is. CloudFormation's rollback
+stops at the first such failure (`UPDATE_ROLLBACK_FAILED`) and needs
+`continue-update-rollback`.
 
 cdkd also updates the stack's state, its record of what is deployed, so that
 state matches AWS after the rollback.
@@ -87,10 +113,20 @@ A rollback restores the stack's resources and their configuration. Three
 things are outside its reach:
 
 - **A deleted resource.** Once the deploy has deleted a resource, the
-  rollback cannot restore it. It prints a warning and continues.
-- **Data in a replaced resource.** The rollback re-creates the old resource,
-  but a re-created bucket, table or other data-holding resource starts empty.
-  cdkd warns when this happens.
+  rollback cannot restore it. It prints a warning and continues. A resource
+  you removed from the template is deleted only after the deploy succeeded,
+  as CloudFormation deletes it, so a failed or interrupted deploy has not
+  deleted it yet: the rollback leaves it in AWS and in state, and the next
+  deploy deletes it.
+- **Data in a replaced resource.** The rollback adopts the old resource again
+  when its delete had not been sent, and its data is kept. When the deploy had
+  already deleted it, the rollback re-creates it from its recorded
+  properties. A re-created bucket, table or other data-holding resource
+  starts empty, and anything else AWS held for the old resource that the
+  template does not declare, such as queued messages or subscriptions made
+  outside the stack, does not come back. The rollback output says so for
+  each such resource, and the `cdkd rollback` plan does too when the deploy
+  confirmed the delete.
 - **A change made outside cdkd.** An updated resource is set back to the
   properties cdkd recorded at the last deploy. cdkd does not read the live
   resource first. If someone edited the resource in the console before the

@@ -1,11 +1,20 @@
 {
   "schemaVersion": 1,
+  "refusedAttributes": [
+    {
+      "resourceType": "AWS::BedrockAgentCore::Runtime",
+      "attributes": [
+        "FailureReason"
+      ]
+    }
+  ],
   "summary": {
-    "classifiedCount": 138,
-    "covered": 67,
-    "noArnAttr": 71,
+    "classifiedCount": 152,
+    "covered": 79,
+    "noArnAttr": 73,
     "gap": 0,
-    "knownGap": 0
+    "knownGap": 0,
+    "refused": 1
   },
   "types": [
     {
@@ -34,6 +43,12 @@
     },
     {
       "resourceType": "AWS::ApiGateway::Resource",
+      "bucket": "no-arn-attr",
+      "arnAttributes": [],
+      "gaps": []
+    },
+    {
+      "resourceType": "AWS::ApiGateway::RestApi",
       "bucket": "no-arn-attr",
       "arnAttributes": [],
       "gaps": []
@@ -80,6 +95,12 @@
       "gaps": []
     },
     {
+      "resourceType": "AWS::AppConfig::Environment",
+      "bucket": "no-arn-attr",
+      "arnAttributes": [],
+      "gaps": []
+    },
+    {
       "resourceType": "AWS::AppSync::ApiKey",
       "bucket": "covered",
       "arnAttributes": [
@@ -119,7 +140,7 @@
         },
         {
           "name": "RealtimeUrl",
-          "status": "construct-attribute"
+          "status": "cached"
         }
       ],
       "gaps": []
@@ -143,8 +164,13 @@
     },
     {
       "resourceType": "AWS::AutoScaling::AutoScalingGroup",
-      "bucket": "no-arn-attr",
-      "arnAttributes": [],
+      "bucket": "covered",
+      "arnAttributes": [
+        {
+          "name": "AutoScalingGroupARN",
+          "status": "cached"
+        }
+      ],
       "gaps": []
     },
     {
@@ -215,6 +241,12 @@
       "gaps": []
     },
     {
+      "resourceType": "AWS::CloudFormation::WaitCondition",
+      "bucket": "no-arn-attr",
+      "arnAttributes": [],
+      "gaps": []
+    },
+    {
       "resourceType": "AWS::CloudFormation::WaitConditionHandle",
       "bucket": "no-arn-attr",
       "arnAttributes": [],
@@ -248,7 +280,7 @@
         },
         {
           "name": "SnsTopicArn",
-          "status": "construct-attribute"
+          "status": "cached"
         }
       ],
       "gaps": []
@@ -294,6 +326,21 @@
     },
     {
       "resourceType": "AWS::Cognito::UserPool",
+      "bucket": "covered",
+      "arnAttributes": [
+        {
+          "name": "Arn",
+          "status": "cached"
+        },
+        {
+          "name": "ProviderURL",
+          "status": "cached"
+        }
+      ],
+      "gaps": []
+    },
+    {
+      "resourceType": "AWS::Connect::Instance",
       "bucket": "covered",
       "arnAttributes": [
         {
@@ -447,7 +494,19 @@
       "gaps": []
     },
     {
+      "resourceType": "AWS::EC2::VPCEndpoint",
+      "bucket": "no-arn-attr",
+      "arnAttributes": [],
+      "gaps": []
+    },
+    {
       "resourceType": "AWS::EC2::VPCGatewayAttachment",
+      "bucket": "no-arn-attr",
+      "arnAttributes": [],
+      "gaps": []
+    },
+    {
+      "resourceType": "AWS::EC2::VPNGatewayRoutePropagation",
       "bucket": "no-arn-attr",
       "arnAttributes": [],
       "gaps": []
@@ -548,6 +607,12 @@
       "gaps": []
     },
     {
+      "resourceType": "AWS::ElasticLoadBalancingV2::ListenerCertificate",
+      "bucket": "no-arn-attr",
+      "arnAttributes": [],
+      "gaps": []
+    },
+    {
       "resourceType": "AWS::ElasticLoadBalancingV2::LoadBalancer",
       "bucket": "covered",
       "arnAttributes": [
@@ -588,6 +653,17 @@
       "gaps": []
     },
     {
+      "resourceType": "AWS::Events::Archive",
+      "bucket": "covered",
+      "arnAttributes": [
+        {
+          "name": "Arn",
+          "status": "cached"
+        }
+      ],
+      "gaps": []
+    },
+    {
       "resourceType": "AWS::Events::EventBus",
       "bucket": "covered",
       "arnAttributes": [
@@ -611,8 +687,28 @@
     },
     {
       "resourceType": "AWS::FSx::FileSystem",
-      "bucket": "no-arn-attr",
-      "arnAttributes": [],
+      "bucket": "covered",
+      "arnAttributes": [
+        {
+          "name": "ResourceARN",
+          "status": "cached"
+        }
+      ],
+      "gaps": []
+    },
+    {
+      "resourceType": "AWS::GameLift::GameServerGroup",
+      "bucket": "covered",
+      "arnAttributes": [
+        {
+          "name": "AutoScalingGroupArn",
+          "status": "cached"
+        },
+        {
+          "name": "GameServerGroupArn",
+          "status": "cached"
+        }
+      ],
       "gaps": []
     },
     {
@@ -749,8 +845,13 @@
     },
     {
       "resourceType": "AWS::Kinesis::StreamConsumer",
-      "bucket": "no-arn-attr",
-      "arnAttributes": [],
+      "bucket": "covered",
+      "arnAttributes": [
+        {
+          "name": "ConsumerARN",
+          "status": "cached"
+        }
+      ],
       "gaps": []
     },
     {
@@ -898,6 +999,50 @@
       "gaps": []
     },
     {
+      "resourceType": "AWS::Lightsail::Alarm",
+      "bucket": "covered",
+      "arnAttributes": [
+        {
+          "name": "AlarmArn",
+          "status": "cached"
+        }
+      ],
+      "gaps": []
+    },
+    {
+      "resourceType": "AWS::Logs::Delivery",
+      "bucket": "covered",
+      "arnAttributes": [
+        {
+          "name": "Arn",
+          "status": "cached"
+        }
+      ],
+      "gaps": []
+    },
+    {
+      "resourceType": "AWS::Logs::DeliveryDestination",
+      "bucket": "covered",
+      "arnAttributes": [
+        {
+          "name": "Arn",
+          "status": "cached"
+        }
+      ],
+      "gaps": []
+    },
+    {
+      "resourceType": "AWS::Logs::DeliverySource",
+      "bucket": "covered",
+      "arnAttributes": [
+        {
+          "name": "Arn",
+          "status": "cached"
+        }
+      ],
+      "gaps": []
+    },
+    {
       "resourceType": "AWS::Logs::LogGroup",
       "bucket": "covered",
       "arnAttributes": [
@@ -1016,11 +1161,21 @@
       "gaps": []
     },
     {
+      "resourceType": "AWS::Route53::RecordSetGroup",
+      "bucket": "no-arn-attr",
+      "arnAttributes": [],
+      "gaps": []
+    },
+    {
       "resourceType": "AWS::S3::Bucket",
       "bucket": "covered",
       "arnAttributes": [
         {
           "name": "Arn",
+          "status": "cached"
+        },
+        {
+          "name": "WebsiteURL",
           "status": "cached"
         }
       ],
@@ -1051,14 +1206,24 @@
     },
     {
       "resourceType": "AWS::S3Tables::Table",
-      "bucket": "no-arn-attr",
-      "arnAttributes": [],
+      "bucket": "covered",
+      "arnAttributes": [
+        {
+          "name": "TableARN",
+          "status": "cached"
+        }
+      ],
       "gaps": []
     },
     {
       "resourceType": "AWS::S3Tables::TableBucket",
-      "bucket": "no-arn-attr",
-      "arnAttributes": [],
+      "bucket": "covered",
+      "arnAttributes": [
+        {
+          "name": "TableBucketARN",
+          "status": "cached"
+        }
+      ],
       "gaps": []
     },
     {

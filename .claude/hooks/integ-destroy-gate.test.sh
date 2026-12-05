@@ -778,6 +778,12 @@ stage_filter_change "src/deployment/retryable-errors/transient.ts" "const RETRYA
 run_case "diff filter: retryable-errors/*.ts is delete-touching (#4452)" 2 stale "$filter_repo" \
   "$(printf '{"cwd":"%s","tool_input":{"command":"gh pr merge 42 --squash"}}' "$filter_repo")"
 
+# inline-policy-claims.ts split into inline-policy-claims/ (#5835): the moved
+# claim predicate must not leave the strict bucket.
+stage_filter_change "src/deployment/inline-policy-claims/claimed.ts" "const POLICY_FIELD = 'Roles';"
+run_case "diff filter: inline-policy-claims/*.ts is delete-touching (#5835)" 2 stale "$filter_repo" \
+  "$(printf '{"cwd":"%s","tool_input":{"command":"gh pr merge 42 --squash"}}' "$filter_repo")"
+
 # Its split modules (#4426) are strict too: a helper moved out of the host
 # must not leave the gate's strict bucket.
 stage_filter_change "src/deployment/rollback-executor/plan.ts" "const REPLAY_LIMIT = 3;"
@@ -799,6 +805,15 @@ run_case "diff filter: rollback-executor/*.ts is delete-touching (#4426)" 2 stal
 stage_filter_change "src/provisioning/provider-registry.ts" \
   "const STICKY_CC_MIGRATION_EXEMPT = new Set(['AWS::Scheduler::Schedule']);"
 run_case "diff filter: provider-registry.ts is delete-touching (#2720)" 2 stale "$filter_repo" \
+  "$(printf '{"cwd":"%s","tool_input":{"command":"gh pr merge 42 --squash"}}' "$filter_repo")"
+
+# The routing body itself (`getProviderFor`) moved into
+# `provider-registry/routing.ts` (go-to-k/cdkd#5835), so the companion
+# directory carries the same STRICT weight as the entry: a routing edit there
+# has the same delete-free vocabulary as the case above.
+stage_filter_change "src/provisioning/provider-registry/routing.ts" \
+  "const returningToSdk = false;"
+run_case "diff filter: provider-registry/*.ts is delete-touching (#5835)" 2 stale "$filter_repo" \
   "$(printf '{"cwd":"%s","tool_input":{"command":"gh pr merge 42 --squash"}}' "$filter_repo")"
 
 # Near-miss control for the #2720 entry: the pattern is anchored at BOTH ends,
@@ -957,9 +972,24 @@ stage_filter_hunk "src/cli/commands/destroy.ts" \
 run_case "hunk filter: destroy.ts delete symbol arms the gate" 2 stale "$filter_repo" \
   "$(printf '{"cwd":"%s","tool_input":{"command":"gh pr merge 42 --squash"}}' "$filter_repo")"
 
+# `cdkd destroy`'s handler lives in `destroy/` (#5835); the `destroy/.*\.ts`
+# arm keeps it in scope. A real path, for the reason the deploy-engine/ case
+# below gives.
+stage_filter_hunk "src/cli/commands/destroy/command.ts" \
+  "  await runner.deleteStack({ stackName, force });"
+run_case "hunk filter: destroy/ module delete symbol arms the gate" 2 stale "$filter_repo" \
+  "$(printf '{"cwd":"%s","tool_input":{"command":"gh pr merge 42 --squash"}}' "$filter_repo")"
+
 stage_filter_hunk "src/cli/commands/destroy-runner.ts" \
   "  const order = plan.deleteOrder();"
 run_case "hunk filter: destroy-runner.ts delete symbol arms the gate" 2 stale "$filter_repo" \
+  "$(printf '{"cwd":"%s","tool_input":{"command":"gh pr merge 42 --squash"}}' "$filter_repo")"
+
+# `destroyStackInRegion`'s body lives in `destroy-runner/` (#5835); the
+# `destroy-runner/.*\.ts` arm keeps it in scope.
+stage_filter_hunk "src/cli/commands/destroy-runner/delete-resource.ts" \
+  "  const order = plan.deleteOrder();"
+run_case "hunk filter: destroy-runner/ module delete symbol arms the gate" 2 stale "$filter_repo" \
   "$(printf '{"cwd":"%s","tool_input":{"command":"gh pr merge 42 --squash"}}' "$filter_repo")"
 
 stage_filter_hunk "src/deployment/deploy-engine.ts" \
@@ -978,6 +1008,14 @@ run_case "hunk filter: deploy-engine/ module delete symbol arms the gate" 2 stal
 stage_filter_hunk "src/provisioning/cloud-control-provider.ts" \
   "  private async deleteRemnant(id: string) { return this.cc.send(cmd); }"
 run_case "hunk filter: cloud-control-provider.ts delete symbol arms the gate" 2 stale "$filter_repo" \
+  "$(printf '{"cwd":"%s","tool_input":{"command":"gh pr merge 42 --squash"}}' "$filter_repo")"
+
+# The CC provider's method bodies live in `cloud-control/` (#5835); the
+# `cloud-control/.*\.ts` arm keeps them in scope. A real path, for the reason
+# the deploy-engine/ case above gives.
+stage_filter_hunk "src/provisioning/cloud-control/delete.ts" \
+  "  await this.deleteThroughCloudControl(logicalId, physicalId, resourceType);"
+run_case "hunk filter: cloud-control/ module delete symbol arms the gate" 2 stale "$filter_repo" \
   "$(printf '{"cwd":"%s","tool_input":{"command":"gh pr merge 42 --squash"}}' "$filter_repo")"
 
 # NOT a comment line: `comment_line_pattern` strips `//` lines before the symbol

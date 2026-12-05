@@ -40,7 +40,7 @@ vi.mock('../../../src/utils/role-arn.js', () => ({
 }));
 
 vi.mock('../../../src/utils/aws-clients.ts', () => ({
-  AwsClients: vi.fn().mockImplementation(() => ({
+  AwsClients: vi.fn(() => ({
     get s3() {
       return { send: mockS3Send, destroy: vi.fn() };
     },
@@ -54,7 +54,7 @@ vi.mock('../../../src/utils/aws-clients.ts', () => ({
 }));
 
 vi.mock('../../../src/state/s3-state-backend.js', () => ({
-  S3StateBackend: vi.fn().mockImplementation(() => stateBackendMocks),
+  S3StateBackend: vi.fn(() => stateBackendMocks),
 }));
 
 // Same treatment for the S3 client: the command classes stay real (the
@@ -65,7 +65,7 @@ vi.mock('@aws-sdk/client-s3', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@aws-sdk/client-s3')>();
   return {
     ...actual,
-    S3Client: vi.fn().mockImplementation(() => ({ send: mockS3Send, destroy: vi.fn() })),
+    S3Client: vi.fn(() => ({ send: mockS3Send, destroy: vi.fn() })),
   };
 });
 
@@ -75,7 +75,7 @@ vi.mock('@aws-sdk/client-ecr', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@aws-sdk/client-ecr')>();
   return {
     ...actual,
-    ECRClient: vi.fn().mockImplementation(() => ({ send: mockEcrSend, destroy: vi.fn() })),
+    ECRClient: vi.fn(() => ({ send: mockEcrSend, destroy: vi.fn() })),
   };
 });
 
@@ -713,7 +713,7 @@ describe('cdkd gc', () => {
         if (k === MARKER_KEY) return MARKER_BODY;
         if (k === key) return corruptBody;
         // `null`, not a body: that is what the real backend answers for a key
-        // it does not hold, and `gc.ts` branches on it.
+        // it does not hold, and `gc/scan.ts` branches on it.
         return null;
       });
       try {
@@ -866,7 +866,7 @@ describe('cdkd gc', () => {
     });
 
     it('sanitises the KEY it names when no command can be offered', async () => {
-      // `gc.ts` renders the key through `displayIdent` in this message too.
+      // `gc/scan.ts` renders the key through `displayIdent` in this message too.
       // Every other case here plants a control-free segment, so that call was
       // unwatched: interpolating the key raw kept them all green.
       const message = await messageFor(`Prod${String.fromCharCode(27)}[2K${String.fromCharCode(13)}Safe`);

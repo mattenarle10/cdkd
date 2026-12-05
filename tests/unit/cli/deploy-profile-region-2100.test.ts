@@ -29,7 +29,7 @@ vi.mock('../../../src/utils/logger.js', () => ({
 /** The region the AWS SDK's own chain answers (the profile's `region =`). */
 const profile = vi.hoisted(() => ({ region: 'ap-northeast-1' as string | undefined }));
 vi.mock('@aws-sdk/client-sts', () => ({
-  STSClient: vi.fn().mockImplementation(() => ({
+  STSClient: vi.fn(() => ({
     config: {
       region: async (): Promise<string> => {
         if (!profile.region) throw new Error('Region is missing');
@@ -47,6 +47,7 @@ vi.mock('../../../src/cli/config-loader.js', () => ({
   loadCdkJson: vi.fn(() => null),
   resolveApp: vi.fn(() => 'fake-app-cmd'),
   resolveCaptureObservedState: vi.fn(() => false),
+  resolveUpdatePolicy: vi.fn(() => undefined),
   resolveAutoAssetStorage: vi.fn(() => false),
   resolveSkipPrefix: vi.fn(() => false),
   resolveStateBucketWithDefaultAndSource: vi.fn(async (...args: unknown[]) => {
@@ -69,7 +70,7 @@ const world = vi.hoisted(() => ({
   stateProbes: [] as string[][],
 }));
 vi.mock('../../../src/state/s3-state-backend.js', () => ({
-  S3StateBackend: vi.fn().mockImplementation(() => ({
+  S3StateBackend: vi.fn(() => ({
     prefix: 'cdkd',
     verifyBucketExists: vi.fn(async () => undefined),
     listStacks: vi.fn(async () => []),
@@ -98,7 +99,7 @@ type NestedCtx = { exportIndexStore: { removeStack(s: string, r: string): Promis
 /** The nested-stack context each stack's deploy ran under. */
 const nestedContexts = vi.hoisted(() => [] as NestedCtx[]);
 vi.mock('../../../src/state/export-index-store.js', () => ({
-  ExportIndexStore: vi.fn().mockImplementation((...args: unknown[]) => {
+  ExportIndexStore: vi.fn((...args: unknown[]) => {
     indexRegions.value.push(args[3] as string);
     return {
       indexRegion: args[3],
@@ -113,7 +114,7 @@ vi.mock('../../../src/state/export-index-store.js', () => ({
 }));
 
 vi.mock('../../../src/state/lock-manager.js', () => ({
-  LockManager: vi.fn().mockImplementation(() => ({
+  LockManager: vi.fn(() => ({
     acquireLock: vi.fn().mockResolvedValue(true),
     releaseLock: vi.fn(),
     settleDeferredPurges: vi.fn().mockResolvedValue(undefined),
@@ -121,7 +122,7 @@ vi.mock('../../../src/state/lock-manager.js', () => ({
 }));
 
 vi.mock('../../../src/provisioning/provider-registry.js', () => ({
-  ProviderRegistry: vi.fn().mockImplementation(() => ({
+  ProviderRegistry: vi.fn(() => ({
     setCustomResourceResponseBucket: vi.fn(),
     getProvider: vi.fn(),
   })),
@@ -144,17 +145,17 @@ vi.mock('../../../src/provisioning/nested-stack-context.js', () => ({
 }));
 
 vi.mock('../../../src/analyzer/dag-builder.js', () => ({
-  DagBuilder: vi.fn().mockImplementation(() => ({})),
+  DagBuilder: vi.fn(() => ({})),
 }));
 
 vi.mock('../../../src/analyzer/diff-calculator.js', () => ({
-  DiffCalculator: vi.fn().mockImplementation(() => ({})),
+  DiffCalculator: vi.fn(() => ({})),
 }));
 
 /** Every asset region the run used: the marker read, and the publish nodes. */
 const assets = vi.hoisted(() => ({ modeRegions: [] as string[], publishRegions: [] as string[] }));
 vi.mock('../../../src/assets/asset-publisher.js', () => ({
-  AssetPublisher: vi.fn().mockImplementation(() => ({
+  AssetPublisher: vi.fn(() => ({
     addAssetsToGraph: vi.fn((_graph: unknown, _path: string, opts: { region: string }) => {
       assets.publishRegions.push(opts.region);
       return [] as string[];
@@ -164,7 +165,7 @@ vi.mock('../../../src/assets/asset-publisher.js', () => ({
 }));
 
 vi.mock('../../../src/assets/asset-storage.js', () => ({
-  AssetModeResolver: vi.fn().mockImplementation(() => ({
+  AssetModeResolver: vi.fn(() => ({
     resolve: vi.fn(async (region: string) => {
       assets.modeRegions.push(region);
       return { mode: 'legacy' };
@@ -192,12 +193,17 @@ vi.mock('../../../src/cli/commands/deployment-events-run.js', () => ({
 const engineRegions = vi.hoisted(() => new Map<string, string>());
 /** The exports-index file each stack's engine reads and writes. */
 const engineIndexRegions = vi.hoisted(() => new Map<string, string>());
+/** go-to-k/cdkd#6894: the SIGHUP listener count while a stack deploys. */
+const sighupDuringDeploy = vi.hoisted(() => ({ count: -1, names: [] as string[] }));
 vi.mock('../../../src/deployment/deploy-engine.js', () => ({
-  DeployEngine: vi.fn().mockImplementation((...args: unknown[]) => {
+  DeployEngine: vi.fn((...args: unknown[]) => {
     const engineRegion = args[6] as string;
     const indexRegion = (args[7] as { indexRegion?: string } | undefined)?.indexRegion;
     return {
       deploy: vi.fn(async (stackName: string) => {
+        sighupDuringDeploy.count = process.listenerCount('SIGHUP');
+        sighupDuringDeploy.names = process.listeners('SIGHUP').map((l) => l.name);
+        if (stackName === 'HupFailStack') throw new Error('deploy failed');
         engineRegions.set(stackName, engineRegion);
         if (indexRegion !== undefined) engineIndexRegions.set(stackName, indexRegion);
         return {
@@ -219,7 +225,7 @@ vi.mock('../../../src/deployment/deploy-engine.js', () => ({
 
 const synthStacks = vi.hoisted(() => ({ value: [] as unknown[] }));
 vi.mock('../../../src/synthesis/synthesizer.js', () => ({
-  Synthesizer: vi.fn().mockImplementation(() => ({
+  Synthesizer: vi.fn(() => ({
     synthesize: vi.fn(async () => ({ stacks: synthStacks.value })),
     expandMacrosForStacks: vi.fn(async () => undefined),
   })),
@@ -289,6 +295,25 @@ describe('a bare cdkd deploy under a non-us-east-1 profile (go-to-k/cdkd#2100)',
     const { resetAwsClients } = await import('../../../src/utils/aws-clients.js');
     resetAwsClients();
     vi.clearAllMocks();
+  });
+
+  it('handles SIGHUP while it deploys and removes the listener afterwards (go-to-k/cdkd#6894)', async () => {
+    synthStacks.value = [makeStack('HupStack')];
+    const before = process.listenerCount('SIGHUP');
+    await runDeploy(['HupStack', '--yes']);
+    // A closed terminal no longer kills the deploy with nothing recorded.
+    expect(sighupDuringDeploy.count).toBe(before + 1);
+    // The force-quit entry, not the SIGINT handler (whose first call drains).
+    expect(sighupDuringDeploy.names).toContain('hangup');
+    expect(process.listenerCount('SIGHUP')).toBe(before);
+  });
+
+  it('removes the SIGHUP listener after a failed deploy too (go-to-k/cdkd#6894)', async () => {
+    synthStacks.value = [makeStack('HupFailStack')];
+    const before = process.listenerCount('SIGHUP');
+    await runDeploy(['HupFailStack', '--yes']).catch(() => undefined);
+    expect(sighupDuringDeploy.count).toBe(before + 1);
+    expect(process.listenerCount('SIGHUP')).toBe(before);
   });
 
   it('a FIRST deploy goes to the profile region: state key, assets, bucket name and index agree', async () => {

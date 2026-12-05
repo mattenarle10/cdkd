@@ -1,3 +1,4 @@
+import { holdsMaskLeaf } from './secret-redaction/recorded-secrecy.js';
 /**
  * Plan-time refusal for a resource `Type` change that involves a NESTED STACK
  * row (issue [#2668](https://github.com/go-to-k/cdkd/issues/2668)).
@@ -38,9 +39,11 @@
 
 import type { ResourceChange, ResourceState } from '../types/state.js';
 import { isCustomResource } from '../provisioning/provider-registry.js';
-import { carriesSecretMask } from './secret-redaction.js';
+import { displayPhysicalId } from '../provisioning/secret-physical-id.js';
 import { segmentAfterAnchor } from '../provisioning/composite-id.js';
 import { parseLambdaFunctionAddress } from '../utils/lambda-function-name.js';
+import { ingressRuleSourceKey, recordedSgRuleId } from '../provisioning/sg-rule-identity.js';
+import { isUsableIdentityValue } from './recorded-identity-attributes.js';
 
 /**
  * Do two records of ONE type that carry the SAME physical id nonetheless name
@@ -48,8 +51,13 @@ import { parseLambdaFunctionAddress } from '../utils/lambda-function-name.js';
  *
  * For almost every type an id is self-describing, so no — and this answers
  * `false`, leaving every caller's id-equality reading byte-for-byte as it was.
- * Two types are exceptions. `AWS::Lambda::Permission` (go-to-k/cdkd#5137):
- * see {@link permissionsOnDifferentFunctions}. And `AWS::Glue::Table`: its id `<databaseName>|<tableName>` is
+ * Five types are exceptions. `AWS::Lambda::Permission` (go-to-k/cdkd#5137):
+ * see {@link permissionsOnDifferentFunctions}. `AWS::EC2::SecurityGroupIngress`
+ * (go-to-k/cdkd#7071): see {@link ingressRulesFromDifferentSources}. The two
+ * API Gateway stage types (go-to-k/cdkd#7072): see {@link stagesOnDifferentApis}.
+ * `AWS::Scheduler::Schedule` (go-to-k/cdkd#7233): see {@link schedulesInDifferentGroups}.
+ * Every registered SDK type is classified in `tests/unit/deployment/equal-id-population.test.ts`,
+ * which fails on a new type until someone decides whether it belongs here. And `AWS::Glue::Table`: its id `<databaseName>|<tableName>` is
  * placed by the recorded `DatabaseName`, and since both names may contain `|`,
  * table `db|orders` in database `my` and table `orders` in database `my|db`
  * share the id `my|db|orders`. A replacement that changes both names can
@@ -71,6 +79,20 @@ import { parseLambdaFunctionAddress } from '../utils/lambda-function-name.js';
  * name-idempotent refusals, whereas a wrong `true` would let the engine delete
  * "the old resource" by an id that is in fact the one it just created.
  */
+/**
+ * go-to-k/cdkd#7072: the types {@link equalIdNamesDifferentResources} decides,
+ * fenced against the reviewed classification of every registered SDK type in
+ * `tests/unit/deployment/equal-id-population.test.ts`.
+ */
+export const EQUAL_ID_HOOK_TYPES: ReadonlySet<string> = new Set([
+  'AWS::Glue::Table',
+  'AWS::Lambda::Permission',
+  'AWS::EC2::SecurityGroupIngress',
+  'AWS::ApiGateway::Stage',
+  'AWS::ApiGatewayV2::Stage',
+  'AWS::Scheduler::Schedule',
+]);
+
 export function equalIdNamesDifferentResources(input: {
   resourceType: string;
   /** The id both records carry (the call sites act only where the two are equal). */
@@ -78,14 +100,25 @@ export function equalIdNamesDifferentResources(input: {
   oldProperties: Record<string, unknown> | undefined;
   newProperties: Record<string, unknown> | undefined;
 }): boolean {
+  if (!EQUAL_ID_HOOK_TYPES.has(input.resourceType)) return false;
   if (input.resourceType === 'AWS::Lambda::Permission') {
     return permissionsOnDifferentFunctions(input.oldProperties, input.newProperties);
+  }
+  if (input.resourceType === 'AWS::EC2::SecurityGroupIngress') {
+    return ingressRulesFromDifferentSources(input.oldProperties, input.newProperties);
+  }
+  if (input.resourceType === 'AWS::Scheduler::Schedule') {
+    return schedulesInDifferentGroups(input.oldProperties, input.newProperties);
+  }
+  const parentKey = STAGE_PARENT_KEYS[input.resourceType];
+  if (parentKey !== undefined) {
+    return stagesOnDifferentApis(input.oldProperties, input.newProperties, parentKey);
   }
   if (input.resourceType !== 'AWS::Glue::Table' || input.physicalId === undefined) return false;
   const oldDb = input.oldProperties?.['DatabaseName'];
   const newDb = input.newProperties?.['DatabaseName'];
   if (typeof oldDb !== 'string' || typeof newDb !== 'string') return false;
-  if (carriesSecretMask(oldDb) || carriesSecretMask(newDb)) return false;
+  if (holdsMaskLeaf(oldDb) || holdsMaskLeaf(newDb)) return false;
   if (
     segmentAfterAnchor(input.physicalId, oldDb) === undefined ||
     segmentAfterAnchor(input.physicalId, newDb) === undefined
@@ -113,10 +146,106 @@ function permissionsOnDifferentFunctions(
   const oldFn = oldProperties?.['FunctionName'];
   const newFn = newProperties?.['FunctionName'];
   if (typeof oldFn !== 'string' || typeof newFn !== 'string') return false;
-  if (carriesSecretMask(oldFn) || carriesSecretMask(newFn)) return false;
+  if (holdsMaskLeaf(oldFn) || holdsMaskLeaf(newFn)) return false;
   const oldName = parseLambdaFunctionAddress(oldFn)?.name;
   const newName = parseLambdaFunctionAddress(newFn)?.name;
   return oldName !== undefined && newName !== undefined && oldName !== newName;
+}
+
+/**
+ * go-to-k/cdkd#7071: a standalone ingress rule's id is
+ * `<GroupId>|<IpProtocol>|<FromPort>|<ToPort>`, with no source, so a
+ * replacement changing only the source (`CidrIp`, `SourceSecurityGroupId`, all
+ * create-only) creates a NEW rule under the old id. EC2 keeps one rule per
+ * group, protocol, ports and source, so two readable sources that differ are
+ * two rules. A mask, an intrinsic, a group named by `SourceSecurityGroupName`
+ * or an absent bag answers `false`, the safe direction.
+ */
+function ingressRulesFromDifferentSources(
+  oldProperties: Record<string, unknown> | undefined,
+  newProperties: Record<string, unknown> | undefined
+): boolean {
+  const oldSource = ingressRuleSourceKey(oldProperties);
+  const newSource = ingressRuleSourceKey(newProperties);
+  // A mask anywhere in a value, or a secret reference, is no source.
+  if (!isUsableIdentityValue(oldSource) || !isUsableIdentityValue(newSource)) return false;
+  return oldSource !== newSource;
+}
+
+/**
+ * go-to-k/cdkd#7072: a stage's id is its bare stage name, scoped by an API the
+ * id does not carry, so a stage moved to a replaced API (`$default` on a new
+ * HTTP API, `prod` on a new REST API) is a NEW stage under the old id.
+ */
+const STAGE_PARENT_KEYS: Readonly<Record<string, string>> = {
+  'AWS::ApiGateway::Stage': 'RestApiId',
+  'AWS::ApiGatewayV2::Stage': 'ApiId',
+};
+
+/**
+ * Two stages are proven different only by two readable API ids that differ
+ * (AWS mints them, case-sensitive). A mask, a secret reference, an intrinsic
+ * or an absent bag answers `false`, the safe direction.
+ */
+function stagesOnDifferentApis(
+  oldProperties: Record<string, unknown> | undefined,
+  newProperties: Record<string, unknown> | undefined,
+  parentKey: string
+): boolean {
+  const oldApi = oldProperties?.[parentKey];
+  const newApi = newProperties?.[parentKey];
+  if (!isUsableIdentityValue(oldApi) || !isUsableIdentityValue(newApi)) return false;
+  return oldApi !== newApi;
+}
+
+/**
+ * go-to-k/cdkd#7233: a schedule's id is its bare `Name`, which AWS scopes to
+ * the schedule group, so a schedule moved to another group (a replaced
+ * `AWS::Scheduler::ScheduleGroup`) is a NEW schedule under the old id. The
+ * deploy moves it delete-first, but a rollback reverses that create-first when
+ * the old group is another op's replaced resource (`markDeleteFirstBlocked`),
+ * and the re-create in the old group then returns the old id: reading that as
+ * "the create returned the live new schedule" kept the new schedule's record
+ * (its new group) while AWS held the old one, so the next deploy planned no
+ * change for the schedule and its cleanup deleted the old group, and the
+ * schedule with it.
+ *
+ * Absent `GroupName` is the `default` group. Two groups are proven different
+ * by two readable names that differ; group names are case-sensitive (measured:
+ * `GetScheduleGroup` does not find `a-Ab` as `a-ab`). A mask, a secret
+ * reference, an intrinsic or an absent bag answers `false`, the safe direction.
+ */
+function schedulesInDifferentGroups(
+  oldProperties: Record<string, unknown> | undefined,
+  newProperties: Record<string, unknown> | undefined
+): boolean {
+  if (oldProperties === undefined || newProperties === undefined) return false;
+  const group = (props: Record<string, unknown>): unknown =>
+    props['GroupName'] === undefined ? 'default' : props['GroupName'];
+  const oldGroup = group(oldProperties);
+  const newGroup = group(newProperties);
+  if (!isUsableIdentityValue(oldGroup) || !isUsableIdentityValue(newGroup)) return false;
+  return oldGroup !== newGroup;
+}
+
+/**
+ * go-to-k/cdkd#7084: do two records of one type under the same physical id
+ * carry DIFFERENT AWS-minted ids, which proves two resources whatever their
+ * properties say? A standalone ingress rule records its `sgr-` rule id at
+ * create; two different ones are two rules even when the source is a
+ * redaction mask or a secret reference the property compare cannot read. Any
+ * record without one (written before cdkd recorded it) answers `false`, the
+ * property-based reading.
+ */
+export function recordedIdsNameDifferentResources(
+  resourceType: string,
+  oldAttributes: Readonly<Record<string, unknown>> | undefined,
+  newAttributes: Readonly<Record<string, unknown>> | undefined
+): boolean {
+  if (resourceType !== 'AWS::EC2::SecurityGroupIngress') return false;
+  const oldId = recordedSgRuleId(oldAttributes);
+  const newId = recordedSgRuleId(newAttributes);
+  return oldId !== undefined && newId !== undefined && oldId !== newId;
 }
 
 /**
@@ -273,14 +402,15 @@ export function renderNestedStackTypeChangeRefusal(
   stackName: string
 ): string {
   const rows = typeChanges.map((tc) => {
+    const shownId = displayPhysicalId(tc.currentType, tc.physicalId);
     const head =
       `  - ${tc.logicalId}: Type changes from ${tc.currentType} to ${tc.desiredType} ` +
-      `(the existing ${tc.currentType} is ${tc.physicalId}).`;
+      `(the existing ${tc.currentType} is ${shownId}).`;
     const damage =
       tc.direction === 'into-nested-stack'
         ? `    Replacing a single resource BY a nested stack is not supported: the create half ` +
           `of the replacement would deploy a whole child stack "${stackName}~${tc.logicalId}" ` +
-          `as one row, while ${tc.physicalId} is still recorded under this logical id.`
+          `as one row, while ${shownId} is still recorded under this logical id.`
         : `    Replacing a nested stack BY a single resource is not supported: a replacement ` +
           `deletes its old half as a best-effort cleanup step whose failure is only a warning, ` +
           `so the child stack "${stackName}~${tc.logicalId}" and every resource it owns could ` +

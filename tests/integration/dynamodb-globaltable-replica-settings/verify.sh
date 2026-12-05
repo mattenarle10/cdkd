@@ -122,6 +122,7 @@ assert_gone() { # usage: assert_gone "<leak description>" aws <service> <read-ve
 # ---------------------------------------------------------------------------
 
 cd "$(dirname "$0")"
+. ../revert-identity.sh
 
 # Per-run STACK name (so the state key, table and key aliases are per run
 # too): a concurrent or earlier run of this fixture never shares a name with
@@ -261,6 +262,24 @@ replica_settings() {
     --output text)" || return 1
   printf '%s\t%s\t%s\t%s\t%s\n' "${pitr}" "${ci}" "${ks:-none}" \
     "$(policy_state "$1" "${arn}")" "$(policy_state "$1" "${sarn}")"
+}
+
+# go-to-k/cdkd#7132: ONE read right after a deploy. The deploy waits for a
+# Contributor Insights toggle and a Kinesis enable to land, as CloudFormation
+# does, so region $1's insights (gsi1's with $3) must read ENABLED and no
+# destination may still read ENABLING.
+assert_toggles_settled() { # usage: assert_toggles_settled <region> <phase label> [index]
+  local ci ks
+  ci="$(aws dynamodb describe-contributor-insights --table-name "${TABLE}" ${3:+--index-name "$3"} \
+    --region "$1" --query 'ContributorInsightsStatus' --output text)" || return 1
+  ks="$(aws dynamodb describe-kinesis-streaming-destination --table-name "${TABLE}" --region "$1" \
+    --query "join(',', KinesisDataStreamDestinations[?DestinationStatus=='ENABLING'].StreamArn)" \
+    --output text)" || return 1
+  if [ "${ci}" != "ENABLED" ] || [ -n "${ks}" ]; then
+    echo "FAIL (issue go-to-k/cdkd#7132): $2: right after the deploy, $1${3:+ index $3} Contributor Insights reads '${ci}' (expected ENABLED) and the destinations still ENABLING are '${ks}' (expected none)" >&2
+    exit 1
+  fi
+  echo "    OK (issue #7132): $1${3:+ index $3} insights ENABLED, no destination ENABLING right after the deploy"
 }
 
 # Poll until region $1's #5365 settings match the extended regex $2 (insights
@@ -714,6 +733,8 @@ echo "    ${REPLICA_KINESIS_ARN}"
 # --- Phase 1: deploy with every replica setting --------------------------
 echo "==> Phase 1: deploy (${REGION} + ${SECOND_REGION}): customer managed keys, STANDARD_INFREQUENT_ACCESS, replica protected"
 deploy "" "${LOG_DIR}/phase1.log"
+assert_toggles_settled "${REGION}" "Phase 1"
+assert_toggles_settled "${SECOND_REGION}" "Phase 1"
 wait_settled
 LOCAL_KEY_ARN="$(aws kms describe-key --key-id "${LOCAL_ALIAS}" --region "${REGION}" \
   --query 'KeyMetadata.Arn' --output text)"
@@ -794,8 +815,11 @@ fi
 #   (b) gsi1 already ACTIVE: the retry converges (nothing to send — gsi1 is
 #       what the template declares) and clears the name.
 set +e
+# --verbose: the converging branch's no-send check below reads the
+# provider's `Sending UpdateTable GlobalSecondaryIndexUpdates` line, which
+# is debug-level.
 CDKD_TEST_UPDATE="gsi" node "${LOCAL_DIST}" deploy "${STACK}" \
-  --state-bucket "${STATE_BUCKET}" --region "${REGION}" --yes >"${LOG_DIR}/phase1a-retry.log" 2>&1
+  --state-bucket "${STATE_BUCKET}" --region "${REGION}" --yes --verbose >"${LOG_DIR}/phase1a-retry.log" 2>&1
 P1A_RETRY_EXIT=$?
 set -e
 P1A_CONVERGED_BY_RETRY=false
@@ -930,6 +954,8 @@ echo "    the unsettled Replicas converged with no replica change (go-to-k/cdkd#
 # --- Phase 1b: per-index insights, stream tags, replication mode (#5489) ---
 echo "==> Phase 1b: add gsi1 with per-replica insights, stream tags, and a one-replica ModeTable"
 deploy "idx" "${LOG_DIR}/phase1b.log"
+assert_toggles_settled "${REGION}" "Phase 1b" gsi1
+assert_toggles_settled "${SECOND_REGION}" "Phase 1b" gsi1
 wait_settled
 # CDK renders the second region's replica first (stream-0) and the deploy
 # region's last (stream-1). A pre-fix binary sends neither the insights nor
@@ -1120,8 +1146,26 @@ if [ "${RECORDED}" != "10 policy true" ] || [ "${LIVE}" != "20 nopolicy false" ]
 fi
 echo "    OK: drift reports ${SECOND_REGION} '${RECORDED}' -> '${LIVE}'"
 # 3. --revert restores all three, and drift is clean again.
+# The GlobalTable's state logical id (an L2 gets an 8 hex suffix), for the
+# revert-identity snapshots that prove the revert kept the table in place
+# (go-to-k/cdkd#6639).
+gt_lid() { # usage: gt_lid <logical id prefix>; prints the GlobalTable's full logical id
+  aws s3 cp "s3://${STATE_BUCKET}/${STATE_KEY}" - --region "${REGION}" \
+    | jq -r --arg p "$1" '[.resources | to_entries[]
+        | select(.value.resourceType == "AWS::DynamoDB::GlobalTable" and (.key | test("^" + $p + "[0-9A-F]{8}$")))
+        | .key] | .[0] // empty'
+}
+GT_LID_2C="$(gt_lid ReplicaSettingsTable)"
+if [ -z "${GT_LID_2C}" ]; then
+  echo "FAIL: Phase 2c: no ReplicaSettingsTable GlobalTable record in state" >&2
+  exit 1
+fi
+revert_identity_snapshot "${LOG_DIR}/revert-ids-2c-before" "${STACK}" "${GT_LID_2C}" || exit 1
+REVERT_RC=0
 node "${LOCAL_DIST}" drift "${STACK}" --state-bucket "${STATE_BUCKET}" --region "${REGION}" \
-  --revert --yes 2>&1 | tee "${LOG_DIR}/phase2c-revert.log"
+  --revert --yes 2>&1 | tee "${LOG_DIR}/phase2c-revert.log" || REVERT_RC=$?
+revert_identity_verify "${LOG_DIR}/revert-ids-2c-before" "${LOG_DIR}/revert-ids-2c-after" 1 "${LOG_DIR}/phase2c-revert.log" || exit 1
+[ "${REVERT_RC}" -eq 0 ] || { echo "FAIL: Phase 2c: drift --revert exited ${REVERT_RC}, expected 0" >&2; exit 1; }
 wait_settled
 await_settings "${SECOND_REGION}" "	True$" "Phase 2c: drift --revert did not protect the replica again (issue #5381)"
 await_replica "${SECOND_REGION}" "^ENABLED	10	ENABLED	${REPLICA_KINESIS_ARN}	present	present$" \
@@ -1234,8 +1278,17 @@ if ! grep -qE '^ +\+ SSESpecification: \{"SSEEnabled":true,"SSEType":"KMS"\}' "$
   exit 1
 fi
 echo "    OK: drift reports the move off the AWS owned key"
+GT_LID_5B="$(gt_lid SseRevertTable)"
+if [ -z "${GT_LID_5B}" ]; then
+  echo "FAIL: ${PHASE5B}: no SseRevertTable GlobalTable record in state" >&2
+  exit 1
+fi
+revert_identity_snapshot "${LOG_DIR}/revert-ids-5b-before" "${STACK}" "${GT_LID_5B}" || exit 1
+REVERT_RC=0
 node "${LOCAL_DIST}" drift "${STACK}" --state-bucket "${STATE_BUCKET}" --region "${REGION}" \
-  --revert --yes 2>&1 | tee "${LOG_DIR}/phase5b-revert.log"
+  --revert --yes 2>&1 | tee "${LOG_DIR}/phase5b-revert.log" || REVERT_RC=$?
+revert_identity_verify "${LOG_DIR}/revert-ids-5b-before" "${LOG_DIR}/revert-ids-5b-after" 1 "${LOG_DIR}/phase5b-revert.log" || exit 1
+[ "${REVERT_RC}" -eq 0 ] || { echo "FAIL: Phase 5b: drift --revert exited ${REVERT_RC}, expected 0" >&2; exit 1; }
 wait_settled
 # An AWS owned key reads back as no SSEDescription (None), as in Phase 5.
 await_settings "${REGION}" "^None	None	None	None	False$" \

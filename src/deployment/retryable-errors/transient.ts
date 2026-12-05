@@ -9,6 +9,7 @@ import {
 import {
   RETRYABLE_ERROR_MESSAGE_PATTERNS,
   IAM_PROPAGATION_ERROR_MESSAGE_PATTERNS,
+  RESOURCE_POLICY_PRINCIPAL_PATTERNS,
 } from './patterns.js';
 
 /**
@@ -194,9 +195,10 @@ export function isAmbiguousCcHandlerErrorCode(code: string | undefined): boolean
  *  - a Cloud Control handler code in {@link AMBIGUOUS_CC_HANDLER_ERROR_CODES}
  *    -- the handler may have made the resource before failing.
  *
- * The socket and `TimeoutError` arms reach no ENGINE replay today: no
- * classifier `withRetry` runs retries a socket error, so the error that armed
- * the latch is the one thrown. The AWS SDK does replay them inside one
+ * The socket and `TimeoutError` arms reach an ENGINE replay only for a create
+ * its provider declared idempotent (`isAmbiguousSocketError`, issue #7141):
+ * no default classifier retries a socket error, so elsewhere the error that
+ * armed the latch is the one thrown. The AWS SDK does replay them inside one
  * `send`, which `withoutServerErrorRetries` stamps (issue #4639).
  *
  * NOT ambiguous, because the service declared it did nothing: an SDK-level
@@ -259,6 +261,46 @@ export function isAmbiguousOutcomeError(error: unknown): boolean {
     }
   } catch {
     // Unreadable chain: not ambiguous, per the doc above.
+  }
+  return false;
+}
+
+/**
+ * The SOCKET arms of {@link isAmbiguousOutcomeError} alone (go-to-k/cdkd#7141):
+ * a link carrying a code in {@link AMBIGUOUS_SOCKET_ERROR_CODES} or the SDK's
+ * client-side `TimeoutError`, i.e. the request was sent and no answer was read.
+ * A throttle link ends the walk with `false`, as there.
+ *
+ * Read by `withRetry` only when its caller declared the wrapped call safe to
+ * replay (`replayAmbiguousSocketError`): an idempotent create, whose replay
+ * converges on what an attempt that landed already did. Not the 5xx arm (the
+ * default classifier retries that already) nor a Cloud Control handler code
+ * (a handler's create is no put).
+ *
+ * Never throws; an unreadable link reads as not a socket error.
+ */
+export function isAmbiguousSocketError(error: unknown): boolean {
+  try {
+    let current: unknown = error;
+    for (
+      let depth = 0;
+      depth < MAX_CAUSE_CHAIN_DEPTH && typeof current === 'object' && current !== null;
+      depth++
+    ) {
+      const link = current as {
+        name?: unknown;
+        code?: unknown;
+        $retryable?: { throttling?: unknown };
+        cause?: unknown;
+      };
+      if (typeof link.name === 'string' && THROTTLING_ERROR_NAMES.has(link.name)) return false;
+      if (link.$retryable?.throttling === true) return false;
+      if (typeof link.code === 'string' && AMBIGUOUS_SOCKET_ERROR_CODES.has(link.code)) return true;
+      if (link.name === 'TimeoutError') return true;
+      current = link.cause;
+    }
+  } catch {
+    // Unreadable chain: not a socket error, per the doc above.
   }
   return false;
 }
@@ -342,7 +384,7 @@ export interface RetryClassificationSignals {
  * stacked SDK errors -- but it is the same "must not contradict the
  * classifier" case one link further out, and is the thing to revisit if such a
  * chain is ever observed. A cdkd module deliberately importing no other module, this one
- * cannot ask `error instanceof CdkdError` directly: `error-handler.ts` imports
+ * cannot ask `error instanceof CdkdError` directly: `error-handler/deploy-errors.ts` imports
  * `markNonRetryable` from here, so the dependency only runs one way.
  */
 export function describeRetryClassificationSignals(error: unknown): RetryClassificationSignals {
@@ -449,6 +491,38 @@ export function formatRetryClassificationSignals(error: unknown): string {
 }
 
 /**
+ * Whether a Cloud Control handler failed its operation with
+ * `ErrorCode: Throttling` (go-to-k/cdkd#6830): the downstream service refused
+ * the handler's own calls for rate, and the handler's SDK retries ran out.
+ * The status text is the service's, so no message pattern covers every
+ * handler — Lightsail's `PutAlarm` says "The maximum API request rate has been
+ * exceeded", not "Rate exceeded" — and the code is read off the chain instead.
+ *
+ * Separate from {@link isThrottlingError}, whose name / HTTP-status signals are
+ * an API-level refusal the throttle-only callers retry: a handler throttle is
+ * also AMBIGUOUS ({@link AMBIGUOUS_CC_HANDLER_ERROR_CODES}), so a CREATE replay
+ * after it runs with `withRetry`'s replay-may-collide latch armed, behind
+ * `cleanupFailedCreateRemnant`.
+ */
+export function isCcHandlerThrottlingError(error: unknown): boolean {
+  try {
+    let current: unknown = error;
+    for (
+      let depth = 0;
+      depth < MAX_CAUSE_CHAIN_DEPTH && typeof current === 'object' && current !== null;
+      depth++
+    ) {
+      const link = current as { ccErrorCode?: unknown; cause?: unknown };
+      if (link.ccErrorCode === 'Throttling') return true;
+      current = link.cause;
+    }
+  } catch {
+    // Unreadable chain: not a handler throttle.
+  }
+  return false;
+}
+
+/**
  * Determine whether an AWS error should be retried.
  *
  * Checks (in order):
@@ -462,6 +536,8 @@ export function formatRetryClassificationSignals(error: unknown): string {
  *      `name` or retryable HTTP status (most AWS throttles are HTTP 400, not
  *      429, so the name check carries most of the weight). See
  *      {@link isThrottlingError}.
+ *   1b. A Cloud Control handler that reported `ErrorCode: Throttling` — see
+ *      {@link isCcHandlerThrottlingError}.
  *   2. Transient SERVER-side HTTP status (500 / 502 / 503 / 504) on the error
  *      or any wrapped cause — see {@link isTransientServerError}. Ahead of the
  *      message patterns because it is the only check that still works when the
@@ -474,6 +550,7 @@ export function isRetryableTransientError(error: unknown, message: string): bool
   // it must not reach the `not authorized to perform` propagation pattern below.
   if (isExplicitDenyError(message)) return false;
   if (isThrottlingError(error)) return true;
+  if (isCcHandlerThrottlingError(error)) return true;
   // Issue #2026: a transient SERVER error (HTTP 500 / 502 / 503 / 504). Placed
   // after the throttle check and before the message patterns because it is the
   // check that survives an EMPTY message -- the measured failure carried the
@@ -513,7 +590,7 @@ export function isRetryableTransientError(error: unknown, message: string): bool
  * {@link markRedactedCause} -- which is every wrapper on `main` outside
  * #2302's redacting sites. An earlier revision justified itself with a wider
  * claim, that every wrapper on `main` COPIES its cause's message; that claim is
- * false (`custom-resource-provider.ts`'s `describeWaiterFailure` already
+ * false (`custom-resource/lambda-waiter.ts`'s `describeWaiterFailure` already
  * withholds the raw waiter payload, and it is not the only wrapper that does),
  * and it does not need to be true. The opt-in stamp makes the no-op a property
  * of the mechanism rather than of a survey.
@@ -624,6 +701,16 @@ export function retryClassificationText(error: unknown): string {
 export function isIamPropagationError(message: string): boolean {
   if (isExplicitDenyError(message)) return false;
   return IAM_PROPAGATION_ERROR_MESSAGE_PATTERNS.some((p) => message.includes(p));
+}
+
+/**
+ * Whether a resource-policy write refused a principal IAM has not propagated
+ * yet ({@link RESOURCE_POLICY_PRINCIPAL_PATTERNS}, issue #7428). A provider
+ * that writes the policy after its main create call retries that call on this
+ * alone, so no other refusal waits out the retries.
+ */
+export function isResourcePolicyPrincipalError(message: string): boolean {
+  return RESOURCE_POLICY_PRINCIPAL_PATTERNS.some((p) => message.includes(p));
 }
 
 /**

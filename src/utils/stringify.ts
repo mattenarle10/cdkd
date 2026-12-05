@@ -1,3 +1,5 @@
+import { CREDENTIAL_GETATT_ATTRIBUTES } from './credential-attributes.generated.ts';
+
 /**
  * Attribute names whose VALUES must never reach a log line, even at debug
  * level. `Fn::GetAtt` resolution debug-logs the resolved value, and some
@@ -28,12 +30,82 @@ export function isSensitiveAttributeName(attributeName: string): boolean {
 }
 
 /**
- * Render an attribute value for a debug log line, redacting values whose
- * attribute name looks credential-bearing (see
- * {@link SENSITIVE_ATTRIBUTE_NAME}).
+ * Whether `attribute` of `resourceType` records a secret VALUE, per the
+ * service spec's `Fn::GetAtt` attributes as classified in
+ * `scripts/credential-attribute-classification.ts` (go-to-k/cdkd#7391): an
+ * AppSync `ApiKey`, an IVS `StreamKey`, an IAM `SecretAccessKey`, ... — most
+ * under a name {@link isSensitiveAttributeName} cannot see. A dotted
+ * `attribute` matches a credential path, an attribute nested under one, or a
+ * container holding one (its whole value is then treated as the credential):
+ * the rule for a reader of ONE `Fn::GetAtt` value. A walk over a record's
+ * leaves uses {@link isSecretValuedLeaf}, so a credential's siblings stay
+ * visible.
+ * The table is generated and closed: a custom resource's `Data` keys have no
+ * row, so readers keep the name rule for those.
  */
-export function stringifyAttributeForLog(attributeName: string, value: unknown): string {
-  if (isSensitiveAttributeName(attributeName)) {
+export function isSecretValuedAttribute(
+  resourceType: string | undefined,
+  attribute: string
+): boolean {
+  if (resourceType === undefined || !Object.hasOwn(CREDENTIAL_GETATT_ATTRIBUTES, resourceType)) {
+    return false;
+  }
+  return CREDENTIAL_GETATT_ATTRIBUTES[resourceType]!.some(
+    (path) =>
+      path === attribute || path.startsWith(`${attribute}.`) || attribute.startsWith(`${path}.`)
+  );
+}
+
+/**
+ * Whether ONE string leaf of a recorded attribute, named by its index-free
+ * dotted path, is a credential per the same table: the leaf IS a credential
+ * path or sits under one. Unlike {@link isSecretValuedAttribute} a container
+ * never matches, so a walk over a struct masks only its credential member,
+ * not its siblings (a verification record's `State` of `verified`, its DNS
+ * record name).
+ *
+ * `'exact'` when the leaf IS a credential path (the value is the secret, so
+ * a reader may match it from a few characters); `'under'` when it is a member
+ * of a credential map / json value or container (any member value, a Region
+ * or `true` included, so a reader holds it to the name-judged floor).
+ */
+export function isSecretValuedLeaf(
+  resourceType: string | undefined,
+  leafPath: string
+): 'exact' | 'under' | false {
+  if (resourceType === undefined || !Object.hasOwn(CREDENTIAL_GETATT_ATTRIBUTES, resourceType)) {
+    return false;
+  }
+  const paths = CREDENTIAL_GETATT_ATTRIBUTES[resourceType]!;
+  if (paths.includes(leafPath)) return 'exact';
+  return paths.some((path) => leafPath.startsWith(`${path}.`)) ? 'under' : false;
+}
+
+/**
+ * Whether a resolved `Fn::GetAtt` value is redacted in a log line: its name
+ * looks credential-bearing, or the type's attribute is a credential
+ * ({@link isSecretValuedAttribute}, go-to-k/cdkd#7391).
+ */
+export function isLogRedactedAttribute(
+  resourceType: string | undefined,
+  attributeName: string
+): boolean {
+  return (
+    isSensitiveAttributeName(attributeName) || isSecretValuedAttribute(resourceType, attributeName)
+  );
+}
+
+/**
+ * Render an attribute value for a debug log line, redacting values
+ * {@link isLogRedactedAttribute} names (`resourceType` omitted: the name rule
+ * alone).
+ */
+export function stringifyAttributeForLog(
+  attributeName: string,
+  value: unknown,
+  resourceType?: string
+): string {
+  if (isLogRedactedAttribute(resourceType, attributeName)) {
     return '<redacted>';
   }
   return stringifyValue(value);

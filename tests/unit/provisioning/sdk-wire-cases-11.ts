@@ -2,6 +2,7 @@ import {
   ACCOUNT,
   TAG_THROWS,
   createOnlyOf,
+  setOutputOverrides,
   type BagCase,
   type Throw,
   type TypeCase,
@@ -56,18 +57,20 @@ const TRAIL_CASE: TypeCase = {
         S3BucketName: 'bucket',
         S3KeyPrefix: 'prefix',
         // Single-region, so a removed IncludeGlobalServiceEvents is reset
-        // (cloudtrail-provider.ts, in update(): the IncludeGlobalServiceEvents reset).
+        // (cloudtrail/update.ts, in update(): the IncludeGlobalServiceEvents reset).
         IsMultiRegionTrail: false,
         IncludeGlobalServiceEvents: true,
         EnableLogFileValidation: true,
         // `false`: an absent IsLogging starts logging on create
-        // (cloudtrail-provider.ts, in create(): the StartLogging branch), so only a stopped trail differs.
+        // (cloudtrail/core.ts, in create(): the StartLogging branch), so only a stopped trail differs.
         IsLogging: false,
         CloudWatchLogsLogGroupArn: `arn:aws:logs:us-east-1:${ACCOUNT}:log-group:trail:*`,
         CloudWatchLogsRoleArn: `arn:aws:iam::${ACCOUNT}:role/trail-logs`,
         KMSKeyId: KMS,
         SnsTopicName: 'topic',
         IsOrganizationTrail: true,
+        // Not AWS's default `true`, so a dropped key is visible.
+        RecursiveLogging: false,
         EventSelectors: [
           {
             ReadWriteType: 'WriteOnly',
@@ -95,21 +98,23 @@ const TRAIL_CASE: TypeCase = {
       },
       expectedSilent: {
         'update-remove:IsLogging':
-          'an absent desired IsLogging leaves logging as it is: IsLogging is CFn-required, so only a state replay can lack it, and that must not start a stopped trail (cloudtrail-provider.ts, in update(): the IsLogging branch)',
+          'an absent desired IsLogging leaves logging as it is: IsLogging is CFn-required, so only a state replay can lack it, and that must not start a stopped trail (cloudtrail/update.ts, in update(): the IsLogging branch)',
         ...Object.fromEntries(
           ['CloudWatchLogsLogGroupArn', 'CloudWatchLogsRoleArn'].map((key) => [
             `update-remove:${key}`,
-            'left in place on removal: UpdateTrail keeps an absent field, and CloudFormation kept the CloudWatch Logs pair too (CFn A/B, cloudtrail-provider.ts, in update(): the RETAINED removal note and resolveCloudWatchLogsPair)',
+            'left in place on removal: UpdateTrail keeps an absent field, and CloudFormation kept the CloudWatch Logs pair too (CFn A/B, cloudtrail/update.ts, in update(): the RETAINED removal note and resolveCloudWatchLogsPair)',
           ])
         ),
         'update-remove:IsOrganizationTrail':
-          'left in place on removal: CloudFormation\'s reset of IsOrganizationTrail is unmeasurable without an Organizations management account, so it is passed through rather than guessed (cloudtrail-provider.ts, in update(): the IsOrganizationTrail removal note)',
+          'left in place on removal: CloudFormation\'s reset of IsOrganizationTrail is unmeasurable without an Organizations management account, so it is passed through rather than guessed (cloudtrail/update.ts, in update(): the IsOrganizationTrail removal note)',
+        'update-remove:RecursiveLogging':
+          'left in place on removal: CloudFormation\'s reset of RecursiveLogging is unmeasured, so a removal is passed through and a non-default value named in the kept-removal warning (cloudtrail/shared.ts, removalsLeftInPlace)',
         'update-remove:S3BucketName':
-          'S3BucketName is required, so no deployable template removes it: create() refuses a trail without it (cloudtrail-provider.ts, in create(): the S3BucketName check)',
+          'S3BucketName is required, so no deployable template removes it: create() refuses a trail without it (cloudtrail/core.ts, in create(): the S3BucketName check)',
       },
       expectedRemovalThrows: {
         'create:S3BucketName': REQUIRED(
-          'S3BucketName is required: create() refuses a trail without it before any call (cloudtrail-provider.ts, in create(): the S3BucketName check)',
+          'S3BucketName is required: create() refuses a trail without it before any call (cloudtrail/core.ts, in create(): the S3BucketName check)',
           /S3BucketName is required/
         ),
         ...TAG_THROWS(ALL_DIRECTIONS, 2),
@@ -117,7 +122,7 @@ const TRAIL_CASE: TypeCase = {
     },
     {
       // Multi-region, where a removed IncludeGlobalServiceEvents is passed
-      // through instead of reset (cloudtrail-provider.ts, in update(): the IncludeGlobalServiceEvents reset).
+      // through instead of reset (cloudtrail/update.ts, in update(): the IncludeGlobalServiceEvents reset).
       name: 'multi-region',
       bag: {
         TrailName: 'trail',
@@ -127,13 +132,13 @@ const TRAIL_CASE: TypeCase = {
       },
       expectedSilent: {
         'update-remove:IncludeGlobalServiceEvents':
-          'passed through on removal while the trail stays multi-region: AWS refuses a multi-region trail that excludes global service events, so the reset applies only to a known single-region trail (cloudtrail-provider.ts, in update(): the IncludeGlobalServiceEvents reset)',
+          'passed through on removal while the trail stays multi-region: AWS refuses a multi-region trail that excludes global service events, so the reset applies only to a known single-region trail (cloudtrail/update.ts, in update(): the IncludeGlobalServiceEvents reset)',
         'update-remove:S3BucketName':
-          'S3BucketName is required, so no deployable template removes it: create() refuses a trail without it (cloudtrail-provider.ts, in create(): the S3BucketName check)',
+          'S3BucketName is required, so no deployable template removes it: create() refuses a trail without it (cloudtrail/core.ts, in create(): the S3BucketName check)',
       },
       expectedRemovalThrows: {
         'create:S3BucketName': REQUIRED(
-          'S3BucketName is required: create() refuses a trail without it before any call (cloudtrail-provider.ts, in create(): the S3BucketName check)',
+          'S3BucketName is required: create() refuses a trail without it before any call (cloudtrail/core.ts, in create(): the S3BucketName check)',
           /S3BucketName is required/
         ),
       },
@@ -172,11 +177,11 @@ const TRAIL_CASE: TypeCase = {
       },
       expectedSilent: {
         'update-remove:S3BucketName':
-          'S3BucketName is required, so no deployable template removes it: create() refuses a trail without it (cloudtrail-provider.ts, in create(): the S3BucketName check)',
+          'S3BucketName is required, so no deployable template removes it: create() refuses a trail without it (cloudtrail/core.ts, in create(): the S3BucketName check)',
       },
       expectedRemovalThrows: {
         'create:S3BucketName': REQUIRED(
-          'S3BucketName is required: create() refuses a trail without it before any call (cloudtrail-provider.ts, in create(): the S3BucketName check)',
+          'S3BucketName is required: create() refuses a trail without it before any call (cloudtrail/core.ts, in create(): the S3BucketName check)',
           /S3BucketName is required/
         ),
       },
@@ -282,20 +287,24 @@ const RUNTIME_TOP = {
     CapacityProviderArn: `arn:aws:bedrock-agentcore:us-east-1:${ACCOUNT}:capacity-provider/cp-1`,
   },
   PlatformVersion: '1.0',
+  HooksConfiguration: {
+    Build: { Warmup: { Action: { HttpPost: { Path: '/warmup', Port: 8080 } } } },
+  },
+  ResourceConfigurations: [{ MinimumMemoryInMiB: 2048 }, { MinimumMemoryInMiB: 4096 }],
   // A key -> value MAP in the CFn schema, as CDK synthesizes it.
   Tags: { k1: 'v1', k2: 'v2' },
 };
 
 const RUNTIME_REQUIRED: Record<string, Throw> = {
   'create:AgentRuntimeName': REQUIRED(
-    'AgentRuntimeName is required: create() refuses a runtime without it before any call (agentcore-runtime-provider.ts:127-134)',
+    'AgentRuntimeName is required: create() refuses a runtime without it before any call (`create` in agentcore-runtime-provider.ts)',
     /AgentRuntimeName is required/
   ),
   ...Object.fromEntries(
     ALL_DIRECTIONS.map((d) => [
       `${d}:RoleArn`,
       REQUIRED(
-        'RoleArn is required: create() and update() refuse a runtime without it before any call (agentcore-runtime-provider.ts:136-139, 245-253)',
+        'RoleArn is required: create() and update() refuse a runtime without it before any call (`create` and `update` in agentcore-runtime-provider.ts)',
         /RoleArn is required/
       ),
     ])
@@ -307,6 +316,9 @@ const RUNTIME_CASE: TypeCase = {
   provider: () => new AgentCoreRuntimeProvider(),
   physicalId: RUNTIME_ID,
   createOnly: createOnlyOf('AWS::BedrockAgentCore::Runtime'),
+  // The create and update wait for READY (go-to-k/cdkd#6490): the fake read
+  // answers it, so each probe's write sequence is the same as before the wait.
+  arm: () => setOutputOverrides({ GetAgentRuntimeCommand: () => ({ status: 'READY' }) }),
   wholeFromNext: RUNTIME_FROM_NEXT,
   exempt: {},
   targets: [
@@ -357,7 +369,7 @@ const RUNTIME_CASE: TypeCase = {
             PrivateEndpointOverrides: [{ Domain: 'idp.example', PrivateEndpoint: fresh(MANAGED_VPC) }],
           },
         },
-        // The FilesystemConfiguration union's other two members.
+        // The FilesystemConfiguration union's other three members.
         FilesystemConfigurations: [
           {
             S3FilesAccessPoint: {
@@ -366,6 +378,15 @@ const RUNTIME_CASE: TypeCase = {
             },
           },
           { CapacityProviderVolume: { VolumeName: 'vol-1', MountPath: '/mnt/vol' } },
+          {
+            S3BucketMount: {
+              Bucket: 'mount-bucket',
+              MountPath: '/mnt/bucket',
+              Prefix: 'data/',
+              S3BucketOwner: ACCOUNT,
+              S3BucketRegion: 'us-east-1',
+            },
+          },
         ],
       },
       expectedRemovalThrows: RUNTIME_REQUIRED,

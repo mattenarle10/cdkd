@@ -5,9 +5,13 @@ description: "How cdkd handles state records written by older and newer versions
 
 # Schema versions and upgrades
 
-Every state record carries a schema `version`, and the current one is `15`.
+Every state record carries a schema `version`, and the current one is `17`
+(written only for a record that holds a `NoEcho` value MAC; any other record
+is written as `16`).
 A newer cdkd reads every older version, so upgrading cdkd needs no migration
-step. An older cdkd cannot read a record that a newer one has written.
+step. An older cdkd cannot read a record that a newer one has written, unless
+the newer version only added fields and the older cdkd knows how to read such a
+record read-only ([below](#reading-a-newer-record-read-only)).
 
 ```bash
 # includes the schema version read from the bucket
@@ -31,12 +35,48 @@ An older cdkd refuses a record written in a version it does not know, and
 exits:
 
 ```text
-Unsupported state schema version 15 for stack MyStack. This cdkd binary supports versions 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14. Upgrade cdkd to a version that supports schema 15.
+Unsupported state schema version 17 for stack MyStack. This cdkd binary supports versions 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16. Upgrade cdkd to a version that supports schema 17.
 ```
 
-cdkd writes the current version on every record it saves. So once a newer
-cdkd has written a stack's record, every older cdkd fails on that stack.
-Upgrade every machine and CI job that deploys a stack at the same time.
+cdkd writes the current version on every record it saves, with one exception:
+version 17 is written only for a record holding a `NoEcho` value MAC, and
+every other record as 16. So once a newer cdkd has written a stack's record,
+an older cdkd fails on that stack (for version 17, only while a record holds
+a MAC). That includes an older cdkd reading the stack as a consumer: a
+`Fn::GetStackOutput` from another stack or account, or a nested stack's
+parent. Upgrade every machine and CI job that deploys a stack, or reads its
+outputs, at the same time.
+
+### Reading a newer record read-only
+
+A record can also name the oldest schema version that can read it, in a
+`minReaderVersion` field. A future schema version that only adds fields an
+older reader can safely ignore keeps `minReaderVersion` at the older version.
+The cdkd release that includes this change, or a later one, then reads such a
+record even though its `version` is newer, but only for commands that do not
+write it:
+
+- `cdkd diff`, which also reports that `cdkd deploy` would refuse the record
+- `cdkd state show`, `cdkd state resources` and `cdkd state list`
+- another stack reading this stack's outputs through `Fn::GetStackOutput` or
+  `Fn::ImportValue`, and a nested stack's parent reading the child's outputs
+- `cdkd local`, which reads recorded values without writing them
+
+A command that would write the record, such as `cdkd deploy`, `cdkd destroy`,
+`cdkd rollback` or `cdkd import`, refuses it when it loads the record, before it
+changes anything in that stack. Writing would drop the fields this cdkd does not
+know. The refusal is per stack: a multi-stack deploy has already deployed the
+stacks before it, and a nested stack is loaded by its own deploy, after its
+parent's earlier resources. The error names the newer version:
+
+```text
+State for stack MyStack was written by a newer cdkd (state schema version 18). This cdkd binary can read it but must not write it: a write would drop the fields it does not know. Upgrade cdkd to a version that supports schema 18.
+```
+
+Releases before this change do not read `minReaderVersion`, and refuse every
+record whose `version` they do not know. Adding the field is not a schema bump:
+records written by the release that includes this change are the same as
+before, so an older cdkd that reads them today still can.
 
 ## What each version added
 
@@ -57,6 +97,8 @@ Upgrade every machine and CI job that deploys a stack at the same time.
 | 13 | `stackInstanceId`: the id of the stack's current lifetime, recorded when the stack is first written; `nameGeneration`, `nameGenerationHigh` and `retiredNameGenerations`: which generated name each resource holds |
 | 14 | `unsettledProperties`: the properties a failed update had started changing, which the next deploy sends again |
 | 15 | `unsettledItems`: the indexes, tags and metrics a failed update had added, which the next deploy removes when the template no longer names them |
+| 16 | `stackIdFromInstance`: set on a stack first deployed with this version, whose `AWS::StackId` then ends in a per-stack UUID instead of `cdkd`. A stack deployed before keeps `cdkd`, so nothing named from it changes |
+| 17 | `noEchoValueMacs`: a KMS MAC of each `NoEcho` parameter value a property was last sent, so an unchanged value is not re-sent ([Comparing a value AWS does not report](state-management-secrets.md#how-a-deploy-compares-a-masked-value)). Written only for a record that holds one |
 
 [What a state record contains](state-management.md#what-a-state-record-contains)
 says what each field means. The contributor page

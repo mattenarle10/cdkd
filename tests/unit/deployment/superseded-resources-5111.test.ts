@@ -25,6 +25,7 @@ import {
   retryWhileInUse,
   supersededInUseRetry,
   supersededResourcesOf,
+  supersededDependentsFirst,
 } from '../../../src/deployment/superseded-resources.js';
 import { recordLogOnlyValue } from '../../../src/deployment/secret-redaction/log-only.js';
 import { recordCanOwnResources } from '../../../src/state/cross-prefix-stack-scan.js';
@@ -57,7 +58,7 @@ vi.mock('../../../src/utils/logger.js', async () => {
 });
 
 vi.mock('../../../src/deployment/intrinsic-function-resolver.js', () => ({
-  IntrinsicFunctionResolver: vi.fn().mockImplementation(() => ({
+  IntrinsicFunctionResolver: vi.fn(() => ({
     getPhysicalIdFallbackCount: vi.fn().mockReturnValue(0),
     resetPhysicalIdFallbackCount: vi.fn(),
     resolve: vi.fn().mockImplementation((value: unknown) => Promise.resolve(value)),
@@ -259,8 +260,9 @@ describe('a replaced resource whose delete is refused in use stays recorded (#51
     expect(supersededResourcesOf(afterTgRow).map((e) => [e.logicalId, e.state.physicalId])).toEqual(
       [['Tg', OLD_TG]]
     );
-    // The deploy's own cleanup then deleted it, and the final save drops it.
-    expect(vi.mocked(provider.delete).mock.calls.map((c) => c[1])).toEqual([OLD_TG, OLD_TG]);
+    // go-to-k/cdkd#6374: no delete inside the DAG; the deploy's cleanup phase
+    // sends the only one, and the final save drops the entry.
+    expect(vi.mocked(provider.delete).mock.calls.map((c) => c[1])).toEqual([OLD_TG]);
     expect(final.supersededResources).toBeUndefined();
   });
 
@@ -301,9 +303,9 @@ describe('a replaced resource whose delete is refused in use stays recorded (#51
 
     const final = await run(state, changes);
 
-    // One in-DAG attempt, then the cleanup's three.
+    // go-to-k/cdkd#6374: no in-DAG attempt (the delete waits for the cleanup
+    // phase), then the cleanup's three.
     expect(vi.mocked(provider.delete).mock.calls.map((c) => c[1])).toEqual([
-      OLD_TG,
       OLD_TG,
       OLD_TG,
       OLD_TG,
@@ -320,7 +322,12 @@ describe('a replaced resource whose delete is refused in use stays recorded (#51
     const entry: SupersededResourceRecord = {
       logicalId: 'Tg',
       supersededAt: 1,
-      state: record(OLD_TG, TG, { Port: 8080 }),
+      state: {
+        ...record(OLD_TG, TG, { Port: 8080 }),
+        attributes: { TargetGroupFullName: 'old-tg' },
+        acceptedCreateOnlyDrops: ['Protocol'],
+        typedPayloadLeaves: [['Port']],
+      },
     };
     const state = {
       version: 13,
@@ -345,6 +352,13 @@ describe('a replaced resource whose delete is refused in use stays recorded (#51
 
     // One attempt: an entry still in use must not slow every later deploy.
     expect(provider.delete).toHaveBeenCalledTimes(1);
+    // go-to-k/cdkd#4157 / #6104: the carried record's own evidence reaches the delete.
+    expect(vi.mocked(provider.delete).mock.calls[0]![4]).toMatchObject({
+      recordedAttributes: { TargetGroupFullName: 'old-tg' },
+      recordedCreateOnlyDrops: ['Protocol'],
+      // go-to-k/cdkd#6309.
+      recordedTypedPayloadLeaves: [['Port']],
+    });
     expect(supersededResourcesOf(final).map((e) => e.state.physicalId)).toEqual([OLD_TG]);
     expect(
       printed.warn.some(
@@ -504,6 +518,37 @@ describe('a replaced resource whose delete is refused in use stays recorded (#51
     ).toBeUndefined();
   });
 
+  it('deletes carried entries dependents first: a replaced profile before its replaced role (go-to-k/cdkd#6770)', async () => {
+    const engine = makeEngine();
+    const role: SupersededResourceRecord = {
+      logicalId: 'Role',
+      supersededAt: 1,
+      state: record('old-role', 'AWS::IAM::Role', {}),
+    };
+    const profile: SupersededResourceRecord = {
+      logicalId: 'Profile',
+      supersededAt: 2,
+      state: { ...record('old-profile', 'AWS::IAM::InstanceProfile', {}), dependencies: ['Role'] },
+    };
+    const host = {
+      version: 13,
+      stackName: 'MyStack',
+      region: 'us-east-1',
+      resources: {},
+      supersededResources: [role, profile],
+      outputs: {},
+      lastModified: 0,
+    } as unknown as StackState;
+
+    // Completion order (the role's replacement finished first) is the wrong one.
+    await retryCarriedSupersededResources(engine, host, [role, profile], {});
+
+    expect(vi.mocked(provider.delete).mock.calls.map((call) => call[1])).toEqual([
+      'old-profile',
+      'old-role',
+    ]);
+  });
+
   it("masks the OLD record's secret-derived name, judged on its own record", async () => {
     // The old copy's name came from a secret the new copy no longer uses.
     const secretName = 'tg-s3cr3t-v1';
@@ -521,6 +566,31 @@ describe('a replaced resource whose delete is refused in use stays recorded (#51
     expect(all).toContain('Failed to delete old resource Tg');
     expect(all).not.toContain(secretName);
   });
+
+  it.each([
+    ['an AppSync ApiKey', 'AWS::AppSync::ApiKey', false],
+    ['negative control, an AppSync DataSource', 'AWS::AppSync::DataSource', true],
+  ])(
+    'masks the key segment of a superseded id that IS a credential (go-to-k/cdkd#5868): %s',
+    async (_l, type, shown) => {
+      const apiKey = 'da2-5868supersededkeyvalue';
+      const engine = makeEngine();
+      const old = record(`oldapi5868|${apiKey}`, type, { ApiId: 'oldapi5868' });
+      const entry: SupersededResourceRecord = { logicalId: 'Key', supersededAt: 1, state: old };
+      const host = { supersededResources: [entry] } as StackState;
+      vi.mocked(provider.delete).mockRejectedValueOnce(new Error(`Cannot delete ${apiKey}`));
+
+      await retryCarriedSupersededResources(engine, host, [entry], {
+        Key: record(`newapi5868|da2-other`, type, { ApiId: 'newapi5868' }),
+      });
+
+      const all = [...printed.info, ...printed.warn].join('\n');
+      // Premise: the superseded delete ran and named the old resource.
+      expect(all).toContain('Deleting old Key (oldapi5868|');
+      expect(all).toContain('Failed to delete old resource Key');
+      expect(all.includes(apiKey)).toBe(shown);
+    }
+  );
 
   it('a deferral left unretried says whether state still tracks it', () => {
     const engine = makeEngine();
@@ -656,9 +726,28 @@ describe('the supersededResources field travels with the record (#5111)', () => 
     expect(canRecordSuperseded(record(OLD_TG, TG, {}), { noEchoDeleteValues: new Map() })).toBe(
       false
     );
+    // A rollback's record may be one its run wrote: a NoEcho mask refuses.
     expect(
       canRecordSuperseded({ ...record(OLD_TG, TG, {}), noEchoLeaves: [['Secret']] }, {})
     ).toBe(false);
+    // go-to-k/cdkd#6445: a deploy's replaced record, as state holds it, is
+    // recorded unless its delete reads this run's re-resolved values (a custom
+    // resource, a nested stack).
+    const persisted = { persistedRecord: true };
+    expect(
+      canRecordSuperseded({ ...record(OLD_TG, TG, {}), noEchoLeaves: [['Secret']] }, persisted)
+    ).toBe(true);
+    for (const type of ['Custom::Thing', 'AWS::CloudFormation::CustomResource', 'AWS::CloudFormation::Stack']) {
+      expect(
+        canRecordSuperseded({ ...record('cr-old', type, {}), noEchoLeaves: [['Secret']] }, persisted)
+      ).toBe(false);
+      // Control: the same type with no mask is recorded.
+      expect(canRecordSuperseded(record('cr-old', type, {}), persisted)).toBe(true);
+    }
+    expect(
+      canRecordSuperseded(record(OLD_TG, TG, {}), { ...persisted, noEchoDeleteValues: new Map() })
+    ).toBe(false);
+    expect(canRecordSuperseded(record('p', 'AWS::IAM::Policy', {}), persisted)).toBe(false);
   });
 
   it('records one entry per resource', () => {
@@ -676,6 +765,33 @@ describe('the supersededResources field travels with the record (#5111)', () => 
     expect(del.mock.calls[0]![4]).not.toHaveProperty('skipFinalSnapshot');
     await deleteSupersededEntry({ ...entry, skipFinalSnapshot: true }, { provider, ...base });
     expect(del.mock.calls[1]![4]).toHaveProperty('skipFinalSnapshot', true);
+  });
+
+  it('never tells the delete the stack still holds the old copy (go-to-k/cdkd#6770)', async () => {
+    // A superseded role or group's in-stack holders already moved to its
+    // replacement, so its delete refuses an out-of-stack holder instead of
+    // stripping it.
+    const del = vi.fn(async (..._args: unknown[]) => undefined);
+    const provider = { delete: del } as unknown as ResourceProvider;
+    await deleteSupersededEntry(entry, {
+      provider,
+      region: 'us-east-1',
+      maskSecrets: (t: string) => t,
+      stop: () => false,
+    });
+    expect(del.mock.calls[0]![4]).not.toHaveProperty('stackHoldersStillAttached');
+  });
+
+  it("forwards the stack-wide printing masker to the delete (go-to-k/cdkd#6772)", async () => {
+    const del = vi.fn(async (..._args: unknown[]) => undefined);
+    const provider = { delete: del } as unknown as ResourceProvider;
+    const maskStackSecretNames = (t: string) => t.split('SECRET').join('***');
+    const input = { provider, region: 'us-east-1', maskSecrets: (t: string) => t, stop: () => false };
+    await deleteSupersededEntry(entry, { ...input, maskStackSecretNames });
+    expect(del.mock.calls[0]![4]).toHaveProperty('maskStackSecretNames', maskStackSecretNames);
+    // Absent, none is sent.
+    await deleteSupersededEntry(entry, input);
+    expect(del.mock.calls[1]![4]).not.toHaveProperty('maskStackSecretNames');
   });
 
   it('the in-use wait stops on an interrupt during the wait, sending nothing more', async () => {
@@ -706,5 +822,40 @@ describe('the supersededResources field travels with the record (#5111)', () => 
     } finally {
       Object.assign(supersededInUseRetry, defaults);
     }
+  });
+});
+
+describe('supersededDependentsFirst (go-to-k/cdkd#6770)', () => {
+  const row = (logicalId: string, dependencies?: unknown): SupersededResourceRecord =>
+    ({
+      logicalId,
+      supersededAt: 1,
+      state: { ...record(`old-${logicalId}`, 'AWS::IAM::Role', {}), dependencies },
+    }) as SupersededResourceRecord;
+
+  it('puts a dependent before what it depends on, across waves', () => {
+    const order = supersededDependentsFirst([
+      row('Group'),
+      row('Role'),
+      row('Addition', ['Group']),
+      row('Profile', ['Role']),
+    ]).map((entry) => entry.logicalId);
+    expect(order).toEqual(['Addition', 'Profile', 'Group', 'Role']);
+  });
+
+  it('keeps the order where nothing orders it, a cycle included', () => {
+    expect(supersededDependentsFirst([row('A'), row('B')]).map((e) => e.logicalId)).toEqual([
+      'A',
+      'B',
+    ]);
+    expect(
+      supersededDependentsFirst([row('A', ['B']), row('B', ['A'])]).map((e) => e.logicalId)
+    ).toEqual(['A', 'B']);
+  });
+
+  it('ignores a dependency outside the set and a malformed list', () => {
+    expect(
+      supersededDependentsFirst([row('A', ['Elsewhere']), row('B', 'A')]).map((e) => e.logicalId)
+    ).toEqual(['A', 'B']);
   });
 });

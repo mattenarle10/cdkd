@@ -29,9 +29,24 @@ import {
   resolveRecordSecrets,
 } from '../masked-baseline-recapture.js';
 import { withCurrentResourceSecrets } from '../resource-secrets-scope.js';
+import {
+  managedPolicyAttachmentField,
+  membersSiblingsStoppedWriting,
+  withoutStoppedSiblingMembers,
+} from '../../provisioning/iam-sibling-managed-policies.js';
 import { producerRegionsFromState } from '../rollback-executor.js';
+import { buildSgRuleCaptureSiblings } from './observed-capture-sg-siblings.js';
+import {
+  sgRulesSiblingsStoppedWriting,
+  withoutStoppedSiblingSgRules,
+} from '../../provisioning/sg-sibling-rules.js';
+import {
+  tableMembersSiblingsStoppedWriting,
+  withoutStoppedTableMembers,
+} from '../../provisioning/sibling-owned-members.js';
 import {
   createUnionSecretMasker,
+  carryRedactionMarks,
   markSameGenerationBag,
   maskReadbackAtCoordinates,
   maskedLeafCoordinatesOf,
@@ -590,6 +605,125 @@ export class ObservedCapture {
   }
 }
 
+/**
+ * go-to-k/cdkd#6343: after a successful deploy's drain, drop from each
+ * resource's `observedProperties` the IAM list members a sibling wrote onto it
+ * before the deploy and stopped writing in it (`membersSiblingsStoppedWriting`
+ * says which, and why the sibling's RECORDED write is the evidence). Runs after
+ * the drain so a baseline captured THIS deploy is covered too: a principal's
+ * CREATE capture races its sibling's attach, and the sibling may drop it in a
+ * later deploy that leaves the principal NO_CHANGE.
+ *
+ * In memory, over the two record maps, with no AWS call. Each changed record
+ * is REPLACED in `next` (never mutated: an unchanged record is shared with the
+ * loaded state). The new bag carries the redaction marks of the one it
+ * replaces (`carryRedactionMarks`): it holds a subset of that bag's leaves,
+ * unchanged (the drain marks every readback it installs). `replacementRun`
+ * names the replacements whose old resource may survive (kept, deferred,
+ * skipped, unconfirmed), and `template` supplies the `DeletionPolicy` /
+ * `UpdateReplacePolicy` a record lacks: those stopped writing nothing.
+ * Returns how many records changed.
+ */
+export function pruneMembersSiblingsStoppedWriting(
+  previous: Readonly<Record<string, ResourceState>>,
+  next: Record<string, ResourceState>,
+  replacementRun?: {
+    retainedOldOnReplacement: ReadonlySet<string>;
+    replacedOldMaySurvive: ReadonlyMap<string, unknown>;
+  },
+  template?: CloudFormationTemplate
+): number {
+  const oldMaySurvive = (logicalId: string): boolean =>
+    replacementRun !== undefined &&
+    (replacementRun.retainedOldOnReplacement.has(logicalId) ||
+      replacementRun.replacedOldMaySurvive.has(logicalId));
+  let changed = 0;
+  const templatePolicies = (
+    logicalId: string
+  ): { deletionPolicy?: unknown; updateReplacePolicy?: unknown } | undefined => {
+    const def = template?.Resources?.[logicalId];
+    return def === undefined
+      ? undefined
+      : { deletionPolicy: def.DeletionPolicy, updateReplacePolicy: def.UpdateReplacePolicy };
+  };
+  for (const [logicalId, stopped] of membersSiblingsStoppedWriting(
+    previous,
+    next,
+    oldMaySurvive,
+    templatePolicies
+  )) {
+    const record = next[logicalId];
+    const observed = record?.observedProperties;
+    if (record === undefined || observed === undefined) continue;
+    const pruned = withoutStoppedSiblingMembers(observed, stopped, record.properties);
+    if (pruned === observed) continue;
+    next[logicalId] = {
+      ...record,
+      observedProperties: carryRedactionMarks(observed, pruned),
+    };
+    changed++;
+  }
+  // go-to-k/cdkd#6420: the same for a security group's inline rules a removed
+  // or replaced standalone `SecurityGroupIngress` / `SecurityGroupEgress` wrote.
+  for (const [logicalId, stopped] of sgRulesSiblingsStoppedWriting(
+    previous,
+    next,
+    oldMaySurvive,
+    templatePolicies
+  )) {
+    const record = next[logicalId];
+    const observed = record?.observedProperties;
+    if (record === undefined || observed === undefined) continue;
+    const pruned = withoutStoppedSiblingSgRules(observed, stopped, record.properties);
+    if (pruned === observed) continue;
+    next[logicalId] = {
+      ...record,
+      observedProperties: carryRedactionMarks(observed, pruned),
+    };
+    changed++;
+  }
+  // go-to-k/cdkd#6610: and every `sibling-owned-members.ts` row (a topic's
+  // standalone subscription, a cluster's capacity provider association, a
+  // principal's standalone inline policy).
+  for (const [logicalId, stopped] of tableMembersSiblingsStoppedWriting(
+    previous,
+    next,
+    oldMaySurvive,
+    templatePolicies
+  )) {
+    const record = next[logicalId];
+    const observed = record?.observedProperties;
+    if (record === undefined || observed === undefined) continue;
+    const pruned = withoutStoppedTableMembers(observed, stopped, record.properties);
+    if (pruned === observed) continue;
+    next[logicalId] = {
+      ...record,
+      observedProperties: carryRedactionMarks(observed, pruned),
+    };
+    changed++;
+  }
+  return changed;
+}
+
+/**
+ * {@link pruneMembersSiblingsStoppedWriting} at a state save: best-effort, so a
+ * failure leaves the baselines as they were and never stands in the way of the
+ * save it precedes. The debug line names the cause CLASS only.
+ */
+export function pruneStoppedSiblingMembersBestEffort(
+  logger: Pick<Logger, 'debug'>,
+  ...args: Parameters<typeof pruneMembersSiblingsStoppedWriting>
+): void {
+  try {
+    pruneMembersSiblingsStoppedWriting(...args);
+  } catch (err) {
+    const cause = err instanceof Error ? err.name : typeof err;
+    logger.debug(
+      safeMsg`Sibling-written members (IAM lists, security-group rules and the other sibling-owned lists) were not pruned from the observed baselines (${cause}); they stay until 'cdkd state refresh-observed'.`
+    );
+  }
+}
+
 /** The standalone inline policy type naming a principal of each kind, and its field. */
 const STANDALONE_SIBLING: Record<'Roles' | 'Users' | 'Groups', { type: string; field: string }> = {
   Roles: { type: 'AWS::IAM::RolePolicy', field: 'RoleName' },
@@ -633,7 +767,14 @@ export interface ObservedCaptureSiblingsDeps {
  * `collectInlinePolicyNamesManagedBySiblings` expects
  * (`{ [attachmentField]: [thisPrincipalPhysicalId], PolicyName }`).
  *
- * Returns `undefined` (no context) for non-IAM-principal types and when
+ * A sibling `AWS::IAM::ManagedPolicy` attaching via the same list is added
+ * too, keyed by its recorded ARN, so its attachment stays out of the
+ * captured `ManagedPolicyArns` (go-to-k/cdkd#6324).
+ *
+ * An `AWS::EC2::SecurityGroup` gets its standalone rule siblings instead
+ * (`buildSgRuleCaptureSiblings`, go-to-k/cdkd#6418).
+ *
+ * Returns `undefined` (no context) for other types and when
  * no sibling policy attaches to the captured principal — both leave the
  * capture behaving exactly as before.
  */
@@ -651,14 +792,19 @@ export async function buildObservedCaptureSiblings(
   // Capture disabled (kickOffObservedCapture would ignore the context) —
   // skip the template walk / resolver work entirely.
   if (deps.options.captureObservedState !== true) return undefined;
-  const attachmentField =
-    resourceType === 'AWS::IAM::Role'
-      ? 'Roles'
-      : resourceType === 'AWS::IAM::User'
-        ? 'Users'
-        : resourceType === 'AWS::IAM::Group'
-          ? 'Groups'
-          : undefined;
+  if (resourceType === 'AWS::EC2::SecurityGroup') {
+    return buildSgRuleCaptureSiblings(
+      deps,
+      capturedLogicalId,
+      capturedPhysicalId,
+      template,
+      stateResources,
+      stackName,
+      parameterValues,
+      conditions
+    );
+  }
+  const attachmentField = managedPolicyAttachmentField(resourceType);
   if (!attachmentField) return undefined;
   const resources = template?.Resources;
   if (!resources) return undefined;
@@ -682,8 +828,29 @@ export async function buildObservedCaptureSiblings(
   const standaloneType = STANDALONE_SIBLING[attachmentField];
   for (const [lid, res] of Object.entries(resources)) {
     if (lid === capturedLogicalId) continue;
-    if (res.Type !== 'AWS::IAM::Policy' && res.Type !== standaloneType.type) continue;
     const props = (res.Properties ?? {}) as Record<string, unknown>;
+    // go-to-k/cdkd#6324: an `AWS::IAM::ManagedPolicy` attaching itself via
+    // the same list. Its ARN is its state physicalId, recorded only once it
+    // exists (an UPDATE capture); before that it has attached nothing cdkd
+    // can name, and `cdkd drift` strips it from the baseline instead.
+    if (res.Type === 'AWS::IAM::ManagedPolicy') {
+      const attachments = props[attachmentField];
+      const arn = stateResources[lid]?.physicalId;
+      if (
+        Array.isArray(attachments) &&
+        typeof arn === 'string' &&
+        arn !== '' &&
+        attachments.some((a) => isRefTo(a, capturedLogicalId) || a === capturedPhysicalId)
+      ) {
+        siblings[lid] = {
+          resourceType: 'AWS::IAM::ManagedPolicy',
+          physicalId: arn,
+          properties: { [attachmentField]: [capturedPhysicalId] },
+        };
+      }
+      continue;
+    }
+    if (res.Type !== 'AWS::IAM::Policy' && res.Type !== standaloneType.type) continue;
     const attachments =
       res.Type === 'AWS::IAM::Policy' ? props[attachmentField] : [props[standaloneType.field]];
     if (!Array.isArray(attachments)) continue;
@@ -720,6 +887,23 @@ export async function buildObservedCaptureSiblings(
       properties: { [attachmentField]: [capturedPhysicalId], PolicyName: policyName },
     };
   }
+  // go-to-k/cdkd#6324: a RECORDED `AWS::IAM::ManagedPolicy` still attached to
+  // this principal although the template no longer lists it there (the policy
+  // is being removed, or drops the principal, in this deploy). Its detach runs
+  // after this capture, so its ARN is not the principal's either.
+  for (const [lid, rec] of Object.entries(stateResources)) {
+    if (lid === capturedLogicalId || siblings[lid] !== undefined) continue;
+    if (rec?.resourceType !== 'AWS::IAM::ManagedPolicy') continue;
+    const recorded = rec.properties?.[attachmentField];
+    const arn = rec.physicalId;
+    if (typeof arn !== 'string' || arn === '' || !Array.isArray(recorded)) continue;
+    if (!recorded.some((a) => a === capturedPhysicalId)) continue;
+    siblings[lid] = {
+      resourceType: 'AWS::IAM::ManagedPolicy',
+      physicalId: arn,
+      properties: { [attachmentField]: [capturedPhysicalId] },
+    };
+  }
   return Object.keys(siblings).length > 0 ? { siblings } : undefined;
 }
 
@@ -734,9 +918,9 @@ export async function buildObservedCaptureSiblings(
  * diff: every later arm (the in-place rebuild, the metadata-only spread, the
  * NO_CHANGE carry, the auto-refresh) then sees the explicit form and needs
  * no rule of its own, and whatever this deploy saves holds it — the record
- * heals into the form later binaries read directly. Nothing is saved FOR the
- * stamp: a deploy that writes no state (`--dry-run`, no changes) re-derives
- * it next time.
+ * heals into the form later binaries read directly. A no-change deploy saves
+ * it too, as it saves any rewrite of the loaded record (go-to-k/cdkd#7687);
+ * `--dry-run` writes nothing and re-derives it next time.
  *
  * The template is the RAW one `deploy()` was handed (a nested child engine
  * gets its own), which is what the dependence walk needs. A template that

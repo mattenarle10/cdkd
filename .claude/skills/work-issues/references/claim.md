@@ -28,11 +28,11 @@ it and say so here; I will stand down."
 ```
 
 When the run ends before reaching one — or a lane never becomes RUNNABLE because
-an open PR holds the lines its fix needs (triage.md §2: its hunks and what
-they couple to) — **stand it down**: say it is
-unclaimed, carry the four classification fields, and **when the blocker is
-EXTERNAL name the query that clears it**, passing it **via `--body-file`** (that
-query is BACKTICKED; `--body "..."` would execute it).
+an open PR holds the lines its fix needs (triage.md §2) — **stand it down**:
+say it is unclaimed, carry the four classification fields, and **when the
+blocker is EXTERNAL name the query that clears it** via `--body-file` (a
+backticked query in `--body` executes) and, **while the run lives, ARM it**
+(Monitor `gh pr view <N> --json state` until not `OPEN`), then resume unasked (#7491).
 
 ```bash
 cat > "$SCRATCH/standdown-<n>.md" <<'EOF'
@@ -59,32 +59,71 @@ gh issue comment <n> --body "Working on this in PR/branch <ref> — touching <fi
 Claiming to avoid collision with parallel agents."
 ```
 
-Mandatory, BEFORE design and the first edit. A lane's `Agent` call goes in
+A lane's `Agent` call goes in
 a LATER message, after the read-back below: sent beside a refused post, two
-lanes launched briefed "claim posted" (#5637).
+lanes launched briefed "claim posted" (#5637). Before it, `git worktree list`
+and this run's claims show no live tree or branch on that slice already.
+A tests- or scripts-only fix runs every grep below too: #5889 and #5890 missed
+a suite and two `.claude/rules` files their fixes made false.
 **`<files>` is every file the lane will EDIT, and the lane is dispatched with
 that list**: beside the fix, its unit test and (user-visible) its
 `changelog.d/entries/` file, each EXISTING suite whose
 assertions the fix changes (`grep -rl '<[dir/]basename, no
-extension>' tests/unit` hits; suites need not mirror `src/`), the fixture §8-c will
-extend (`grep -rl '<type's last segment>' tests/integration/*/lib`; a NEW one
-adds `gen:all-matrices`' outputs in `docs/`) and, when a
+extension>' tests/unit` hits; suites need not mirror `src/`; a new drift-unknown
+path changes the type's `getDriftUnknownPaths` pin, `grep -rl
+getDriftUnknownPaths tests/unit | grep '<provider basename>'`), the fixture §8-c
+will extend (`grep -rl '<type's last segment>' tests/integration/*/lib`; a NEW
+one, a `--<flag>` token no `verify.sh` used before, or a provider wiring a
+member, adds `gen:all-matrices`' outputs in `docs/` — a backfill rewrites
+`_generated/{drift-readback-coverage,provider-replace-branches,update-path-coverage}.*`,
+#6942; a NEW one seeding a secret, e.g. `unsafePlainText`, adds its
+name to `integ-secret-fixture-sweep.test.ts`'s audited set, #6505) and, when a
 provider gains `context?: UpdateContext`, triage.md §2's checker/test pair, and
 every file the fix makes FALSE — a comment, doc or rule stating the old invariant
 or calling the issue open, or a `verify.sh` / workflow reading a renamed key
 (`grep -rnw '<issue digits>\|<key symbol>\|<each changed flag or cdkd
-subcommand>' --exclude-dir={node_modules,cdk.out,_generated} src docs
+subcommand>\|<most specific token of a special case the fix widens>'
+--exclude-dir={node_modules,cdk.out,_generated} src docs
 .claude/rules plugins tests/integration .github`, each hit through §2's
 open-PR `files` query; READ each hit's
-prose, as a stale sentence may name no symbol; a `plugins/**` edit adds
-check-docs' two `version` files); a NEW SDK provider adds
+prose, as a stale sentence may name no symbol (#5944); a `plugins/**` edit adds
+check-docs' two `version` files); a NEW `audit:*:check` task adds its `ci.yml`
+step or a `NOT_IN_CI` entry in `provider-secret-mask.test.ts`, whose CI-wiring
+fence only the full suite runs (#6929); a NEW SDK provider adds
 `.claude/rules/providers.md`'s "Adding a New SDK Provider" files, the fenced
 tables (`name-keys.ts`,
 `reverse-replacement-name-holder.test.ts`, `docs/cli-drift.md`) and, for a new
 SDK client, `package.json` + `pnpm-lock.yaml`; a backfill (`_todo-backfill.json`
 rows) adds `sdk-unwired-guard-key-disjointness.test.ts`, whose literal floors
-fall as keys get wired and match no basename grep (#5611, #5719) — a narrower
-list stops the lane mid-run to ask (#1160).
+fall as keys get wired — to just under the NEW measured count, never a round
+number below it — and which no basename grep finds
+(#5611), the
+type's `sdk-wire-cases-<N>.ts` bag — a basename-grep hit to TAKE, not filter:
+the harness fails until it carries or exempts each newly handled key (#6087) —
+plus
+the file that DECLARES the type's `handledProperties` (`grep -rn "'<Type>'"
+src/provisioning/providers/*-provider.ts`: the facade, never the split
+module), plus every file of its delegate directory the wiring edits (`ls
+src/provisioning/providers/<facade basename minus -provider>/`: ACM's
+create/read/update live there, #6942) and, for a `writeOnlyProperties` key,
+the drift `neverRead` list; a backfill wiring the LAST open rows adds
+`tests/unit/scripts/{diagnose-schema-refresh,umbrella-checklist-no-deps}.test.ts`,
+whose cases read the LIVE map's pending rows — re-anchor them on synthetic
+maps (#6942); a member
+sent off its CFn path (its own command, a renamed field) adds its
+`sdk-wire-member-renames.ts` entry, plus `sdk-wire-call-roots.ts` when that
+command is sent more than once per resource (#5630); and the
+type's `docs/cli-deploy.md` wait-table row plus any `docs/cli-deploy-waits.md`
+section or destroy row and `docs/wait-modes.md` `--no-wait` bullet for it, as a
+newly sent member may need a wait (providers.md rule 5; #5719, #5780); a
+`StateSchemaVersion` bump adds its `schema-v<N>-to-v<N+1>-migration` fixture, a
+merge gate (#6198); a file
+MOVE or split adds EVERY hit of `grep -rln
+--exclude-dir={node_modules,cdk.out,_generated} '<old path>\|<old basename WITH
+extension>' src tests scripts .claude docs .github` (a comment naming
+the old file is stale; #5947), plus
+every importer when no re-export stays behind — a
+narrower list stops the lane mid-run to ask (#1160).
 
 **Editing a file another contributor's CLAIM holds** (only on the maintainer's
 yes, outside the lines they hold — triage.md §2) owes THEM a comment on their
@@ -92,7 +131,7 @@ issue, now and again when the lane merges: what they must do — nothing, rebase
 regenerate generated files rather than hand-merge them, and who resolves a
 conflict in their logic (#5632).
 
-**Correct the classification lines in the same turn as the claim**: rewrite a
+**Fix the classification lines in the claim's turn**: rewrite a
 legacy packed body to the four-line shape (§3), fill a missing `Severity`, fix
 what the evidence contradicts (`Notes` never enters a body).
 
@@ -112,11 +151,11 @@ stand down naming the winning branch and pick another issue, unasked. Escalate
 when timestamps cannot settle it (#1446).
 
 **A QUEUED comment IS a claim, and its `createdAt` is what the tie-break reads.**
-Re-read the thread to the END before the tie-break. A missing branch is not
+Read the thread to the END first. A missing branch is not
 absence (signals show LIFE only, §9); no claim has a TTL: escalate a dead-looking one.
 
-**Nothing makes the tie-break's LOSER re-read**: re-read the claims before you
-PUSH; if yours is later, stand down even with code written.
+**Nothing makes a tie-break's LOSER re-read**: re-read before you PUSH;
+if yours is later, stand down even with code written.
 
 **Claim what you FILE**: a self-filed deferral is invisible to ownership probes. For one THIS run means to pick up
 (`Session-fit: now`), claim it in the turn you file it, naming the LANE, not your

@@ -9,7 +9,7 @@ vi.mock('@aws-sdk/client-kinesis', async () => {
   );
   return {
     ...actual,
-    KinesisClient: vi.fn().mockImplementation(() => ({
+    KinesisClient: vi.fn(() => ({
       send: mockSend,
       config: { region: () => Promise.resolve('us-east-1') },
     })),
@@ -27,7 +27,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: warnSpy,
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -49,7 +49,9 @@ const ACTIVE = {
 // must source its `StreamARN` from `resolveStreamArn` (DescribeStreamSummary).
 // With both fixtures carrying the same string, reading the wrong response field
 // would be undetectable.
-const SUMMARY = { StreamDescriptionSummary: { StreamARN: 'arn:summary', OpenShardCount: 1 } };
+const SUMMARY = {
+  StreamDescriptionSummary: { StreamARN: 'arn:summary', StreamStatus: 'ACTIVE', OpenShardCount: 1 },
+};
 
 function commandsOfType<T>(ctor: new (...args: never[]) => T): T[] {
   return mockSend.mock.calls.map((c) => c[0]).filter((c): c is T => c instanceof ctor);

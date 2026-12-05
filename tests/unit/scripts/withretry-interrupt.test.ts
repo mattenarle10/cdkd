@@ -358,16 +358,23 @@ describe('withRetry interrupt critic — failure probes', () => {
     const dir = copyTree();
     mutate(
       dir,
-      'providers/elbv2-provider.ts',
-      `                logger: this.maskedRetryLogger(maskSecrets),
-                isInterrupted: watch.isInterrupted,
-                onInterrupted: watch.onInterrupted,`,
-      '                logger: this.maskedRetryLogger(maskSecrets),'
+      'providers/elbv2/listener.ts',
+      `              logger: this.maskedRetryLogger(maskSecrets),
+              isInterrupted: watch.isInterrupted,
+              onInterrupted: watch.onInterrupted,`,
+      '              logger: this.maskedRetryLogger(maskSecrets),'
     );
     const { status, stderr } = runCheck(dir);
     expect(status).toBe(1);
-    expect(stderr).toContain('providers/elbv2-provider.ts');
+    expect(stderr).toContain('providers/elbv2/listener.ts');
     expect(stderr).toContain('is not interruptible');
+    // The remedy names a file that still holds the reference shape: a split
+    // moved it once (custom-resource-provider.ts -> custom-resource/).
+    const reference = 'src/provisioning/providers/custom-resource/invoke-retry.ts';
+    expect(stderr).toContain(`Reference: ${reference}.`);
+    const shape = readFileSync(join(REPO_ROOT, reference), 'utf8');
+    expect(shape).toContain('const watch = startInterruptWatch(');
+    expect(shape).toContain('watch.dispose()');
   }, SPAWN_TIMEOUT_MS);
 
   it('FAILS when only HALF the pair is dropped (issue #1952 site)', () => {
@@ -503,11 +510,13 @@ export const go = async () => {
     const dir = copyTree();
     mutate(
       dir,
-      'providers/elbv2-provider.ts',
-      `                isInterrupted: watch.isInterrupted,
-                onInterrupted: watch.onInterrupted,`,
-      `                isInterrupted: () => false,
-                onInterrupted: () => new Error('x'),`
+      'providers/elbv2/listener.ts',
+      `              logger: this.maskedRetryLogger(maskSecrets),
+              isInterrupted: watch.isInterrupted,
+              onInterrupted: watch.onInterrupted,`,
+      `              logger: this.maskedRetryLogger(maskSecrets),
+              isInterrupted: () => false,
+              onInterrupted: () => new Error('x'),`
     );
     const { status, stderr } = runCheck(dir);
     expect(status).toBe(1);

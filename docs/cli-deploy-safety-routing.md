@@ -86,7 +86,7 @@ A type with no SDK provider always goes through Cloud Control, and every
 property in the template is sent.
 
 A type with an SDK provider that Cloud Control cannot serve, such as
-`AWS::CodeBuild::Project`, has no route to move to. If the template sets a
+`AWS::FSx::FileSystem`, has no route to move to. If the template sets a
 property that provider does not write and the bundled schema knows, cdkd
 refuses the deploy before it touches any resource in that stack. The error names the type,
 the property and the reason. Remove the property, or pass
@@ -109,11 +109,27 @@ names the property in each case.
   keeps its route, and changing the value moves it.
 
 A property the bundled schema does not know also covers a property AWS
-published later, a typo, and an `addPropertyOverride` key. On any other
-resource it moves the resource to Cloud Control like a known one. Cloud
-Control then applies a real property and rejects a misspelled one with
-`Model validation failed (#: extraneous key [...] is not permitted)`, as
-CloudFormation does.
+published later, a typo, and an `addPropertyOverride` key. On most types
+cdkd first checks the type's live CloudFormation schema: when that lacks the
+property too, the deploy is refused before anything is written ("declare a
+property their type does not have"), as CloudFormation refuses the template.
+`--prefer-sdk-route` still deploys such a property unwritten when the SDK
+provider does not write it, so on those types the last two cases above
+apply only with it.
+A property the live schema has (AWS published it after cdkd's bundled copy)
+moves the resource to Cloud Control like a known one, and Cloud Control
+applies it. On a type cdkd does not check, an unknown property moves the
+resource too, and Cloud Control rejects a misspelled one with
+`Model validation failed (#: extraneous key [...] is not permitted)`. The
+exceptions are `AWS::Logs::LogGroup` and `AWS::EC2::SecurityGroup`, where
+CloudFormation ignores such a property: once the live schema confirms it lacks
+the property, `cdkd deploy` keeps the resource on its SDK provider and warns
+that the property will not reach AWS (`cdkd diff` does not read the live
+schema, so it still shows the Cloud Control route). A resource that goes
+through Cloud Control for another reason (another unwired property, a
+`provisionedBy: cc-api` record) leaves such a property out of what it sends
+Cloud Control, with the same warning, and its state record keeps the
+template's value, so the next deploy diffs clean.
 
 ## `--prefer-sdk-route` (deploy)
 
@@ -145,7 +161,7 @@ route, leave the flag off, because the default already gets the property to
 AWS.
 
 cdkd does not store the flag. Pass it on every deploy for as long as you want
-the override. A deploy without it moves the resource to Cloud Control, unless Cloud Control cannot manage the type, where the deploy is refused.
+the override. A deploy without it moves the resource to Cloud Control, unless Cloud Control cannot manage the type, where the deploy is refused; a property the type does not have at all is refused first on most types (see above).
 
 ### What state records, and what `cdkd diff` shows
 
@@ -251,9 +267,9 @@ tear the stack down.
 
 ```bash
 cdkd deploy MyStack \
-  --allow-unsupported-types AWS::AppMesh::Mesh,AWS::Budgets::Budget
+  --allow-unsupported-types AWS::AppMesh::Mesh,AWS::AppMesh::Route
 cdkd destroy MyStack \
-  --allow-unsupported-types AWS::AppMesh::Mesh,AWS::Budgets::Budget
+  --allow-unsupported-types AWS::AppMesh::Mesh,AWS::AppMesh::Route
 ```
 
 Cloud Control will likely still fail for these types. The flag helps when AWS

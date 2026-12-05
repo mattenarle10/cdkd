@@ -1,4 +1,10 @@
-import { withReplayDeletePrinting } from './replay-scope.js';
+import { mentionsMask } from '../secret-redaction/recorded-secrecy.js';
+import { displayPhysicalId } from '../../provisioning/secret-physical-id.js';
+import { ccIdentifierFromSdkRecord } from '../../provisioning/cc-identifier-from-sdk.js';
+import { identityWarner } from '../../provisioning/recorded-identity.js';
+import { cdkdRemedy, proseQuoted } from '../../utils/pasteable-command.js';
+import { revertUpdatePolicyContext } from '../deploy-engine/update-policy.js';
+import { replayStackMask, withReplayDeletePrinting } from './replay-scope.js';
 import { nameGenerationOf, withNameGenerationReached } from '../../state/name-generation.js';
 import { replacementDeletePolicy } from '../../provisioning/final-snapshot.js';
 import { displaySafe, safeMsg } from '../../utils/display-safe.js';
@@ -11,11 +17,11 @@ import {
   createSecretMasker,
   recordNestedStackParameterExpressions,
   recordNoEchoAttributeValues,
-  SECRET_MASK,
 } from '../secret-redaction.js';
 import { updatePartialMessage, updatePartialReason } from '../update-outcome.js';
 import { redactRollbackRecord } from './replay-secrets.js';
-import { deepEqual } from './plan.js';
+import { deepEqual, movedIdLeftForCleanup } from './plan.js';
+import { queueMovedIdCleanup } from './replay-moved-id-cleanup.js';
 import {
   requireRestorableBaseline,
   replayPrefixScope,
@@ -40,9 +46,16 @@ import {
   describedPhysicalIdPointer,
 } from './messages.js';
 import { markNonRetryable } from '../retryable-errors.js';
+import { journaledPreviousState } from './revision-readers.js';
+import { canRecordSuperseded } from '../superseded-resources.js';
 import { resolveReplayProps, refuseMaskedReplayBaseline } from './replay-props.js';
-import { updateWithRollbackRetry, recordAfterRollbackUpdate } from './replay-retry.js';
+import {
+  deleteWithRollbackRetry,
+  updateWithRollbackRetry,
+  recordAfterRollbackUpdate,
+} from './replay-retry.js';
 import { maskRestoredNoEchoRecord, substituteMarkedNoEchoLeaves } from './replay-noecho.js';
+import { withRefreshedObservedBaseline } from './replay-observed-refresh.js';
 import type { ReplayOpScope } from './replay-scope.js';
 import { unsettledContextOf } from '../../state/unsettled-properties.js';
 import { withUnprovenUnsettled } from '../unsettled-convergence.js';
@@ -52,9 +65,12 @@ import { withUnprovenUnsettled } from '../unsettled-convergence.js';
  * an unconfirmed delete (go-to-k/cdkd#2631) rather than a retained one:
  * `reason` is recorded on the success event, the one channel that outlives
  * the terminal, so `cdkd events` keeps the "check it with cdkd drift" advice.
+ * A survivor with no `reason` (a delete deferred to the cleanup phase and
+ * never sent, go-to-k/cdkd#6374) has no advice to keep: its event carries
+ * none, since a reason there marks a survivor record.
  */
 export interface ReadoptSurvivor {
-  reason: string;
+  reason?: string;
 }
 
 /**
@@ -71,7 +87,9 @@ export async function replayReadopt(s: ReplayOpScope, survivor?: ReadoptSurvivor
   // what it is: "retained" or "surviving".
   const oldKind = survivor === undefined ? 'retained' : 'surviving';
   const current = stateResources[op.logicalId]!;
-  const prev = op.previousState!;
+  // go-to-k/cdkd#7746: as journaled: a re-adopt sends AWS nothing, so the
+  // record keeps what the old copy holds, for the sweep to move.
+  const prev = journaledPreviousState(op)!;
   // go-to-k/cdkd#4628: the delete below addresses the NEW resource by the
   // record's id. Not on the `Retain` arm, which sends nothing. Above the
   // announcement, and above the state re-point: a skipped delete must not
@@ -83,7 +101,7 @@ export async function replayReadopt(s: ReplayOpScope, survivor?: ReadoptSurvivor
   // resource is the new copy (the re-run would meet the refusal below), so it
   // gets that refusal's remedy directly.
   const oldShown = hasAddressablePhysicalId({ physicalId: prev.physicalId })
-    ? displaySafe(mask(prev.physicalId))
+    ? displaySafe(mask(String(displayPhysicalId(prev.resourceType, prev.physicalId))))
     : 'no recorded id';
   /**
    * A refusal whose remedy is a manual check, or `--orphan` (which pops the
@@ -104,7 +122,7 @@ export async function replayReadopt(s: ReplayOpScope, survivor?: ReadoptSurvivor
             `so the JOURNAL is kept. Check both resources by hand.` +
             (remedy.offered
               ? ` To leave this one as it is, re-run ` +
-                `${rerunRollbackPhrase(ctx, '`cdkd rollback`')} with the command below; that ` +
+                `${rerunRollbackPhrase(ctx, proseQuoted(cdkdRemedy('cdkd rollback'), '`'))} with the command below; that ` +
                 `also drops the journal's only record of the ${oldKind} old resource ` +
                 `(${oldShown}), so note that id first.`
               : // A nested child's revert: no state repair makes this op's re-run
@@ -140,23 +158,25 @@ export async function replayReadopt(s: ReplayOpScope, survivor?: ReadoptSurvivor
     // is printed (masked, and shown only when plain: the line names a command).
     // With no op id, nothing checks the repair, so the message says so.
     const target =
-      op.physicalId === undefined ? undefined : refusalPhysicalId(mask(String(op.physicalId)));
+      op.physicalId === undefined
+        ? undefined
+        : refusalPhysicalId(mask(String(displayPhysicalId(op.resourceType, op.physicalId))));
     const repair =
       target === undefined
         ? `Repair the record's 'physicalId' to the id of the replacement's NEW resource ` +
-          `(inspect it with \`cdkd state show\`): the journal does not record that id, and ` +
+          `(inspect it with ${proseQuoted(cdkdRemedy('cdkd state show'), '`')}): the journal does not record that id, and ` +
           `the re-run DELETES the resource the repaired record names as the new copy, so ` +
-          `name the right one. Then re-run ${rerunRollbackPhrase(ctx, '`cdkd rollback`')}.`
+          `name the right one. Then re-run ${rerunRollbackPhrase(ctx, proseQuoted(cdkdRemedy('cdkd rollback'), '`'))}.`
         : `Repair the record's 'physicalId' to ${target}, the replacement's new resource the ` +
-          `journal records (inspect it with \`cdkd state show\`); the re-run deletes it and ` +
+          `journal records (inspect it with ${proseQuoted(cdkdRemedy('cdkd state show'), '`')}); the re-run deletes it and ` +
           `re-adopts the old one. Any other id stops the revert and drops the journal's only ` +
           `record of the ${oldKind} old resource (${oldShown}). Then re-run ` +
-          `${rerunRollbackPhrase(ctx, '`cdkd rollback`')}.` +
+          `${rerunRollbackPhrase(ctx, proseQuoted(cdkdRemedy('cdkd rollback'), '`'))}.` +
           // Only the journal holds it: the state record is the damaged one.
           (describedPhysicalIdPointer(target) !== ''
             ? ` That id is left out of the prose above: it is not a plain identifier — read ` +
               `it from the rollback journal.`
-            : target.includes(SECRET_MASK)
+            : mentionsMask(target)
               ? ` That id is shown masked — read the full value from the rollback journal.`
               : '');
     throw new CdkdError(
@@ -195,7 +215,7 @@ export async function replayReadopt(s: ReplayOpScope, survivor?: ReadoptSurvivor
   logger.info(
     `  Rollback: Reversing replacement of ${safe(op.logicalId)} (${safe(op.resourceType)}) — ` +
       `deleting the new resource and re-adopting the ${oldKind} old one ` +
-      `(${displaySafe(mask(prev.physicalId))})`
+      `(${displaySafe(mask(String(displayPhysicalId(prev.resourceType, prev.physicalId))))})`
   );
   /**
    * Set when this arm ORPHANS the replacement's new copy. Read at the
@@ -216,7 +236,52 @@ export async function replayReadopt(s: ReplayOpScope, survivor?: ReadoptSurvivor
   let survivorReason: string | undefined;
   // go-to-k/cdkd#4628: the record's id may be unaddressable here.
   const survivorId = retainedSurvivorId(current, op);
-  if (rollbackRetainsNewResource(current)) {
+  // go-to-k/cdkd#7724: a resource whose revert failed in this replay still
+  // uses the new copy, so deleting it would leave that resource on a copy AWS
+  // no longer holds. Nothing is sent and nothing re-pointed: state and the
+  // journal keep the new copy (the op fails, so its segment stays), and the
+  // re-run that reverts those resources deletes it then. One a later attempt
+  // owns (a settled skip, which no re-run reverts) keeps it too, without a
+  // failure: recorded as superseded (the next deploy deletes it once nothing
+  // uses it) while state goes back to the old copy; with no superseded
+  // record to write, the op fails as above.
+  const readers = rollbackRetainsNewResource(current) ? undefined : s.readersOnNewCopy?.();
+  const settled = readers?.settled ?? [];
+  const keepAsSuperseded =
+    readers !== undefined &&
+    readers.blocking.length === 0 &&
+    settled.length > 0 &&
+    readers.recordSuperseded !== undefined &&
+    canRecordSuperseded(current, {});
+  const holders =
+    readers === undefined ? [] : [...readers.blocking, ...(keepAsSuperseded ? [] : settled)];
+  if (holders.length > 0) {
+    const one = holders.length === 1;
+    throw markNonRetryable(
+      new CdkdError(
+        safeMsg`Not re-adopting the ${oldKind} old ${shownLogicalId(op.logicalId)} yet: ` +
+          safeMsg`${holders.map(shownLogicalId).join(', ')} did not revert and still ${one ? 'uses' : 'use'} its new resource ` +
+          safeMsg`(${mask(String(displayPhysicalId(current.resourceType, current.physicalId)))}), which the re-adopt would delete. ` +
+          `State and the rollback journal keep the new resource; re-running ` +
+          `${rerunRollbackPhrase(ctx, proseQuoted(cdkdRemedy('cdkd rollback'), '`'))} reverts ${one ? 'it' : 'them'} first, then deletes it.`,
+        'ROLLBACK_NEW_COPY_IN_USE'
+      )
+    );
+  }
+  if (keepAsSuperseded) {
+    readers.recordSuperseded!({
+      logicalId: op.logicalId,
+      supersededAt: Date.now(),
+      state: current,
+    });
+    logger.warn(
+      safeMsg`  Rollback: re-adopting the ${oldKind} old ${shownLogicalId(op.logicalId)} and keeping its new resource ` +
+        safeMsg`(${mask(String(displayPhysicalId(current.resourceType, current.physicalId)))}): ` +
+        safeMsg`${settled.map(shownLogicalId).join(', ')}, ${settled.every((id) => (readers.settledLost ?? []).includes(id)) ? 'whose previous configuration names a copy lost before this deploy' : "left as a later attempt's"}, still ${settled.length === 1 ? 'uses' : 'use'} it. ` +
+        safeMsg`It is recorded as superseded; the next ${proseQuoted(cdkdRemedy('cdkd deploy'), '`')} deletes it once nothing uses it.`
+    );
+    result.warnings++;
+  } else if (rollbackRetainsNewResource(current)) {
     // On the classifier's route (`reverse-replacement-readopt`) this is
     // the always-case (review of issue #2598): `oldResourceRetained` is
     // set only when the TEMPLATE being applied declared
@@ -239,8 +304,10 @@ export async function replayReadopt(s: ReplayOpScope, survivor?: ReadoptSurvivor
     const survivorMessages = retainedSurvivorMessages(
       op.logicalId,
       op.resourceType,
-      survivorId ?? 'no recorded id',
-      `State is restored to the old resource (${prev.physicalId}).`,
+      survivorId === undefined
+        ? 'no recorded id'
+        : String(displayPhysicalId(current.resourceType, survivorId)),
+      `State is restored to the old resource (${displayPhysicalId(prev.resourceType, prev.physicalId)}).`,
       mask
     );
     logger.warn(survivorMessages.warn);
@@ -268,25 +335,41 @@ export async function replayReadopt(s: ReplayOpScope, survivor?: ReadoptSurvivor
       op.logicalId,
       stateResources
     );
-    const readoptDelete = await withReplayDeletePrinting(s, () =>
-      newDeleteProvider.delete(
-        op.logicalId,
-        current.physicalId,
-        op.resourceType,
-        current.properties,
-        {
-          expectedRegion: ctx.region,
-          ...(readoptClaimed && { inlinePolicyClaimed: readoptClaimed }),
-          ...(finalSnapshotIdentifier !== undefined && { finalSnapshotIdentifier }),
-          // Issue #4029: the NEW copy's UpdateReplacePolicy governs.
-          deletionPolicy: replacementDeletePolicy(current.updateReplacePolicy),
-          recordedAttributes: current.attributes,
-          // go-to-k/cdkd#4043: where the record holds a NoEcho mask.
-          recordedNoEchoLeaves: current.noEchoLeaves,
-          // go-to-k/cdkd#2007: the op's mask, the failed deploy's bag included.
-          maskSecrets: mask,
-        }
-      )
+    // go-to-k/cdkd#7532: retried as the deploy's delete is.
+    const sendReadoptDelete = () =>
+      withReplayDeletePrinting(s, () =>
+        newDeleteProvider.delete(
+          op.logicalId,
+          current.physicalId,
+          op.resourceType,
+          current.properties,
+          {
+            expectedRegion: ctx.region,
+            maskStackSecretNames: replayStackMask(s), // #6772: printing only
+            // go-to-k/cdkd#6770 / #6808: the new copy is the rolled-back run's,
+            // so the holders the records or journal name are that run's.
+            stackHoldersStillAttached: true,
+            ...(readoptClaimed && { inlinePolicyClaimed: readoptClaimed }),
+            ...(finalSnapshotIdentifier !== undefined && { finalSnapshotIdentifier }),
+            // Issue #4029: the NEW copy's UpdateReplacePolicy governs.
+            deletionPolicy: replacementDeletePolicy(current.updateReplacePolicy),
+            recordedAttributes: current.attributes,
+            recordedCreateOnlyDrops: current.acceptedCreateOnlyDrops,
+            // go-to-k/cdkd#4043: where the record holds a NoEcho mask.
+            recordedNoEchoLeaves: current.noEchoLeaves,
+            // go-to-k/cdkd#6309: a custom resource's Delete payload types.
+            recordedTypedPayloadLeaves: current.typedPayloadLeaves,
+            recordedCustomResourceStackId: current.customResourceStackId, // #7400
+            // go-to-k/cdkd#2007: the op's mask, the failed deploy's bag included.
+            maskSecrets: mask,
+          }
+        )
+      );
+    const readoptDelete = await deleteWithRollbackRetry(
+      newDeleteProvider,
+      sendReadoptDelete,
+      op.logicalId,
+      s
     );
     // Issue #1762: BEFORE the state re-point, so a skip cannot leave
     // state naming the OLD resource while the NEW one is still
@@ -357,11 +440,11 @@ export async function replayReadopt(s: ReplayOpScope, survivor?: ReadoptSurvivor
     // the new copy was deleted (no survivor id rides then: that id was
     // deleted), and beside the retained copy's reason otherwise.
     ...(survivorReason === undefined &&
-      survivor !== undefined && { reason: mask(survivor.reason) }),
+      survivor?.reason !== undefined && { reason: mask(survivor.reason) }),
     ...(survivorReason !== undefined && {
       ...(survivorId !== undefined && { physicalId: survivorId }),
       reason: mask(
-        survivor === undefined ? survivorReason : `${survivorReason}; ${survivor.reason}`
+        survivor?.reason === undefined ? survivorReason : `${survivorReason}; ${survivor.reason}`
       ),
       // Overrides the op's layer spread above -- a later spread wins.
       // Gated with the other two, deliberately: on a non-retain revert
@@ -426,8 +509,8 @@ export async function replayRevert(s: ReplayOpScope): Promise<void> {
       logicalId: op.logicalId,
       consequence:
         'be applied as a complete desired state: a patch provider removes every property, and an SDK provider may reset a subset or replace the resource',
-      remedy: 'Re-run `cdkd deploy` to re-converge it.',
-      retry: `re-running ${rerunRollbackPhrase(ctx, '`cdkd rollback`')} retries this op`,
+      remedy: `Re-run ${proseQuoted(cdkdRemedy('cdkd deploy'), '`')} to re-converge it.`,
+      retry: `re-running ${rerunRollbackPhrase(ctx, proseQuoted(cdkdRemedy('cdkd rollback'), '`'))} retries this op`,
     })
   ) {
     recordRollbackSkip(s, op, ABSENT_BASELINE_SKIP_CAUSE);
@@ -583,12 +666,19 @@ export async function replayRevert(s: ReplayOpScope): Promise<void> {
   );
   // See {@link updateWithRollbackRetry} for why this is not a bare
   // `provider.update()` and not a bare `withRetry` either.
+  // go-to-k/cdkd#6976: a revert routed to Cloud Control over a record its
+  // SDK provider still owns (the forward update that moved it failed) is
+  // addressed by the Cloud Control identifier, as the forward update was.
+  const revertAddressedId =
+    revertVia === 'cc-api' && current.provisionedBy !== 'cc-api'
+      ? await ccIdentifierFromSdkRecord(current)
+      : current.physicalId;
   const revertResult = await inOriginalPrefix(() =>
     updateWithRollbackRetry(
       provider,
       [
         op.logicalId,
-        current.physicalId,
+        revertAddressedId,
         op.resourceType,
         desiredProps ?? {},
         // The PREVIOUS side is deliberately NOT guarded by issue #3203's
@@ -632,13 +722,25 @@ export async function replayRevert(s: ReplayOpScope): Promise<void> {
         // the record `current.physicalId` came from.
         {
           maskSecrets: createSecretMasker(secrets),
+          maskStackSecretNames: replayStackMask(s), // #6772: printing only
           expectedRegion: ctx.region,
           replayingState: true,
+          // go-to-k/cdkd#6519: the snapshot of the record being restored.
+          restoredObservedProperties: previousState.observedProperties,
           recordedAttributes: current.attributes,
+          recordedCreateOnlyDrops: current.acceptedCreateOnlyDrops,
           ...(revertClaimed && { inlinePolicyClaimed: revertClaimed }),
           // go-to-k/cdkd#5380: what either record names unsettled is
           // converged against AWS, since the record built below clears it.
           ...unsettledContextOf(current, previousState),
+          // go-to-k/cdkd#6309: each side typed by the record that wrote it.
+          typedPayloadLeaves: previousState.typedPayloadLeaves,
+          previousTypedPayloadLeaves: current.typedPayloadLeaves,
+          // go-to-k/cdkd#7400: the StackId the live resource was created with.
+          recordedCustomResourceStackId: current.customResourceStackId,
+          // go-to-k/cdkd#6457: the rollout the forward update honored under
+          // `--update-policy`, minus what CloudFormation ignores on a rollback.
+          ...revertUpdatePolicyContext(op.updatePolicy),
         },
       ],
       op.logicalId,
@@ -653,14 +755,41 @@ export async function replayRevert(s: ReplayOpScope): Promise<void> {
   // stack's masked outputs) must become needles BEFORE the redaction below,
   // exactly as the deploy engine registers them — or they persist in the clear.
   if (revertResult) recordNoEchoAttributeValues(revertResult, secrets, desiredProps);
+  // go-to-k/cdkd#6120: the forward moved the resource to a new id and left
+  // the old one live, so the update above went to the NEW id; an answer that
+  // keeps that id records it, rather than the old one the record restores.
+  const restoreBase = movedIdLeftForCleanup(op)
+    ? { ...previousState, physicalId: current.physicalId }
+    : previousState;
+  // go-to-k/cdkd#6655: a recorded identity id is kept; another one answered is warned.
+  const revertedRecord = recordAfterRollbackUpdate(
+    restoreBase,
+    revertResult,
+    identityWarner(logger, mask, op)
+  );
   stateResources[op.logicalId] = maskRestoredNoEchoRecord(
     redactRollbackRecord(
-      recordAfterRollbackUpdate(previousState, revertResult),
+      // go-to-k/cdkd#6526: the baseline re-read, as a deploy's update takes it.
+      await withRefreshedObservedBaseline(revertedRecord, {
+        provider,
+        op,
+        desiredProps,
+        restored: restoreBase,
+        stateResources,
+        secrets,
+        noEcho,
+        mask,
+        logger,
+        inScope: inOriginalPrefix,
+        capture: ctx.captureObservedState,
+        publicTokens: new Set([ctx.region, stackName]),
+      }),
       secrets,
+      new Set([ctx.region, stackName]),
       previousState.properties,
       previousState.attributes
     ),
-    previousState,
+    restoreBase,
     noEcho.substituted
   );
   // go-to-k/cdkd#5487: a name either record carried unsettled is settled only
@@ -681,6 +810,14 @@ export async function replayRevert(s: ReplayOpScope): Promise<void> {
     },
     (message) => logger.warn(mask(message))
   );
+  // go-to-k/cdkd#6120: the provider moved the resource off the id the update
+  // was sent to and left that id live: it is deleted once the rollback
+  // completes, as CloudFormation's rollback cleanup phase deletes it.
+  queueMovedIdCleanup(s.movedIdCleanups, s, op, current, revertResult, {
+    provider,
+    provisionedBy: revertVia,
+    secrets,
+  });
   // go-to-k/cdkd#4225: a PARTIAL revert is no completed writer, as on
   // the deploy side.
   if (updatePartialReason(revertResult) === undefined) {

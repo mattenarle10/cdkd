@@ -28,9 +28,18 @@ import {
   repairMalformedResourcesForReadOnly,
 } from '../state/malformed-resources-bag.js';
 import type { LockRecoveryContext } from '../state/lock-contention-message.js';
+import type { ResourceState } from '../types/state.js';
+import {
+  cfnRefValueFromPhysicalId,
+  refStateLookupFromResource,
+} from '../deployment/intrinsic-resolver/ref-values.js';
+import { carriesSecretMask } from '../deployment/secret-redaction/mask-only.js';
 import { getLogger } from '../utils/logger.js';
 import type { CrossStackResolver } from './state-resolver.js';
 import type { LocalStateProvider, LocalStateRecord } from './local-state-provider.js';
+import type { AwsEmulatorWorkload } from 'cdk-local/internal';
+import type { ResolvedSsmParameters } from 'cdk-local';
+import { resolveStateTemplateSsmParameters } from './state-ssm-parameters.js';
 
 export interface S3LocalStateProviderOptions {
   /** Falls back to env / cdk.json / default per `resolveStateBucketWithDefault`. */
@@ -55,12 +64,68 @@ export interface S3LocalStateProviderOptions {
    * decide that compare.
    */
   rawStackRegion?: string;
+  /**
+   * What the read's warnings start with (default `--from-state`). AWS
+   * Emulator mixed mode names its emulator side, so a miss there does not
+   * read as a real-AWS one (go-to-k/cdkd#6150).
+   */
+  logPrefix?: string;
+  /** Where the read's warnings go ({@link LoadStateForStackOptions.warn}). */
+  warn?: (message: string) => void;
+  /** The read runs inside the caller's client scope ({@link LoadStateForStackOptions.scopedClients}). */
+  scopedClients?: boolean;
+  /**
+   * The workload the names are for, in AWS Emulator mixed mode: its
+   * `"real-aws"` exceptions decide whether the SSM parameter read goes to real
+   * AWS ({@link S3LocalStateProvider.resolveTemplateSsmParameters}).
+   */
+  workload?: AwsEmulatorWorkload;
+}
+
+/**
+ * The resources bag cdk-local substitutes against, with each `physicalId` set
+ * to the value CloudFormation's `Ref` returns (go-to-k/cdkd#6419). cdk-local's
+ * `Ref` reads `physicalId` verbatim — what `--from-cfn-stack`'s
+ * `ListStackResources` hands it — while cdkd records some types under its own
+ * id (a `AWS::Cognito::UserPoolClient` as `<userPoolId>|<clientId>`, an
+ * `AWS::Events::Rule` as its ARN), so a `Ref` to one reached the workload as
+ * cdkd's id. Copies only the rows that change, and returns the bag itself when none do;
+ * the record is never mutated.
+ */
+function withCfnRefPhysicalIds(
+  resources: Record<string, ResourceState>
+): Record<string, ResourceState> {
+  const out: Record<string, ResourceState> = {};
+  let changed = false;
+  for (const [logicalId, resource] of Object.entries(resources)) {
+    // A row without a string id passes through: the repair above keeps it
+    // (it checks `resourceType` only), and the id helpers would throw on it.
+    if (typeof resource.physicalId !== 'string') {
+      out[logicalId] = resource;
+      continue;
+    }
+    const ref = cfnRefValueFromPhysicalId(
+      resource.resourceType,
+      resource.physicalId,
+      refStateLookupFromResource(resource)
+    );
+    // A `Ref` recovered from a redacted attribute would be the mask itself:
+    // keep cdkd's id rather than hand the workload `***`.
+    if (ref === resource.physicalId || carriesSecretMask(ref)) {
+      out[logicalId] = resource;
+    } else {
+      out[logicalId] = { ...resource, physicalId: ref };
+      changed = true;
+    }
+  }
+  // A bag with nothing to map is the record's own, by identity.
+  return changed ? out : resources;
 }
 
 export class S3LocalStateProvider implements LocalStateProvider {
   // erasableSyntaxOnly forbids parameter-property shorthand; declare
   // fields explicitly + assign in the body.
-  public readonly label = '--from-state';
+  public readonly label: string;
   private readonly opts: S3LocalStateProviderOptions;
   // The cross-stack resolver allocates its own AWS clients (one per
   // build) that must be disposed in the outer `finally`. Tracked so
@@ -78,8 +143,12 @@ export class S3LocalStateProvider implements LocalStateProvider {
    */
   private readonly warnedMalformedProducers = new Set<string>();
 
+  /** The region of the last record {@link load} returned: the stack's own. */
+  private loadedRegion: string | undefined;
+
   constructor(opts: S3LocalStateProviderOptions) {
     this.opts = opts;
+    this.label = opts.logPrefix ?? '--from-state';
   }
 
   public async load(
@@ -95,9 +164,15 @@ export class S3LocalStateProvider implements LocalStateProvider {
       ...(this.opts.stateBucket !== undefined && { stateBucket: this.opts.stateBucket }),
       ...(this.opts.region !== undefined && { region: this.opts.region }),
       ...(this.opts.profile !== undefined && { profile: this.opts.profile }),
+      ...(this.opts.logPrefix !== undefined && { logPrefix: this.opts.logPrefix }),
+      ...(this.opts.warn !== undefined && { warn: this.opts.warn }),
+      ...(this.opts.scopedClients === true && { scopedClients: true }),
     };
+    // Reset first: a failed load must not leave an earlier record's region behind.
+    this.loadedRegion = undefined;
     const loaded = await loadStateForStack(stackName, synthRegion, loadOpts);
     if (!loaded) return undefined;
+    this.loadedRegion = loaded.region;
     // The account flags each warning below prints on its `cdkd state show`
     // pointer: the bucket the record was READ from, not the raw flag, so a
     // pasted command reads the same record (go-to-k/cdkd#4159).
@@ -156,7 +231,7 @@ export class S3LocalStateProvider implements LocalStateProvider {
       else outputs[k] = JSON.stringify(v);
     }
     return {
-      resources: loaded.state.resources,
+      resources: withCfnRefPhysicalIds(loaded.state.resources),
       outputs,
       region: loaded.region,
     };
@@ -187,6 +262,29 @@ export class S3LocalStateProvider implements LocalStateProvider {
     if (!built) return undefined;
     this.disposers.push(built.dispose);
     return built.resolver;
+  }
+
+  /**
+   * The values of the template's SSM-typed parameters
+   * (`AWS::SSM::Parameter::Value<...>`, what `valueForStringParameter`
+   * synthesizes), read from SSM in the stack's region: state.json records no
+   * parameter values, so without this a `Ref` to one dropped the env var
+   * (go-to-k/cdkd#6307). Routing and identity: `resolveStateTemplateSsmParameters`.
+   */
+  public resolveTemplateSsmParameters(
+    template: NonNullable<Parameters<typeof resolveStateTemplateSsmParameters>[0]>
+  ): Promise<ResolvedSsmParameters> {
+    return resolveStateTemplateSsmParameters(template, {
+      region:
+        this.loadedRegion ??
+        this.opts.stackRegion ??
+        this.opts.region ??
+        process.env['AWS_REGION'] ??
+        process.env['AWS_DEFAULT_REGION'],
+      profile: this.opts.profile,
+      workload: this.opts.workload,
+      label: this.label,
+    });
   }
 
   public dispose(): void {

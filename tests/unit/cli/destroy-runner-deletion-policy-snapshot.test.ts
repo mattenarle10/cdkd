@@ -41,16 +41,17 @@ vi.mock('../../../src/utils/aws-clients.js', () => ({
 
 const mockCreatePreDeleteFinalSnapshot = vi.hoisted(() => vi.fn());
 const mockCcRoutedFinalSnapshotError = vi.hoisted(() => vi.fn());
+// go-to-k/cdkd#6047: the live read-replica read, stubbed so no case reads AWS.
+const mockCcRoutedInstanceTakesNoSnapshot = vi.hoisted(() => vi.fn(async () => false));
 vi.mock('../../../src/provisioning/final-snapshot.js', async () => {
   const actual = await vi.importActual<
     typeof import('../../../src/provisioning/final-snapshot.js')
   >('../../../src/provisioning/final-snapshot.js');
-  // The real refusal, observed: a case can pin WHICH error refused the delete.
-  mockCcRoutedFinalSnapshotError.mockImplementation(actual.ccRoutedFinalSnapshotError);
   return {
     ...actual,
     createPreDeleteFinalSnapshot: mockCreatePreDeleteFinalSnapshot,
     ccRoutedFinalSnapshotError: mockCcRoutedFinalSnapshotError,
+    ccRoutedInstanceTakesNoSnapshot: mockCcRoutedInstanceTakesNoSnapshot,
   };
 });
 
@@ -67,6 +68,12 @@ vi.mock('../../../src/utils/live-renderer.js', () => ({
 
 import { TRANSIENT_RESOLUTION_MESSAGE } from '../../../src/provisioning/secret-principal-resolution.js';
 import { runDestroyForStack } from '../../../src/cli/commands/destroy-runner.js';
+
+// The real refusal, observed: a case can pin WHICH error refused the delete
+// (installed in beforeEach, where mockReset cannot wipe it).
+const { ccRoutedFinalSnapshotError: realCcRoutedFinalSnapshotError } = await vi.importActual<
+  typeof import('../../../src/provisioning/final-snapshot.js')
+>('../../../src/provisioning/final-snapshot.js');
 
 const REGION = 'us-east-1';
 
@@ -155,6 +162,23 @@ describe('runDestroyForStack — DeletionPolicy: Snapshot (#1352)', () => {
     mockDeleteState.mockResolvedValue(undefined);
     mockProviderDelete.mockResolvedValue(undefined);
     mockCreatePreDeleteFinalSnapshot.mockResolvedValue('snap-unit');
+    mockCcRoutedFinalSnapshotError.mockImplementation(realCcRoutedFinalSnapshotError);
+  });
+
+  // go-to-k/cdkd#6770: neither a destroy nor a deploy's teardown of a removed
+  // nested child (the same runner, without `stackDestroy`) tells a role or
+  // group delete the stack still holds it, so both refuse an out-of-stack
+  // instance profile or user instead of stripping it.
+  it.each([
+    ['a stack destroy', { stackDestroy: true }],
+    ["a deploy's nested-child teardown", {}],
+  ])('%s: the DeleteContext carries no stackHoldersStillAttached', async (_what, extra) => {
+    await runDestroyForStack(
+      'TestStack',
+      makeState({ R: res({ resourceType: 'AWS::IAM::Role' }) }),
+      makeCtx(extra)
+    );
+    expect(deleteContextArg()).not.toHaveProperty('stackHoldersStillAttached');
   });
 
   // go-to-k/cdkd#4150: the secret-principal opt-in reaches the provider only
@@ -560,7 +584,8 @@ describe('runDestroyForStack — DeletionPolicy: Snapshot (#1352)', () => {
 
     it('cc-api-routed: refused with the Cloud Control final-snapshot error, no delete', async () => {
       const state = makeState({ Db: res({ provisionedBy: 'cc-api' }) });
-      const result = await runDestroyForStack('TestStack', state, makeCtx());
+      const record = vi.fn();
+      const result = await runDestroyForStack('TestStack', state, makeCtx({ eventRecorder: { record } }));
       expect(result.errorCount).toBe(1);
       expect(mockProviderDelete).not.toHaveBeenCalled();
       expect(mockCcRoutedFinalSnapshotError).toHaveBeenCalledWith(
@@ -568,6 +593,12 @@ describe('runDestroyForStack — DeletionPolicy: Snapshot (#1352)', () => {
         'AWS::RDS::DBInstance',
         '--skip-final-snapshot'
       );
+      // WHICH error refused: the real builder's text, as the failure event records it.
+      const failed = record.mock.calls
+        .map((c) => c[0] as { eventType: string; error?: { message?: string } })
+        .filter((e) => e.eventType === 'RESOURCE_FAILED');
+      expect(failed).toHaveLength(1);
+      expect(failed[0].error?.message).toContain('which has no final-snapshot delete parameter');
     });
   });
 
@@ -579,9 +610,10 @@ describe('runDestroyForStack — DeletionPolicy: Snapshot (#1352)', () => {
 
   it("issue #4157: threads the deleted record's attributes into the DeleteContext", async () => {
     const attributes = { RepositoryId: 'id-recorded-4157' };
-    const state = makeState({ Db: res({ deletionPolicy: 'Delete', attributes }) });
+    const state = makeState({ Db: res({ deletionPolicy: 'Delete', attributes, acceptedCreateOnlyDrops: ['SnapshotIdentifier'] }) });
     await runDestroyForStack('TestStack', state, makeCtx());
     expect(deleteContextArg()['recordedAttributes']).toEqual(attributes);
+    expect(deleteContextArg()['recordedCreateOnlyDrops']).toEqual(['SnapshotIdentifier']);
   });
 
   it("go-to-k/cdkd#4043: threads the deleted record's noEchoLeaves into the DeleteContext", async () => {
@@ -589,6 +621,13 @@ describe('runDestroyForStack — DeletionPolicy: Snapshot (#1352)', () => {
     const state = makeState({ Db: res({ deletionPolicy: 'Delete', noEchoLeaves }) });
     await runDestroyForStack('TestStack', state, makeCtx());
     expect(deleteContextArg()['recordedNoEchoLeaves']).toEqual(noEchoLeaves);
+  });
+
+  it("go-to-k/cdkd#6309: threads the deleted record's typedPayloadLeaves into the DeleteContext", async () => {
+    const typedPayloadLeaves = [['Count']];
+    const state = makeState({ Db: res({ deletionPolicy: 'Delete', typedPayloadLeaves }) });
+    await runDestroyForStack('TestStack', state, makeCtx());
+    expect(deleteContextArg()['recordedTypedPayloadLeaves']).toEqual(typedPayloadLeaves);
   });
 
   it.each([
@@ -605,6 +644,7 @@ describe('runDestroyForStack — DeletionPolicy: Snapshot (#1352)', () => {
   });
 
   it('AWS::EC2::Volume: pre-delete snapshot dispatcher runs before the plain delete', async () => {
+    const testStart = Date.now();
     const state = makeState({
       Vol: res({ resourceType: 'AWS::EC2::Volume', deletionPolicy: 'Snapshot' }),
     });
@@ -616,8 +656,14 @@ describe('runDestroyForStack — DeletionPolicy: Snapshot (#1352)', () => {
       'phys-id',
       'Vol',
       ctx.baseAwsClients,
-      expect.anything()
+      expect.anything(),
+      { attemptStartedAt: expect.any(Number) }
     );
+    // go-to-k/cdkd#6473: the attempt start this delete began at.
+    const attempt = (mockCreatePreDeleteFinalSnapshot.mock.calls[0]![5] as { attemptStartedAt: number })
+      .attemptStartedAt;
+    expect(attempt).toBeGreaterThanOrEqual(testStart);
+    expect(attempt).toBeLessThanOrEqual(Date.now());
     expect(deleteContextArg()['finalSnapshotIdentifier']).toBeUndefined();
   });
 
@@ -635,7 +681,8 @@ describe('runDestroyForStack — DeletionPolicy: Snapshot (#1352)', () => {
       'phys-id',
       'Cache',
       expect.anything(),
-      expect.anything()
+      expect.anything(),
+      { attemptStartedAt: expect.any(Number) }
     );
   });
 
@@ -658,6 +705,49 @@ describe('runDestroyForStack — DeletionPolicy: Snapshot (#1352)', () => {
     expect(result.errorCount).toBe(1);
     expect(mockProviderDelete).not.toHaveBeenCalled();
     expect(mockDeleteState).not.toHaveBeenCalled();
+  });
+
+  it('go-to-k/cdkd#6047: cc-api-routed live read replica — deleted without a snapshot, not refused', async () => {
+    mockCcRoutedInstanceTakesNoSnapshot.mockResolvedValueOnce(true);
+    const state = makeState({
+      Db: res({ deletionPolicy: 'Snapshot', provisionedBy: 'cc-api' }),
+    });
+    const result = await runDestroyForStack('TestStack', state, makeCtx());
+    expect(result.errorCount).toBe(0);
+    expect(mockCcRoutedFinalSnapshotError).not.toHaveBeenCalled();
+    expect(mockProviderDelete).toHaveBeenCalledTimes(1);
+    expect(deleteContextArg()['finalSnapshotIdentifier']).toBeUndefined();
+    // The policy still reaches Cloud Control, so its RDS delegation (#3993)
+    // stays off and the delete goes to DeleteResource, whose handler skips a
+    // replica's snapshot itself.
+    expect(deleteContextArg()['deletionPolicy']).toBe('Snapshot');
+    expect(deleteContextArg()).not.toHaveProperty('skipFinalSnapshot');
+    expect(mockCcRoutedInstanceTakesNoSnapshot).toHaveBeenCalledWith(
+      expect.objectContaining({
+        resourceType: 'AWS::RDS::DBInstance',
+        logicalId: 'Db',
+        physicalId: 'phys-id',
+        region: REGION,
+      })
+    );
+  });
+
+  it('go-to-k/cdkd#6047: cc-api-routed, not a live replica (or unreadable) — still refused', async () => {
+    const state = makeState({
+      Db: res({ deletionPolicy: 'Snapshot', provisionedBy: 'cc-api' }),
+    });
+    const result = await runDestroyForStack('TestStack', state, makeCtx());
+    expect(mockCcRoutedInstanceTakesNoSnapshot).toHaveBeenCalledTimes(1);
+    expect(result.errorCount).toBe(1);
+    expect(mockProviderDelete).not.toHaveBeenCalled();
+    expect(mockDeleteState).not.toHaveBeenCalled();
+  });
+
+  it('go-to-k/cdkd#6047: the SDK route never asks (its provider reads the instance itself)', async () => {
+    const state = makeState({ Db: res({ deletionPolicy: 'Snapshot' }) });
+    await runDestroyForStack('TestStack', state, makeCtx());
+    expect(mockCcRoutedInstanceTakesNoSnapshot).not.toHaveBeenCalled();
+    expect(deleteContextArg()['finalSnapshotIdentifier']).toEqual(expect.any(String));
   });
 
   it('cc-api-routed atomic type + skipFinalSnapshot: true — deletes plainly (opt-out)', async () => {
@@ -719,7 +809,8 @@ describe('nested-stack --skip-final-snapshot threading (source pin)', () => {
     const { readFileSync } = await import('node:fs');
     const src = readFileSync(
       new URL(
-        '../../../src/provisioning/providers/nested-stack-provider.ts',
+        // `delete()`'s body, in the provider's companion directory (go-to-k/cdkd#5835).
+        '../../../src/provisioning/providers/nested-stack/delete.ts',
         import.meta.url
       ),
       'utf8'

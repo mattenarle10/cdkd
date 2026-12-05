@@ -1,6 +1,6 @@
 ---
 title: Exit codes
-description: "What cdkd's exit codes 0, 1, 2, 3, 70 and 130 mean, which commands use each, and how a script should react."
+description: "What cdkd's exit codes 0, 1, 2, 3, 70, 129, 130 and 143 mean, which commands use each, and how a script should react."
 ---
 
 # Exit codes
@@ -28,7 +28,9 @@ esac
 | `2` | Partial failure. See [Exit `2`](#exit-2-partial-failure). |
 | `3` | `cdkd diff` only: the deploy it previews would refuse to start. |
 | `70` | cdkd stopped on an internal error, most likely a bug. |
-| `130` | `cdkd local` only: interrupted with {kbd:ctrl+c}. |
+| `129` | `cdkd deploy` only: its terminal was closed (`SIGHUP`). See [Force-quitting a deploy](#force-quitting-a-deploy). |
+| `130` | A `cdkd local` command interrupted with {kbd:ctrl+c}, or a `cdkd deploy`, `cdkd destroy` or `cdkd state destroy` force-quit with a second one. |
+| `143` | `cdkd local` only: stopped by `SIGTERM`. |
 
 [Local Execution](local-emulation.md) links to the pages of the `cdkd local`
 commands, which have their own tables.
@@ -75,9 +77,11 @@ What counts as a partial failure depends on the command:
 - **`cdkd state refresh-observed`.** Reading a resource back from AWS failed,
   or AWS reports the resource as not found. Those resources keep the
   properties recorded for them before.
-- **`cdkd drift`.** Nothing drifted, but at least one comparison did not
-  happen, for a reason you can act on. Whether running again clears the code
-  depends on the cause. With `--accept` or `--revert`, exit `2` also means the
+- **`cdkd drift`.** Nothing drifted, but the comparison was incomplete: a
+  read failed or was refused, or a resource type cdkd cannot read yet (drift
+  unknown) is in the stack. Running again clears some causes and not others,
+  so a job that accepts a known gap can treat `2` as a pass and still fail on
+  `1`. With `--accept` or `--revert`, exit `2` also means the
   run refused a resource deleted outside cdkd, or left one not reverted. See
   [`cdkd drift`](cli-drift.md).
 
@@ -129,13 +133,28 @@ after its time limit. To release it sooner, run
 [`cdkd force-unlock`](cli-force-unlock.md) once nothing else is working on the
 stack.
 
+## Force-quitting a deploy
+
+A second {kbd:ctrl+c} (or the `SIGTERM` a CI runner sends after its `SIGINT`
+when a job is cancelled) makes `cdkd deploy` exit `130` without waiting for the
+operations in progress, and a closed terminal makes it exit `129`. Either way
+the deploy first records what it changed so far in the stack's rollback
+journal, so [`cdkd rollback`](cli-rollback.md) can revert it, and leaves the
+stack lock for [`cdkd force-unlock`](cli-force-unlock.md). A force-quit
+during the cleanup phase, after every change and output landed, records no
+journal: the deploy already succeeded. What the cleanup had not deleted stays
+in state, and the next deploy deletes it. A deploy killed
+outright records nothing: see
+[A deploy that was killed](cli-rollback-limitations.md#a-deploy-that-was-killed).
+
 ## Exit `130` and the other `cdkd local` codes
 
-A `cdkd local` command exits `130` when you interrupt it with {kbd:ctrl+c}.
+A `cdkd local` command exits `130` when you interrupt it with {kbd:ctrl+c} and
+`143` when it is stopped by `SIGTERM`. Both run the same cleanup first.
 
-- On SIGTERM, `local start-service` and `local start-alb` also exit `130`.
-  `local start-api`, `local start-cloudfront`, `local start-agentcore`,
-  `local start-web-function` and `local start-microvm` exit `0`.
+- `local start-api` follows the same rule: `143` on `SIGTERM`. It exited `0`
+  there before; a script that stops it with `SIGTERM` and treats `0` as success
+  must now accept `143`.
 - `cdkd local run-task` exits with the exit code of its essential container.
   A container that exits `70` therefore yields `70`, without the
   internal-error message.

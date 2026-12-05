@@ -42,7 +42,13 @@ const mockCreatePreDeleteFinalSnapshot = vi.hoisted(() => vi.fn());
 
 vi.mock('../../../src/provisioning/final-snapshot.js', async () => {
   const actual = await vi.importActual('../../../src/provisioning/final-snapshot.js');
-  return { ...actual, createPreDeleteFinalSnapshot: mockCreatePreDeleteFinalSnapshot };
+  return {
+    ...actual,
+    createPreDeleteFinalSnapshot: mockCreatePreDeleteFinalSnapshot,
+    // go-to-k/cdkd#6047: the live read-replica read, stubbed so no case
+    // reaches a real RDS client (it answers "not a replica": refuse as before).
+    ccRoutedInstanceTakesNoSnapshot: vi.fn(async () => false),
+  };
 });
 
 const mockEc2Client = { send: vi.fn() };
@@ -231,6 +237,17 @@ describe('DeployEngine DELETE branch — DeletionPolicy: Snapshot (#1352)', () =
     expect(deleteContextArg()['finalSnapshotIdentifier']).toBeUndefined();
   });
 
+  it.each(['AWS::IAM::Role', 'AWS::IAM::Group'])(
+    'a template removal of an %s never tells it the stack still holds it (go-to-k/cdkd#6770)',
+    async (resourceType) => {
+      // Absent, the role / group delete refuses an out-of-stack holder
+      // instead of stripping it; only a same-name delete-first sets it.
+      await invokeDelete(makeEngine(), resourceType);
+      expect(deleteContextArg()).not.toHaveProperty('stackHoldersStillAttached');
+      expect(deleteContextArg()).not.toHaveProperty('stackDestroy');
+    }
+  );
+
   it('policy Delete / absent — no identifier (default polarity unchanged)', async () => {
     await invokeDelete(makeEngine(), 'AWS::RDS::DBInstance', { deletionPolicy: 'Delete' });
     expect(deleteContextArg()['finalSnapshotIdentifier']).toBeUndefined();
@@ -238,14 +255,21 @@ describe('DeployEngine DELETE branch — DeletionPolicy: Snapshot (#1352)', () =
   });
 
   it('AWS::EC2::Volume: runs the pre-delete snapshot dispatcher, then a plain delete', async () => {
+    const testStart = Date.now();
     await invokeDelete(makeEngine(), 'AWS::EC2::Volume', { deletionPolicy: 'Snapshot' });
     expect(mockCreatePreDeleteFinalSnapshot).toHaveBeenCalledWith(
       'AWS::EC2::Volume',
       'phys-target',
       'Target',
       expect.anything(),
-      expect.anything()
+      expect.anything(),
+      { attemptStartedAt: expect.any(Number) }
     );
+    // go-to-k/cdkd#6473: the attempt start this delete began at.
+    const attempt = (mockCreatePreDeleteFinalSnapshot.mock.calls[0]![5] as { attemptStartedAt: number })
+      .attemptStartedAt;
+    expect(attempt).toBeGreaterThanOrEqual(testStart);
+    expect(attempt).toBeLessThanOrEqual(Date.now());
     expect(deleteContextArg()['finalSnapshotIdentifier']).toBeUndefined();
   });
 
@@ -256,7 +280,8 @@ describe('DeployEngine DELETE branch — DeletionPolicy: Snapshot (#1352)', () =
       'phys-target',
       'Target',
       expect.anything(),
-      expect.anything()
+      expect.anything(),
+      { attemptStartedAt: expect.any(Number) }
     );
     expect(deleteContextArg()['finalSnapshotIdentifier']).toBeUndefined();
   });
@@ -326,7 +351,8 @@ describe('DeployEngine DELETE branch — DeletionPolicy: Snapshot (#1352)', () =
       'phys-target',
       'Target',
       pinned,
-      expect.anything()
+      expect.anything(),
+      { attemptStartedAt: expect.any(Number) }
     );
   });
 
@@ -593,9 +619,14 @@ describe('UpdateReplacePolicy: Snapshot on the --replace delete-first (#4292)', 
   });
 
   it("go-to-k/cdkd#4043: threads the old record's noEchoLeaves into the delete-first", async () => {
-    await invokeDeleteFirst(undefined, { noEchoLeaves: [['Immutable']] });
+    await invokeDeleteFirst(undefined, {
+      noEchoLeaves: [['Immutable']],
+      typedPayloadLeaves: [['Count']],
+    });
     expect(deleteProvider.create).toHaveBeenCalledTimes(2);
     expect(deleteContextArg()['recordedNoEchoLeaves']).toEqual([['Immutable']]);
+    // go-to-k/cdkd#6309: threaded beside it.
+    expect(deleteContextArg()['recordedTypedPayloadLeaves']).toEqual([['Count']]);
   });
 
   it('policy absent — the delete-first carries no identifier', async () => {
@@ -673,8 +704,13 @@ describe('UpdateReplacePolicy: Snapshot on the update-not-supported replacement 
   });
 
   it("go-to-k/cdkd#4043: threads the old record's noEchoLeaves into the fallback replacement delete", async () => {
-    await invokeUpdateFallback({}, { noEchoLeaves: [['AllocatedStorage']] });
+    await invokeUpdateFallback({}, {
+      noEchoLeaves: [['AllocatedStorage']],
+      typedPayloadLeaves: [['Count']],
+    });
     expect(deleteContextArg()['recordedNoEchoLeaves']).toEqual([['AllocatedStorage']]);
+    // go-to-k/cdkd#6309: threaded beside it.
+    expect(deleteContextArg()['recordedTypedPayloadLeaves']).toEqual([['Count']]);
   });
 
   it('skipFinalSnapshot: true — plain replacement delete (opt-out polarity)', async () => {

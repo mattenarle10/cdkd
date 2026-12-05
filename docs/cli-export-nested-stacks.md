@@ -81,6 +81,22 @@ The export refuses if the read fails, or if the SSM parameter is not a
 `String` or `StringList`. It refuses before it locks any nested stack or
 submits any changeset. `--dry-run` prints a warning instead.
 
+## Stack tags
+
+Each CloudFormation stack of the tree gets the stack tags CloudFormation gives
+it under `cdk deploy`. The root gets its [stack tags](cli-deploy.md#stack-tags).
+A nested stack gets its parent's, plus the nested stack resource's own `Tags`,
+which win on a shared key. cdkd sets a nested stack's tags with the stack
+update that readies it for adoption, and the root's after its last changeset,
+as in [a single-stack export](cli-export.md#stack-tags). A nested stack
+resource whose `Tags` are an intrinsic function, or hold a dynamic reference
+(`{{resolve:...}}`), gives its stack only the parent's tags, with a warning.
+
+CloudFormation allows at most 50 stack tags, and the update that readies a
+nested stack for adoption adds one of its own (`cdkd:nested-export-flip`). An
+export in which a nested stack already has 50 is refused before anything
+changes, naming each such stack and its count.
+
 ## When one stack of the tree fails
 
 Each stack that was imported before the failure has a CloudFormation stack.
@@ -96,8 +112,10 @@ error prints:
   finished. Run it for the failed stack too, once you have completed the steps
   the error names for that stack.
 - If the failed stack has a phase 2, run the inline-policy deletes the error
-  lists before that phase.
-  [cdkd export: custom resources and IAM policies](cli-export-two-phase.md)
+  lists right before that phase. When the failed stack's pre-delete or phase 2
+  failed, or was interrupted, cdkd has already put its deleted inline policies
+  back.
+  [cdkd export: custom resources and policies](cli-export-two-phase.md)
   explains phase 2.
 - Migrate the stacks that were not imported yet with a CloudFormation IMPORT
   by hand. Adopt nested children as AWS's "Nest an existing stack" procedure

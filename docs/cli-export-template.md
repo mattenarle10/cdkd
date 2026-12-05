@@ -35,6 +35,23 @@ cdkd export MyStack --parameter Environment=prod --parameter InstanceCount=2
 Most exports need no `--parameter`. A template that CDK generates usually
 declares only `BootstrapVersion`, and that Parameter has a default.
 
+An SSM-typed Parameter (`AWS::SSM::Parameter::Value<...>`) holds the NAME of
+an SSM parameter, which CloudFormation reads when it creates the changeset.
+cdkd reads each one in the root template first, the preview included, and stops when one does not
+exist. `BootstrapVersion` reads `/cdk-bootstrap/<qualifier>/version`, which
+only `cdk bootstrap` creates, so an account and region where the stack was
+deployed with cdkd alone needs `cdk bootstrap` before the export:
+
+```text
+Refusing to export: CloudFormation reads the SSM parameter each template parameter below names when it creates the IMPORT changeset, and it does not exist in 'us-east-1'. Nothing was changed; re-run after:
+  'BootstrapVersion': SSM parameter /cdk-bootstrap/hnb659fds/version is created by 'cdk bootstrap', which the exported stack's next 'cdk deploy' needs too. Run it for this account and region.
+```
+
+For any other SSM-typed Parameter, create the SSM parameter, or pass
+`--parameter Key=<name>` naming one that exists. A read that fails for another
+reason, such as a denied `ssm:GetParameter`, does not stop the export:
+CloudFormation reads the parameter with the same credentials and decides.
+
 Two mistakes are errors:
 
 - A Parameter that has neither a `--parameter` value nor a `Default`. The
@@ -76,15 +93,29 @@ You then have to pass those flags on every later `cdk` command for this stack.
 
 ## What cdkd changes in the template
 
-The template for phase 1 is the synthesized template with three changes. An
+The template for phase 1 is the synthesized template with five changes. An
 IMPORT changeset requires each of them.
 
 - **`Outputs` are removed.** An IMPORT changeset may not declare outputs.
   Phase 2 restores them.
+- **A `DependsOn` entry naming a resource phase 1 does not import is
+  removed.** CDK adds one to every Lambda function whose role was granted
+  something, naming the role's `AWS::IAM::Policy`, which phase 2 creates.
+  CloudFormation would refuse it as an unresolved dependency. Phase 2
+  restores every entry.
+- **A property reading a resource phase 1 does not import takes the value
+  cdkd state records.** A `Ref`, `Fn::GetAtt` or `Fn::Sub` naming a
+  resource phase 2 creates (a `Custom::*` resource such as a
+  `BucketDeployment`, a re-created `AWS::IAM::Policy`) would be refused as
+  unresolved. cdkd replaces the intrinsic expression holding the reference
+  (an `Fn::Select` over an `Fn::GetAtt` is replaced whole) with the value it
+  sent at that position, and prints each position it replaced, `--dry-run`
+  included. Phase 2 restores every intrinsic. See
+  [Property references to phase-2 resources](#property-references-to-phase-2-resources).
 - **`DeletionPolicy: Delete` is added to each resource that has no
   `DeletionPolicy`.** An IMPORT requires one on every resource. `Delete` is
-  what CloudFormation applies by default, so the addition does not show up in
-  `cdk diff`.
+  what CloudFormation applies by default. Phase 2 submits the template without
+  it, so `cdk diff` after the export does not list it.
 - **An identifier property is overwritten when the template's literal value
   differs from the real one.** CloudFormation rejects a template whose
   identifier does not match the resource. This is the case described under
@@ -92,6 +123,35 @@ IMPORT changeset requires each of them.
 
 cdkd leaves an identifier property alone when the template omits it, or sets
 it with `Ref` or `Fn::GetAtt`.
+
+Phase 2 then submits the synthesized template as an UPDATE changeset. It
+undoes every change above except the identifier overwrite, which stays, and
+creates the `AWS::CDK::Metadata` resource phase 1 does not import. It runs for a stack with nothing for phase 2 to create too,
+so the CloudFormation stack ends with the template's outputs and exports. It
+is skipped only when phase 1 already submitted the whole template.
+
+### Property references to phase-2 resources
+
+cdkd writes the recorded value rather than dropping the intrinsic: when
+phase 2 fails, CloudFormation rolls each imported resource back to its
+phase-1 template, so that template must hold what the resource holds.
+
+The export stops before it submits any changeset (a single stack: before it
+takes the lock), naming the resource, the property and the reference, when:
+
+| Case | Why |
+| --- | --- |
+| State records no value at that position | Nothing true can be written |
+| The whole `Properties` block is an intrinsic | There is no position to write |
+| The property holds a masked or `NoEcho` value, or its template reads a `NoEcho` parameter or a dynamic reference | A template is readable by `cloudformation:GetTemplate` |
+| The reference reads a custom resource's attribute or physical id | Its handler may return a secret; a `BucketDeployment`'s are the exception |
+| A resource the replaced expression reads marks its value secret | A `NoEcho` attribute, a credential, a name derived from a secret; imported resources it also reads included |
+| State holds no record of the referenced resource, or no attributes for it | The value cannot be shown to be safe |
+| The `Fn::GetAtt` attribute name is not a literal, or the referenced record has no type | The value cannot be judged |
+| The replaced expression also reads `Fn::ImportValue` or `Fn::GetStackOutput` | The producer stack's record is not read here |
+
+To proceed, remove the reference or pass the value another way (a
+parameter, a dynamic reference), deploy with cdkd, and export again.
 
 ### Template format and size
 

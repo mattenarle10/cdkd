@@ -32,7 +32,7 @@ for (const [pkg, ctor] of [
 ] as const) {
   vi.doMock(pkg, async () => {
     const actual = await vi.importActual<Record<string, unknown>>(pkg);
-    return { ...actual, [ctor]: vi.fn().mockImplementation(stubClient) };
+    return { ...actual, [ctor]: vi.fn(stubClient) };
   });
 }
 
@@ -42,7 +42,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: warnSpy,
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -146,7 +146,7 @@ describe('redactedDeleteAddressSkip', () => {
     expect(text).toContain('LEFT IN PLACE');
     // No context is a deploy-side caller: the single-record form (go-to-k/cdkd#4602).
     expect(text).toContain(
-      "drop the record with 'cdkd state orphan <stack> --stack-region <region> --resource MyStage'"
+      "drop the record with cdkd state orphan '<stack>' --stack-region '<region>' --resource MyStage"
     );
     expect(text).toContain('https://github.com/go-to-k/cdkd/issues/1762');
   });
@@ -366,6 +366,7 @@ describe('Route 53: every field the DELETE sends is an address', () => {
     ['GeoLocation', { GeoLocation: { CountryCode: SECRET_MASK } }],
     ['GeoProximityLocation', { GeoProximityLocation: { AWSRegion: SECRET_MASK } }],
     ['CidrRoutingConfig', { CidrRoutingConfig: { CollectionId: SECRET_MASK } }],
+    ['AZAffinity', { AZAffinity: { LocationType: 'Region', LocationId: SECRET_MASK } }],
     ['AliasTarget', { AliasTarget: { DNSName: SECRET_MASK, HostedZoneId: 'Z2' } }],
     ['HostedZoneId', { HostedZoneId: SECRET_MASK }],
   ])('%s', async (field, patch) => {
@@ -590,7 +591,8 @@ describe('EMR TASK configs skip only the best-effort scale-to-0', () => {
           'G',
           'ig-1',
           'AWS::EMR::InstanceGroupConfig',
-          { InstanceRole: 'TASK', JobFlowId: SECRET_REF }
+          // A declared policy too: its removal must not send the redacted id either.
+          { InstanceRole: 'TASK', JobFlowId: SECRET_REF, AutoScalingPolicy: { Rules: [] } }
         ),
       'JobFlowId is redacted',
     ],

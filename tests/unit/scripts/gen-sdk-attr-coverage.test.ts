@@ -16,6 +16,7 @@ import { parseProviderSource } from '../../../scripts/gen-property-coverage.js';
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { companionFiles } from '../../../scripts/provider-companion-files.ts';
 
 /**
  * Every (type, ARN attribute) pair fixed by CACHING rather than by an allow-list
@@ -199,6 +200,37 @@ describe('classifyType', () => {
     expect(c.bucket).toBe('gap');
     expect(c.gaps).toEqual(['ServiceUrl']);
   });
+
+  // Issue #6238: CloudFormation spells some of these `...ARN` / `...URL`.
+  it('flags an upper-case *ARN readOnly that is not cached', () => {
+    const c = classifyType(
+      'AWS::AutoScaling::AutoScalingGroup',
+      ['AutoScalingGroupARN'],
+      new Set(),
+      new Set(),
+      EMPTY
+    );
+    expect(c.bucket).toBe('gap');
+    expect(c.gaps).toEqual(['AutoScalingGroupARN']);
+  });
+
+  it('flags an upper-case *URL readOnly that is not cached', () => {
+    const c = classifyType('AWS::Foo::Bar', ['QueueURL'], new Set(), new Set(), EMPTY);
+    expect(c.bucket).toBe('gap');
+    expect(c.gaps).toEqual(['QueueURL']);
+  });
+
+  it('marks an upper-case *ARN readOnly covered once the provider caches it', () => {
+    const c = classifyType(
+      'AWS::AutoScaling::AutoScalingGroup',
+      ['AutoScalingGroupARN'],
+      new Set(['AutoScalingGroupARN']),
+      new Set(),
+      EMPTY
+    );
+    expect(c.bucket).toBe('covered');
+    expect(c.arnAttributes[0].status).toBe('cached');
+  });
 });
 
 describe('buildReport / findGaps', () => {
@@ -322,6 +354,12 @@ describe('real repo coverage (regression floor)', () => {
       const parsed = parseProviderSource(src, file);
       if (parsed.handled.size === 0) continue;
       const keys = collectStoredAttributeKeys(src, file);
+      // As the generator does: the companion files' keys are the provider's.
+      for (const companion of companionFiles(join(providersDir, file))) {
+        for (const k of collectStoredAttributeKeys(readFileSync(companion, 'utf8'), companion)) {
+          keys.add(k);
+        }
+      }
       for (const type of parsed.handled.keys()) {
         sdkBacked.add(type);
         const t = cached.get(type) ?? new Set<string>();
@@ -390,7 +428,7 @@ describe('real repo coverage (regression floor)', () => {
     // Measured — neutralizing BOTH the create and update spreads leaves this test
     // and `--check` green off the `import()` occurrences alone, and only removing
     // all three reds them. So do NOT read this as "dropping the caching in
-    // rds-provider.ts / ssm-parameter-provider.ts reds this test"; the per-path
+    // rds/ / ssm-parameter/ reds this test"; the per-path
     // discrimination lives in
     // `tests/unit/provisioning/uncached-arn-attributes-issue-1824.test.ts`, which
     // drives each path's real result through the resolver, and this fence's job

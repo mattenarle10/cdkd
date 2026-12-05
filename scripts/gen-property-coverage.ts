@@ -12,7 +12,10 @@
  *     load) so the codegen can run on a fresh checkout without prior
  *     build.
  *
- * Writes: src/provisioning/property-coverage.generated.ts
+ * Writes: src/provisioning/property-coverage.generated.ts, plus the offline
+ * fallbacks of two DescribeType lookups: create-only-snapshot.generated.ts
+ * (from the fixtures above) and write-only-snapshot.generated.ts (from
+ * tests/fixtures/cfn-registry-*-paths.json, go-to-k/cdkd#7253).
  *
  * The pre-flight check (`ProviderRegistry.validateResourceProperties`)
  * consults the generated module to REPORT top-level properties the SDK
@@ -65,7 +68,7 @@ const repoRoot = resolve(__dirname, '..');
 const FIXTURE_DIR = resolve(repoRoot, 'tests/fixtures/cfn-schemas');
 const PROVIDERS_DIR = resolve(repoRoot, 'src/provisioning/providers');
 const REGISTER_PROVIDERS_FILE = resolve(repoRoot, 'src/provisioning/register-providers.ts');
-const PROVIDER_REGISTRY_FILE = resolve(repoRoot, 'src/provisioning/provider-registry.ts');
+const STICKY_EXEMPT_FILE = resolve(repoRoot, 'src/provisioning/provider-registry/sticky-exempt.ts');
 const UNSUPPORTED_TYPES_FILE = resolve(repoRoot, 'src/provisioning/unsupported-types.ts');
 const OUT_FILE = resolve(
   repoRoot,
@@ -75,12 +78,17 @@ const CREATE_ONLY_SNAPSHOT_OUT_FILE = resolve(
   repoRoot,
   'src/provisioning/create-only-snapshot.generated.ts'
 );
+const WRITE_ONLY_SNAPSHOT_OUT_FILE = resolve(
+  repoRoot,
+  'src/provisioning/write-only-snapshot.generated.ts'
+);
 
 interface SchemaFixture {
   resourceType: string;
   generatedAt: string;
   properties: string[];
   readOnlyProperties: string[];
+  primaryIdentifier?: string[];
   createOnlyProperties?: string[];
   createOnlyPropertyPaths?: string[][];
 }
@@ -313,7 +321,7 @@ export const renderSdkUnwired = (
 
 /**
  * The `'cc-broken'` members of `STICKY_CC_MIGRATION_EXEMPT`, read from
- * `provider-registry.ts` as TEXT (issue #3713): a type whose Cloud Control
+ * `provider-registry/sticky-exempt.ts` as TEXT (issue #3713): a type whose Cloud Control
  * handler cannot manage it must not receive an unrecognized property, so it
  * folds into `ccRouteUnavailable`. Text rather than an import because this
  * script stays bootstrap-free; `property-coverage-cc-fallback-binding.test.ts`
@@ -325,7 +333,7 @@ export function parseCcBrokenTypes(registrySource: string): Set<string> {
     /STICKY_CC_MIGRATION_EXEMPT[^=]*=\s*new Map(?:<[^>]*>)?\(\s*\[([\s\S]*?)\n\]\s*\)/.exec(
       registrySource
     );
-  if (!table) throw new Error('could not read STICKY_CC_MIGRATION_EXEMPT out of provider-registry.ts');
+  if (!table) throw new Error('could not read STICKY_CC_MIGRATION_EXEMPT out of provider-registry/sticky-exempt.ts');
   const entries = table[1]!.split(/\n {2}\[/).slice(1);
   if (entries.length === 0) throw new Error('STICKY_CC_MIGRATION_EXEMPT parsed to zero entries');
   const broken = new Set<string>();
@@ -414,6 +422,12 @@ interface PerTypeCoverage {
    */
   readOnly: string[];
   /**
+   * The schema's `primaryIdentifier` property names (go-to-k/cdkd#6242): an
+   * attribute among them is the resource's identifier, which the physical id
+   * holds, so the `Fn::GetAtt` physical-id fallback keeps serving it.
+   */
+  primaryIdentifier: string[];
+  /**
    * Cloud Control cannot take an unrecognized property for this type (issue
    * #3713): it is in `SDK_PROVIDER_NON_PROVISIONABLE_TYPES` (#3871), its SDK
    * provider declares `disableCcApiFallback`, or the type is a `'cc-broken'`
@@ -447,7 +461,7 @@ function main(): void {
     }
   }
 
-  const ccBroken = parseCcBrokenTypes(readFileSync(PROVIDER_REGISTRY_FILE, 'utf8'));
+  const ccBroken = parseCcBrokenTypes(readFileSync(STICKY_EXEMPT_FILE, 'utf8'));
   const sdkNonProvisionable = parseSdkNonProvisionableTypes(
     readFileSync(UNSUPPORTED_TYPES_FILE, 'utf8')
   );
@@ -484,6 +498,7 @@ function main(): void {
       sdkUnwired,
       createOnlyDrops,
       readOnly: [...readOnly].sort((a, b) => a.localeCompare(b)),
+      primaryIdentifier: [...(fixture.primaryIdentifier ?? [])].sort((a, b) => a.localeCompare(b)),
       ccRouteUnavailable:
         sdkNonProvisionable.has(type) ||
         combinedCcFallbackDisabled.has(type) ||
@@ -527,6 +542,7 @@ function main(): void {
       sdkUnwired: ${renderSdkUnwired(cov.sdkUnwired)},
       createOnlyDrops: ${renderHandled(cov.createOnlyDrops)},
       readOnly: ${renderHandled(cov.readOnly)},
+      primaryIdentifier: ${renderHandled(cov.primaryIdentifier)},
       ccRouteUnavailable: ${cov.ccRouteUnavailable},
     },
   ],`
@@ -590,6 +606,12 @@ export interface PropertyCoverage {
    * [#3713](https://github.com/go-to-k/cdkd/issues/3713)).
    */
   readonly readOnly: ReadonlySet<string>;
+  /**
+   * The schema's \`primaryIdentifier\` property names (go-to-k/cdkd#6242): the
+   * \`Fn::GetAtt\` physical-id fallback keeps serving one of them, since the
+   * physical id holds the resource's identifier.
+   */
+  readonly primaryIdentifier: ReadonlySet<string>;
   /**
    * Cloud Control cannot take an unrecognized key for this type — AWS reports it
    * NON_PROVISIONABLE (\`SDK_PROVIDER_NON_PROVISIONABLE_TYPES\`), its SDK
@@ -691,6 +713,114 @@ function writeCreateOnlySnapshot(): void {
   );
 }
 
+/** The two committed registry captures {@link renderWriteOnlySnapshot} reads. */
+export interface RegistryCaptures {
+  /** `tests/fixtures/cfn-registry-create-only-paths.json` `types`: EVERY registry type. */
+  readonly createOnly: Readonly<Record<string, ReadonlyArray<readonly string[]>>>;
+  /** `tests/fixtures/cfn-registry-secret-paths.json` `types`: a type with none is left out. */
+  readonly secretPaths: Readonly<Record<string, { readonly writeOnly: ReadonlyArray<readonly string[]> }>>;
+}
+
+/** `prefix` equals or is an ancestor of `path` (the live resolver's `pathCovers`). */
+function pathCovers(prefix: readonly string[], path: readonly string[]): boolean {
+  return prefix.length <= path.length && prefix.every((segment, index) => segment === path[index]);
+}
+
+/**
+ * Render `write-only-snapshot.generated.ts` (go-to-k/cdkd#7253): every registry
+ * type's write-only paths, the offline answer `getTopLevelWriteOnlyProperties`
+ * and `drift --revert` take when the live `DescribeType` lookup FAILS.
+ *
+ * Read from the two committed registry captures, not tests/fixtures/cfn-schemas:
+ * those carry no `writeOnlyProperties` and only the SDK provider types, while
+ * the lookup serves the Cloud Control routed ones. The create-only capture lists
+ * every type, so a type it holds that the secret-path capture leaves out has NO
+ * write-only path (`[]`), and a type absent from the snapshot is unknown: the
+ * caller refuses it. A secret-path type the create-only capture lacks means the
+ * two captures drifted apart and is refused rather than guessed. Each type's
+ * create-only paths overlapping a write-only one are rendered beside it, as the
+ * live lookup derives them (go-to-k/cdkd#4416). Exported for unit tests.
+ */
+export function renderWriteOnlySnapshot(captures: RegistryCaptures): string {
+  const orphans = Object.keys(captures.secretPaths).filter(
+    (type) => !Object.prototype.hasOwnProperty.call(captures.createOnly, type)
+  );
+  if (orphans.length > 0) {
+    throw new Error(
+      `${orphans.length} type(s) of cfn-registry-secret-paths.json are missing from ` +
+        `cfn-registry-create-only-paths.json — refresh both captures together: ` +
+        orphans.sort().join(', ')
+    );
+  }
+  const types = Object.keys(captures.createOnly).sort((a, b) => a.localeCompare(b));
+  const writeOnlyOf = (type: string): ReadonlyArray<readonly string[]> =>
+    captures.secretPaths[type]?.writeOnly ?? [];
+  const renderPaths = (paths: ReadonlyArray<readonly string[]>): string =>
+    `[${paths.map((p) => JSON.stringify(p)).join(', ')}]`;
+  const writeOnlyBody = types
+    .map((type) => `  [${JSON.stringify(type)}, ${renderPaths(writeOnlyOf(type))}],`)
+    .join('\n');
+  const unreadableBody = types
+    .flatMap((type) => {
+      const writeOnly = writeOnlyOf(type);
+      const overlapping = (captures.createOnly[type] ?? []).filter((createOnly) =>
+        writeOnly.some((w) => pathCovers(w, createOnly) || pathCovers(createOnly, w))
+      );
+      return overlapping.length === 0
+        ? []
+        : [`  [${JSON.stringify(type)}, ${renderPaths(overlapping)}],`];
+    })
+    .join('\n');
+  return `/**
+ * AUTO-GENERATED by scripts/gen-property-coverage.ts — DO NOT EDIT BY HAND.
+ * Source: tests/fixtures/cfn-registry-create-only-paths.json (every registry
+ * type, with its create-only paths) and the \`writeOnly\` paths of
+ * tests/fixtures/cfn-registry-secret-paths.json.
+ * Regenerate: \`vp run gen:property-coverage\`.
+ *
+ * cdkd's committed snapshot of each registry type's write-only property PATHS
+ * (segment arrays after \`/properties/\`, \`*\` for an array element; \`[]\` for a
+ * type with none). \`getTopLevelWriteOnlyProperties\` and \`drift --revert\`
+ * resolve it ONLY when the live \`cloudformation:DescribeType\` lookup fails
+ * (go-to-k/cdkd#7253): the live schema always wins when it can be read. A type
+ * absent here is unknown, and its update is refused.
+ */
+
+export const WRITE_ONLY_PATHS_SNAPSHOT: ReadonlyMap<
+  string,
+  ReadonlyArray<readonly string[]>
+> = new Map<string, ReadonlyArray<readonly string[]>>([
+${writeOnlyBody}
+]);
+
+/**
+ * Per type, its create-only paths that overlap a write-only one in either
+ * direction (go-to-k/cdkd#4416); a type with none is left out.
+ */
+export const UNREADABLE_CREATE_ONLY_PATHS_SNAPSHOT: ReadonlyMap<
+  string,
+  ReadonlyArray<readonly string[]>
+> = new Map<string, ReadonlyArray<readonly string[]>>([
+${unreadableBody}
+]);
+`;
+}
+
+function writeWriteOnlySnapshot(): void {
+  const read = (file: string): { types: unknown } =>
+    JSON.parse(readFileSync(resolve(repoRoot, 'tests/fixtures', file), 'utf8')) as {
+      types: unknown;
+    };
+  const content = renderWriteOnlySnapshot({
+    createOnly: read('cfn-registry-create-only-paths.json').types as RegistryCaptures['createOnly'],
+    secretPaths: read('cfn-registry-secret-paths.json').types as RegistryCaptures['secretPaths'],
+  });
+  const tmp = `${WRITE_ONLY_SNAPSHOT_OUT_FILE}.tmp`;
+  writeFileSync(tmp, content);
+  renameSync(tmp, WRITE_ONLY_SNAPSHOT_OUT_FILE);
+  console.log(`Wrote write-only path snapshot to ${WRITE_ONLY_SNAPSHOT_OUT_FILE}.`);
+}
+
 const isMainModule = (): boolean => {
   if (!process.argv[1]) return false;
   return resolve(process.argv[1]) === __filename;
@@ -699,4 +829,5 @@ const isMainModule = (): boolean => {
 if (isMainModule()) {
   main();
   writeCreateOnlySnapshot();
+  writeWriteOnlySnapshot();
 }

@@ -44,7 +44,7 @@ vi.mock('../../../src/provisioning/cloud-control-provider.js', async () => {
   };
 });
 vi.mock('../../../src/utils/aws-clients.js', () => ({
-  AwsClients: vi.fn().mockImplementation(() => ({ destroy: vi.fn() })),
+  AwsClients: vi.fn(() => ({ destroy: vi.fn() })),
   setAwsClients: vi.fn(),
   getAwsClients: vi.fn(),
 }));
@@ -121,6 +121,8 @@ describe('runDestroyForStack: a journaled abandoned Cloud Control CREATE (#3252)
     return {
       stateBackend: {
         saveState: vi.fn().mockResolvedValue('"etag"'),
+        // go-to-k/cdkd#7710: no create-token ledger.
+        loadCreateTokenLedger: vi.fn(async () => null),
         deleteState: mockDeleteState,
         getState: vi.fn().mockResolvedValue({ state: state(), etag: 'e' }),
         loadRollbackJournal: vi.fn(async () => structuredClone(journal)),

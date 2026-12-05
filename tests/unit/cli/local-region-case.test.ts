@@ -1,4 +1,4 @@
-import { readFileSync, readdirSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
@@ -66,6 +66,25 @@ const { buildEcsImageResolutionContext, resolveEcsConsumerRegion } = await impor
 const { applyAgentCoreCredentialEnv } = await import(
   '../../../src/cli/commands/local-invoke-agentcore.js'
 );
+
+/**
+ * A command's files, relative to `src/cli/commands`: `<cmd>.ts`, plus every
+ * `.ts` under a sibling `<cmd>/` directory, recursively. A split command keeps
+ * its factory in `<cmd>.ts` and its handler under `<cmd>/` (go-to-k/cdkd#5835),
+ * so a pin that read `<cmd>.ts` alone would see neither the folds nor the reads.
+ */
+function commandFamily(commandsDir: string, file: string): string[] {
+  const stem = file.replace(/\.ts$/, '');
+  const dir = join(commandsDir, stem);
+  if (!existsSync(dir) || !statSync(dir).isDirectory()) return [file];
+  return [
+    file,
+    ...readdirSync(dir, { recursive: true, encoding: 'utf8' })
+      .filter((name) => name.endsWith('.ts'))
+      .map((name) => `${stem}/${name.split('\\').join('/')}`)
+      .sort(),
+  ];
+}
 
 /**
  * A stack whose only ECS container image is an `Fn::Sub` over the AWS pseudo
@@ -361,15 +380,17 @@ describe('cdkd local invoke: --assume-role STS region case (issue #1836)', () =>
   });
 
   it('builds no region-bearing STS client when no region signal exists at all', async () => {
-    // The chain can legitimately resolve to `undefined` (no flag, no env), and
-    // the fold must pass that through rather than coerce it to a string — the
-    // SDK's own region chain is the correct fallback there.
+    // The chain can legitimately resolve to `undefined` (no flag, no env, no
+    // stack / state region, and a profile with no `region =`), and the fold
+    // must pass that through rather than coerce it to a string. The first
+    // client is the profile-region sample (go-to-k/cdkd#6200), which this mock
+    // answers with nothing; the AssumeRole client is then built region-less.
     primeAssumeRole();
     const env: Record<string, string> = {};
 
     await applyLambdaCredentialEnv(env, { assumeRoleArn: ROLE });
 
-    expect(stsClientConfigs).toEqual([{}]);
+    expect(stsClientConfigs).toEqual([{}, {}]);
     expect(env['AWS_REGION']).toBeUndefined();
   });
 });
@@ -430,15 +451,17 @@ describe('cdkd local invoke: container AWS_REGION on the DEFAULT path (issue #18
     expect(env['AWS_DEFAULT_REGION']).toBe('cn-north-1');
   });
 
-  it('folds BOTH region vars in one pass', async () => {
+  it('folds the region and writes it to BOTH region vars (go-to-k/cdkd#6132: no split)', async () => {
     process.env['AWS_REGION'] = 'CN-NORTH-1';
     process.env['AWS_DEFAULT_REGION'] = 'CN-NORTHWEST-1';
     const env: Record<string, string> = {};
 
     await applyLambdaCredentialEnv(env, {});
 
+    // `AWS_REGION` leads the chain, and both variables carry it, so an SDK
+    // reading either (boto3 reads the second) agrees with the first.
     expect(env['AWS_REGION']).toBe('cn-north-1');
-    expect(env['AWS_DEFAULT_REGION']).toBe('cn-northwest-1');
+    expect(env['AWS_DEFAULT_REGION']).toBe('cn-north-1');
   });
 
   it('leaves already-canonical region vars byte-identical', async () => {
@@ -694,9 +717,114 @@ describe('cdkd local *: --region is folded at the handler entry (source-level pi
    * (Measured 2026-08-13: exactly four do. `local-start-{cloudfront,service,alb}.ts`
    * read it zero times.)
    */
+  const family = (file: string): string[] => commandFamily(commandsDir, file);
+  /** The family's live lines, for PRESENCE checks only: the join order is not run order. */
+  const familyLiveLines = (file: string): string[] => family(file).flatMap(liveLinesOf);
+  /**
+   * The ONE family member holding `needle`, where an ORDER check runs: the
+   * order between two files is the order they are listed in, not the order they
+   * run in, so a fold in one module cannot vouch for a read in another.
+   */
+  const memberHolding = (file: string, needle: string): string => {
+    const holders = family(file).filter((m) => liveLinesOf(m).some((l) => l.includes(needle)));
+    expect(holders, `${file}: expected exactly one family member holding '${needle}'`).toHaveLength(1);
+    return holders[0]!;
+  };
+  /**
+   * Every live `<field>` read in the family members OTHER than `holder`, with
+   * comments stripped. Such a read runs inside a helper the handler calls, so
+   * no line order can place it relative to the fold; it must fold itself.
+   */
+  const siblingReads = (file: string, holder: string, field: string): string[] => {
+    const out: string[] = [];
+    for (const member of family(file)) {
+      if (member === holder) continue;
+      const code = liveLinesOf(member).join('\n');
+      const helperSpans = afterFoldHelperSpans(file, member, code);
+      for (const m of code.matchAll(new RegExp(`\\b${field.replace('.', '\\.')}\\b`, 'g'))) {
+        const before = code.slice(Math.max(0, m.index - 40), m.index);
+        if (before.includes('canonicalizeRegion(')) continue;
+        if (helperSpans.some(([from, to]) => m.index > from && m.index < to)) continue;
+        out.push(`${member}:${code.slice(0, m.index).split('\n').length}`);
+      }
+    }
+    return out;
+  };
+  /**
+   * Helpers that take the handler's `options` bag and read the already-folded
+   * `options.region` from it. `local-run-task.ts` held them below its handler
+   * until the split (go-to-k/cdkd#5835) moved them into `local-run-task/`, where
+   * no line order places their reads after the fold. A read is exempt only
+   * INSIDE the named function's body, and only while every call to that function
+   * in the folding module comes after the fold (checked by
+   * {@link assertAfterFoldHelpersCalledAfterFold}).
+   */
+  const AFTER_FOLD_HELPERS: Record<string, { member: string; helper: string }[]> = {
+    'local-run-task.ts': [
+      { member: 'local-run-task/credentials.ts', helper: 'buildRunEcsTaskOptions' },
+      { member: 'local-run-task/image-context.ts', helper: 'buildEcsImageResolutionContext' },
+    ],
+  };
+  /** `[start, end)` offsets of each exempt helper's body in `member`'s live code. */
+  const afterFoldHelperSpans = (file: string, member: string, code: string): [number, number][] =>
+    (AFTER_FOLD_HELPERS[file] ?? [])
+      .filter((h) => h.member === member)
+      .map((h) => {
+        const from = code.indexOf(`function ${h.helper}(`);
+        expect(from, `${member}: exempt helper ${h.helper} not found`).toBeGreaterThan(-1);
+        // Formatted top-level functions close with `}` at column 0.
+        const to = code.indexOf('\n}', from);
+        expect(to, `${member}: end of ${h.helper} not found`).toBeGreaterThan(from);
+        return [from, to];
+      });
+  /** Every call to an exempt helper in `holder` comes after the fold at `foldAt`. */
+  const assertAfterFoldHelpersCalledAfterFold = (
+    file: string,
+    holderLines: string[],
+    foldAt: number
+  ): void => {
+    for (const { helper } of AFTER_FOLD_HELPERS[file] ?? []) {
+      const calls = holderLines.flatMap((line, i) =>
+        new RegExp(`\\b${helper}\\(`).test(line) ? [i] : []
+      );
+      expect(calls.length, `${file}: exempt helper ${helper} is never called`).toBeGreaterThan(0);
+      for (const at of calls) {
+        expect(
+          at,
+          `${file}: ${helper} is called at line ${at + 1}, BEFORE the fold at line ${foldAt + 1}`
+        ).toBeGreaterThan(foldAt);
+      }
+    }
+  };
+
+  /**
+   * Unfolded `options.region` reads that a split MOVED rather than added, as
+   * exact per-member counts. In the pre-split `local-invoke-agentcore.ts` they
+   * sat in helpers below the handler's fold (`resolveAgentCoreImage`,
+   * `buildContainerEnvWith`), which the handler calls with its folded
+   * `options` — the line-order check passed them then, and the split
+   * (go-to-k/cdkd#5835) moved them without changing a byte. Exact, not a
+   * ceiling: a NEW unfolded read in these members reds, and so does one that
+   * goes away (update the count deliberately).
+   */
+  const MOVED_SIBLING_READS: Record<string, Record<string, number>> = {
+    'local-invoke-agentcore.ts': {
+      'local-invoke-agentcore/env.ts': 3,
+      'local-invoke-agentcore/image.ts': 2,
+    },
+  };
+  const countByMember = (reads: string[]): Record<string, number> => {
+    const out: Record<string, number> = {};
+    for (const read of reads) {
+      const member = read.slice(0, read.lastIndexOf(':'));
+      out[member] = (out[member] ?? 0) + 1;
+    }
+    return out;
+  };
+
   const commands = readdirSync(commandsDir)
     .filter((f) => f.startsWith('local-') && f.endsWith('.ts'))
-    .filter((f) => liveLinesOf(f).some((line) => line.includes('options.region')));
+    .filter((f) => familyLiveLines(f).some((line) => line.includes('options.region')));
 
   it('the sweep found the commands it is supposed to check', () => {
     // Without a floor, a glob that matched nothing would pass every row below
@@ -706,14 +834,24 @@ describe('cdkd local *: --region is folded at the handler entry (source-level pi
   });
 
   it.each(commands)('%s canonicalizes options.region before using it', (file) => {
-    const lines = liveLinesOf(file);
     // `foldRegionOption(options)` is the shared helper's spelling of the same
     // fold (plus the env half — issue #2103), so either satisfies the pin.
+    const holders = family(file).filter((m) =>
+      liveLinesOf(m).some((line) => line.includes(FOLD) || line.includes(SHARED_FOLD))
+    );
+    expect(holders, `${file}: live options.region canonicalization not found`).toHaveLength(1);
+    const holder = holders[0]!;
+    expect(
+      countByMember(siblingReads(file, holder, 'options.region')),
+      `${file}: options.region is read unfolded outside ${holder}, the module that folds it`
+    ).toEqual(MOVED_SIBLING_READS[file] ?? {});
+    const lines = liveLinesOf(holder);
     const foldAt = lines.findIndex(
       (line) => line.includes(FOLD) || line.includes(SHARED_FOLD)
     );
 
     expect(foldAt, `${file}: live options.region canonicalization not found`).toBeGreaterThan(-1);
+    assertAfterFoldHelpersCalledAfterFold(file, lines, foldAt);
 
     /**
      * PRESENCE is not enough — the fold has to come FIRST. Moving it below
@@ -748,7 +886,7 @@ describe('cdkd local *: --region is folded at the handler entry (source-level pi
   const STACK_REGION_FOLD = 'options.stackRegion = canonicalizeRegion(options.stackRegion)';
   const stackRegionCommands = readdirSync(commandsDir)
     .filter((f) => f.startsWith('local-') && f.endsWith('.ts'))
-    .filter((f) => liveLinesOf(f).some((line) => line.includes("'--stack-region <region>'")));
+    .filter((f) => familyLiveLines(f).some((line) => line.includes("'--stack-region <region>'")));
 
   it('the sweep found every command that DECLARES --stack-region', () => {
     // Measured 2026-08-13: the four commands with their own handler. The engine
@@ -783,12 +921,14 @@ describe('cdkd local *: --region is folded at the handler entry (source-level pi
     'local-run-task.ts',
     'local-invoke-agentcore.ts',
   ])('%s folds the ENV half at its handler entry (issues #2103, #3622)', (file) => {
-    const lines = liveLinesOf(file);
+    const lines = liveLinesOf(memberHolding(file, SHARED_FOLD));
     const foldAt = lines.findIndex((line) => line.includes(SHARED_FOLD));
-    const roleArnAt = lines.findIndex((line) => line.includes('await applyRoleArnForLocal('));
+    // `activateLocalAwsAndRoleArn` runs the `--aws-emulator` wiring and then
+    // `applyRoleArnForLocal` (go-to-k/cdkd#6132): the first AWS call.
+    const roleArnAt = lines.findIndex((line) => line.includes('await activateLocalAwsAndRoleArn('));
 
     expect(foldAt, `live '${SHARED_FOLD}' not found in ${file}`).toBeGreaterThan(-1);
-    expect(roleArnAt, 'applyRoleArnForLocal anchor drifted').toBeGreaterThan(-1);
+    expect(roleArnAt, 'activateLocalAwsAndRoleArn anchor drifted').toBeGreaterThan(-1);
     expect(foldAt).toBeLessThan(roleArnAt);
   });
 
@@ -800,12 +940,17 @@ describe('cdkd local *: --region is folded at the handler entry (source-level pi
    * probe silently collapses onto its first key.
    */
   it('local-run-task.ts captures the RAW env region before folding it (issue #3622)', () => {
-    const lines = liveLinesOf('local-run-task.ts');
+    // The capture and the fold are ordered within the module that folds; the
+    // forward to the probe sits in a helper under `local-run-task/`, so it is a
+    // presence check over the whole family (go-to-k/cdkd#5835).
+    const lines = liveLinesOf(memberHolding('local-run-task.ts', SHARED_FOLD));
     const captureAt = lines.findIndex((line) =>
       line.includes("const rawEnvRegion = process.env['AWS_REGION'] ?? process.env['AWS_DEFAULT_REGION']")
     );
     const foldAt = lines.findIndex((line) => line.includes(SHARED_FOLD));
-    const forwardAt = lines.findIndex((line) => line.includes('rawEnvRegion: options.rawEnvRegion'));
+    const forwardAt = familyLiveLines('local-run-task.ts').findIndex((line) =>
+      line.includes('rawEnvRegion: options.rawEnvRegion')
+    );
 
     expect(captureAt, 'raw env capture not found').toBeGreaterThan(-1);
     expect(captureAt).toBeLessThan(foldAt);
@@ -838,7 +983,8 @@ describe('cdkd local *: --region is folded at the handler entry (source-level pi
     // Statement granularity: the chains span several lines, so the live text is
     // re-joined and split on `;`. Every statement that READS an ambient region
     // env var must carry the fold.
-    const statements = liveLinesOf(file as string)
+    // Presence per statement, so the whole family is read.
+    const statements = familyLiveLines(file as string)
       .join('\n')
       .split(';');
     // The deliberate unfolded capture for the bootstrap-marker probe (issue
@@ -864,7 +1010,9 @@ describe('cdkd local *: --region is folded at the handler entry (source-level pi
   });
 
   it.each(stackRegionCommands)('%s canonicalizes options.stackRegion at entry', (file) => {
-    const lines = liveLinesOf(file);
+    // The order check runs in the module that folds. A read in a sibling module
+    // sits in a helper the handler calls after it, which no line order shows.
+    const lines = liveLinesOf(memberHolding(file, STACK_REGION_FOLD));
     const foldAt = lines.findIndex((line) => line.includes(STACK_REGION_FOLD));
 
     expect(
@@ -919,7 +1067,7 @@ describe('cdkd local *: --region is folded at the handler entry (source-level pi
   const RAW_STACK_REGION_CAPTURE = 'options.rawStackRegion = options.stackRegion;';
 
   it.each(stackRegionCommands)('%s captures the RAW --stack-region before folding', (file) => {
-    const lines = liveLinesOf(file);
+    const lines = liveLinesOf(memberHolding(file, STACK_REGION_FOLD));
     const captureAt = lines.findIndex((line) => line.trim() === RAW_STACK_REGION_CAPTURE);
     const foldAt = lines.findIndex((line) => line.includes(STACK_REGION_FOLD));
 
@@ -960,8 +1108,22 @@ describe('cdkd local: the rawStackRegion doc matches its real consumers (issue #
    * prose happens to wrap, so a reflow would fail the pin while the claim it
    * checks is unchanged.
    */
+  /** A command's whole source: `<cmd>.ts` plus its `<cmd>/` directory, if any. */
+  const familySource = (file: string): string =>
+    commandFamily(commandsDir, file)
+      .map((member) => readFileSync(join(commandsDir, member), 'utf8'))
+      .join('\n');
+
   const rawStackRegionDoc = (file: string): string => {
-    const lines = readFileSync(join(commandsDir, file), 'utf8').split('\n');
+    // The declaration is searched in each family member in turn, so the JSDoc
+    // read above it always comes from the same file.
+    const member =
+      commandFamily(commandsDir, file).find((m) =>
+        readFileSync(join(commandsDir, m), 'utf8')
+          .split('\n')
+          .some((line) => line.trim() === 'rawStackRegion?: string;')
+      ) ?? file;
+    const lines = readFileSync(join(commandsDir, member), 'utf8').split('\n');
     const declAt = lines.findIndex((line) => line.trim() === 'rawStackRegion?: string;');
     expect(declAt, `${file}: no rawStackRegion declaration found`).toBeGreaterThan(-1);
     let start = declAt - 1;
@@ -989,12 +1151,12 @@ describe('cdkd local: the rawStackRegion doc matches its real consumers (issue #
   const declaringFiles = readdirSync(commandsDir)
     .filter((f) => f.startsWith('local-') && f.endsWith('.ts'))
     .filter((f) => {
-      const src = readFileSync(join(commandsDir, f), 'utf8');
+      const src = familySource(f);
       return src.includes('rawStackRegion?: string;') && src.includes("'--stack-region <region>'");
     });
 
   const callsMarkerProbe = (file: string): boolean =>
-    readFileSync(join(commandsDir, file), 'utf8').includes('loadBootstrapContainerRepo(');
+    familySource(file).includes('loadBootstrapContainerRepo(');
 
   it('the sweep found the files it is supposed to check', () => {
     // Floor first: a glob that matched nothing would pass every row below

@@ -5,7 +5,8 @@
  * attempted document. SetTopicAttributes replaces a policy, so any other
  * content (bar the default itself) is left, named, and reported.
  */
-import { describe, it, expect, vi, beforeEach } from 'vite-plus/test';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vite-plus/test';
+import { setAwsEndpointOverrideSource } from '../../../src/utils/aws-client-defaults.js';
 import { GetTopicAttributesCommand, SetTopicAttributesCommand } from '@aws-sdk/client-sns';
 
 const mockSend = vi.fn();
@@ -40,8 +41,8 @@ import {
   TOPIC_POLICY_NOT_COMPARED_LEFT_REASON,
   TOPIC_POLICY_UNREADABLE_SKIP_REASON,
   TOPIC_POLICY_UNRESOLVED_DOCUMENT_SKIP_REASON,
-  defaultTopicPolicy,
 } from '../../../src/provisioning/providers/sns-topic-policy-provider.js';
+import { defaultTopicPolicy } from '../../../src/provisioning/sns-default-topic-policy.js';
 import { ProvisioningError } from '../../../src/utils/error-handler.js';
 import { isMarkedNonRetryable } from '../../../src/deployment/retryable-errors.js';
 
@@ -206,6 +207,23 @@ describe('SNSTopicPolicyProvider: a failed create orphan is reset by content (go
     expect(sets().map(([t]) => t)).toEqual([T1]);
   });
 
+  // go-to-k/cdkd#6854: the root ARN is the topic ARN's partition. SNS refuses
+  // a root ARN of another partition (InvalidParameter, measured us-east-1,
+  // 2026-11-23), so an attempt naming one never is what the topic holds.
+  it.each([
+    [T1, 'arn:aws-cn:iam::123456789012:root', 'arn:aws:iam::123456789012:root', false],
+    [T1, '123456789012', 'arn:aws-cn:iam::123456789012:root', false],
+    ['arn:aws-cn:sns:cn-north-1:123456789012:topic-cn', '123456789012', 'arn:aws-cn:iam::123456789012:root', true],
+    ['arn:aws-cn:sns:cn-north-1:123456789012:topic-cn', '123456789012', 'arn:aws:iam::123456789012:root', false],
+    [T1, '123456789012', 'arn:aws:iam::123456789012:root', true],
+  ])('topic %s: attempted principal %s against stored %s resets: %s (go-to-k/cdkd#6854)', async (topic, sentPrincipal, storedPrincipal, resets) => {
+    const statement = (aws: string) => ({ Sid: 'P', Effect: 'Allow', Principal: { AWS: aws }, Action: 'sns:Publish' });
+    routeSend({ [topic]: JSON.stringify({ Version: '2012-10-17', Statement: [statement(storedPrincipal)] }) });
+    const result = await del(topic, { PolicyDocument: { Version: '2012-10-17', Statement: [statement(sentPrincipal)] } });
+    expect(sets().map(([t]) => t)).toEqual(resets ? [topic] : []);
+    expect(result).toEqual(resets ? undefined : { outcome: 'deleted', leftInPlace: TOPIC_POLICY_MISMATCH_LEFT_REASON });
+  });
+
   it.each([
     ['a reference', '{{resolve:secretsmanager:s}}'],
     ['the state mask', '***'],
@@ -281,5 +299,41 @@ describe('SNSTopicPolicyProvider: a failed create orphan is reset by content (go
       expectedRegion: 'us-east-1',
     });
     expect(sets().map(([t]) => t)).toEqual([T1, T2]);
+  });
+});
+
+describe('SNSTopicPolicyProvider: under --aws-emulator the topic holds the document as sent (go-to-k/cdkd#6574)', () => {
+  const SSL_DENY = {
+    Effect: 'Deny',
+    Principal: { AWS: '*' },
+    Action: 'sns:Publish',
+    Condition: { Bool: { 'aws:SecureTransport': 'false' } },
+  };
+  const WITH_DENY = { Version: '2012-10-17', Statement: [SSL_DENY, { Sid: 'Failed', Effect: 'Allow' }] };
+
+  beforeEach(() => {
+    mockSend.mockReset();
+    mockRegion.mockImplementation(() => Promise.resolve('us-east-1'));
+    setAwsEndpointOverrideSource(() => ({ endpoint: 'https://127.0.0.1:9297' }));
+  });
+  afterEach(() => setAwsEndpointOverrideSource(undefined));
+
+  it('a failed create orphan is reset when the topic holds the attempted document without its enforceSSL Deny', async () => {
+    routeSend({ [T1]: DOC_LIVE });
+    await del(T1, { Topics: [T1], PolicyDocument: WITH_DENY });
+    expect(sets().map(([arn]) => arn)).toEqual([T1]);
+  });
+
+  it('an update resets a dropped topic holding the previous document without its enforceSSL Deny', async () => {
+    routeSend({ [T2]: DOC_LIVE });
+    await new SNSTopicPolicyProvider().update(
+      'P',
+      T1,
+      TYPE,
+      { Topics: [T1], PolicyDocument: WITH_DENY },
+      { Topics: [T1, T2], PolicyDocument: WITH_DENY },
+      { expectedRegion: 'us-east-1' }
+    );
+    expect(sets().map(([arn]) => arn)).toContain(T2);
   });
 });

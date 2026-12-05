@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, beforeAll, afterAll, afterEach } from 'vite-plus/test';
+import type { FileSystem } from '@aws-sdk/client-fsx';
 import { canonicalizeUnorderedArraysAtPaths } from '../../../../src/analyzer/drift-normalize.js';
 
 const mockSend = vi.hoisted(() => vi.fn());
@@ -7,7 +8,7 @@ vi.mock('@aws-sdk/client-fsx', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@aws-sdk/client-fsx')>();
   return {
     ...actual,
-    FSxClient: vi.fn().mockImplementation(() => ({
+    FSxClient: vi.fn(() => ({
       send: mockSend,
       config: { region: () => Promise.resolve('us-east-1') },
     })),
@@ -20,7 +21,7 @@ vi.mock('../../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -1236,6 +1237,31 @@ describe('FSxFileSystemProvider getAttribute', () => {
     await expect(provider.getAttribute(FS_ID, RESOURCE_TYPE, 'ResourceARN')).resolves.toBe(FS_ARN);
   });
 
+  it('resolves OntapInterclusterIpAddresses from the intercluster endpoint, and records it', async () => {
+    const ontapFs = availableFs({
+      FileSystemType: 'ONTAP',
+      OntapConfiguration: {
+        Endpoints: {
+          Intercluster: { DNSName: 'intercluster.example', IpAddresses: ['10.0.0.1', '10.0.1.1'] },
+          Management: { DNSName: 'management.example', IpAddresses: ['10.0.0.9'] },
+        },
+      },
+    });
+    routeSend({ DescribeFileSystemsCommand: { FileSystems: [ontapFs] } });
+
+    const provider = newProvider();
+    await expect(
+      provider.getAttribute(FS_ID, RESOURCE_TYPE, 'OntapInterclusterIpAddresses')
+    ).resolves.toEqual(['10.0.0.1', '10.0.1.1']);
+    expect(provider.buildAttributes(ontapFs as FileSystem)['OntapInterclusterIpAddresses']).toEqual([
+      '10.0.0.1',
+      '10.0.1.1',
+    ]);
+    expect(provider.buildAttributes(availableFs() as FileSystem)).not.toHaveProperty(
+      'OntapInterclusterIpAddresses'
+    );
+  });
+
   it('returns undefined for unknown attributes', async () => {
     routeSend({ DescribeFileSystemsCommand: { FileSystems: [availableFs()] } });
     await expect(
@@ -1630,6 +1656,41 @@ describe('FSxFileSystemProvider readCurrentState variant blocks', () => {
     // Sibling variant blocks stay absent.
     expect(state?.['OntapConfiguration']).toBeUndefined();
     expect(state?.['OpenZFSConfiguration']).toBeUndefined();
+  });
+
+  // go-to-k/cdkd#6854: a failed or departing alias is not one of the names.
+  it('reads neither a CREATE_FAILED nor a DELETING alias as held', async () => {
+    routeSend({
+      DescribeFileSystemsCommand: {
+        FileSystems: [
+          {
+            FileSystemId: FS_ID,
+            Lifecycle: 'AVAILABLE',
+            FileSystemType: 'WINDOWS',
+            StorageCapacity: 32,
+            SubnetIds: ['subnet-111'],
+            WindowsConfiguration: {
+              Aliases: [
+                { Name: 'available.example.com', Lifecycle: 'AVAILABLE' },
+                { Name: 'creating.example.com', Lifecycle: 'CREATING' },
+                { Name: 'failed.example.com', Lifecycle: 'CREATE_FAILED' },
+                { Name: 'leaving.example.com', Lifecycle: 'DELETING' },
+                { Name: 'stuck.example.com', Lifecycle: 'DELETE_FAILED' },
+              ],
+            },
+          },
+        ],
+      },
+    });
+
+    const state = bagOf(await newProvider().readCurrentState(FS_ID, 'MyFs', RESOURCE_TYPE));
+    const windows = state?.['WindowsConfiguration'] as Record<string, unknown>;
+
+    expect(windows['Aliases']).toEqual([
+      'available.example.com',
+      'creating.example.com',
+      'stuck.example.com',
+    ]);
   });
 
   it('reverse-maps OntapConfiguration without the read-only Endpoints block', async () => {

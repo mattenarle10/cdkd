@@ -26,8 +26,9 @@ expands.
 
 - **`AWS::EC2::Volume`** is Cloud-Control-routed and `DeleteVolume` takes no
   snapshot parameter, which is why the snapshot is a separate pre-delete step.
-  cdkd tags it `cdkd:final-snapshot-of: <volumeId>`, so a destroy re-run reuses
-  the existing snapshot instead of creating and charging for a second one. The
+  cdkd tags it `cdkd:final-snapshot-of: <volumeId>`, so a destroy re-run
+  resumes a snapshot still in progress instead of creating and charging for a
+  second one ([Snapshot reuse across a re-run](#snapshot-reuse-across-a-re-run)). The
   delete itself is always EC2 `DeleteVolume`, never Cloud Control: the Cloud
   Control delete handler has been seen taking a second, untagged snapshot of
   its own and then leaving the volume stuck in `deleting` past cdkd's wait.
@@ -71,6 +72,7 @@ These cases still go through Cloud Control:
 | An RDS cluster or standalone RDS instance with no `DeletionPolicy` | CloudFormation's default, `Snapshot`, applies: refused on the Cloud Control route unless `--skip-final-snapshot` (see [Which policy cdkd reads](cli-destroy-guards.md#which-policy-cdkd-reads)). A Neptune cluster's absent default is `Delete`, so it goes through Neptune. |
 | A Neptune cluster that sets `GlobalClusterIdentifier`, or an RDS cluster whose recorded `GlobalClusterIdentifier` is not a plain name | Through Cloud Control, whose handler removes it from the global cluster first; cdkd warns that a snapshot can be left behind. |
 | A rollback's delete of a replacement's new copy under `UpdateReplacePolicy: Snapshot` | Through Cloud Control, whose handler takes the snapshot, with or without `--skip-final-snapshot`. |
+| An RDS instance on the Cloud Control route under a `Snapshot` policy that AWS reports as a read replica or a cluster member | Through Cloud Control, whose handler takes no snapshot of either, as in CloudFormation. cdkd reads the instance first (`DescribeDBInstances`); one it cannot read is refused. A read replica outside a cluster declaring `DeleteAutomatedBackups: false` is deleted with RDS `DeleteDBInstance` instead, keeping its automated backups. |
 
 ### Which deletes the policy covers
 
@@ -121,8 +123,81 @@ For the name-keyed APIs (Redshift, ElastiCache) a re-run resumes only an
 IN-FLIGHT snapshot: their identifiers are user-chosen and reusable, so adopting
 an already-`available` snapshot could hand you a PREVIOUS generation's data. A
 re-run after the snapshot completed therefore creates a second, timestamped,
-non-colliding one. EC2 Volume reuses a completed snapshot safely — its tag is
-keyed on an AWS-generated volume id that is never reused.
+non-colliding one.
+
+An EC2 volume's tag is keyed on an AWS-generated volume id that is never
+reused, so its snapshot can only hold that volume's data. A re-run resumes a
+snapshot still in progress, whatever its age. A completed one is not reused:
+one left by an earlier attempt whose delete failed predates the writes the
+volume took since, so the re-run takes a fresh one, and the older snapshot is
+left as it is.
+
+> [!NOTE]
+> A resumed snapshot holds the volume as it was when that snapshot started,
+> not when the re-run deletes it. A snapshot stays in progress until AWS
+> finishes it, which for a large volume's first full snapshot can take hours
+> (well past cdkd's 60-minute wait), so writes made in that window are in no
+> snapshot. This applies to all three types.
+
+The delete of a replaced resource's old copy, after an
+`UpdateReplacePolicy: Snapshot` replacement, is bounded instead by when the
+copy was replaced: it resumes or reuses only a snapshot started since then,
+including a completed one from an earlier attempt of that delete.
+
+### A final snapshot named in the template
+
+Some types take the final snapshot's name as a property rather than through
+`DeletionPolicy`. cdkd sends it with the service's own delete call and waits
+until the resource is gone, as CloudFormation does:
+
+| Type | Properties sent | Delete call |
+| --- | --- | --- |
+| `AWS::ElastiCache::ServerlessCache` | `FinalSnapshotName` | `DeleteServerlessCache` |
+| `AWS::MemoryDB::Cluster` | `FinalSnapshotName` (with `MultiRegionClusterName` when set) | `DeleteCluster` |
+| `AWS::RedshiftServerless::Namespace` | `FinalSnapshotName`, `FinalSnapshotRetentionPeriod` | `DeleteNamespace` |
+
+A resource that does not set the name is deleted through Cloud Control with no
+snapshot. A Redshift Serverless namespace is deleted after its workgroup (the
+workgroup depends on it), which AWS allows with a final snapshot. A namespace
+that never had a workgroup cannot be snapshotted: AWS refuses the delete, and
+cdkd fails it with AWS's reason and keeps the record, where CloudFormation
+reports the stack deleted and leaves the namespace in place.
+
+Two more cases fail the delete and keep the resource and its record:
+
+- A `FinalSnapshotName` recorded redacted (a `NoEcho` mask or a secret
+  reference): cdkd cannot name the snapshot, so it sends no delete.
+- A resource that returns to `available` after AWS accepted its delete: AWS
+  gave the delete up, for example because the final snapshot failed.
+
+### Delete options named in the template
+
+These write-only properties are options of the service's delete call. When a
+resource declares one, cdkd sends the service's own delete with it, as
+CloudFormation does; a resource that does not keeps the Cloud Control delete.
+
+| Type | Property | Without it |
+| --- | --- | --- |
+| `AWS::CodeBuild::ReportGroup` | `DeleteReports` | A group holding reports cannot be deleted |
+| `AWS::Location::APIKey` | `ForceDelete` | A key used in the last 90 days cannot be deleted |
+| `AWS::KMS::ReplicaKey` | `PendingWindowInDays` | The replica is scheduled for deletion in 30 days |
+| `AWS::AppConfig::ConfigurationProfile` | `DeletionProtectionCheck` (`BYPASS` / `APPLY`) | The account's deletion protection setting applies |
+| `AWS::EKS::Addon` | `PreserveOnDelete` | The add-on's software is removed from the cluster |
+| `AWS::Bedrock::Agent` | `SkipResourceInUseCheckOnDelete` | An agent in use cannot be deleted |
+| `AWS::Bedrock::AutomatedReasoningPolicy` | `ForceDelete` | A policy with versions cannot be deleted |
+| `AWS::WorkspacesInstances::VolumeAssociation` | `DisassociateMode: FORCE` | The volume is disassociated without force |
+| `AWS::ImageBuilder::Image` | `DeletionSettings` (`ExecutionRole`) | The AMIs, snapshots and container images the build made stay |
+| `AWS::NetworkFirewall::Firewall` | `DeleteAssociatedNatGateways: false` (proxy mode) | The NAT gateways Network Firewall created are deleted with the firewall |
+
+An `AWS::GameLift::GameServerGroup` is always deleted by cdkd's own GameLift
+call, which sends a declared `DeleteOption`: `RETAIN` keeps the group's Auto
+Scaling group and `FORCE_DELETE` deletes it with game servers still active.
+Without one, GameLift's `SAFE_DELETE` runs and removes the Auto Scaling group.
+
+An Aurora cluster in a global cluster whose record holds an unresolved
+`GlobalClusterIdentifier` and declares `DeleteAutomatedBackups: false` is
+detached and deleted through RDS after cdkd reads its global cluster, so its
+automated backups are kept.
 
 ## `--remove-protection`
 
@@ -141,7 +216,7 @@ steps are:
 | `AWS::EC2::Instance` | `ModifyInstanceAttribute(DisableApiTermination={Value:false})` |
 | `AWS::ElasticLoadBalancingV2::LoadBalancer` | `ModifyLoadBalancerAttributes` setting `deletion_protection.enabled` to `false` |
 | `AWS::Cognito::UserPool` | `UpdateUserPool(DeletionProtection='INACTIVE')` |
-| `AWS::AutoScaling::AutoScalingGroup` | `UpdateAutoScalingGroup(DeletionProtection='none')`, the per-instance `DisableApiTermination` flip, then `DeleteAutoScalingGroup(ForceDelete=true)` |
+| `AWS::AutoScaling::AutoScalingGroup` | A check of the recorded ARN against the pre-flip `DescribeAutoScalingGroups` read (a mismatch refuses before any change), `UpdateAutoScalingGroup(DeletionProtection='none')`, the per-instance `DisableApiTermination` flip, then `DeleteAutoScalingGroup(ForceDelete=true)` |
 | `AWS::EMR::Cluster` | `SetTerminationProtection(TerminationProtected=false)`, then `TerminateJobFlows` |
 | `AWS::DSQL::Cluster`, `AWS::SMSVOICE::ProtectConfiguration` | Cloud Control `UpdateResource` patch of `DeletionProtectionEnabled` to `false`, waited, then `DeleteResource` |
 | `AWS::NeptuneGraph::Graph`, `AWS::EKS::Cluster`, `AWS::RDS::GlobalCluster`, `AWS::DocDB::GlobalCluster` | The same Cloud Control patch, of `DeletionProtection` to `false` |
@@ -208,6 +283,7 @@ advanced security. So cdkd does not turn the guard off with that flag alone:
 | --- | --- |
 | The pool reads `INACTIVE` already | Sends no `UpdateUserPool`. |
 | The pool reads `ACTIVE` | Sends `DeletionProtection='INACTIVE'` with the pool's own reset-prone settings sent back, so nothing else changes. |
+| AWS refuses the read-back `AdminCreateUserConfig.UnusedAccountValidityDays`, as a pool whose password policy sets `TemporaryPasswordValidityDays` does | Sends the settings again without that member; the password policy keeps its value. Turning the guard back on does the same. |
 | AWS refuses the write while it carries a `DEVELOPER` (SES) email configuration | Sends the settings again without that email configuration (the refusal may have been about it), and warns that this resets the email configuration to Cognito's default sender (`COGNITO_DEFAULT`). If that second write gets no clear answer, the warn says the reset happened if the write landed. If the delete then fails, cdkd reports at ERROR when the live pool reads back on the default sender, since a redeploy does not restore it. Turning the guard back on, cdkd sends no write without the SES settings to a pool that already reads it on, unless this run's write without them is known to have landed (the settings are reset already) or the guard-only write in the row below is licensed. |
 | AWS refuses those settings on validation | Warns and turns the guard off alone, so the delete can still run. If that delete then fails, cdkd reports at ERROR which settings the pool held, since the pool stays live without them. |
 | AWS refuses for any other reason, or the pool cannot be read first | Leaves the guard on and warns. The delete is then refused. |
@@ -425,6 +501,8 @@ The custom-resource handler causes attempted the delete. The per-resource
   invoke did not complete**:
   `skipped (Delete handler reported FAILED — resource unproven)` or
   `skipped (Delete request to the handler did not complete — resource unproven)`.
+  The one FAILED that is not skipped is `Custom::S3AutoDeleteObjects` on a bucket
+  S3 confirms has no tags ([cdkd destroy: skipped resources](cli-destroy-skipped.md)).
   cdkd addressed the resource and sent (or attempted to send) the `Delete`, so
   the record is correct and there is nothing to repair in `state.json`. The
   same destroy usually deletes the handler's Lambda too, so the next destroy

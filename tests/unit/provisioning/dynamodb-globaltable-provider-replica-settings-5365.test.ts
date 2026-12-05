@@ -56,7 +56,7 @@ vi.mock('@aws-sdk/client-dynamodb', async () => {
     await vi.importActual<typeof import('@aws-sdk/client-dynamodb')>('@aws-sdk/client-dynamodb');
   return {
     ...actual,
-    DynamoDBClient: vi.fn().mockImplementation((cfg: { region?: string } | undefined) => ({
+    DynamoDBClient: vi.fn((cfg: { region?: string } | undefined) => ({
       send: cfg?.region === 'eu-west-1' ? regionalSend : mockSend,
       config: { region: () => Promise.resolve(cfg?.region ?? 'us-east-1') },
     })),
@@ -69,7 +69,7 @@ vi.mock('@aws-sdk/client-application-auto-scaling', async () => {
   >('@aws-sdk/client-application-auto-scaling');
   return {
     ...actual,
-    ApplicationAutoScalingClient: vi.fn().mockImplementation(() => ({
+    ApplicationAutoScalingClient: vi.fn(() => ({
       send: mockAutoScalingSend,
     })),
   };
@@ -81,7 +81,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: warnSpy,
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -212,6 +212,9 @@ const regionDouble = (
   let pendingDisable: { streamArn: string; statuses: string[]; drop: () => void } | undefined;
   // A history entry stays listed for good once its stream was disabled.
   let historyStream: string | undefined;
+  const indexCi = new Map<string, string>();
+  // The precision an update left, which the wait after it reads (#7132).
+  const kinesisPrecision = new Map<string, string>();
   return async (command: Sent): Promise<unknown> => {
     const name = command.constructor.name;
     const refusal = refuse(name, command.input);
@@ -226,8 +229,14 @@ const regionDouble = (
             },
           },
         };
-      case DescribeContributorInsightsCommand.name:
-        return { ContributorInsightsStatus: live.ci ?? 'DISABLED' };
+      case DescribeContributorInsightsCommand.name: {
+        // What a write left, which the wait after it reads (#7132).
+        const index = command.input['IndexName'];
+        return {
+          ContributorInsightsStatus:
+            (index === undefined ? undefined : indexCi.get(String(index))) ?? live.ci ?? 'DISABLED',
+        };
+      }
       case DescribeKinesisStreamingDestinationCommand.name: {
         const pending = pendingDisable;
         let status: string | undefined;
@@ -252,12 +261,25 @@ const regionDouble = (
                     StreamArn: s,
                     DestinationStatus:
                       pending !== undefined && s === pending.streamArn ? status : 'ACTIVE',
+                    ...(kinesisPrecision.has(s) && {
+                      ApproximateCreationDateTimePrecision: kinesisPrecision.get(s),
+                    }),
                   },
                 ]
             ),
           ],
         };
       }
+      case UpdateKinesisStreamingDestinationCommand.name:
+        kinesisPrecision.set(
+          String(command.input['StreamArn']),
+          String(
+            command.input['UpdateKinesisStreamingConfiguration']?.[
+              'ApproximateCreationDateTimePrecision'
+            ]
+          )
+        );
+        return {};
       case GetResourcePolicyCommand.name: {
         const has =
           command.input['ResourceArn'] === stream ? live.streamPolicy : live.tablePolicy;
@@ -283,12 +305,26 @@ const regionDouble = (
           else pendingDisable = { streamArn: off, statuses, drop };
           return {};
         }
+        if (name === UpdateContributorInsightsCommand.name) {
+          const status = command.input['ContributorInsightsAction'] === 'ENABLE' ? 'ENABLED' : 'DISABLED';
+          const index = command.input['IndexName'];
+          if (index === undefined) live.ci = status;
+          else indexCi.set(String(index), status);
+          return {};
+        }
+        if (name === EnableKinesisStreamingDestinationCommand.name) {
+          const arnEnabled = command.input['StreamArn'];
+          if (!(live.kinesis ?? []).includes(arnEnabled)) live.kinesis = [...(live.kinesis ?? []), arnEnabled];
+          return {};
+        }
         if (WRITES.includes(name)) return {};
         return {
           Table: {
             TableName: TABLE,
             TableArn: arn,
             TableStatus: 'ACTIVE',
+            // The on-demand table `base()` declares reports its mode.
+            BillingModeSummary: { BillingMode: 'PAY_PER_REQUEST' },
             LatestStreamArn: stream,
             StreamSpecification: { StreamEnabled: true, StreamViewType: 'NEW_AND_OLD_IMAGES' },
             ...(replicas !== undefined && {
@@ -856,6 +892,9 @@ describe('DynamoDB GlobalTable replica settings writes (go-to-k/cdkd#5365)', () 
     });
 
     it('updates a precision-only Kinesis change in place', async () => {
+      // The destination the previous deploy enabled, which the wait after
+      // the update reads back at the new precision (#7132).
+      setLive({}, { kinesis: [REMOTE_KS] });
       await provider.update(
         'T',
         TABLE,
@@ -907,6 +946,41 @@ describe('DynamoDB GlobalTable replica settings writes (go-to-k/cdkd#5365)', () 
         vi.useRealTimers();
       }
     });
+  });
+
+  // go-to-k/cdkd#7428: a replica stream policy naming a role this deploy just
+  // created is refused until IAM propagates it.
+  it('retries a replica policy refused for a not-yet-propagated principal', async () => {
+    vi.useFakeTimers();
+    try {
+      let refusals = 0;
+      setLive({}, {}, {
+        refuseRemote: (name) =>
+          name === PutResourcePolicyCommand.name && refusals++ === 0
+            ? Object.assign(
+                new Error(
+                  'One or more parameter values were invalid: Invalid principal in policy document.'
+                ),
+                { name: 'ValidationException' }
+              )
+            : undefined,
+      });
+      const run = provider.update(
+        'T',
+        TABLE,
+        RESOURCE_TYPE,
+        base(
+          {},
+          { ReplicaStreamSpecification: { ResourcePolicy: { PolicyDocument: policy('dynamodb:GetRecords') } } }
+        ),
+        base({}, {})
+      );
+      await vi.runAllTimersAsync();
+      await run;
+      expect(sent(regionalSend, PutResourcePolicyCommand)).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   describe('fix round (PR review)', () => {
@@ -1033,10 +1107,19 @@ describe('DynamoDB GlobalTable replica settings writes (go-to-k/cdkd#5365)', () 
     });
 
     it('still enables Kinesis when the pre-check read fails', async () => {
+      // Only the pre-check read is refused: the read after the enable, which
+      // confirms the destination is ACTIVE (#7132), answers.
+      const refuse = refuseWith(DescribeKinesisStreamingDestinationCommand.name, () =>
+        Object.assign(new Error('denied'), { name: 'AccessDeniedException' })
+      );
+      let preCheckRefused = false;
       setLive({}, {}, {
-        refuseRemote: refuseWith(DescribeKinesisStreamingDestinationCommand.name, () =>
-          Object.assign(new Error('denied'), { name: 'AccessDeniedException' })
-        ),
+        refuseRemote: (name: string) => {
+          if (preCheckRefused) return undefined;
+          const refusal = refuse(name);
+          if (refusal) preCheckRefused = true;
+          return refusal;
+        },
       });
       await provider.update(
         'T',
@@ -1058,7 +1141,14 @@ describe('DynamoDB GlobalTable replica settings writes (go-to-k/cdkd#5365)', () 
     it('fails a stream policy put on a table with no stream', async () => {
       mockSend.mockImplementation(async (command: Sent) =>
         command.constructor.name === 'DescribeTableCommand'
-          ? { Table: { TableName: TABLE, TableArn: LOCAL_ARN, TableStatus: 'ACTIVE' } }
+          ? {
+              Table: {
+                TableName: TABLE,
+                TableArn: LOCAL_ARN,
+                TableStatus: 'ACTIVE',
+                BillingModeSummary: { BillingMode: 'PAY_PER_REQUEST' },
+              },
+            }
           : {}
       );
       await expect(
@@ -1092,7 +1182,10 @@ describe('DynamoDB GlobalTable replica settings writes (go-to-k/cdkd#5365)', () 
       expect(writes(regionalSend)).toEqual([
         [
           UpdateContinuousBackupsCommand.name,
-          { TableName: TABLE, PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true } },
+          {
+            TableName: TABLE,
+            PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true, RecoveryPeriodInDays: 35 },
+          },
         ],
       ]);
     });
@@ -1129,6 +1222,27 @@ describe('DynamoDB GlobalTable replica settings writes (go-to-k/cdkd#5365)', () 
         { desiredFromAwsReadback: true } as never
       );
       expect(sent(regionalSend, UpdateContinuousBackupsCommand)).toEqual([]);
+    });
+
+    it('resets a dropped recovery period to 35 days, sent explicitly (go-to-k/cdkd#7680)', async () => {
+      // DynamoDB keeps an enabled replica's old window when an enable carries
+      // no period (measured: 7 stayed 7); CloudFormation's removal leaves 35.
+      setLive({}, { pitr: 'ENABLED', period: 7 });
+      await provider.update(
+        'T',
+        TABLE,
+        RESOURCE_TYPE,
+        base({}, { PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true } }),
+        base({}, {
+          PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true, RecoveryPeriodInDays: 7 },
+        })
+      );
+      expect(sent(regionalSend, UpdateContinuousBackupsCommand)).toEqual([
+        {
+          TableName: TABLE,
+          PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true, RecoveryPeriodInDays: 35 },
+        },
+      ]);
     });
   });
 

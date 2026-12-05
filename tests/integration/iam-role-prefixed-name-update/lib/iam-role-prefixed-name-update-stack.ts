@@ -36,7 +36,7 @@ import * as lambda from 'aws-cdk-lib/aws-lambda';
  * succeeds with no `--replace`, re-pointing the function and the policies
  * attached by name at the new role.
  *
- * covers: AWS::IAM::Role, AWS::Lambda::Function
+ * covers: AWS::IAM::Role, AWS::IAM::Group, AWS::Lambda::Function
  */
 export class IamRolePrefixedNameUpdateStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props?: cdk.StackProps) {
@@ -107,5 +107,47 @@ export class IamRolePrefixedNameUpdateStack extends cdk.Stack {
       code: lambda.Code.fromInline('exports.handler = async () => ({ ok: true });'),
       role: pathRole,
     });
+
+    // CDKD_TEST_DROP_HELD=true removes this role and group from the template
+    // (go-to-k/cdkd#6770): the deploy's template-removal delete must refuse
+    // while an instance profile / user created outside the stack still holds
+    // them, as CloudFormation's DeleteConflict does, and never strip them.
+    if (process.env.CDKD_TEST_DROP_HELD !== 'true') {
+      new iam.Role(this, 'HeldRole', {
+        roleName: `${cdk.Stack.of(this).stackName}-held-role`,
+        assumedBy: new iam.ServicePrincipal('ec2.amazonaws.com'),
+      });
+      new iam.Group(this, 'HeldGroup', {
+        groupName: `${cdk.Stack.of(this).stackName}-held-group`,
+      });
+    }
+
+    // CDKD_TEST_6808=true adds a fixed-name role and group, each held by the
+    // stack's own instance profile / user (go-to-k/cdkd#6808). Their
+    // same-name re-create (`--recreate-via-cc-api ReRole --recreate-via-cc-api
+    // ReGroup`) must strip only those holders: while a profile or user created
+    // outside the stack holds them too, it refuses and strips nothing.
+    if (process.env.CDKD_TEST_6808 === 'true') {
+      const prefix = cdk.Stack.of(this).stackName;
+      const reRole = new iam.CfnRole(this, 'ReRole', {
+        roleName: `${prefix}-re-role`,
+        assumeRolePolicyDocument: {
+          Version: '2012-10-17',
+          Statement: [
+            {
+              Effect: 'Allow',
+              Principal: { Service: 'ec2.amazonaws.com' },
+              Action: 'sts:AssumeRole',
+            },
+          ],
+        },
+      });
+      const reGroup = new iam.CfnGroup(this, 'ReGroup', { groupName: `${prefix}-re-group` });
+      new iam.CfnInstanceProfile(this, 'ReProfile', {
+        instanceProfileName: `${prefix}-re-profile`,
+        roles: [reRole.ref],
+      });
+      new iam.CfnUser(this, 'ReMember', { userName: `${prefix}-re-member`, groups: [reGroup.ref] });
+    }
   }
 }

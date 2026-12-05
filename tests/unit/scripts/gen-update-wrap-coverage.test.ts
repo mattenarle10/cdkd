@@ -7,7 +7,9 @@ import {
   buildReport,
   classifySource,
   findGaps,
+  loadReport,
 } from '../../../scripts/gen-update-wrap-coverage.ts';
+import { companionFiles } from '../../../scripts/provider-companion-files.ts';
 
 const PROVIDERS_DIR = resolve(process.cwd(), 'src/provisioning/providers');
 
@@ -17,6 +19,109 @@ function providerSource(body: string, className = 'FakeProvider'): string {
 }
 
 describe('gen-update-wrap-coverage classifier', () => {
+  // dynamodb-table's shapes: a companion body calling back through `this.x()`
+  // to another DELEGATING method, and a GENERIC delegator, which instantiates
+  // before `.call` (`(fn<T>).call(this, ...)`) because `.call` drops `T`.
+  describe('split provider: this.x() back through a delegator, and a generic delegator', () => {
+    const cls = providerSource(`
+      async update(logicalId, physicalId, resourceType, props, prev, context) {
+        return update.call(this, logicalId, physicalId, resourceType, props, prev, context);
+      }
+      applyTags(...args) {
+        return applyTags.call(this, ...args);
+      }
+      retrying<T>(...args) {
+        return (retrying<T>).call(this, ...args);
+      }
+    `);
+    const helpers = `
+      export async function applyTags(this: FakeProvider, arn) {
+        await this.client.send(new TagResourceCommand({}));
+      }
+      export async function retrying<T>(this: FakeProvider, op) {
+        await this.client.send(new RetryCommand({}));
+      }
+    `;
+
+    it('resolves both delegators to their companion bodies inside the wrap', () => {
+      const update = `
+        export async function update(this: FakeProvider, logicalId, physicalId, resourceType) {
+          try {
+            await this.applyTags('arn');
+            await this.retrying(() => 1);
+          } catch (error) {
+            throw new ProvisioningError('Failed to update', resourceType, logicalId);
+          }
+        }
+      `;
+      const [c] = classifySource(cls, 'fake-provider.ts', new Map(), [update, helpers]);
+      expect(c?.bucket).toBe('wrapped');
+      expect(c?.unresolvedCallees).toEqual([]);
+    });
+
+    it('reports the sends behind both delegators when nothing wraps them', () => {
+      const update = `
+        export async function update(this: FakeProvider, logicalId) {
+          await this.retrying(() => 1);
+          await this.applyTags('arn');
+        }
+      `;
+      const [c] = classifySource(cls, 'fake-provider.ts', new Map(), [update, helpers]);
+      expect(c?.bucket).toBe('gap');
+      expect(c?.unwrappedSendMethods).toEqual(['applyTags', 'retrying']);
+    });
+  });
+
+  describe('companion-file delegation (a provider split into <stem>/)', () => {
+    const delegating = providerSource(`
+      update(logicalId, physicalId, resourceType, props, prev, context) {
+        return update.call(this, logicalId, physicalId, resourceType, props, prev, context);
+      }
+      sendIt(...args) {
+        return sendIt.call(this, ...args);
+      }
+    `);
+    const companion = `
+      export async function update(this: FakeProvider, logicalId, physicalId, resourceType) {
+        try {
+          return await updatePhase.call(this, { logicalId });
+        } catch (error) {
+          throw new ProvisioningError('Failed to update', resourceType, logicalId);
+        }
+      }
+      export async function updatePhase(this: FakeProvider, scope) {
+        await this.sendIt();
+        return { physicalId: 'p', wasReplaced: false, attributes: {} };
+      }
+      export async function sendIt(this: FakeProvider) {
+        await this.client.send(new UpdateThingCommand({}));
+      }
+    `;
+
+    it('follows a `return fn.call(this, ...)` method and a `fn.call(this, ...)` phase into the companion bodies', () => {
+      const [c] = classifySource(delegating, 'fake-provider.ts', new Map(), [companion]);
+      expect(c?.bucket).toBe('wrapped');
+      expect(c?.unresolvedCallees).toEqual([]);
+    });
+
+    it('sees the unwrapped send behind the delegation when the companion does not wrap', () => {
+      const unwrapped = companion.replace(
+        /try {\n(.*)\n\s*} catch \(error\) {\n.*\n\s*}/,
+        '$1'
+      );
+      expect(unwrapped).not.toContain('catch');
+      const [c] = classifySource(delegating, 'fake-provider.ts', new Map(), [unwrapped]);
+      expect(c?.bucket).toBe('gap');
+      expect(c?.unwrappedSendMethods).toEqual(['sendIt']);
+    });
+
+    it('fails closed without the companion sources, which is why the generator passes them', () => {
+      const [c] = classifySource(delegating, 'fake-provider.ts', new Map());
+      expect(c?.bucket).toBe('unresolved-callee');
+      expect(c?.unresolvedCallees).toEqual(['update']);
+    });
+  });
+
   it('flags an update() whose send escapes unwrapped', () => {
     const src = providerSource(`
       async update(logicalId, physicalId, resourceType, props, prev) {
@@ -781,12 +886,37 @@ describe('real-repo coverage floors', () => {
   const classes = [
     ...readdirSync(PROVIDERS_DIR)
       .filter((f) => f.endsWith('.ts') && !f.endsWith('.d.ts'))
-      .flatMap((f) => classifySource(readFileSync(resolve(PROVIDERS_DIR, f), 'utf8'), f)),
+      .flatMap((f) =>
+        classifySource(
+          readFileSync(resolve(PROVIDERS_DIR, f), 'utf8'),
+          f,
+          UPDATE_WRAP_ALLOW_LIST,
+          companionFiles(resolve(PROVIDERS_DIR, f)).map((c) => readFileSync(c, 'utf8'))
+        )
+      ),
     ...classifySource(
       readFileSync(resolve(process.cwd(), 'src/provisioning/cloud-control-provider.ts'), 'utf8'),
-      'src/provisioning/cloud-control-provider.ts'
+      'src/provisioning/cloud-control-provider.ts',
+      UPDATE_WRAP_ALLOW_LIST,
+      companionFiles(resolve(process.cwd(), 'src/provisioning/cloud-control-provider.ts')).map(
+        (c) => readFileSync(c, 'utf8')
+      )
     ),
   ];
+
+  it('follows the CC provider update() into its companion files', () => {
+    // The class keeps a `return update.call(this, ...)` delegator; the body,
+    // and its sends, live in src/provisioning/cloud-control/ (#5835). Read
+    // without them, the class would lose its classification.
+    const cc = classes.filter((c) => c.className === 'CloudControlProvider');
+    expect(cc.map((c) => c.bucket)).toEqual(['wrapped']);
+    // And the generator's own read of it (`EXTRA_PROVIDER_FILES`), which the
+    // committed matrix comes from.
+    const generated = loadReport().classes.filter((c) => c.className === 'CloudControlProvider');
+    expect(generated.map((c) => [c.file, c.bucket])).toEqual([
+      ['src/provisioning/cloud-control-provider.ts', 'wrapped'],
+    ]);
+  });
 
   it('parses a realistic number of provider classes with update()', () => {
     // 83 at the time of writing; the floor guards against a parser regression
@@ -803,6 +933,7 @@ describe('real-repo coverage floors', () => {
     // unresolved-callee: expected to be ZERO today. It is asserted (not
     // floored) because a NON-zero value means the walk lost visibility
     // somewhere and the whole matrix's verdicts are less trustworthy.
+    // `--check` blocks on it too since #5882; this is the second guard.
     expect(count('unresolved-callee')).toBe(0);
     // Belt-and-braces: check the RAW field across every class, not just the
     // bucket. A class that is `gap` / `allow-listed` AND has a lost edge would
@@ -866,6 +997,7 @@ describe('real-repo coverage floors', () => {
       'LambdaWebFunctionRevisionProvider',
       'NestedStackProvider',
       'WaitConditionHandleProvider',
+      'WaitConditionProvider',
     ]);
   });
 

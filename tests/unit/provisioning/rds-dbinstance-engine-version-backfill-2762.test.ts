@@ -11,7 +11,7 @@ vi.mock('@aws-sdk/client-rds', async () => {
   const actual = await vi.importActual('@aws-sdk/client-rds');
   return {
     ...actual,
-    RDSClient: vi.fn().mockImplementation(() => ({
+    RDSClient: vi.fn(() => ({
       send: mockSend,
       config: { region: () => Promise.resolve('us-east-1') },
     })),
@@ -24,7 +24,7 @@ vi.mock('../../../src/utils/logger.js', () => {
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-    child: vi.fn().mockReturnThis(),
+    child: vi.fn(function (this: unknown) { return this; }),
   };
   return {
     getLogger: () => ({
@@ -40,6 +40,12 @@ vi.mock('../../../src/utils/logger.js', () => {
 import { RDSProvider } from '../../../src/provisioning/providers/rds-provider.js';
 
 type Input = Record<string, unknown>;
+
+/** An instance that has applied the CA certificate the tests send, which the update waits for (go-to-k/cdkd#7006). */
+const ECC384_APPLIED: Input = {
+  CACertificateIdentifier: 'rds-ca-ecc384-g1',
+  CertificateDetails: { CAIdentifier: 'rds-ca-ecc384-g1' },
+};
 
 /** Every DescribeDBInstances answers `live`, CreateDBInstance the instance, every other call `{}`. */
 function armLive(live: Input): void {
@@ -240,7 +246,7 @@ describe('RDSProvider DBInstance EngineVersion and backfill (go-to-k/cdkd#2762)'
     });
 
     it('CertificateRotationRestart rides a changed CACertificateIdentifier', async () => {
-      armLive({});
+      armLive(ECC384_APPLIED);
       await update(
         { ...BASE, CACertificateIdentifier: 'rds-ca-ecc384-g1', CertificateRotationRestart: false },
         { ...BASE, CACertificateIdentifier: 'rds-ca-rsa2048-g1', CertificateRotationRestart: false }
@@ -262,7 +268,7 @@ describe('RDSProvider DBInstance EngineVersion and backfill (go-to-k/cdkd#2762)'
     });
 
     it('a changed CACertificateIdentifier with no declared CertificateRotationRestart sends no flag', async () => {
-      armLive({});
+      armLive(ECC384_APPLIED);
       await update(
         { ...BASE, CACertificateIdentifier: 'rds-ca-ecc384-g1' },
         { ...BASE, CACertificateIdentifier: 'rds-ca-rsa2048-g1' }
@@ -284,7 +290,28 @@ describe('RDSProvider DBInstance EngineVersion and backfill (go-to-k/cdkd#2762)'
         ...BOTH,
         ...FLAGS,
       });
-      expect([...paths].sort()).toEqual(['AllowMajorVersionUpgrade', 'CertificateRotationRestart']);
+      // go-to-k/cdkd#5640: SourceRegion and UseDefaultProcessorFeatures are
+      // write-only too; ProcessorFeatures is compared only where declared.
+      // AutomaticBackupReplicationKmsKeyId is write-only; the replication
+      // retention is compared only where declared, as are the additional
+      // storage volumes. The restore snapshots and point-in-time keys are
+      // never read back.
+      expect([...paths].sort()).toEqual([
+        'AdditionalStorageVolumes',
+        'AllowMajorVersionUpgrade',
+        'AutomaticBackupReplicationKmsKeyId',
+        'AutomaticBackupReplicationRetentionPeriod',
+        'CertificateRotationRestart',
+        'DBClusterSnapshotIdentifier',
+        'DBSnapshotIdentifier',
+        'ProcessorFeatures',
+        'RestoreTime',
+        'SourceDBInstanceAutomatedBackupsArn',
+        'SourceDbiResourceId',
+        'SourceRegion',
+        'UseDefaultProcessorFeatures',
+        'UseLatestRestorableTime',
+      ]);
     });
   });
 });

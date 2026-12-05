@@ -2,7 +2,9 @@ import type { Logger, LogLevel } from '../types/config.js';
 import { displaySafe, terminalSafe } from './display-safe.js';
 import { getLiveRenderer } from './live-renderer.js';
 import { currentLogLineMasker, type LogLineMasker } from './log-line-masker.js';
+import { registerVerboseRunProbe } from './aws-failure-text.js';
 import { getCurrentStackOutputBuffer } from './stack-context.js';
+import { isLogMuted } from './log-mute.js';
 
 /**
  * ANSI color codes
@@ -106,7 +108,7 @@ export function releaseStdoutForPayload(): void {
  * Production callers exist, and the carve-out is narrow enough to state: a
  * writer that does NOT go through {@link ConsoleLogger} and therefore cannot
  * be routed by {@link ConsoleLogger.emit}. Two live in
- * `src/utils/docker-cmd.ts` — `spawnStreaming`, which mirrors a child's
+ * `src/utils/docker-cmd/spawn.ts` — `spawnStreaming`, which mirrors a child's
  * stdout live under `--verbose`, and `spawnForeground`, which hands the
  * child our fd 1 outright; issue
  * [#2410](https://github.com/go-to-k/cdkd/issues/2410) routed both to stderr
@@ -299,6 +301,7 @@ export class ConsoleLogger implements Logger {
    * {@link reserveStdoutForPayload}.
    */
   private emit(level: LogLevel, formatted: string): void {
+    if (level !== 'error' && isLogMuted()) return;
     const buffer = getCurrentStackOutputBuffer();
     if (buffer) {
       buffer.lines.push(formatted);
@@ -403,6 +406,10 @@ class ChildLogger extends ConsoleLogger {
  * Global logger instance
  */
 let globalLogger: ConsoleLogger | null = null;
+
+// A `--verbose` run drops "Re-run with --verbose ..." from every failure
+// summary (go-to-k/cdkd#6162); `aws-failure-text.ts` is a leaf, so it asks here.
+registerVerboseRunProbe(() => globalLogger?.getLevel() === 'debug');
 
 /**
  * Get or create global logger

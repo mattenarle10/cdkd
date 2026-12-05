@@ -70,52 +70,70 @@ const cleanupEcsRunMock = vi.fn();
 
 vi.mock('../../../src/local/docker-runner.js', async (importOriginal) => ({
   ...(await importOriginal<object>()),
-  ensureDockerAvailable: vi.fn().mockResolvedValue(undefined),
+  ensureDockerAvailable: vi.fn(async () => undefined),
 }));
 
 vi.mock('../../../src/local/docker-version.js', async (importOriginal) => ({
   ...(await importOriginal<object>()),
-  resolveHostGatewayExtraHosts: vi.fn().mockResolvedValue([]),
+  resolveHostGatewayExtraHosts: vi.fn(async () => []),
 }));
 
+// go-to-k/cdkd#6132: the activation order is read off these two spies' calls.
+const callOrder = vi.hoisted(() => [] as string[]);
 vi.mock('../../../src/utils/role-arn.js', async (importOriginal) => ({
   ...(await importOriginal<object>()),
-  applyRoleArnIfSet: vi.fn().mockResolvedValue(undefined),
+  applyRoleArnIfSet: vi.fn(async () => {
+    callOrder.push('role-arn');
+  }),
 }));
-
+// cdk-local's activation, doubled so no emulator is needed; cdkd's own
+// `activateLocalAwsAndRoleArn` runs for real around it.
+type CdkLocalInternal = typeof import('cdk-local/internal');
+const activateMock = vi.hoisted(() =>
+  vi.fn(async (o: Parameters<CdkLocalInternal['activateWorkloadAwsWiring']>[0]): Promise<unknown> => {
+    callOrder.push('activate');
+    const actual = await vi.importActual<CdkLocalInternal>('cdk-local/internal');
+    return actual.activateWorkloadAwsWiring(o);
+  })
+);
+vi.mock('cdk-local/internal', async (importOriginal) => {
+  const actual = await importOriginal<CdkLocalInternal>();
+  return { ...actual, activateWorkloadAwsWiring: activateMock };
+});
 vi.mock('../../../src/cli/config-loader.js', async (importOriginal) => ({
   ...(await importOriginal<object>()),
-  resolveApp: vi.fn().mockReturnValue('node app.js'),
+  resolveApp: vi.fn(() => 'node app.js'),
 }));
 
 vi.mock('../../../src/synthesis/synthesizer.js', async (importOriginal) => ({
   ...(await importOriginal<object>()),
-  Synthesizer: vi.fn().mockImplementation(() => ({
+  Synthesizer: vi.fn(() => ({
     synthesize: vi.fn().mockResolvedValue({ stacks: [] }),
   })),
 }));
 
 vi.mock('../../../src/cli/commands/local-state-source.js', async (importOriginal) => ({
   ...(await importOriginal<object>()),
-  createLocalStateProvider: vi.fn().mockReturnValue(undefined),
+  createLocalStateProvider: vi.fn(() => undefined),
 }));
 
 vi.mock('../../../src/local/ecs-task-resolver.js', async (importOriginal) => ({
   ...(await importOriginal<object>()),
-  parseEcsTarget: vi.fn().mockReturnValue({ stackPattern: undefined }),
-  resolveEcsTaskTarget: vi.fn().mockReturnValue({
+  parseEcsTarget: vi.fn(() => ({ stackPattern: undefined })),
+  resolveEcsTaskTarget: vi.fn(() => ({
     stack: { stackName: 'CdkdUnitStack', region: 'us-east-1' },
     taskDefinitionLogicalId: 'TaskDef',
     family: 'cdkd-unit-family',
-    containers: [{ name: 'app' }],
+    // A local CDK asset image: `--image-override` has nothing pinned to cover.
+    containers: [{ name: 'app', environment: {}, image: { kind: 'cdk-asset' } }],
     taskRoleArn: undefined,
-  }),
-  detectEcsImageResolutionNeeds: vi.fn().mockReturnValue({ needsCrossStackResolver: false }),
+  })),
+  detectEcsImageResolutionNeeds: vi.fn(() => ({ needsCrossStackResolver: false })),
 }));
 
 vi.mock('../../../src/local/ecs-task-runner.js', async (importOriginal) => ({
   ...(await importOriginal<object>()),
-  createEcsRunState: vi.fn().mockReturnValue({ containers: [], entries: new Map() }),
+  createEcsRunState: vi.fn(() => ({ containers: [], entries: new Map() })),
   cleanupEcsRun: cleanupEcsRunMock,
   runEcsTask: runEcsTaskMock,
 }));
@@ -214,7 +232,7 @@ beforeEach(() => {
         mountedBytes = readFileSync(hostPath, 'utf8');
       }
       return Promise.resolve({
-        state: { network: { networkName: 'cdkd-unit-net' } },
+        state: { network: { networkName: 'cdkd-unit-net' }, forwarders: [] },
         exitCode: 0,
         essentialContainerName: undefined,
       });
@@ -739,14 +757,12 @@ describe('localRunTaskCommand body: --profile credentials file (issue #3394)', (
     (process.stdout as unknown as { write: unknown }).write = sink();
     (process.stderr as unknown as { write: unknown }).write = sink(stderrChunks);
     let error: unknown;
-    let runState: { closing?: boolean } | undefined;
     // As the real teardown does, the ^C's cleanup marks the run closing.
     cleanupEcsRunMock.mockImplementation(async (state: { closing?: boolean }) => {
       state.closing = true;
     });
     try {
       runEcsTaskMock.mockImplementation(async (_task: unknown, _opts: unknown, state) => {
-        runState = state as { closing?: boolean };
         if (interrupted) {
           const listeners = process.listeners('SIGINT');
           (listeners[listeners.length - 1] as () => void)();
@@ -764,8 +780,6 @@ describe('localRunTaskCommand body: --profile credentials file (issue #3394)', (
       (process as unknown as { exit: typeof realExit }).exit = realExit;
       (process.stdout as unknown as { write: typeof realOut }).write = realOut;
       (process.stderr as unknown as { write: typeof realErr }).write = realErr;
-      // `createEcsRunState` is mocked to one shared object.
-      if (runState) delete runState.closing;
     }
 
     expect(error).toBeUndefined();
@@ -797,5 +811,178 @@ describe('localRunTaskCommand body: --profile credentials file (issue #3394)', (
       profileCredentialsFile?: unknown;
     };
     expect(runOpts.profileCredentialsFile).toBeUndefined();
+  });
+});
+
+describe('localRunTaskCommand body: --aws-emulator (go-to-k/cdkd#6132)', () => {
+  const EMULATOR_KEYS = { accessKeyId: 'EMULATORKEY000000000', secretAccessKey: 'emu-secret' };
+  afterEach(async () => {
+    const { setActiveWorkloadAwsWiring } = await import('cdk-local/internal');
+    setActiveWorkloadAwsWiring(undefined);
+    callOrder.length = 0;
+  });
+
+  it('activates the wiring with the options BEFORE --role-arn, then serves only the emulator keys and writes no --profile file', async () => {
+    const { setActiveWorkloadAwsWiring } = await import('cdk-local/internal');
+    activateMock.mockImplementationOnce(async () => {
+      callOrder.push('activate');
+      setActiveWorkloadAwsWiring({
+        mode: 'emulator',
+        env: {},
+        scrubEnvKeys: [],
+        mounts: [],
+        loopbackPorts: [],
+        probeHealth: false,
+        emulatorCredentials: EMULATOR_KEYS,
+        dispose: () => {},
+      });
+    });
+    await runTask(['--aws-emulator']);
+    expect(activateMock).toHaveBeenCalledWith(
+      expect.objectContaining({ awsEmulator: true, profile: PROFILE_NAME })
+    );
+    expect(callOrder.slice(0, 2)).toEqual(['activate', 'role-arn']);
+    expect(runEcsTaskMock, 'the command body never reached runEcsTask').toHaveBeenCalledTimes(1);
+    const runOpts = runEcsTaskMock.mock.calls[0]?.[1] as {
+      profileCredentialsFile?: unknown;
+      taskCredentials?: { accessKeyId: string };
+    };
+    expect(runOpts.profileCredentialsFile).toBeUndefined();
+    expect(runOpts.taskCredentials?.accessKeyId).toBe(EMULATOR_KEYS.accessKeyId);
+    expect(mountedBytes).toBeUndefined();
+  });
+});
+
+describe('localRunTaskCommand body: SIGTERM tears down what SIGINT does (go-to-k/cdkd#6285)', () => {
+  // `kill`, `timeout`, an IDE stop button and a CI cancellation send SIGTERM.
+  // With only a SIGINT handler armed, Node's default terminate skipped the
+  // teardown and left the task containers and the per-task docker network
+  // behind; the network's subnet then refused the next run.
+  //
+  // The handler is taken off `process` rather than re-emitted, so no unrelated
+  // listener in the vitest worker runs (see the double-^C case above).
+  function fire(signal: 'SIGINT' | 'SIGTERM'): void {
+    const listeners = process.listeners(signal);
+    const handler = listeners[listeners.length - 1] as (() => void) | undefined;
+    expect(handler, `the command body registered no ${signal} handler`).toBeDefined();
+    handler!();
+  }
+
+  function captureProcess(): {
+    exits: number[];
+    stderr: string[];
+    exitCalled: Promise<void>;
+    restore: () => void;
+  } {
+    const exits: number[] = [];
+    const stderr: string[] = [];
+    let exited!: () => void;
+    const exitCalled = new Promise<void>((r) => {
+      exited = r;
+    });
+    const realExit = process.exit;
+    const realOut = process.stdout.write;
+    const realErr = process.stderr.write;
+    (process as unknown as { exit: (code?: number) => void }).exit = (code?: number): void => {
+      exits.push(code ?? 0);
+      exited();
+    };
+    const sink =
+      (into?: string[]) =>
+      (chunk: string | Uint8Array, ...rest: unknown[]): boolean => {
+        into?.push(String(chunk));
+        const cb = rest.find((a): a is () => void => typeof a === 'function');
+        if (cb) cb();
+        return true;
+      };
+    (process.stdout as unknown as { write: unknown }).write = sink();
+    (process.stderr as unknown as { write: unknown }).write = sink(stderr);
+    return {
+      exits,
+      stderr,
+      exitCalled,
+      restore: (): void => {
+        (process as unknown as { exit: typeof realExit }).exit = realExit;
+        (process.stdout as unknown as { write: typeof realOut }).write = realOut;
+        (process.stderr as unknown as { write: typeof realErr }).write = realErr;
+      },
+    };
+  }
+
+  const RESULT = {
+    state: { network: { networkName: 'cdkd-unit-net' } },
+    exitCode: 0,
+    essentialContainerName: undefined,
+  };
+
+  it('a SIGTERM runs the teardown, then exits 143', async () => {
+    const io = captureProcess();
+    const events: string[] = [];
+    cleanupEcsRunMock.mockImplementation(async () => {
+      events.push('cleanup');
+    });
+    try {
+      runEcsTaskMock.mockImplementation(async () => {
+        fire('SIGTERM');
+        await io.exitCalled;
+        events.push(`exit:${String(io.exits[0])}`);
+        return RESULT;
+      });
+      await runTask();
+    } finally {
+      io.restore();
+    }
+
+    expect(events[0], JSON.stringify(events)).toBe('cleanup');
+    expect(io.exits[0]).toBe(143);
+    // The `finally` re-enters the same single-flight teardown: one run.
+    expect(cleanupEcsRunMock).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { first: 'SIGTERM', second: 'SIGTERM', label: 'second SIGTERM', code: 143 },
+    { first: 'SIGINT', second: 'SIGTERM', label: 'a second signal (SIGTERM)', code: 143 },
+    { first: 'SIGTERM', second: 'SIGINT', label: 'a second signal (^C)', code: 130 },
+  ] as const)(
+    'a $second after a $first is the second signal: force-exit $code',
+    async ({ first, second, label, code }) => {
+      const io = captureProcess();
+      let hostPath: string | undefined;
+      try {
+        runEcsTaskMock.mockImplementation(
+          (_task: unknown, runOpts: { profileCredentialsFile?: { hostPath: string } }) => {
+            hostPath = runOpts.profileCredentialsFile?.hostPath;
+            if (hostPath) createdCredsDirs.add(path.dirname(hostPath));
+            fire(first);
+            fire(second);
+            return Promise.resolve(RESULT);
+          }
+        );
+        await runTask();
+      } finally {
+        io.restore();
+      }
+
+      const forceExit = io.stderr.find((c) => c.includes(`Force-exit on ${label}`));
+      expect(forceExit, `no force-exit line in ${JSON.stringify(io.stderr)}`).toBeDefined();
+      // The stranded-credentials notice rides the SIGTERM arm too.
+      expect(hostPath).toBeDefined();
+      expect(forceExit).toContain(hostPath!);
+      // The force-exit is the FIRST exit: it does not wait for the teardown.
+      expect(io.exits[0]).toBe(code);
+    }
+  );
+
+  it('removes its SIGTERM listener when the run ends', async () => {
+    const before = process.listeners('SIGTERM').length;
+    let during: number | undefined;
+    runEcsTaskMock.mockImplementation(async () => {
+      during = process.listeners('SIGTERM').length;
+      return RESULT;
+    });
+    await runTask();
+
+    expect(during).toBe(before + 1);
+    expect(process.listeners('SIGTERM').length).toBe(before);
   });
 });

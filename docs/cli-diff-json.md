@@ -68,13 +68,17 @@ The sections below describe each one.
 `changes` has one entry for each resource the deploy would create, update or
 delete. Resources that would not change are left out.
 
-Every entry has `logicalId`, `changeType` and `resourceType`. Four more
-fields appear only when they apply:
+Every entry has `logicalId`, `changeType` and `resourceType`. The fields
+below appear only when they apply:
 
 | Field | Present when |
 | --- | --- |
 | `propertyChanges` | At least one property changes. |
 | `attributeChanges` | At least one attribute changes. |
+| `nestedChildHeal` | `true` on a nested stack the deploy updates only so that its own deploy fixes an SSM parameter name an older cdkd recorded with a leading `/`. |
+| `nestedStackTagsChanged` | `true` on a nested stack the deploy updates because its [stack tags](cli-deploy.md#stack-tags) changed, so its resources get the new tags. |
+| `providerReplacement` | An `UPDATE` the deploy carries out by deleting the resource and creating it again; the value says why. |
+| `prefixRename` | An `UPDATE` that renames an IAM role or managed policy because the run's [stack-name prefix setting](cli-deploy-tuning-name-migration.md) derives its declared name in the other form: `drops-prefix` or `adds-prefix`. The deploy replaces it, creating the new one first. |
 | `ccApi` | The resource would go through the Cloud Control API. |
 | `movedTo` | A `DELETE` that [`cdkd refactor`](cli-refactor.md) would keep: `{ "stackName", "logicalId" }` of where the resource reappears. |
 
@@ -84,7 +88,8 @@ note in the [text output](cli-diff.md#via-cc-api-routing).
 ### `propertyChanges`
 
 Each entry gives the property's `path`, its `oldValue` and `newValue`, and
-`requiresReplacement`.
+`requiresReplacement`. An entry flagged `newValueKnownAfterDeploy` also carries
+`newValueTemplate`.
 
 The notes that the text output prints in square brackets appear here as
 flags. A flag is present and `true` on the lines that carry the note, and
@@ -96,11 +101,17 @@ absent on all others.
 | `inPlacePropagated` | `[attribute propagated]` |
 | `readProvenancePromoted` (with `inPlacePropagated`) | `[read value moved upstream]` |
 | `maskedExpressionChanged` | `[masked input or expression changed]` |
+| `newValueKnownAfterDeploy` | `[reads a resource this deploy changes]` |
 
-Two things to know when reading these entries:
+Three things to know when reading these entries:
 
 - On an entry with `maskedExpressionChanged`, `oldValue` and `newValue` are
   both `***`.
+- On an entry with `newValueKnownAfterDeploy`, `newValue` was resolved
+  against the resources as they are now. It still embeds the old physical ID,
+  ARN or attribute of the resource this deploy changes, so it is not the value
+  the deploy will write. `newValueTemplate` holds the template value the text
+  output prints instead.
 - On a propagated entry, `requiresReplacement: true` means the resource may be
   replaced. It is not a verdict, because the deploy decides once it knows the
   new value.
@@ -139,8 +150,21 @@ withheld rows can then have the same `name`. The reasons are under
 
 Each entry is one change that `--fail-on=destructive` fails on. It has
 `logicalId`, `resourceType`, `impact`, `constructPath` when state records
-one, and `movedTo` on a `WILL_DESTROY` removal [`cdkd refactor`](cli-refactor.md)
-would keep.
+one, `movedTo` on a `WILL_DESTROY` removal [`cdkd refactor`](cli-refactor.md)
+would keep, `earlyDelete` on a `WILL_REPLACE` whose old resource is deleted
+before the deploy succeeds, and `oldCopy: true` on a `WILL_DESTROY` that is no
+template change but the old resource an earlier deploy replaced and kept in
+state, which the deploy deletes (its `logicalId` is the replaced resource's).
+
+| `earlyDelete` | The old resource is deleted |
+| --- | --- |
+| `before-create` | Before its replacement is created (an SNS subscription its provider re-creates) |
+| `during-deploy` | Before the deploy succeeds (a renamed Route 53 record set, in the batch that creates the new one) |
+| `recreate` | Before its replacement is created, unless the replacement takes another name (a `--recreate-via-*` target; the deploy's approval prompt only) |
+
+A failed deploy's rollback re-creates such a resource from its recorded
+properties only. See
+[`--fail-on`](cli-diff.md#destructive).
 
 | `impact` | Text output |
 | --- | --- |

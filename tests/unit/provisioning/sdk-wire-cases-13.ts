@@ -65,7 +65,7 @@ const fresh = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
  * by `targets`; a removed `AuthorizerUri` kept).
  */
 
-const APIGW_SRC = 'apigateway-provider.ts';
+const APIGW_SRC = 'apigateway';
 const APIGW_API_ID = 'api-1';
 const APIGW_ROLE = `arn:aws:iam::${ACCOUNT}:role/apigw`;
 const APIGW_FN_URI = `arn:aws:apigateway:us-east-1:lambda:path/2015-03-31/functions/arn:aws:lambda:us-east-1:${ACCOUNT}:function:f/invocations`;
@@ -83,7 +83,7 @@ const apigwRequired = (keys: string[], at: string, says: RegExp): Record<string,
     keys.map((key) => [
       `create:${key}`,
       {
-        why: `create() refuses a resource without ${keys.join(' / ')} before any call (${APIGW_SRC}:${at})`,
+        why: `create() refuses a resource without ${keys.join(' / ')} before any call (${APIGW_SRC}/${at})`,
         says,
       },
     ])
@@ -106,11 +106,24 @@ const APIGW_ACCOUNT_CASE: TypeCase = {
   ],
 };
 
+/**
+ * go-to-k/cdkd#7538: CloudFormation keeps these authorizer / stage properties
+ * when the template removes them (real CloudFormation A/B), so a removal-only
+ * update() sends nothing; only a rollback revert puts back the observed value.
+ */
+const apigwKeptOnRemoval = (keys: readonly string[]): Record<string, string> =>
+  Object.fromEntries(
+    keys.map((key) => [
+      `update-remove:${key}`,
+      `kept on removal: CloudFormation keeps the live value when the template removes it (real CloudFormation A/B, go-to-k/cdkd#7538), so a removal-only update() sends nothing; only a rollback revert puts back the observed value (${APIGW_SRC}/removal-restore.ts)`,
+    ])
+  );
+
 // --- AWS::ApiGateway::Authorizer ----------------------------------------------------
 
 const APIGW_AUTHORIZER_REQUIRED = apigwRequired(
   ['RestApiId', 'Name', 'Type'],
-  '809-815',
+  'authorizer.ts',
   /RestApiId, Name, and Type are required for API Gateway Authorizer/
 );
 
@@ -149,6 +162,11 @@ const APIGW_AUTHORIZER_CASE: TypeCase = {
         AuthorizerResultTtlInSeconds: 300,
       },
       variants: { Type: 'TOKEN' },
+      expectedSilent: apigwKeptOnRemoval([
+        'AuthType',
+        'AuthorizerResultTtlInSeconds',
+        'IdentitySource',
+      ]),
       expectedRemovalThrows: APIGW_AUTHORIZER_REQUIRED,
     },
     {
@@ -166,9 +184,50 @@ const APIGW_AUTHORIZER_CASE: TypeCase = {
       },
       variants: { Type: 'REQUEST' },
       expectedSilent: {
-        'update-remove:AuthorizerUri': `left in place on removal: CloudFormation keeps the URI (real CloudFormation A/B in us-east-1, go-to-k/cdkd#5408), and API Gateway refuses an empty URI on a TOKEN / REQUEST authorizer (${APIGW_SRC}:996-1003)`,
+        'update-remove:AuthorizerUri': `left in place on removal: CloudFormation keeps the URI (real CloudFormation A/B in us-east-1, go-to-k/cdkd#5408), and API Gateway refuses an empty URI on a TOKEN / REQUEST authorizer (${APIGW_SRC}/authorizer.ts)`,
+        ...apigwKeptOnRemoval([
+          'AuthType',
+          'AuthorizerCredentials',
+          'AuthorizerResultTtlInSeconds',
+          'IdentitySource',
+          'IdentityValidationExpression',
+        ]),
       },
       expectedRemovalThrows: APIGW_AUTHORIZER_REQUIRED,
+    },
+    {
+      name: 'a JWT authorizer with every JwtConfiguration member',
+      bag: {
+        RestApiId: APIGW_API_ID,
+        Name: 'jwt',
+        Type: 'JWT',
+        IdentitySource: 'method.request.header.Authorization',
+        JwtConfiguration: {
+          Issuers: [
+            {
+              Issuer: 'https://issuer.example.com',
+              Audiences: ['aud-1'],
+              AdditionalClaims: [
+                {
+                  ClaimName: 'tenant',
+                  Format: 'SINGLE_STRING',
+                  Required: true,
+                  ExpectedValues: ['tenant-1'],
+                },
+              ],
+            },
+          ],
+          DefaultAlgorithms: ['RS256'],
+        },
+      },
+      expectedSilent: apigwKeptOnRemoval(['IdentitySource']),
+      expectedRemovalThrows: {
+        ...APIGW_AUTHORIZER_REQUIRED,
+        'update-remove:JwtConfiguration': {
+          why: `a JWT authorizer dropping it is refused before any call: API Gateway refuses \`remove /jwtConfiguration\`, so the old issuers would stay in force (measured us-east-1, go-to-k/cdkd#6690; ${APIGW_SRC}/authorizer.ts)`,
+          says: /needs JwtConfiguration: API Gateway cannot remove it/,
+        },
+      },
     },
   ],
 };
@@ -190,7 +249,7 @@ const APIGW_RESOURCE_CASE: TypeCase = {
       bag: { RestApiId: APIGW_API_ID, ParentId: 'root-1', PathPart: 'pets' },
       expectedRemovalThrows: apigwRequired(
         ['RestApiId', 'ParentId', 'PathPart'],
-        '1148-1154',
+        'resource-deployment.ts',
         /RestApiId, ParentId, and PathPart are required for API Gateway Resource/
       ),
     },
@@ -216,7 +275,7 @@ const APIGW_DEPLOYMENT_CASE: TypeCase = {
       bag: { RestApiId: APIGW_API_ID, Description: 'd' },
       expectedRemovalThrows: apigwRequired(
         ['RestApiId'],
-        '1388-1394',
+        'resource-deployment.ts',
         /RestApiId is required for API Gateway Deployment/
       ),
     },
@@ -316,14 +375,23 @@ const APIGW_STAGE_CASE: TypeCase = {
       },
       variants: { CacheClusterSize: '1.6' },
       expectedSilent: {
-        'update-remove:DeploymentId': `a stage always points at a deployment: create() refuses a stage without one (${APIGW_SRC}:1652-1658), and update() patches /deploymentId only to a declared value, so a removal leaves the live deployment (${APIGW_SRC}:1838-1842). CloudFormation is unmeasured for this removal`,
-        'update-remove:CacheClusterSize': `deliberately not cleared on removal: /cacheClusterSize takes only an enum value (no empty clear) and dropping CacheClusterEnabled tears the cluster down with its size (${APIGW_SRC}:1883-1905). CloudFormation is unmeasured for this removal`,
+        'update-remove:DeploymentId': `a stage always points at a deployment: create() refuses a stage without one (${APIGW_SRC}/stage.ts), and update() patches /deploymentId only to a declared value, so a removal leaves the live deployment (${APIGW_SRC}/stage.ts). CloudFormation is unmeasured for this removal`,
+        'update-remove:CacheClusterSize': `never cleared on removal: /cacheClusterSize takes only an enum value (no empty clear), and CloudFormation keeps it (real CloudFormation A/B, go-to-k/cdkd#7538; ${APIGW_SRC}/stage.ts)`,
+        ...apigwKeptOnRemoval([
+          'AccessLogSetting',
+          'CacheClusterEnabled',
+          'CanarySetting',
+          'ClientCertificateId',
+          'Description',
+          'DocumentationVersion',
+          'TracingEnabled',
+        ]),
       },
       expectedRemovalThrows: {
         ...apigwRequired(
-          ['RestApiId', 'StageName', 'DeploymentId'],
-          '1652-1658',
-          /RestApiId, StageName, and DeploymentId are required for API Gateway Stage/
+          ['RestApiId', 'DeploymentId'],
+          'stage.ts',
+          /RestApiId and DeploymentId are required for API Gateway Stage/
         ),
         ...TAG_THROWS(APIGW_ALL_DIRECTIONS, 2),
       },
@@ -333,7 +401,7 @@ const APIGW_STAGE_CASE: TypeCase = {
 
 // --- AWS::ApiGateway::Method --------------------------------------------------------
 
-const APIGW_INTEGRATION_WITHOUT_TYPE = `an Integration block without Type is \`readCurrentState\`'s read-back shape, which update() leaves alone on either side (\`isCfnMethodChildShape\`, ${APIGW_SRC}:3663-3673, 3723-3728); CloudFormation requires Integration.Type, so no deployable template removes it`;
+const APIGW_INTEGRATION_WITHOUT_TYPE = `an Integration block without Type is \`readCurrentState\`'s read-back shape, which update() leaves alone on either side (\`isCfnMethodChildShape\`, ${APIGW_SRC}/shared.ts); CloudFormation requires Integration.Type, so no deployable template removes it`;
 
 const APIGW_METHOD_CASE: TypeCase = {
   resourceType: 'AWS::ApiGateway::Method',
@@ -453,9 +521,114 @@ const APIGW_METHOD_CASE: TypeCase = {
       },
       expectedRemovalThrows: apigwRequired(
         ['RestApiId', 'ResourceId', 'HttpMethod'],
-        '2318-2324',
+        'method.ts',
         /RestApiId, ResourceId, and HttpMethod are required for API Gateway Method/
       ),
+    },
+  ],
+};
+
+// --- AWS::ApiGateway::RestApi -------------------------------------------------------
+
+/** A property CloudFormation LEAVES live on removal (CFn A/B, go-to-k/cdkd#6139). */
+const apigwRestApiKept = (prop: string): string =>
+  `a removed ${prop} is left at its live value, as CloudFormation leaves it (CFn A/B us-east-1, go-to-k/cdkd#6139; ${APIGW_SRC}/rest-api.ts)`;
+
+const APIGW_REST_API_POLICY = {
+  Version: '2012-10-17',
+  Statement: [{ Effect: 'Allow', Principal: '*', Action: 'execute-api:Invoke', Resource: 'execute-api:/*' }],
+};
+
+const APIGW_REST_API_KEPT_ON_REMOVAL: Record<string, string> = {
+  'update-remove:Name': `Name is required unless a body defines the API (${APIGW_SRC}/rest-api.ts), so a removal names nothing to send`,
+  'update-remove:Description': apigwRestApiKept('Description'),
+  'update-remove:Version': apigwRestApiKept('Version'),
+  'update-remove:MinimumCompressionSize': apigwRestApiKept('MinimumCompressionSize'),
+  'update-remove:ApiKeySourceType': apigwRestApiKept('ApiKeySourceType'),
+  'update-remove:DisableExecuteApiEndpoint': apigwRestApiKept('DisableExecuteApiEndpoint'),
+  'update-remove:SecurityPolicy': apigwRestApiKept('SecurityPolicy'),
+  'update-remove:EndpointAccessMode': apigwRestApiKept('EndpointAccessMode'),
+  'update-remove:Policy': apigwRestApiKept('Policy'),
+  'update-remove:EndpointConfiguration.IpAddressType': apigwRestApiKept(
+    'EndpointConfiguration.IpAddressType'
+  ),
+};
+
+const APIGW_REST_API_CASE: TypeCase = {
+  resourceType: 'AWS::ApiGateway::RestApi',
+  provider: () => new ApiGatewayProvider(),
+  physicalId: APIGW_API_ID,
+  createOnly: createOnlyOf('AWS::ApiGateway::RestApi'),
+  exempt: {
+    BodyS3Location: `read through S3 GetObject, whose bytes go out as the ImportRestApi / PutRestApi body exactly as an inline Body's do (the Body bag probes that wire); pinned by apigateway-rest-api-6139.test.ts and the apigw-restapi-spec integ fixture`,
+  },
+  targets: [
+    { path: ['Tags', 0], command: 'UntagResourceCommand', names: '"k1"', notNames: '"k2"' },
+    { path: ['Tags', 1], command: 'UntagResourceCommand', names: '"k2"', notNames: '"k1"' },
+    {
+      path: ['BinaryMediaTypes', 0],
+      command: 'UpdateRestApiCommand',
+      names: 'image~1png',
+      notNames: 'image~1gif',
+    },
+    {
+      path: ['BinaryMediaTypes', 1],
+      command: 'UpdateRestApiCommand',
+      names: 'image~1gif',
+      notNames: 'image~1png',
+    },
+  ],
+  bags: [
+    {
+      name: 'every top-level property (CreateRestApi)',
+      bag: {
+        Name: 'api',
+        Description: 'd',
+        Version: 'v1',
+        BinaryMediaTypes: ['image/png', 'image/gif'],
+        MinimumCompressionSize: 100,
+        ApiKeySourceType: 'AUTHORIZER',
+        DisableExecuteApiEndpoint: true,
+        EndpointConfiguration: {
+          Types: ['PRIVATE'],
+          VpcEndpointIds: ['vpce-1'],
+          IpAddressType: 'dualstack',
+        },
+        Policy: fresh(APIGW_REST_API_POLICY),
+        SecurityPolicy: 'SecurityPolicy_TLS13_1_3_2025_09',
+        EndpointAccessMode: 'STRICT',
+        CloneFrom: 'src-api',
+        Tags: fresh(APIGW_TAG_LIST),
+      },
+      expectedSilent: {
+        ...APIGW_REST_API_KEPT_ON_REMOVAL,
+        'update-add:CloneFrom': `CloneFrom is write-only and applies only at creation (${APIGW_SRC}/rest-api.ts)`,
+        'update-remove:CloneFrom': `CloneFrom is write-only and applies only at creation (${APIGW_SRC}/rest-api.ts)`,
+        'update-vary:CloneFrom': `CloneFrom is write-only and applies only at creation (${APIGW_SRC}/rest-api.ts)`,
+      },
+      expectedRemovalThrows: {
+        'create:Name': {
+          why: `create() refuses a REST API with neither a Name nor a body before any call (${APIGW_SRC}/rest-api.ts)`,
+          says: /Name is required for API Gateway RestApi/,
+        },
+        ...TAG_THROWS(APIGW_ALL_DIRECTIONS, 2),
+      },
+    },
+    {
+      name: 'an OpenAPI Body (ImportRestApi / PutRestApi)',
+      bag: {
+        Name: 'api',
+        Body: { openapi: '3.0.1', info: { title: 'spec-title', version: '1' } },
+        Mode: 'merge',
+        FailOnWarnings: true,
+        Parameters: { ignore: 'documentation' },
+      },
+      expectedSilent: {
+        'update-remove:Name': APIGW_REST_API_KEPT_ON_REMOVAL['update-remove:Name']!,
+        'create:Mode': `Mode applies to a put into an EXISTING API; a create imports the definition whole (${APIGW_SRC}/rest-api.ts)`,
+        'create-vary:Mode': `Mode applies to a put into an EXISTING API; a create imports the definition whole (${APIGW_SRC}/rest-api.ts)`,
+        'update-remove:Body': `a body removed from the template changes nothing, as CloudFormation changes nothing (CFn A/B us-east-1, go-to-k/cdkd#6139; ${APIGW_SRC}/rest-api.ts)`,
+      },
     },
   ],
 };
@@ -467,6 +640,7 @@ const APIGW_CASES: TypeCase[] = [
   APIGW_DEPLOYMENT_CASE,
   APIGW_STAGE_CASE,
   APIGW_METHOD_CASE,
+  APIGW_REST_API_CASE,
 ];
 
 // === CognitoUserPoolProvider =================================================
@@ -477,7 +651,7 @@ const APIGW_CASES: TypeCase[] = [
  * a client the provider builds itself, a create client among them).
  */
 
-const COGNITO_SRC = 'cognito-provider.ts';
+const COGNITO_SRC = 'cognito/';
 const COGNITO_POOL_ID = 'us-east-1_pool';
 const COGNITO_FN = (name: string): string =>
   `arn:aws:lambda:us-east-1:${ACCOUNT}:function:${name}`;
@@ -485,13 +659,13 @@ const COGNITO_ROLE = `arn:aws:iam::${ACCOUNT}:role/sms`;
 
 /**
  * The properties `UpdateUserPool` has no member for: `update()` refuses a
- * change to one before any call (cognito-provider.ts:3238-3261,
- * `createTimeOnlyChanges` at :435-467). CloudFormation's handler refuses the
+ * change to one before any call (`update()` in cognito/update.ts,
+ * `createTimeOnlyChanges` in cognito/shared.ts). CloudFormation's handler refuses the
  * same ("Updates are not allowed for property"), measured for a change to each
  * of the three and for the removal of `UsernameAttributes` or
- * `UsernameConfiguration` (:423-433); the removal of `AliasAttributes`, and
+ * `UsernameConfiguration` (`createTimeOnlyChanges`); the removal of `AliasAttributes`, and
  * declaring any of them on a pool created without it, are CloudFormation-
- * unmeasured. The schema lists no create-only path for the type (:423-424), so
+ * unmeasured. The schema lists no create-only path for the type, so
  * the case marks them itself; `describeCognitoExtras` pins each refusal, in
  * every direction the harness skips for a create-only path.
  */
@@ -631,6 +805,13 @@ const COGNITO_FULL: Bag = {
     KmsKeyArn: `arn:aws:kms:us-east-1:${ACCOUNT}:key/k2`,
   },
   IssuerConfiguration: { Type: 'UPDATED' },
+  DcrConfiguration: {
+    EnableStatus: 'Enabled',
+    OpenDcrEnabled: true,
+    AuthenticatedGrantTypes: ['client_credentials'],
+    OpenDcrGrantTypes: ['code'],
+    AllowedScopes: ['openid', 'email'],
+  },
 };
 
 const COGNITO_VARIANTS = {
@@ -640,22 +821,24 @@ const COGNITO_VARIANTS = {
   WebAuthnFactorConfiguration: 'MULTI_FACTOR_WITH_USER_VERIFICATION',
   'KeyConfiguration.KeyType': 'AWS_OWNED_KEY',
   'IssuerConfiguration.Type': 'ORIGINAL',
+  'DcrConfiguration.EnableStatus': 'Disabled',
+  'DcrConfiguration.OpenDcrEnabled': false,
 };
 
 /**
  * The Schema probes that throw: `update()` refuses any change to an existing
  * custom attribute (a removal, or a member added to or dropped from it) as
- * immutable, before `AddCustomAttributes` (cognito-provider.ts:3734-3765), and
- * a Schema entry without a `Name` (:3709-3722). Only an ADDED custom attribute
+ * immutable, before `AddCustomAttributes` (`reconcileSchemaCustomAttributes`, cognito/update.ts), and
+ * a Schema entry without a `Name`. Only an ADDED custom attribute
  * is applied in place, which `update-add:Schema` / `update-add:Schema.<i>`
  * observe.
  */
 const COGNITO_SCHEMA_IMMUTABLE: Throw = {
-  why: `update() refuses a changed or removed existing custom attribute as immutable, before any write (${COGNITO_SRC}:3734-3765)`,
+  why: `update() refuses a changed or removed existing custom attribute as immutable, before any write (${COGNITO_SRC}update.ts, reconcileSchemaCustomAttributes)`,
   says: /is immutable on AWS/,
 };
 const COGNITO_SCHEMA_NAMELESS: Throw = {
-  why: `update() refuses a Schema entry with no Name before any write (${COGNITO_SRC}:3709-3722)`,
+  why: `update() refuses a Schema entry with no Name before any write (${COGNITO_SRC}update.ts, reconcileSchemaCustomAttributes)`,
   says: /has a Schema attribute with no Name/,
 };
 
@@ -683,7 +866,7 @@ function cognitoSchemaThrows(): Record<string, Throw> {
 /**
  * A constraint leaf's update-vary base drops the constraints block, so both
  * sides MODIFY an existing attribute, which `update()` refuses
- * (cognito-provider.ts:3734-3765): the value is observed by `create-vary`.
+ * (`reconcileSchemaCustomAttributes`, cognito/update.ts): the value is observed by `create-vary`.
  */
 function cognitoSchemaVarySilent(): Record<string, string> {
   const out: Record<string, string> = {};
@@ -692,7 +875,7 @@ function cognitoSchemaVarySilent(): Record<string, string> {
       if (value === null || typeof value !== 'object') continue;
       for (const k of Object.keys(value)) {
         out[`update-vary:Schema.${i}.${member}.${k}`] =
-          `the vary base drops ${member}, so both sides modify the existing attribute, which update() refuses before any write (${COGNITO_SRC}:3734-3765); create-vary observes the value`;
+          `the vary base drops ${member}, so both sides modify the existing attribute, which update() refuses before any write (${COGNITO_SRC}update.ts, reconcileSchemaCustomAttributes); create-vary observes the value`;
       }
     }
   });
@@ -701,19 +884,36 @@ function cognitoSchemaVarySilent(): Record<string, string> {
 
 /** A removal both UpdateUserPool and CloudFormation keep (real CloudFormation A/B, #1160). */
 const cognitoKept = (member: string): string =>
-  `left in place on removal: UpdateUserPool keeps an omitted ${member} and CloudFormation keeps it on the same edit (real CloudFormation A/B, #1160), so update() only warns (${COGNITO_SRC}:543-554, 3077-3109)`;
+  `left in place on removal: UpdateUserPool keeps an omitted ${member} and CloudFormation keeps it on the same edit (real CloudFormation A/B, #1160), so update() only warns (${COGNITO_SRC}shared.ts KEPT_ON_REMOVAL_MEMBERS, ${COGNITO_SRC}update.ts warnOnKeptRemovedMembers)`;
 
 const COGNITO_ISSUER_KEPT =
-  `left in place on removal: UpdateUserPool keeps an omitted IssuerConfiguration and CloudFormation keeps it on the same edit (real CloudFormation A/B, #2762), so update() only warns (${COGNITO_SRC}:543-554, 3077-3109)`;
+  `left in place on removal: UpdateUserPool keeps an omitted IssuerConfiguration and CloudFormation keeps it on the same edit (real CloudFormation A/B, #2762), so update() only warns (${COGNITO_SRC}shared.ts KEPT_ON_REMOVAL_MEMBERS, ${COGNITO_SRC}update.ts warnOnKeptRemovedMembers)`;
+
+/**
+ * A member dropped from a still-declared `DcrConfiguration`: the block goes
+ * whole from `next`, and `UpdateUserPool` REPLACES the live block with it, so
+ * the dropped member returns to its default (measured, PR #6630).
+ */
+function cognitoDcrMemberRemovals(): Record<string, string> {
+  const why = `the block is re-sent whole from next and UpdateUserPool replaces the live DcrConfiguration with it, so a dropped member returns to its default (measured, ${COGNITO_SRC}update.ts dcrConfigurationUpdate)`;
+  const out: Record<string, string> = {};
+  for (const [member, value] of Object.entries(COGNITO_FULL['DcrConfiguration'] as Bag)) {
+    out[`update-remove:DcrConfiguration.${member}`] = why;
+    if (Array.isArray(value)) {
+      value.forEach((_, i) => (out[`update-remove:DcrConfiguration.${member}.${i}`] = why));
+    }
+  }
+  return out;
+}
 
 const COGNITO_POLICIES_KEPT =
-  `left in place on removal: UpdateUserPool keeps an omitted Policies sub-key and CloudFormation keeps it on the same edit (real CloudFormation A/B, #1979), so update() only warns (${COGNITO_SRC}:2039-2080, 3308-3314)`;
+  `left in place on removal: UpdateUserPool keeps an omitted Policies sub-key and CloudFormation keeps it on the same edit (real CloudFormation A/B, #1979), so update() only warns (${COGNITO_SRC}create.ts toSdkUserPoolPolicies, ${COGNITO_SRC}update.ts warnOnUnremovablePoliciesSubKeys)`;
 
 const COGNITO_NAME_KEPT =
-  `a dropped UserPoolName sends no PoolName and the pool keeps its live name, which CloudFormation does on the same edit (measured, ${COGNITO_SRC}:3339-3346)`;
+  `a dropped UserPoolName sends no PoolName and the pool keeps its live name, which CloudFormation does on the same edit (measured, ${COGNITO_SRC}update.ts update)`;
 
 const COGNITO_MFA_WITH_FACTOR =
-  `with an MFA factor still declared, SetUserPoolMfaConfig carries MfaConfiguration, built from the desired bag and defaulting a removed value (${COGNITO_SRC}:993-1001); the turn-off arm reads the previous side only when no factor is left (${COGNITO_SRC}:3317-3324)`;
+  `with an MFA factor still declared, SetUserPoolMfaConfig carries MfaConfiguration, built from the desired bag and defaulting a removed value (${COGNITO_SRC}mfa-request.ts buildMfaConfigRequest); the turn-off arm reads the previous side only when no factor is left (${COGNITO_SRC}mfa-apply.ts turnOffRemovedMfa)`;
 
 const USER_POOL_CASE: TypeCase = {
   resourceType: 'AWS::Cognito::UserPool',
@@ -721,9 +921,13 @@ const USER_POOL_CASE: TypeCase = {
   physicalId: COGNITO_POOL_ID,
   createOnly: new Set([...createOnlyOf('AWS::Cognito::UserPool'), ...COGNITO_CREATE_TIME_ONLY]),
   wholeFromNext: {
-    keys: (key) => key !== 'UserPoolTags' && key !== 'MfaConfiguration' && key !== 'Schema',
+    keys: (key) =>
+      key !== 'UserPoolTags' &&
+      key !== 'MfaConfiguration' &&
+      key !== 'Schema' &&
+      key !== 'DcrConfiguration',
     reason:
-      `UpdateUserPool and SetUserPoolMfaConfig are built from the desired bag alone (${COGNITO_SRC}:3335-3466, 823-1001); the previous side is read only to warn about a kept removal (${COGNITO_SRC}:3308-3315). So an omitted member is simply not sent. What AWS does on that omission is measured only for the members the provider's ledgers name (UpdateUserPool: AutoVerifiedAttributes, LambdaConfig, UserPoolAddOns, VerificationMessageTemplate, SmsAuthenticationMessage, DeviceConfiguration and AdminCreateUserConfig.AllowAdminCreateUserOnly reset, ${COGNITO_SRC}:2718-2737, a DEVELOPER EmailConfiguration resets to COGNITO_DEFAULT, ${COGNITO_SRC}:144-149, and a customer-managed KeyConfiguration resets to AWS_OWNED_KEY, which CloudFormation does on removal too, ${COGNITO_SRC}:156-160; SetUserPoolMfaConfig: MfaConfiguration and WebAuthnConfiguration.FactorConfiguration, ${COGNITO_SRC}:2758-2772), and a member CloudFormation keeps on removal is named in the bag's expectedSilent; for every other member (EnabledMfas, the WebAuthn relying party and verification, the email-OTP message and subject, AdminCreateUserConfig.InviteMessageTemplate / UnusedAccountValidityDays, the email / SMS verification messages, UserAttributeUpdateSettings: ${COGNITO_SRC}:123-154) both the omission and CloudFormation's removal are unmeasured`,
+      `UpdateUserPool and SetUserPoolMfaConfig are built from the desired bag alone (${COGNITO_SRC}update.ts update, ${COGNITO_SRC}mfa-request.ts buildMfaConfigRequest); the previous side is read only to warn about a kept removal (${COGNITO_SRC}update.ts warnOnKeptRemovedMembers / warnOnUnremovablePoliciesSubKeys) and to turn a removed DcrConfiguration off, which CloudFormation does on removal while UpdateUserPool keeps an omitted one (${COGNITO_SRC}update.ts dcrConfigurationUpdate), and to reset a removed MFA factor under OFF (${COGNITO_SRC}mfa-request.ts clearsRemovedMfaConfig), a case this bag never reaches since it keeps a factor. So an omitted member is simply not sent. What AWS does on that omission is measured only for the members the provider's ledgers name (UpdateUserPool: AutoVerifiedAttributes, LambdaConfig, UserPoolAddOns, VerificationMessageTemplate, SmsAuthenticationMessage, DeviceConfiguration and AdminCreateUserConfig.AllowAdminCreateUserOnly reset, ${COGNITO_SRC}mfa-apply.ts readLiveMfaConfiguration; EmailVerificationMessage, EmailVerificationSubject and SmsVerificationMessage clear, which CloudFormation does on removal too, ${COGNITO_SRC}update.ts update (issue #6645), a DEVELOPER EmailConfiguration resets to COGNITO_DEFAULT, ${COGNITO_SRC}shared.ts USER_POOL_ECHO_MEMBERS, and a customer-managed KeyConfiguration resets to AWS_OWNED_KEY, which CloudFormation does on removal too, ${COGNITO_SRC}shared.ts USER_POOL_ECHO_MEMBERS; SetUserPoolMfaConfig: MfaConfiguration and WebAuthnConfiguration.FactorConfiguration, ${COGNITO_SRC}mfa-apply.ts readLiveMfaConfiguration), and a member CloudFormation keeps on removal is named in the bag's expectedSilent; for every other member (EnabledMfas, the WebAuthn relying party and verification, the email-OTP message and subject, AdminCreateUserConfig.InviteMessageTemplate / UnusedAccountValidityDays, UserAttributeUpdateSettings: ${COGNITO_SRC}shared.ts USER_POOL_ECHO_MEMBERS) both the omission and CloudFormation's removal are unmeasured`,
   },
   exempt: {},
   targets: [
@@ -756,6 +960,7 @@ const USER_POOL_CASE: TypeCase = {
         'update-remove:Policies.SignInPolicy': COGNITO_POLICIES_KEPT,
         'update-remove:UserPoolName': COGNITO_NAME_KEPT,
         'update-remove:MfaConfiguration': COGNITO_MFA_WITH_FACTOR,
+        ...cognitoDcrMemberRemovals(),
         ...cognitoSchemaVarySilent(),
       },
       expectedRemovalThrows: cognitoSchemaThrows(),
@@ -777,7 +982,7 @@ const USER_POOL_CASE: TypeCase = {
     },
     {
       // The EmailMfaConfiguration block IS the email-OTP factor: a bare
-      // message / subject sends it without EMAIL_OTP listed (cognito-provider.ts:900-915).
+      // message / subject sends it without EMAIL_OTP listed (`buildMfaConfigRequest`, cognito/mfa-request.ts).
       name: 'email-OTP message and subject beside a software token',
       bag: {
         MfaConfiguration: 'ON',
@@ -864,7 +1069,8 @@ export function describeCognitoExtras(): void {
  * a documented CloudFormation parity or an invalid template.
  */
 
-const S3_SRC = 's3-bucket-provider.ts';
+// The provider file and its companion directory (`s3-bucket/`), which holds the bodies.
+const S3_SRC = 's3-bucket-provider.ts + s3-bucket/';
 const S3_REGION = 'eu-west-1';
 const S3_BUCKET = 'bucket';
 const S3_DEST_ARN = 'arn:aws:s3:::dest-bucket';
@@ -889,28 +1095,30 @@ const s3Arm = (_physicalId: string, bag: Bag): void => {
 };
 
 /** A declared collection emptied by the removal: CloudFormation refuses it, the provider skips. */
-const s3EmptyCollection = (key: string, ab: string, at: string): string =>
-  `removing the only entry leaves ${key} declaring an empty collection, which CloudFormation refuses as an invalid template rather than a removal (real CloudFormation A/B, ${ab}); the provider warns and leaves the live configuration in place (${S3_SRC}:${at})`;
+const s3EmptyCollection = (key: string, ab: string): string =>
+  `removing the only entry leaves ${key} declaring an empty collection, which CloudFormation refuses as an invalid template rather than a removal (real CloudFormation A/B, ${ab}); the provider warns and leaves the live configuration in place (${S3_SRC})`;
 
 /** A required rules list removed from its declared block: no deployable template does that. */
 const s3RequiredList = (path: string): string =>
-  `${path} is CloudFormation-required, so no deployable template declares the block without it; the provider warns and leaves the live configuration in place, as for an empty list (${S3_SRC}:5403-5422)`;
+  `${path} is CloudFormation-required, so no deployable template declares the block without it; the provider warns and leaves the live configuration in place, as for an empty list (${S3_SRC})`;
 
-const S3_PAB_KEPT = `left in place on removal: PublicAccessBlockConfiguration is re-sent whole from the desired side on every update and never removed, because CloudFormation also leaves the block in place when the property is removed (real CloudFormation A/B, #1466; ${S3_SRC}:5551-5555, 4914-4919)`;
+const S3_PAB_KEPT = `left in place on removal: PublicAccessBlockConfiguration is re-sent whole from the desired side on every update and never removed, because CloudFormation also leaves the block in place when the property is removed (real CloudFormation A/B, #1466; ${S3_SRC})`;
 
-const S3_OBJECT_LOCK_TOP = `the top-level ObjectLockEnabled reaches S3 only through CreateBucket (${S3_SRC}:7164-7166): on an existing bucket update() writes nothing for it and only warns, as CloudFormation does (real CloudFormation A/B, go-to-k/cdkd#5395; ${S3_SRC}:7877-7950)`;
+const S3_OBJECT_LOCK_TOP = `the top-level ObjectLockEnabled reaches S3 only through CreateBucket (${S3_SRC}): on an existing bucket update() writes nothing for it and only warns, as CloudFormation does (real CloudFormation A/B, go-to-k/cdkd#5395; ${S3_SRC})`;
 
-const S3_NESTED_LOCK_CONSTANT = `the provider always sends ObjectLockConfiguration.ObjectLockEnabled: 'Enabled', the only value the member takes, whether or not it is declared (${S3_SRC}:4767-4769); CloudFormation is unmeasured for an omitted member`;
+const S3_NESTED_LOCK_CONSTANT = `the provider always sends ObjectLockConfiguration.ObjectLockEnabled: 'Enabled', the only value the member takes, whether or not it is declared (${S3_SRC}); CloudFormation is unmeasured for an omitted member`;
 
-const S3_VERSIONING_LOCKED = `suspending versioning is refused on an Object Lock bucket (this bag declares ObjectLockEnabled and the live bucket reads locked): the provider warns and leaves versioning enabled, since S3 does not allow suspending it there (${S3_SRC}:6205-6262); the 'versioning without object lock' bag observes the suspend`;
+const S3_ACCELERATE_KEPT = `kept on removal: CloudFormation keeps the live transfer acceleration status when AccelerateConfiguration is removed (real CloudFormation A/B, go-to-k/cdkd#7506), so update() sends nothing; only a rollback revert puts back the observed status (s3-bucket/apply-diffs.ts, s3-bucket/accelerate-restore.ts)`;
+
+const S3_VERSIONING_LOCKED = `suspending versioning is refused on an Object Lock bucket (this bag declares ObjectLockEnabled and the live bucket reads locked): the provider warns and leaves versioning enabled, since S3 does not allow suspending it there (${S3_SRC}); the 'versioning without object lock' bag observes the suspend`;
 
 const S3_REPLICATION_DESTINATION: Throw = {
-  why: `Destination is CloudFormation-required on a replication rule; with it absent the provider reads Bucket off the missing block and throws (a TypeError, not a refusal) before that configuration's call (${S3_SRC}:4629, 4510)`,
+  why: `Destination is CloudFormation-required on a replication rule; with it absent the provider reads Bucket off the missing block and throws (a TypeError, not a refusal) before that configuration's call (${S3_SRC})`,
   says: /Cannot read properties of undefined \(reading 'Bucket'\)/,
 };
 
 const S3_NO_DESTINATION_BUCKET = (what: string): Throw => ({
-  why: `${what} Destination.BucketArn is required by CloudFormation and by S3; without it the provider refuses the item before that configuration's call (${S3_SRC}:3818-3825)`,
+  why: `${what} Destination.BucketArn is required by CloudFormation and by S3; without it the provider refuses the item before that configuration's call (${S3_SRC})`,
   says: /has no destination bucket \(BucketArn\)/,
 });
 
@@ -923,6 +1131,8 @@ const FULL: Bag = {
     { Key: 'tk2', Value: 'tv2' },
   ],
   OwnershipControls: { Rules: [{ ObjectOwnership: 'BucketOwnerEnforced' }] },
+  // go-to-k/cdkd#7461: a removal resets it with a `STANDARD` Put.
+  DefaultStorageClass: 'INTELLIGENT_TIERING',
   PublicAccessBlockConfiguration: {
     BlockPublicAcls: true,
     BlockPublicPolicy: true,
@@ -1365,29 +1575,27 @@ const BUCKET_CASE: TypeCase = {
         'update-remove:ObjectLockEnabled': S3_OBJECT_LOCK_TOP,
         'update-vary:ObjectLockEnabled': S3_OBJECT_LOCK_TOP,
         ...S3_NESTED_LOCK_SILENT,
+        'update-remove:AccelerateConfiguration': S3_ACCELERATE_KEPT,
         'update-remove:VersioningConfiguration': S3_VERSIONING_LOCKED,
         'update-remove:VersioningConfiguration.Status': S3_VERSIONING_LOCKED,
         'update-remove:BucketEncryption.ServerSideEncryptionConfiguration.0': s3EmptyCollection(
           'BucketEncryption.ServerSideEncryptionConfiguration',
-          '#1713',
-          '5048-5056, 5403-5422'
+          '#1713'
         ),
         'update-remove:OwnershipControls.Rules.0': s3EmptyCollection(
           'OwnershipControls.Rules',
-          '#1713',
-          '5048-5056, 5403-5422'
+          '#1713'
         ),
         'update-remove:CorsConfiguration.CorsRules': s3RequiredList('CorsConfiguration.CorsRules'),
         'update-remove:CorsConfiguration.CorsRules.0': s3EmptyCollection(
           'CorsConfiguration.CorsRules',
-          '#1671',
-          '5361-5375, 5403-5422'
+          '#1671'
         ),
         'update-remove:LifecycleConfiguration.Rules': s3RequiredList('LifecycleConfiguration.Rules'),
-        'create:NotificationConfiguration.EventBridgeConfiguration.EventBridgeEnabled': `EventBridgeEnabled is CloudFormation-required, so no deployable template removes it; a declared block without it reads as enabled, which this bag declares (${S3_SRC}:683-688)`,
-        'create:AnalyticsConfigurations.0.StorageClassAnalysis.DataExport.OutputSchemaVersion': `OutputSchemaVersion is CloudFormation-required and takes one value, V_1, which the provider sends when it is absent (${S3_SRC}:4003-4009)`,
-        'create:AnalyticsConfigurations.0.StorageClassAnalysis.DataExport.Destination.Format': `Destination.Format is CloudFormation-required, and an analytics export takes only CSV, which the provider sends when it is absent (${S3_SRC}:4024-4029)`,
-        'create:AnalyticsConfigurations.1.StorageClassAnalysis': `StorageClassAnalysis is CloudFormation-required, and the empty block this item declares is what the provider sends when it is absent (${S3_SRC}:3898-3901)`,
+        'create:NotificationConfiguration.EventBridgeConfiguration.EventBridgeEnabled': `EventBridgeEnabled is CloudFormation-required, so no deployable template removes it; a declared block without it reads as enabled, which this bag declares (${S3_SRC})`,
+        'create:AnalyticsConfigurations.0.StorageClassAnalysis.DataExport.OutputSchemaVersion': `OutputSchemaVersion is CloudFormation-required and takes one value, V_1, which the provider sends when it is absent (${S3_SRC})`,
+        'create:AnalyticsConfigurations.0.StorageClassAnalysis.DataExport.Destination.Format': `Destination.Format is CloudFormation-required, and an analytics export takes only CSV, which the provider sends when it is absent (${S3_SRC})`,
+        'create:AnalyticsConfigurations.1.StorageClassAnalysis': `StorageClassAnalysis is CloudFormation-required, and the empty block this item declares is what the provider sends when it is absent (${S3_SRC})`,
       },
       expectedRemovalThrows: {
         ...TAG_THROWS(S3_ALL_DIRECTIONS, 2),
@@ -1487,8 +1695,9 @@ const S3_CASES: TypeCase[] = [BUCKET_CASE];
 //
 // The provider makes no SDK call of its own: `create()` / `update()` read the
 // child template from `ctx.nestedTemplates[logicalId]` and deploy it through a
-// child `DeployEngine` (nested-stack-provider.ts:292-327, :406-442), handing it
-// `Parameters` as `DeployEngineOptions.parameters` (:954). So the wire a
+// child `DeployEngine` (`create` / `update` in nested-stack/create-update.ts), handing it
+// `Parameters` as `DeployEngineOptions.parameters` (`runChildDeploy` in
+// nested-stack/child-deploy.ts). So the wire a
 // `Parameters` member reaches is the CHILD's resources' SDK calls. The case runs
 // the REAL child engine (real `DagBuilder` / `DiffCalculator`, an in-memory
 // state backend) over a one-topic child template whose `DisplayName` and tag
@@ -1536,7 +1745,7 @@ const nestedStates = new Map<string, StackState>();
  */
 function nestedChildState(bag: Bag): StackState {
   const params = (bag['Parameters'] ?? {}) as Record<string, unknown>;
-  // The provider's own coercion (nested-stack-provider.ts:1344-1354): a
+  // The provider's own coercion (`extractParameters` in nested-stack/template.ts): a
   // number to its string, a list joined with `,`.
   const wireValue = (v: unknown, dflt: string): string =>
     v === undefined ? dflt : Array.isArray(v) ? v.map(String).join(',') : String(v);
@@ -1591,7 +1800,13 @@ const nestedStateBackend = new Proxy(
       const state = nestedStates.get(stackName);
       return state ? { state: structuredClone(state), etag: 'e' } : null;
     },
-    // A first write mints the child's instance id; a fixed one keeps it deterministic.
+    // A first write mints the child's instance id; a fixed one keeps it
+    // deterministic. The deploy settles it from the sibling first
+    // (go-to-k/cdkd#6170), so the sibling answers the same id.
+    peekStackInstanceSibling: async () => ({
+      stackInstanceId: NESTED_STACK_INSTANCE_ID,
+      stackIdFromInstance: true,
+    }),
     stackInstanceIdForFirstWrite: async () => NESTED_STACK_INSTANCE_ID,
     saveState: async (stackName: string, _region: string, state: StackState) => {
       nestedStates.set(stackName, structuredClone(state));
@@ -1631,7 +1846,7 @@ function nestedContext(topicProvider: SNSTopicProvider): NestedStackProviderCont
 }
 
 /**
- * The real provider, its create / update run inside the nested-stack context
+ * The real provider, its create / update / refuseCreate run inside the nested-stack context
  * the deploy entry point binds around them (`withNestedStackContext`).
  */
 function nestedProvider(): ResourceProvider {
@@ -1641,13 +1856,16 @@ function nestedProvider(): ResourceProvider {
   const update = p.update.bind(p);
   p.create = (...args) => withNestedStackContext(ctx, () => create(...args));
   p.update = (...args) => withNestedStackContext(ctx, () => update(...args));
+  // go-to-k/cdkd#7627: the replacement arms run refuseCreate in the same scope.
+  const refuseCreate = p.refuseCreate!.bind(p);
+  p.refuseCreate = (...args) => withNestedStackContext(ctx, () => refuseCreate(...args));
   return p;
 }
 
 const NESTED_TEMPLATE_URL_SILENT =
   'TemplateURL is informational: the child template is read from the local ' +
-  "Metadata['aws:asset:path'] file in ctx.nestedTemplates (nested-stack-provider.ts:213-216, " +
-  ':292, :406), never from the URL; a changed URL is only what makes the parent diff call update()';
+  "Metadata['aws:asset:path'] file in ctx.nestedTemplates (nested-stack-provider.ts " +
+  'handledProperties; create / update in nested-stack/create-update.ts), never from the URL; a changed URL is only what makes the parent diff call update()';
 
 const NESTED_TEMPLATE_URL_SILENTS = Object.fromEntries(
   ['create', 'update-add', 'update-remove', 'create-vary', 'update-vary'].map((d) => [
@@ -1663,7 +1881,9 @@ const NESTED_CASES: TypeCase[] = [
     physicalId: `arn:cdkd-local:${REGION}:${ACCOUNT}:nested-stack/${NESTED_PARENT}/${NESTED_LOGICAL_ID}`,
     createOnly: createOnlyOf('AWS::CloudFormation::Stack'),
     arm: armNestedChild,
-    exempt: {},
+    exempt: {
+      Tags: `no wire call of the row: they become the child engine's stack tags (go-to-k/cdkd#6871), merged into each child resource's own Tags before the child's diff; pinned by nested-stack-provider-stack-tags-6871.test.ts and the nested-stack-secret integ fixture`,
+    },
     targets: [],
     bags: [
       {
@@ -1676,7 +1896,7 @@ const NESTED_CASES: TypeCase[] = [
       },
       {
         // A number is stringified and a list-typed value joined with `,`
-        // (nested-stack-provider.ts:1344-1354): each element reaches the wire.
+        // (`extractParameters` in nested-stack/template.ts): each element reaches the wire.
         name: 'number and list parameter values',
         bag: fresh({
           TemplateURL: 'https://s3.us-east-1.amazonaws.com/assets/child.nested.template.json',

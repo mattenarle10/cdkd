@@ -72,14 +72,284 @@ a property you never set in your CDK code.
 Some resources have no snapshot, for example one deployed with
 `--no-capture-observed-state`. For those, drift compares against the
 properties from your template, so it only catches changes to properties you
-did set. You can record a snapshot without redeploying:
+did set. A key added inside an object you set is not compared either, with one
+exception: a policy document whose service returns it with no key of its own.
+These are `PolicyDocument` on `AWS::IAM::Policy`, `AWS::IAM::ManagedPolicy`,
+`AWS::IAM::RolePolicy`, `AWS::IAM::UserPolicy`, `AWS::IAM::GroupPolicy`,
+`AWS::S3::BucketPolicy`, `AWS::SQS::QueuePolicy` and `AWS::SNS::TopicPolicy`,
+`AssumeRolePolicyDocument` on `AWS::IAM::Role`, `KeyPolicy` on `AWS::KMS::Key`
+and `ResourcePolicy` on `AWS::SecretsManager::ResourcePolicy`. A key only AWS
+holds there, such as a `Condition` added to a single-object `Statement`, is
+reported as drift. Some of these services return a single-object `Statement`
+as a one-element list, and drift treats the two forms as the same value.
+Inside a statement, drift also treats as one value the other spellings these
+services return for what was sent: a one-element `Action`, `Resource` or
+principal list and its single value, an account id under `Principal.AWS` and
+its `arn:aws:iam::<id>:root`, `Effect` in another case, and a `Condition`
+number or boolean and its string (`1.2` and `"1.2"`). A changed order, a
+changed `Sid`, and a single `Condition` value against a one-element list are
+still reported. They
+also write `Version: 2008-10-17` into a document that omits `Version`, which is
+what the omission means, so drift does not report that either. A live
+`2012-10-17` against a template without `Version` is reported. You can record a
+snapshot without redeploying:
 
 ```bash
 cdkd state refresh-observed MyStack
 ```
 
+CloudWatch Logs returns a resource policy's lists in a different order from
+one read to the next: `PolicyDocument` on `AWS::Logs::ResourcePolicy` (a JSON
+string) and `ResourcePolicyDocument` on `AWS::Logs::LogGroup`. Drift compares
+each as a document in which the values of `Action`,
+`NotAction`, `Resource`, `NotResource`, each principal key and each `Condition`
+key are sets, so a reorder is not reported. An added or removed value, a
+duplicated one and a changed statement order are still reported.
+
+A property whose value is a JSON object or array written as a string (an ECR
+lifecycle policy, a policy document on many types) is compared by its content,
+as CloudFormation's drift detection does: the same document with other
+whitespace or another key order is not reported. A changed value or a changed
+list order is.
+
 Drift compares only the properties that state records. Fields AWS manages and
 cdkd never stored, such as timestamps and generated identifiers, are ignored.
+For a resource read through Cloud Control, the snapshot does record the
+resource type's read-only fields (an `AWS::Location::Tracker`'s `UpdateTime`,
+for example). Drift ignores every field the type's registry schema marks
+read-only unless your template sets it, so `--revert` never tries to write one
+back. Reading the schema needs `cloudformation:DescribeType`; without it, those
+fields are compared too.
+
+Secrets Manager reads a rotation schedule set as `rate(N days)` (CDK's
+`automaticallyAfter`) back with `AutomaticallyAfterDays: N` as well, but
+accepts only one of the two in a request. Drift ignores that echo beside the
+expression, and `--revert` sends the expression alone. Likewise, a recurring
+Auto Scaling scheduled action reads back its next run as `StartTime`, which
+AWS advances after every run: when your template sets no `StartTime`, drift
+ignores it and `--revert` lets AWS compute it.
+
+For a resource managed through Cloud Control, a read never returns a
+write-only value, so `--revert` generally sends the template's declared
+values. The exception is a field AWS keeps when an update leaves it out, and
+acts on or refuses when it is sent again, such as a Lambda function's `Code` or
+a Fargate Batch compute environment's `ReplaceComputeEnvironment`: a revert
+leaves it out as a deploy does, and sends it only when it also reverts a
+property the field goes with (a Lambda function's `Architectures`). For a field
+AWS does not keep when it is left out, omitting it would apply the field's
+default or make the update fail:
+
+- a rotation schedule's `RotateImmediatelyOnUpdate: false` would become `true`
+  and rotate the secret;
+- an EventBridge connection's `AuthParameters` would arrive without its API key,
+  and the update would fail.
+
+Only the write-only fields come from the template. The rest of a property such
+as `AuthParameters` is reverted to the recorded state, including a value you
+took with `--accept`. The plan lists those properties on a line starting
+`+ also sends the template's write-only fields of`.
+
+To know which fields are write-only, cdkd reads the type's schema
+(`cloudformation:DescribeType`). When that read fails twice, for example under
+heavy throttling or without the permission, cdkd warns and takes the fields from
+its committed snapshot of the public CloudFormation registry schemas. Only a type
+the snapshot does not carry is not reverted: the plan and the run say so, and the
+run exits `2`. Re-run the revert.
+
+A value that holds a dynamic reference (`{{resolve:...}}`) is sent resolved and
+stays masked in the output. When cdkd cannot resolve it, it warns and sends
+nothing for that property. When the field sits in a list whose items cannot be
+matched to the template's one by one, cdkd warns and sends the template's whole
+list, as a deploy does.
+
+A field that Cloud Control refuses to receive again after creation is not sent.
+
+Drift never compares a bucket's `NotificationConfiguration` unless your
+template sets it on the bucket itself. CDK's `bucket.addEventNotification(...)`
+does not set it. A `Custom::S3BucketNotifications` resource writes it after the
+bucket is created, and that custom resource can be in another stack (for
+example `s3.Bucket.fromBucketName(...).addEventNotification(...)`), or another
+tool can write it. So drift does not report those notifications, and `--revert`
+and `--accept` leave the live notifications alone. CloudFormation's drift
+detection does not compare that property either, because the template does not
+set it on the bucket. As in CloudFormation, a console edit to those
+notifications is not reported.
+
+An event bus's `Policy` is handled the same way. Unless your template sets
+`Policy` on the `AWS::Events::EventBus` itself, drift does not compare it: an
+`AWS::Events::EventBusPolicy` resource (CDK's `bus.addToResourcePolicy(...)`) or
+another tool writes those statements. So `--revert` and `--accept` leave the
+live policy alone, and a console edit to it is not reported.
+
+An ECR repository's `RepositoryPolicyText` is compared only when your template
+sets it on the `AWS::ECR::Repository`. Lambda can write a repository policy
+itself when a function pulls its image from the repository, so drift does not
+read a policy your template does not declare, and `--revert` and `--accept`
+leave it alone.
+
+A role, user or group whose template does not set `ManagedPolicyArns` or
+`Policies` (or, on a role or user, `PermissionsBoundary`; on a user,
+`Groups`) holds none in AWS either, so drift compares each of them anyway, on either baseline. A
+managed policy, inline policy, boundary or group membership added outside
+the stack is reported, and `--revert` removes that one member (one detach,
+inline-policy delete, group removal or boundary delete each) without
+replacing the principal. The revert plan lists each member it will remove.
+A managed policy of the same stack whose template sets the list for that
+kind of principal (`Roles`, `Users` or `Groups`) reports and reverts its own
+attachments, so drift reports such an attachment made outside the stack on the
+policy, not a second time on the principal. This holds only when that list
+holds plain names; a list holding a `{{resolve:...}}` reference leaves the
+attachment to the principal. In a run where the policy itself is not
+compared (its read failed, or its baseline was refused), the principal
+reports such an attachment instead, and `--revert` detaches it from the
+principal. `--accept` in such a run records it on the principal only, so a
+later run that compares the policy reports it again, on the policy.
+If a member was granted on purpose, by another stack or by your
+organization's automation, run `cdkd drift --accept` instead: it records the
+member, and drift stops reporting it. An inline policy recorded this way is pinned to the document it
+had then: if the stack or tool that owns it later changes that document,
+drift reports the change and `--revert` puts the recorded document back, so
+accept again instead. An inline policy that a resource of the same stack writes (an
+`AWS::IAM::Policy` or `RolePolicy`) is different: drift compares it against
+that resource's template, so `--accept` does not silence an out-of-band edit
+of its document. `--revert` puts the template's document back; to keep the
+edit, put it in that resource's template and deploy. Under these keys drift reports only a
+member AWS holds that nothing recorded: a recorded member that is gone is not
+reported, and `--revert` never adds one back. The exception is a recorded
+permissions boundary removed outside the stack, which widens access: it is
+reported, and `--revert` puts it back.
+
+A managed policy's `Roles`, `Users` and `Groups` are compared only when your
+template sets them on the `AWS::IAM::ManagedPolicy` itself. Another resource
+in the stack can write each IAM list: an `AWS::IAM::UserToGroupAddition` adds
+users to a group, an `AWS::IAM::ManagedPolicy` attaches itself through its
+`Roles` / `Users` / `Groups`, and a role attaches a policy through its own
+`ManagedPolicyArns`. Drift leaves out of each compared list the members such
+a resource in the same stack currently writes, unless the template lists them
+too. So `--revert` neither removes nor re-adds those members. When a deploy
+makes such a resource stop writing a member (the
+policy drops the principal, is replaced under a new ARN, or is deleted; the
+addition drops the user; the role drops the policy), that deploy also removes
+the member from the other resource's recorded snapshot, even when that
+resource itself does not change. So drift does not report the member as lost,
+and `--revert` does not add it back. A resource the deploy kept in AWS (a
+`Retain` policy, or a replaced resource whose old copy was not deleted) still
+writes its members, so they stay. A snapshot recorded before cdkd had this fix,
+or left by a deploy that was killed mid-run, can still hold a member the stack
+stopped writing. So can a snapshot whose member cdkd recorded as `***` or as a
+`{{resolve:...}}` reference (a role, policy or group name taken from a
+secret): it does not match the name the stack writes, so cdkd leaves it. Run
+`cdkd state refresh-observed --yes` once to re-read either. As in CloudFormation, an
+out-of-band change to a managed policy's `Roles`, `Users` or `Groups` your
+template does not set is not reported.
+
+Security-group rules work the same way. CDK writes a rule between two
+security groups (`connections.allowFrom(otherGroup, ...)`,
+`db.connections.allowDefaultPortFrom(fn)`) as a separate
+`AWS::EC2::SecurityGroupIngress` or `AWS::EC2::SecurityGroupEgress`, and
+keeps CIDR rules in the group's own `SecurityGroupIngress` /
+`SecurityGroupEgress`. Drift leaves out of the group's lists every rule such a
+resource in the same stack adds, unless the group's template lists it too, so
+`--revert` never revokes it. Such a resource that records its rule's `sgr-`
+id owns exactly the live rule carrying that id: a change to the rule's
+protocol, ports or peer out of band (which keeps the id) is reported on that
+resource, and a rule someone adds at the resource's declared protocol, ports
+and peer under another id is reported on the group, and its `--revert` revokes
+it. This reads the group's rules with `ec2:DescribeSecurityGroupRules`, once per
+group that has such a resource, on every read of the stack's recorded state
+(`cdkd drift`, `--revert`, `cdkd state refresh-observed` and `cdkd import`).
+A deploy makes it only when it re-captures a drift baseline recorded with a
+masked secret; its post-write capture
+and the rollback replay's baseline refresh never do. A resource whose rule
+another resource of the stack also declares, whose peer is named by group name,
+or whose recorded id is no longer live is still matched by protocol, ports and
+peer. Two such resources declaring the same rule (an Aurora cluster's
+`addIngressRule(sg, Port.tcp(3306))` beside a `DatabaseProxy`'s rule on the
+cluster's port) share the one rule AWS keeps, under one recorded id, with the
+first one's description. Each compares against it, and reads clean while AWS
+holds either one's description; any other description is drift on both, and
+`--revert` restores it in place without revoking the rule. A second resource
+recording another id, or none, leaves the rule drift unknown. Without that permission the group's rules are matched that way, the read
+of such a resource fails (`cdkd drift` exits 2), and the group's `--revert`
+refuses rather than revoke anything. A group provisioned through Cloud Control
+is matched that way too; Cloud Control replaces a changed rule list whole, so
+when such a group has these resources, its `--revert` refuses any change to its
+rule lists (re-create the group by deploying the stack without it and then
+with it, or by destroying and re-deploying the stack; a plain deploy plans no
+change after a drift) and reverts only its other properties. A rule nothing in the stack declares is still
+reported, as in CloudFormation, and `--revert` revokes only that one. When a deploy removes
+such a resource, or replaces it with a different rule, its delete revokes the
+rule and the same deploy removes it from the group's recorded snapshot, so
+drift does not report it as lost and `--revert` does not re-authorize it.
+
+A group whose template declares no `SecurityGroupEgress` keeps the allow-all
+egress rule AWS creates with it, as CloudFormation's group does, and drift
+compares it: revoking it out of band is reported and `--revert` re-authorizes
+it. A snapshot recorded before cdkd read that rule back holds no egress rule
+for such a group and reports nothing until `cdkd state refresh-observed --yes`
+re-reads it. An egress rule a resource in another stack adds to such a
+group is reported too, and `--revert` revokes it; only rules a resource in the
+same stack adds are left out.
+
+The same rule covers the other resources that write into another resource's
+property:
+
+| Resource in the stack | Writes into | Drift leaves out |
+| --- | --- | --- |
+| `AWS::SNS::Subscription` | `AWS::SNS::Topic` `Subscription` | that subscription (matched by protocol and endpoint) |
+| `AWS::ECS::ClusterCapacityProviderAssociations` | `AWS::ECS::Cluster` `CapacityProviders`, `DefaultCapacityProviderStrategy` | both lists, unless the cluster's template sets them |
+| `AWS::IAM::Policy`, `RolePolicy`, `UserPolicy`, `GroupPolicy` | a role's, user's or group's inline `Policies` | that policy (matched by name; where cdkd reads the principal through Cloud Control, also by the document the stack recorded, so an edited document is reported as a change) |
+| `AWS::EC2::EIPAssociation` | `AWS::EC2::EIP` `InstanceId` | the instance, unless the address's template sets it |
+| `AWS::EC2::VolumeAttachment`, `NetworkInterfaceAttachment` | an `AWS::EC2::Instance`'s `Volumes` / `NetworkInterfaces`, where cdkd reads the instance through Cloud Control | that volume or interface (matched by id) |
+| `AWS::AutoScaling::LifecycleHook` | `AWS::AutoScaling::AutoScalingGroup` `LifecycleHookSpecificationList` | that hook (matched by name) |
+| `AWS::EMR::InstanceGroupConfig`, `InstanceFleetConfig` | `AWS::EMR::Cluster` `Instances` task groups and fleets | that group (matched by name and instance type) or fleet (by name) |
+
+A member nothing in the stack writes is still reported, and `--revert` removes
+only that member: it sends the members such a resource wrote as they are live,
+so they are neither removed nor added again. When a deploy removes such a
+resource, or changes what it writes, the same deploy removes what it stopped
+writing from the other resource's recorded snapshot.
+
+### Values an auto scaler sets
+
+An auto scaler in the same stack changes a property your template also sets:
+the template value is only the starting point. Drift compares such a property
+at its live value, and `--revert` leaves it as it is, so a revert never lowers
+capacity the scaler raised. For each such property whose value moved, `cdkd
+drift` prints one line naming it and the scaler that owns it.
+
+| Resource in the stack | Owns |
+| --- | --- |
+| `AWS::ApplicationAutoScaling::ScalableTarget` | the dimension it registers: a DynamoDB table's or index's `ProvisionedThroughput` capacity, an ECS service's `DesiredCount`, a Lambda alias's or version's provisioned concurrency, and the matching property for every other service it scales |
+| `AWS::AutoScaling::ScalingPolicy` | its Auto Scaling group's `DesiredCapacity` |
+| `AWS::AutoScaling::ScheduledAction` | its Auto Scaling group's `DesiredCapacity`, and the `MinSize` / `MaxSize` it sets |
+| `AWS::ECS::CapacityProvider` with managed scaling | its Auto Scaling group's `DesiredCapacity` |
+
+The scaler's own settings (`MinCapacity`, `MaxCapacity`, ...) are compared and
+reverted as usual. A capacity change on a resource no scaler in the stack
+targets is reported, as in CloudFormation.
+
+An `AWS::Lambda::EventSourceMapping` deployed by an older cdkd can hold
+`Enabled: false` in its recorded snapshot even though the mapping is enabled.
+Drift does not report that difference while your template leaves `Enabled`
+unset (or sets it to `true`) and the live mapping is enabled, so `--revert`
+never disables the mapping because of it, and you do not need to run `--accept`
+first. A template that sets `Enabled: false` is compared as usual. The old
+snapshot stays in state until the next deploy that updates the mapping, or
+until `cdkd state refresh-observed`. Until then, disabling such a mapping
+outside cdkd is not reported either, because the snapshot already says
+`false`.
+
+An `AWS::AppSync::GraphQLSchema` changed by an older cdkd can hold the
+schema the change replaced in its recorded snapshot, because that cdkd read
+the schema before AppSync applied the new one. Drift does not report the
+`Definition` difference while the live schema is the template's inline
+`Definition`, or, for a schema from `DefinitionS3Location`, the body of that
+S3 object (drift reads it once, only when the snapshot and the live schema
+differ), so `--revert` never pushes the old schema back. A live schema other
+than the declared one, or an S3 object drift cannot read, is reported as
+usual. The next deploy that changes the schema, or
+`cdkd state refresh-observed`, replaces the old snapshot.
 
 ## Reading the report
 
@@ -143,8 +413,9 @@ on a `!` line and how to clear it.
 
 ### When there is no drift but not everything was compared
 
-The `✓` appears only when cdkd fully compared every resource it tried to read.
-Otherwise the line starts with `⚠` and says how much was checked:
+The `✓` appears only when cdkd fully compared every resource it drift-checks.
+Custom resources are never drift-checked, and the line counts them separately
+(see below). Otherwise the line starts with `⚠` and says how much was checked:
 
 ```text
 ⚠ MyStack (us-east-1): no drift detected, but 1 of 3 resources fully checked (2 only partially compared), 1 unsupported
@@ -159,22 +430,33 @@ When cdkd could compare nothing in the stack, the line says so:
 ⚠ MyStack (us-east-1): no drift detected, but NOTHING was compared — 0 of 1 resource checked (1 unsupported, 0 skipped)
 ```
 
+A stack holding a drift unknown resource gets the `⚠` too, naming how many
+could not be compared:
+
+```text
+⚠ MyStack (us-east-1): no drift detected in 4 resources checked, but 1 resource could not be compared (1 unsupported, drift unknown)
+```
+
 Two kinds of resource are left out of the "checked" count: unsupported ones
-(drift unknown) and skipped ones. Custom resources (`Custom::*`) are always
-skipped. A stack where nothing could be compared still exits `0`, and only the
-wording changes.
+(drift unknown) and skipped ones. Custom resources (`Custom::*` and
+`AWS::CloudFormation::CustomResource`) are always skipped. They get no line of
+their own, but the summary line says how many it left out:
+
+```text
+✓ MyStack (us-east-1): no drift detected (3 resources checked, 0 unsupported) — excludes 1 custom resource, which cdkd does not drift-check
+```
 
 ## Exit codes
 
 In short: `0` means no drift, `1` means drift or a failed command, and `2`
-means cdkd could not finish the job.
+means the comparison was incomplete or cdkd could not finish the job.
 
 | Code | Mode | Meaning |
 | --- | --- | --- |
-| `0` | detection | Nothing drifted, and no comparison is missing for a reason you can fix. |
+| `0` | detection | Nothing drifted, and the comparison was complete, apart from the gaps listed below. |
 | `0` | `--accept` / `--revert` | The run completed. |
 | `1` | any | Drift was detected, or the command failed. |
-| `2` | detection | Nothing drifted, but a comparison is missing for a reason you can fix. |
+| `2` | detection | Nothing drifted, but the comparison was incomplete. |
 | `2` | `--revert` | One or more resources were not reverted. |
 | `2` | `--accept` / `--revert` | The run refused a [deleted resource](cli-drift-accept-revert.md#deleted-resources). |
 
@@ -186,10 +468,14 @@ AWS error, or was given bad arguments. The table for every command is in
 Three rules settle the cases the table leaves open:
 
 - Drift outranks a missing comparison, so a run with both exits `1`.
-- Only some reasons for a missing comparison produce exit `2`. The
+- A drift unknown resource makes the comparison incomplete, so a run with one
+  and no drift exits `2`.
+- A few reasons for a missing comparison still exit `0`, because nothing can
+  ever clear them: a skipped custom resource, a `{{resolve:...}}` spelling cdkd
+  cannot resolve, and a `NoEcho` parameter value. The report still names them.
+  A nested stack's row exits `0` too, because its own block compares it. The
   [lookup table](cli-drift-not-compared.md#why-a-resource-was-not-compared)
-  says which.
-- Drift unknown and skipped resources never change the exit code.
+  gives the code for each reason.
 
 Exit `0` from `--accept` or `--revert` says the run completed. It does not say
 every resource was compared. When the comparison was incomplete, the run
@@ -197,12 +483,13 @@ prints `Comparison INCOMPLETE — nothing to accept/revert, and that is NOT a
 clean bill of health` and names what was not compared.
 
 To make CI fail unless everything was compared and nothing drifted, run
-`cdkd drift` without `--accept` or `--revert` and require exit `0`. With
-`--json` the same check is:
+`cdkd drift` without `--accept` or `--revert` and require exit `0`. To accept a
+known gap (for example a type cdkd cannot read yet) but still fail on drift,
+treat `2` as a pass and fail on `1`. With `--json` the strict check is:
 
 ```bash
 cdkd drift --all --json \
-  | jq -e 'all(.[]; .drifted == [] and .deleted == [] and .notCompared == [])'
+  | jq -e 'all(.[]; .drifted == [] and .deleted == [] and .notCompared == [] and .notSupported == [])'
 ```
 
 ## Resolving drift: `--accept` and `--revert`
@@ -318,8 +605,8 @@ plan names every one before you confirm. The lists are in
 With no stack named and `--all` unset, the single stack in state is selected,
 with its nested stacks.
 
-`--region` is deprecated. Prefer `AWS_REGION` or your AWS profile. It is still
-honored if passed.
+`--region <region>` picks the region, ahead of `AWS_REGION` and your AWS
+profile. See [Region resolution](cli-reference-region.md).
 
 ## Resource type coverage
 
@@ -335,43 +622,47 @@ A type that neither route can read is reported as drift unknown.
 
 | Service | Types |
 | --- | --- |
-| `AWS::ApiGateway` | `Account`, `Authorizer`, `Deployment`, `Method`, `Resource`, `Stage` |
+| `AWS::ApiGateway` | `Account`, `Authorizer`, `Deployment`, `Method`, `Resource`, `RestApi`, `Stage` |
 | `AWS::ApiGatewayV2` | `Api`, `Authorizer`, `Integration`, `Route`, `Stage` |
+| `AWS::AppConfig` | `Environment` |
 | `AWS::AppSync` | `ApiKey`, `DataSource`, `GraphQLApi`, `GraphQLSchema`, `Resolver` |
 | `AWS::AutoScaling` | `AutoScalingGroup` |
 | `AWS::BedrockAgentCore` | `Browser`, `CodeInterpreter`, `Evaluator`, `Runtime` |
 | `AWS::Budgets` | `Budget` |
 | `AWS::CertificateManager` | `Certificate` |
-| `AWS::CloudFormation` | `WaitConditionHandle` |
+| `AWS::CloudFormation` | `WaitCondition`, `WaitConditionHandle` |
 | `AWS::CloudFront` | `CloudFrontOriginAccessIdentity`, `Distribution`, `OriginAccessControl` |
 | `AWS::CloudTrail` | `Trail` |
-| `AWS::CloudWatch` | `Alarm` |
+| `AWS::CloudWatch` | `Alarm`, `AnomalyDetector` |
 | `AWS::CodeBuild` | `Project` |
 | `AWS::CodeCommit` | `Repository` |
 | `AWS::Cognito` | `UserPool` |
+| `AWS::Connect` | `Instance` |
 | `AWS::DLM` | `LifecyclePolicy` |
 | `AWS::DocDB` | `DBCluster`, `DBInstance`, `DBSubnetGroup` |
 | `AWS::DynamoDB` | `GlobalTable`, `Table` |
-| `AWS::EC2` | `EIP`, `Instance`, `InternetGateway`, `NatGateway`, `NetworkAcl`, `NetworkAclEntry`, `Route`, `RouteTable`, `SecurityGroup`, `SecurityGroupIngress`, `Subnet`, `SubnetNetworkAclAssociation`, `SubnetRouteTableAssociation`, `VPC`, `VPCGatewayAttachment` |
+| `AWS::EC2` | `EIP`, `Instance`, `InternetGateway`, `NatGateway`, `NetworkAcl`, `NetworkAclEntry`, `Route`, `RouteTable`, `SecurityGroup`, `SecurityGroupIngress`, `Subnet`, `SubnetNetworkAclAssociation`, `SubnetRouteTableAssociation`, `VPC`, `VPCEndpoint`, `VPCGatewayAttachment`, `VPNGatewayRoutePropagation` |
 | `AWS::ECR` | `Repository` |
 | `AWS::ECS` | `Cluster`, `Service`, `TaskDefinition` |
 | `AWS::EFS` | `AccessPoint`, `FileSystem`, `MountTarget` |
 | `AWS::ElastiCache` | `CacheCluster`, `SubnetGroup` |
-| `AWS::ElasticLoadBalancingV2` | `Listener`, `LoadBalancer`, `TargetGroup` |
-| `AWS::EMR` | `Cluster` |
-| `AWS::Events` | `EventBus`, `Rule` |
+| `AWS::ElasticLoadBalancingV2` | `Listener`, `ListenerCertificate`, `LoadBalancer`, `TargetGroup` |
+| `AWS::EMR` | `Cluster`, `InstanceFleetConfig`, `InstanceGroupConfig` |
+| `AWS::Events` | `Archive`, `EventBus`, `Rule` |
 | `AWS::FSx` | `FileSystem` |
+| `AWS::GameLift` | `GameServerGroup` |
 | `AWS::Glue` | `Connection`, `Crawler`, `Database`, `Job`, `SecurityConfiguration`, `Table`, `Trigger`, `Workflow` |
 | `AWS::IAM` | `AccessKey`, `Group`, `InstanceProfile`, `ManagedPolicy`, `Policy`, `Role`, `User`, `UserToGroupAddition` |
 | `AWS::Kinesis` | `Stream`, `StreamConsumer` |
 | `AWS::KinesisFirehose` | `DeliveryStream` |
 | `AWS::KMS` | `Alias`, `Key` |
 | `AWS::Lambda` | `EventInvokeConfig`, `EventSourceMapping`, `Function`, `LayerVersion`, `MicrovmImage`, `NetworkConnector`, `Permission`, `Url`, `WebFunctionEndpoint`, `WebFunctionRevision` |
-| `AWS::Logs` | `LogGroup` |
+| `AWS::Lightsail` | `Alarm` |
+| `AWS::Logs` | `Delivery`, `DeliveryDestination`, `DeliverySource`, `LogGroup` |
 | `AWS::Neptune` | `DBCluster`, `DBInstance`, `DBSubnetGroup` |
 | `AWS::Pipes` | `Pipe` |
 | `AWS::RDS` | `DBCluster`, `DBInstance`, `DBProxy`, `DBProxyEndpoint`, `DBProxyTargetGroup`, `DBSubnetGroup` |
-| `AWS::Route53` | `HostedZone`, `RecordSet` |
+| `AWS::Route53` | `HostedZone`, `RecordSet`, `RecordSetGroup` |
 | `AWS::S3` | `Bucket`, `BucketPolicy` |
 | `AWS::S3Express` | `DirectoryBucket` |
 | `AWS::S3Tables` | `Namespace`, `Table`, `TableBucket` |
@@ -387,29 +678,10 @@ A type that neither route can read is reported as drift unknown.
 
 ### Types cdkd deploys itself without a read-back
 
-cdkd deploys four types with its own code but has no read-back for them, so
-drift would read them through Cloud Control: `AWS::CloudFormation::Stack`,
-`AWS::CloudWatch::AnomalyDetector`, `AWS::EMR::InstanceFleetConfig` and
-`AWS::EMR::InstanceGroupConfig`. All but
-the nested stack are always drift unknown instead (see the table below), so
-drift does not call Cloud Control for them.
-
-An `AWS::CloudFormation::Stack` row is a nested stack, and drift handles it as
-described under [cdkd drift: nested stacks](cli-drift-nested-stacks.md).
-
-### Types that are always drift unknown
-
-For five types, what Cloud Control returns differs from what state holds even
-when nothing changed, or Cloud Control cannot address the resource by its
-physical id. Asking Cloud Control would report false drift or a read failure
-on every run, so cdkd reports them as drift unknown.
-
-| Type | Reason |
-| --- | --- |
-| `AWS::ApiGateway::RestApi` | `Body` / `BodyS3Location` are write-only inputs the response omits. |
-| `AWS::EC2::LaunchTemplate` | The response carries version-bumped `LaunchTemplateData` and a synthetic `LatestVersionNumber`. |
-| `AWS::CloudWatch::AnomalyDetector` | Its physical id is a cdkd-derived descriptor Cloud Control cannot address. |
-| `AWS::EMR::InstanceFleetConfig`, `AWS::EMR::InstanceGroupConfig` | The physical id is the bare fleet / group id; Cloud Control needs the cluster id with it. |
+cdkd deploys one type with its own code but has no read-back for it:
+`AWS::CloudFormation::Stack`. Such a row is a nested stack, and drift handles
+it as described under [cdkd drift: nested stacks](cli-drift-nested-stacks.md);
+drift never asks Cloud Control about it.
 
 > [!NOTE]
 > Several types above (`AWS::ApiGateway::Method`, `AWS::Route53::RecordSet`,

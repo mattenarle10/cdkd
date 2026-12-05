@@ -7,6 +7,11 @@
  * as CloudFormation's create fails with "already exists".
  */
 import { describe, it, expect, vi, beforeEach } from 'vite-plus/test';
+import { buildProgram } from '../../../src/cli/program.js';
+import {
+  setPasteableRunFlags,
+  setPasteableVerbFlags,
+} from '../../../src/utils/pasteable-run-context.js';
 import { DeployEngine } from '../../../src/deployment/deploy-engine.js';
 import { provisionResource } from '../../../src/deployment/deploy-engine/provision.js';
 import {
@@ -41,7 +46,7 @@ vi.mock('p-limit', () => ({
 }));
 
 vi.mock('../../../src/deployment/intrinsic-function-resolver.js', () => ({
-  IntrinsicFunctionResolver: vi.fn().mockImplementation(() => ({
+  IntrinsicFunctionResolver: vi.fn(() => ({
     getPhysicalIdFallbackCount: vi.fn().mockReturnValue(0),
     resetPhysicalIdFallbackCount: vi.fn(),
     // A name carrying SECRETVALUE stands for one resolved from a secret.
@@ -456,7 +461,7 @@ describe('DeployEngine — a plain CREATE onto a name another resource holds (#4
     expect(h.callOrder).toEqual([]);
   });
 
-  it('refuses a log group the provider would read ResourceAlreadyExists as success for', async () => {
+  it('refuses a log group whose explicit name another log group holds, before the create (#6655: the create refuses it too)', async () => {
     h.importResult = { physicalId: '/app/theirs' };
 
     const err = await create(makeEngine(h), 'AWS::Logs::LogGroup', {
@@ -481,6 +486,36 @@ describe('DeployEngine — a plain CREATE onto a name another resource holds (#4
     expect(lines.at(-1)).toBe(
       "Adopt with: cdkd import MyStack --resource 'Res=/aws/lambda/MyStack-Fn'"
     );
+  });
+
+  it('go-to-k/cdkd#6262: the adopt prose and command carry the run\'s --aws-emulator', async () => {
+    buildProgram();
+    const refusal = async (): Promise<string> => {
+      h.importResult = { physicalId: '/aws/lambda/MyStack-Fn' };
+      const err = await create(makeEngine(h), 'AWS::Logs::LogGroup', {
+        LogGroupName: '/aws/lambda/MyStack-Fn',
+      });
+      return err!.message;
+    };
+    try {
+      setPasteableRunFlags({});
+      const plain = await refusal();
+      setPasteableRunFlags({ awsEmulator: 'https://127.0.0.1:4599' });
+      const emulated = await refusal();
+      expect(plain).toContain('or adopt it with `cdkd import` using the command below and re-run.');
+      expect(plain.split('\n').at(-1)).toBe(
+        "Adopt with: cdkd import MyStack --resource 'Res=/aws/lambda/MyStack-Fn'"
+      );
+      expect(emulated).toContain(
+        'or adopt it with `cdkd import --aws-emulator=https://127.0.0.1:4599` using the command below and re-run.'
+      );
+      expect(emulated.split('\n').at(-1)).toBe(
+        "Adopt with: cdkd import MyStack --resource 'Res=/aws/lambda/MyStack-Fn' --aws-emulator=https://127.0.0.1:4599"
+      );
+    } finally {
+      setPasteableRunFlags({});
+      setPasteableVerbFlags(undefined);
+    }
   });
 
   // go-to-k/cdkd#2676: the per-resource ERROR line — where a user reads the

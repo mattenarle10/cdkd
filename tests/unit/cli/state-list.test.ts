@@ -35,7 +35,7 @@ vi.mock('../../../src/cli/config-loader.js', () => ({
 // concrete client value is irrelevant.
 vi.mock('../../../src/utils/aws-clients.ts', () => {
   return {
-    AwsClients: vi.fn().mockImplementation(() => ({
+    AwsClients: vi.fn(() => ({
       get s3() {
         return {};
       },
@@ -69,7 +69,7 @@ const mockGetState =
   >();
 const mockVerifyBucketExists = vi.fn<() => Promise<void>>();
 vi.mock('../../../src/state/s3-state-backend.js', () => ({
-  S3StateBackend: vi.fn().mockImplementation(() => ({
+  S3StateBackend: vi.fn(() => ({
     destroyClient: vi.fn(),
     listStacks: mockListStacks,
     getState: mockGetState,
@@ -80,7 +80,7 @@ vi.mock('../../../src/state/s3-state-backend.js', () => ({
 // Mock LockManager.
 const mockIsLocked = vi.fn<(stackName: string, region?: string) => Promise<boolean>>();
 vi.mock('../../../src/state/lock-manager.js', () => ({
-  LockManager: vi.fn().mockImplementation(() => ({
+  LockManager: vi.fn(() => ({
     isLocked: mockIsLocked,
   })),
 }));
@@ -313,8 +313,8 @@ describe('cdkd state list', () => {
 
     await runStateList(['list', '--long']);
 
-    expect(mockGetState).toHaveBeenCalledWith('One', 'us-east-1');
-    expect(mockGetState).toHaveBeenCalledWith('Two', 'us-west-2');
+    expect(mockGetState).toHaveBeenCalledWith('One', 'us-east-1', { readOnly: true });
+    expect(mockGetState).toHaveBeenCalledWith('Two', 'us-west-2', { readOnly: true });
     expect(mockIsLocked).toHaveBeenCalledWith('One', 'us-east-1');
     expect(mockIsLocked).toHaveBeenCalledWith('Two', 'us-west-2');
   });
@@ -710,6 +710,9 @@ describe('cdkd state list', () => {
       const text = await runStateList(['list', '--tree']);
       const json = await runStateList(['list', '--tree', '--json']);
 
+      // The --tree record reads are read-only (older-reader tolerance, #6440).
+      expect(mockGetState).toHaveBeenCalledWith('Gone', 'us-east-1', { readOnly: true });
+      expect(mockGetState).toHaveBeenCalledWith('Healthy', 'us-east-1', { readOnly: true });
       expect(text.trimEnd().split('\n')).toEqual(['Gone (us-east-1)', 'Healthy (us-east-1)']);
       expect(
         JSON.parse(json).map((n: { stackName: string; parentStack: unknown }) => [n.stackName, n.parentStack])
@@ -1031,23 +1034,15 @@ describe('cdkd state list', () => {
     });
   });
 
-  it('emits a deprecation warning to stderr when --region is passed (PR 5)', async () => {
+  it('accepts --region without a deprecation warning (issue #6504)', async () => {
     mockListStacks.mockResolvedValue([{ stackName: 'StackA', region: 'us-east-1' }]);
     const { stdout, stderr } = await runStateListWithStderr([
       'list',
       '--region',
       'us-west-2',
     ]);
-    // Command still completes successfully (PR 1 added region suffix to default output).
     expect(stdout).toBe('StackA (us-east-1)\n');
-    expect(stderr).toMatch(/--region is deprecated and will be removed in a future release/);
-    expect(stderr).toMatch(/AWS_REGION/);
-  });
-
-  it('does not emit the deprecation warning when --region is omitted', async () => {
-    mockListStacks.mockResolvedValue([{ stackName: 'StackA', region: 'us-east-1' }]);
-    const { stderr } = await runStateListWithStderr(['list']);
-    expect(stderr).not.toMatch(/--region is deprecated/);
+    expect(stderr).not.toMatch(/deprecat/i);
   });
 
   // #555 A3: parent → child tree rendering.
